@@ -1,0 +1,16 @@
+{
+  "name": "whu-os-dev",
+  "image": "zhouzhouyi/os-contest:20260510",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-vscode.cpptools",
+        "ms-vscode.makefile-tools"
+      ],
+      "settings": {
+        "files.eol": "\n"
+      }
+    }
+  },
+  "remoteUser": "root"
+}

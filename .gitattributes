@@ -1,0 +1,15 @@
+# 统一换行为 LF，避免 Windows/WSL 之间 shell 脚本、Makefile 被 CRLF 破坏
+* text=auto eol=lf
+*.sh text eol=lf
+*.mk text eol=lf
+Makefile text eol=lf
+
+# 二进制文件，不做换行转换
+*.img binary
+*.bin binary
+*.elf binary
+*.xz binary
+*.gz binary
+*.tgz binary
+*.tar.bz2 binary
+*.pdf binary

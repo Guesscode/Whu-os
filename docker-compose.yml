@@ -1,0 +1,10 @@
+services:
+  dev:
+    build: .
+    image: f7ly-dev:latest
+    working_dir: /work
+    volumes:
+      - .:/work
+    stdin_open: true
+    tty: true
+    command: bash
