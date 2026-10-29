@@ -39,6 +39,25 @@ newgrp docker                      # 立即生效（或重新登录）
 docker --version                   # 验证
 ```
 
+#### Arch Linux / Omarchy
+
+Omarchy 基于 Arch Linux，安装和配置 Docker 的步骤相同：
+
+```bash
+sudo pacman -Syu docker
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"   # 加入 docker 组
+```
+
+加入用户组后注销并重新登录，再验证 Docker 是否可用：
+
+```bash
+docker --version
+docker run --rm hello-world
+```
+
+如果不想配置 `docker` 用户组，也可以在后续 Docker 命令前加 `sudo`。统一开发镜像内已包含编译工具链和 QEMU，Arch/Omarchy 宿主机无需另行安装这些依赖。
+
 ### 2.3 拉取统一镜像（约 6GB）
 
 ```bash
