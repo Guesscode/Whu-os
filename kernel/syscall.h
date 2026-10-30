@@ -24,6 +24,7 @@
 #define SYS_execve 24
 
 // Linux RISC-V asm-generic 编号。
+#define LINUX_SYS_writev      66
 #define LINUX_SYS_exit        93
 #define LINUX_SYS_exit_group  94
 #define LINUX_SYS_sched_yield 124

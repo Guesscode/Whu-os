@@ -20,6 +20,19 @@ brk_call(word value)
   return a0;
 }
 
+struct iovec { const char *base; word len; };
+
+static long
+writev_call(long fd, const struct iovec *v, long count)
+{
+  register long a0 __asm__("a0") = fd;
+  register const struct iovec *a1 __asm__("a1") = v;
+  register long a2 __asm__("a2") = count;
+  register long a7 __asm__("a7") = 66;
+  __asm__ volatile("ecall" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a7) : "memory");
+  return a0;
+}
+
 void __attribute__((noreturn))
 linux_entry(word *s)
 {
@@ -66,6 +79,25 @@ linux_entry(word *s)
         brk_call(start - 1) != start + 8192 ||
         brk_call(start) != start || brk_call(start + 8192) != start + 8192 ||
         *page != 0 || brk_call(start) != start)
+      ok = 0;
+  }
+  if (ok) {
+    struct iovec v[2] = {{"writev-", 7}, {"real\n", 5}};
+    if (writev_call(1, v, 2) != 12 || writev_call(100, v, 2) != -9 ||
+        writev_call(1, v, -1) != -22 || writev_call(1, v, 1025) != -22 ||
+        writev_call(1, (void *)~0UL, 1) != -14 || writev_call(1, 0, 0) != 0)
+      ok = 0;
+    v[0].len = ~0UL;
+    if (writev_call(1, v, 1) != -22)
+      ok = 0;
+    v[0].base = (void *)~0UL;
+    v[0].len = 1;
+    if (writev_call(1, v, 1) != -14)
+      ok = 0;
+    v[0].base = "P";
+    v[1].base = (void *)~0UL;
+    v[1].len = 1;
+    if (writev_call(1, v, 2) != 1)
       ok = 0;
   }
   register long a0 __asm__("a0") = ok ? 42 : 1;

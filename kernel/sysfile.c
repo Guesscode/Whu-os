@@ -94,6 +94,80 @@ sys_write(void)
   return filewrite(f, p, n);
 }
 
+// Linux iovec 是两个 64 位字段；先复制并验证所有描述符再产生输出。
+struct linux_iovec {
+  uint64 base;
+  uint64 len;
+};
+
+uint64
+sys_linux_writev(void)
+{
+  struct proc *p = myproc();
+  struct file *f;
+  struct linux_iovec *pages[4] = {0};
+  uint64 addr, sum = 0, done = 0;
+  int count, allocated = 0;
+  long result = 0;
+  argaddr(1, &addr);
+  argint(2, &count);
+  if (argfd(0, 0, &f) < 0 || !f->writable)
+    return -9; // EBADF
+  if (count < 0 || count > 1024)
+    return -22; // EINVAL
+  if (count == 0)
+    return 0;
+  // 文件和管道的错误与部分写语义尚未统一，不能假装完整支持。
+  if (f->type != FD_DEVICE || f->major != CONSOLE)
+    return -38; // ENOSYS
+  if (addr > ~(uint64)0 - (uint64)count * sizeof(struct linux_iovec))
+    return -14; // EFAULT
+  for (int i = 0; i < count; i++) {
+    int page = i / (PGSIZE / sizeof(struct linux_iovec));
+    int slot = i % (PGSIZE / sizeof(struct linux_iovec));
+    if (!pages[page]) {
+      pages[page] = (struct linux_iovec *)kalloc();
+      if (!pages[page]) { result = -12; goto out; } // ENOMEM
+      allocated++;
+    }
+    struct linux_iovec *v = &pages[page][slot];
+    if (copyin(p->pagetable, p->sz, (char *)v,
+               addr + (uint64)i * sizeof(*v), sizeof(*v)) < 0) {
+      result = -14; goto out;
+    }
+    if (v->len > 0x7fffffffffffffffULL - sum) {
+      result = -22; goto out;
+    }
+    sum += v->len;
+  }
+  // Linux 将单次读写限制在 MAX_RW_COUNT，超过时返回实际写入量。
+  if (sum > 0x7ffff000ULL)
+    sum = 0x7ffff000ULL;
+  for (int i = 0; i < count && done < sum; i++) {
+    struct linux_iovec *v = &pages[i / (PGSIZE / sizeof(*v))]
+                                  [i % (PGSIZE / sizeof(*v))];
+    uint64 len = v->len < sum - done ? v->len : sum - done;
+    if (!len)
+      continue;
+    if (v->base > ~(uint64)0 - len) {
+      result = done ? (long)done : -14; goto out;
+    }
+    int n = filewrite(f, v->base, (int)len);
+    if (n <= 0) {
+      result = done ? (long)done : (n == 0 ? -14 : -5); // EFAULT/EIO
+      goto out;
+    }
+    done += n;
+    if ((uint64)n != len)
+      break;
+  }
+  result = done;
+out:
+  for (int i = 0; i < allocated; i++)
+    kfree(pages[i]);
+  return result;
+}
+
 uint64
 sys_close(void)
 {
