@@ -16,8 +16,9 @@ if ! ./scripts/xv6-baseline.sh > "$runlog" 2>&1; then
 fi
 read -r label qemulog < "$runlog"
 if [[ $label != '日志:' || ! -f $qemulog ]] ||
-   ! grep -Fq 'ext4-ro: root entries musl glibc' "$qemulog"; then
-  echo "FAIL 未找到根目录条目，日志 $root/$runlog $qemulog" >&2
+   ! grep -Fq 'ext4-ro: root entries musl glibc' "$qemulog" ||
+   ! grep -Fq 'ext4-ro: path semantics PASS' "$qemulog"; then
+  echo "FAIL 根目录或路径语义，日志 $root/$runlog $qemulog" >&2
   exit 1
 fi
 got=$(grep -F 'ext4-ro: file /musl/date.lua size=' "$qemulog" | tr -d '\r' | cut -d= -f3)

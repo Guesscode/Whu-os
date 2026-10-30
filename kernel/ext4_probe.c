@@ -61,6 +61,13 @@ ext4_ro_probe(void)
     }
     hex[2 * n] = 0;
     printk("ext4-ro: file /musl/date.lua size=%u hex=%s\n", n, hex);
+    if (ext4_ro_open(&volume, "/musl/", scratch, &inode) == 0 &&
+        (inode.mode & 0xf000U) == 0x4000U &&
+        ext4_ro_open(&volume, "/musl/date.lua/", scratch, &inode) == EXT4_RO_NOT_DIR &&
+        ext4_ro_open(&volume, "/musl/date.lua/child", scratch, &inode) == EXT4_RO_NOT_DIR)
+      printk("ext4-ro: path semantics PASS\n");
+    else
+      printk("ext4-ro: path semantics FAIL\n");
   } else {
     printk("ext4-ro: 目录或文件读取失败 rc=%d\n", rc);
   }
