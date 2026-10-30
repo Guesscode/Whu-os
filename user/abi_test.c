@@ -1,59 +1,67 @@
 #include "kernel/types.h"
+#include "kernel/fcntl.h"
 #include "kernel/syscall.h"
 #include "user/user.h"
 
-#ifdef ABI_TEST
 static long
-call(long number, long arg)
+call(long number)
 {
-  register long a0 asm("a0") = arg;
+  register long a0 asm("a0") = 0;
   register long a7 asm("a7") = number;
   asm volatile("ecall" : "+r"(a0) : "r"(a7) : "memory");
   return a0;
 }
 
-static void
-linux_exit(int status)
-{
-  call(LINUX_SYS_exit, status);
-  for (;;)
-    ;
-}
-#endif
-
 int
-main(void)
+main(int argc, char **argv)
 {
-#ifndef ABI_TEST
-  printf("abi_test: 需要 ABI_TEST=1 构建\n");
-  exit(1);
-#else
-  int pid = getpid(), status;
-  if (call(SYS_getpid, 0) != pid) {
-    printf("abi_test: xv6 getpid 失败\n");
-    exit(1);
+  if (argc == 2) {
+    // exec 成功后仍是原生 ABI。
+    exit(call(SYS_getpid) == getpid() ? 0 : 1);
   }
+
+  int pid = getpid(), status;
+  if (call(SYS_getpid) != pid || call(23) != -1)
+    exit(1);
+
+  // 制作普通 SYSV ELF：不能被误认为 xv6 镜像执行。
+  char buf[512];
+  int in = open("abi_test", O_RDONLY);
+  int out = open("abi_unknown", O_CREATE | O_WRONLY | O_TRUNC);
+  if (in < 0 || out < 0)
+    exit(1);
+  int n, first = 1;
+  while ((n = read(in, buf, sizeof(buf))) > 0) {
+    if (first) {
+      if (n < 9)
+        exit(1);
+      buf[7] = buf[8] = 0;
+      first = 0;
+    }
+    if (write(out, buf, n) != n)
+      exit(1);
+  }
+  close(in);
+  close(out);
+  if (n < 0 || first)
+    exit(1);
+  char *badargs[] = { "abi_unknown", 0 };
+  if (exec("abi_unknown", badargs) != -1 || getpid() != pid)
+    exit(1);
+  unlink("abi_unknown");
+
   int child = fork();
   if (child < 0)
     exit(1);
   if (child == 0) {
-    int childpid = getpid();
-    if (call(SYS_test_linux_abi, 0) != 0)
+    if (call(SYS_getpid) != getpid())
       exit(1);
-    // 11 是 Linux getxattr / xv6 getpid，17 是 getcwd / mknod。
-    if (call(11, 0) != -38 || call(17, 0) != -38 ||
-        call(0, 0) != -38 || call(0x1000000acL, 0) != -38 ||
-        call(LINUX_SYS_getpid, 0) != childpid ||
-        call(LINUX_SYS_getppid, 0) != pid ||
-        call(LINUX_SYS_sched_yield, 0) != 0)
-      linux_exit(1);
-    linux_exit(0);
-  }
-  if (wait(&status) != child || status != 0 || getpid() != pid) {
-    printf("abi_test: Linux 隔离失败\n");
+    char *args[] = { "abi_test", "exec", 0 };
+    exec("abi_test", args);
     exit(1);
   }
+  if (wait(&status) != child || status != 0 || getpid() != pid)
+    exit(1);
   printf("abi_test: PASS\n");
   exit(0);
-#endif
 }

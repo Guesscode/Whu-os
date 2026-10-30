@@ -22,9 +22,6 @@
 #define SYS_close  21
 #define SYS_sync   22
 
-// 仅 ABI_TEST 构建提供的单向测试入口，不属于正式 ABI。
-#define SYS_test_linux_abi 23
-
 // Linux RISC-V asm-generic 编号。
 #define LINUX_SYS_exit        93
 #define LINUX_SYS_sched_yield 124

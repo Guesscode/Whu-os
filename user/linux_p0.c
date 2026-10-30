@@ -1,43 +1,32 @@
 #include "kernel/types.h"
-#include "kernel/syscall.h"
 #include "user/user.h"
-
-// 直接按 Linux RISC-V ABI 发起调用，不经过 xv6 的系统调用封装。
-static long
-linux_call0(long number)
-{
-  register long a0 asm("a0") = 0;
-  register long a7 asm("a7") = number;
-  asm volatile("ecall" : "+r"(a0) : "r"(a7) : "memory");
-  return a0;
-}
 
 int
 main(void)
 {
-  int parent = getpid();
-  int status;
+  int parent = getpid(), status;
+  char digits[16], *args[] = { "linux_probe", digits, 0 };
+  int n = parent, i = 0;
+  do {
+    digits[i++] = '0' + n % 10;
+    n /= 10;
+  } while (n);
+  digits[i] = 0;
+  for (int j = 0; j < i / 2; j++) {
+    char c = digits[j];
+    digits[j] = digits[i - j - 1];
+    digits[i - j - 1] = c;
+  }
 
-  if (linux_call0(LINUX_SYS_getpid) != parent ||
-      linux_call0(LINUX_SYS_getppid) <= 0 ||
-      linux_call0(LINUX_SYS_sched_yield) != 0) {
-    printf("linux_p0: 父进程调用失败\n");
-    exit(1);
-  }
   int child = fork();
-  if (child < 0) {
-    printf("linux_p0: fork 失败\n");
+  if (child < 0)
     exit(1);
-  }
   if (child == 0) {
-    if (linux_call0(LINUX_SYS_getpid) != getpid() ||
-        linux_call0(LINUX_SYS_getppid) != parent ||
-        linux_call0(LINUX_SYS_sched_yield) != 0)
-      exit(1);
-    exit(0);
+    exec("linux_probe", args);
+    exit(1);
   }
   if (wait(&status) != child || status != 0) {
-    printf("linux_p0: 子进程调用失败\n");
+    printf("linux_p0: Linux 调用失败\n");
     exit(1);
   }
   printf("linux_p0: PASS getpid getppid sched_yield\n");

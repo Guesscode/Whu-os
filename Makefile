@@ -79,9 +79,6 @@ CFLAGS += -fno-builtin-free
 CFLAGS += -fno-builtin-memcpy -Wno-main
 CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
 CFLAGS += -I.
-ifeq ($(ABI_TEST),1)
-CFLAGS += -DABI_TEST
-endif
 CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
 
 # Disable PIE when possible (for Ubuntu 16.10 toolchain)
@@ -107,8 +104,9 @@ tags: $(OBJS)
 
 ULIB = $U/ulib.o $U/usys.o $U/printf.o $U/umalloc.o
 
-_%: %.o $(ULIB) $U/user.ld
+_%: %.o $(ULIB) $U/user.ld Makefile
 	$(LD) $(LDFLAGS) -T $U/user.ld -o $@ $< $(ULIB)
+	perl -0777 -pi -e 'substr($$_, 7, 2) = "\xff\x01"' $@
 	$(OBJDUMP) -S $@ > $*.asm
 	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $*.sym
 
@@ -118,11 +116,16 @@ $U/usys.S : $U/usys.pl
 $U/usys.o : $U/usys.S
 	$(CC) $(CFLAGS) -c -o $U/usys.o $U/usys.S
 
-$U/_forktest: $U/forktest.o $(ULIB)
+$U/_forktest: $U/forktest.o $(ULIB) Makefile
 	# forktest has less library code linked in - needs to be small
 	# in order to be able to max out the proc table.
 	$(LD) $(LDFLAGS) -N -e main -Ttext 0 -o $U/_forktest $U/forktest.o $U/ulib.o $U/usys.o
+	perl -0777 -pi -e 'substr($$_, 7, 2) = "\xff\x01"' $@
 	$(OBJDUMP) -S $U/_forktest > $U/forktest.asm
+
+$U/_linux_probe: $U/linux_probe.o $(ULIB) $U/user.ld Makefile
+	$(LD) $(LDFLAGS) -T $U/user.ld -o $@ $< $(ULIB)
+	perl -0777 -pi -e 'substr($$_, 7, 2) = "\xff\x02"' $@
 
 mkfs/mkfs: mkfs/mkfs.c $K/fs.h $K/param.h
 	gcc -Wno-unknown-attributes -I. -o mkfs/mkfs mkfs/mkfs.c
@@ -152,6 +155,7 @@ UPROGS=\
 	$U/_zombie\
 	$U/_logstress\
 	$U/_linux_p0\
+	$U/_linux_probe\
 	$U/_abi_test\
 	$U/_forphan\
 	$U/_dorphan\

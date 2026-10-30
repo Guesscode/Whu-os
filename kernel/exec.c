@@ -31,6 +31,7 @@ kexec(char *path, char **argv)
   int i, off;
   uint64 argc, sz = 0, sp, ustack[MAXARG], stackbase;
   struct elfhdr elf;
+  enum syscall_abi new_abi;
   struct inode *ip;
   struct proghdr ph;
   pagetable_t pagetable = 0, oldpagetable;
@@ -50,7 +51,16 @@ kexec(char *path, char **argv)
     goto bad;
 
   // Is this really an ELF file?
-  if (elf.magic != ELF_MAGIC)
+  if (elf.magic != ELF_MAGIC || elf.elf[0] != 2 || elf.elf[1] != 1 ||
+      elf.elf[2] != 1 || elf.elf[3] != 0xff || elf.type != 2 ||
+      elf.machine != 243 || elf.version != 1)
+    goto bad;
+  // 仅接受明确标记的镜像；普通 Linux/SYSV ELF 绝不猜为 xv6。
+  if (elf.elf[4] == 1)
+    new_abi = ABI_XV6;
+  else if (elf.elf[4] == 2)
+    new_abi = ABI_LINUX;
+  else
     goto bad;
 
   if ((pagetable = proc_pagetable(p)) == 0)
@@ -59,6 +69,9 @@ kexec(char *path, char **argv)
   // Load program into memory.
   for (i = 0, off = elf.phoff; i < elf.phnum; i++, off += sizeof(ph)) {
     if (readi(ip, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph))
+      goto bad;
+    // 不支持动态解释器；不能把动态 Linux ELF 当作静态测试镜像。
+    if (ph.type == ELF_PROG_INTERP || ph.type == ELF_PROG_DYNAMIC)
       goto bad;
     if (ph.type != ELF_PROG_LOAD)
       continue;
@@ -132,8 +145,8 @@ kexec(char *path, char **argv)
   // Commit to the user image.
   oldpagetable = p->pagetable;
   p->pagetable = pagetable;
-  // 当前加载器只支持 xv6 用户镜像；失败时不得改变原 ABI。
-  p->syscall_abi = ABI_XV6;
+  // 只有新镜像提交成功时才切换 ABI。
+  p->syscall_abi = new_abi;
   p->sz = sz;
   p->trapframe->epc = elf.entry; // initial program counter = ulib.c:start()
   p->trapframe->sp = sp;         // initial stack pointer

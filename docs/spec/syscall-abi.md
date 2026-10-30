@@ -1,16 +1,31 @@
-# syscall ABI 隔离
+# syscall ABI 与 ELF 契约
 
-进程默认为 xv6 ABI，编号仅查询 xv6 表；Linux ABI 仅查询 Linux RISC-V
-asm-generic 表，未知或未实现调用返回 -ENOSYS（-38），不回退到 xv6。
-完整 64 位 a7 用于边界检查。Linux 当前仅实现 exit、getpid、getppid、
-sched_yield，不能据此认为已支持运行 Linux ELF。
+进程的调用只查询自身 ABI 的表；Linux RISC-V 未实现调用返回 -ENOSYS，
+不回退到 xv6 表，完整 64 位 a7 用于边界检查。Linux 当前仅实现 exit、
+getpid、getppid、sched_yield。
 
-fork 继承 ABI；当前 exec 只加载 xv6 镜像，成功时切回 xv6，失败不改变
-ABI。以后实现 Linux ELF 加载时应在提交新镜像时明确选择 ABI，不应根据
-syscall 编号猜测，也不能仅靠 ELF OSABI 区分（Linux 程序常为 SYSV）。
+## 受控 ELF
 
-受控测试：干净构建时指定 `make ABI_TEST=1 qemu`，运行 `abi_test`。
-此构建专门增加 xv6 调用 23，将当前进程单向切换到 Linux ABI；正式构建
-不提供该入口。切换构建选项前须 `make clean`，因为 make 不跟踪编译参数。
-旧的 `linux_p0` 依赖混合表，隔离后不能直接运行，须迁移到明确的 Linux
-镜像入口或测试入口；它不代表正式 Linux 程序加载支持。
+加载器仅接受 ELF64 小端 RISC-V ET_EXEC，且 e_ident 的 OSABI 字节 7
+为 0xff、ABI version 字节 8 为 1（xv6）或 2（Linux syscall 测试）。
+这是本项目的私有、显式标记，不是 Linux ELF 标准。未标记的 SYSV、
+Linux、未知标记均拒绝，不能根据调用编号、路径或 OSABI=SYSV 猜测 ABI。
+动态段和解释器段被拒绝；当前使用 xv6 的 argc/a1 栈约定，不实现 Linux
+启动栈、auxv、动态链接或一般 Linux 程序运行。
+
+Makefile 在链接后给本项目用户程序标记 xv6；仅 linux_probe 标记 Linux，
+其入口遵循当前受控栈契约并用 Linux ecall。不要对一般 Linux 二进制
+简单打标冒充支持。将来实现 Linux ELF 加载时应另行定义装载和启动契约。
+
+fork 继承 ABI，exec 仅在新镜像提交时按标记切换，失败保持原 ABI。
+当前 Linux 表尚无 fork/exec，不能从 Linux 用户态直接覆盖 Linux 模式的
+fork/exec 状态转换；后续支持这些调用时必须补充对应回归。
+
+## 测试
+
+没有 ABI_TEST 编译选项或测试切换 syscall；普通构建不可通过旧 23 号
+切换 ABI，也不存在切换编译配置后残留入口的问题。运行 `abi_test`
+验证原生 fork/exec、失败 exec 保留原生 ABI、拒绝未标记 ELF、23 号无效；
+运行 `linux_p0` 通过 fork/exec 执行受控 Linux 镜像，验证 getpid、
+getppid、sched_yield、编号冲突和 ENOSYS。两者不代表正式 Linux ELF
+兼容性。测试构建应使用隔离副本和独立磁盘，避免覆盖已有 fs.img。

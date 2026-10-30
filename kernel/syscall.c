@@ -157,13 +157,6 @@ syscall(void)
       p->trapframe->a0 = -38; // Linux ENOSYS
     return;
   }
-#ifdef ABI_TEST
-  if (num == SYS_test_linux_abi) {
-    p->syscall_abi = ABI_LINUX;
-    p->trapframe->a0 = 0;
-    return;
-  }
-#endif
   if (num > 0 && num < NELEM(syscalls) && syscalls[num]) {
     // Use num to lookup the system call function for num, call it,
     // and store its return value in p->trapframe->a0
