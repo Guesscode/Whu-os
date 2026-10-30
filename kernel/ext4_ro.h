@@ -28,6 +28,7 @@ int ext4_ro_geometry_read(ext4_ro_read_fn read, void *ctx,
 #define EXT4_RO_FORMAT      (-2)
 #define EXT4_RO_UNSUPPORTED (-3)
 #define EXT4_RO_NOT_FOUND   (-4)
+#define EXT4_RO_NOT_DIR     (-5)
 
 struct ext4_ro_volume {
   ext4_ro_read_fn read;

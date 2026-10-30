@@ -49,6 +49,15 @@ main(int argc, char **argv)
     fprintf(stderr, "FAIL EOF 或不存在路径\n");
     return 1;
   }
+  if (ext4_ro_open(&v, "/", scratch, &file) || (file.mode & 0xf000U) != 0x4000U ||
+      ext4_ro_open(&v, "/musl/", scratch, &file) || (file.mode & 0xf000U) != 0x4000U ||
+      ext4_ro_open(&v, "//musl///", scratch, &file) ||
+      ext4_ro_open(&v, "/musl/date.lua/", scratch, &file) != EXT4_RO_NOT_DIR ||
+      ext4_ro_open(&v, "/musl/date.lua/child", scratch, &file) != EXT4_RO_NOT_DIR ||
+      ext4_ro_open(&v, "/musl/date.lua//child", scratch, &file) != EXT4_RO_NOT_DIR) {
+    fprintf(stderr, "FAIL 尾随斜杠或中间非目录\n");
+    return 1;
+  }
   s.corrupt_dir = 1;
   if (ext4_ro_open(&v, "/musl/date.lua", scratch, &file) != EXT4_RO_FORMAT) {
     fprintf(stderr, "FAIL 损坏目录未拒绝\n");
@@ -69,6 +78,6 @@ main(int argc, char **argv)
     return 1;
   }
   close(s.fd);
-  puts("PASS ext4 文件、EOF、目录及 extent 损坏、I/O 错误");
+  puts("PASS ext4 文件、路径语义、EOF、目录及 extent 损坏、I/O 错误");
   return 0;
 }

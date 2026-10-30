@@ -147,7 +147,7 @@ lookup(const struct ext4_ro_volume *v, const struct ext4_ro_inode *dir,
        unsigned int *found)
 {
   if ((dir->mode & INODE_TYPE_MASK) != INODE_DIRECTORY)
-    return EXT4_RO_NOT_FOUND;
+    return EXT4_RO_NOT_DIR;
   for (unsigned long long pos = 0; pos < dir->size; pos += BLOCK_SIZE) {
     unsigned long long physical, lblock = pos / BLOCK_SIZE;
     if (lblock > 0xffffffffULL)
@@ -196,6 +196,8 @@ ext4_ro_open(const struct ext4_ro_volume *v, const char *path,
   int rc = read_inode(v, 2, inode);
   if (rc)
     return rc;
+  if ((inode->mode & INODE_TYPE_MASK) != INODE_DIRECTORY)
+    return EXT4_RO_FORMAT;
   while (*path == '/') path++;
   while (*path) {
     const char *name = path;
@@ -211,6 +213,9 @@ ext4_ro_open(const struct ext4_ro_volume *v, const char *path,
     rc = read_inode(v, number, inode);
     if (rc)
       return rc;
+    // 即使斜杠后没有更多分量，也要求当前 inode 是目录。
+    if (*path == '/' && (inode->mode & INODE_TYPE_MASK) != INODE_DIRECTORY)
+      return EXT4_RO_NOT_DIR;
     while (*path == '/') path++;
   }
   return 0;
