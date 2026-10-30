@@ -82,13 +82,13 @@ CFLAGS += -fno-builtin-free
 CFLAGS += -fno-builtin-memcpy -Wno-main
 CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
 CFLAGS += -I.
-# 仅供临时容器内的设备错误注入测试；不得复用普通构建产物。
+# 注入宏仅作用于两个设备测试文件，切换模式时必须重编。
 ifeq ($(XV6_RO_FAULT),short)
-CFLAGS += -DXV6_RO_FAULT=1
+RO_FAULT_CFLAGS = -DXV6_RO_FAULT=1
 else ifeq ($(XV6_RO_FAULT),id)
-CFLAGS += -DXV6_RO_FAULT=2
+RO_FAULT_CFLAGS = -DXV6_RO_FAULT=2
 else ifeq ($(XV6_RO_FAULT),status)
-CFLAGS += -DXV6_RO_FAULT=3
+RO_FAULT_CFLAGS = -DXV6_RO_FAULT=3
 else ifneq ($(XV6_RO_FAULT),)
 $(error 未知 XV6_RO_FAULT，允许 short、id 或 status)
 endif
@@ -108,6 +108,12 @@ $K/kernel: $(OBJS) $K/kernel.ld
 	$(LD) $(LDFLAGS) -T $K/kernel.ld -o $K/kernel $(OBJS) 
 	$(OBJDUMP) -S $K/kernel > $K/kernel.asm
 	$(OBJDUMP) -t $K/kernel | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $K/kernel.sym
+
+# make 不跟踪编译选项；始终重编这两个文件以保证双向切换安全。
+.PHONY: xv6-ro-config-force
+xv6-ro-config-force:
+$K/virtio_ro.o $K/ext4_probe.o: CFLAGS += $(RO_FAULT_CFLAGS)
+$K/virtio_ro.o $K/ext4_probe.o: xv6-ro-config-force
 
 $K/%.o: $K/%.S
 	$(CC) -march=rv64gc -g $(DETFLAGS) -c -o $@ $<
