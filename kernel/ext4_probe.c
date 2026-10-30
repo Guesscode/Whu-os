@@ -15,6 +15,17 @@ ext4_ro_probe(void)
   if (!virtio_ro_available())
     return;
   capacity = virtio_ro_capacity();
+#ifdef XV6_RO_FAULT
+  // 注入第一个完成项：不得复制残缺数据，设备下线后重试必须失败。
+  char sample[4] = {1, 2, 3, 4};
+  if (virtio_ro_read(0, 0, sample, sizeof(sample)) == -1 &&
+      sample[0] == 1 && sample[1] == 2 && sample[2] == 3 && sample[3] == 4 &&
+      !virtio_ro_available() && virtio_ro_read(0, 0, sample, sizeof(sample)) == -1)
+    printk("virtio-ro-test: PASS fault=%d\n", XV6_RO_FAULT);
+  else
+    printk("virtio-ro-test: FAIL fault=%d\n", XV6_RO_FAULT);
+  return;
+#endif
   if (virtio_ro_read(0, capacity - 1, &byte, 2) != -1 ||
       ext4_ro_geometry_read(virtio_ro_read, 0, capacity, &geometry) != 0) {
     printk("ext4-ro: superblock 验证失败\n");

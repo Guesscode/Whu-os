@@ -38,7 +38,7 @@ if [ -n "${XV6_EXT4_IMAGE:-}" ]; then
   set -- "$@" --mount "type=bind,src=$disk,dst=/oscomp/disk.img,readonly" \
     -e XV6_TEST_EXT4=/oscomp/disk.img
 fi
-set -- --rm "$tty" "$@" -e XV6_CONTAINER_TIMEOUT \
+set -- --rm "$tty" "$@" -e XV6_CONTAINER_TIMEOUT -e XV6_RO_FAULT \
   --mount "type=bind,src=$root,dst=/source,readonly" \
   -w /tmp "$image" sh -eu -c '
     if [ -n "${XV6_CONTAINER_TIMEOUT:-}" ]; then

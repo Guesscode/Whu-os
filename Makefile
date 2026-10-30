@@ -82,6 +82,16 @@ CFLAGS += -fno-builtin-free
 CFLAGS += -fno-builtin-memcpy -Wno-main
 CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
 CFLAGS += -I.
+# 仅供临时容器内的设备错误注入测试；不得复用普通构建产物。
+ifeq ($(XV6_RO_FAULT),short)
+CFLAGS += -DXV6_RO_FAULT=1
+else ifeq ($(XV6_RO_FAULT),id)
+CFLAGS += -DXV6_RO_FAULT=2
+else ifeq ($(XV6_RO_FAULT),status)
+CFLAGS += -DXV6_RO_FAULT=3
+else ifneq ($(XV6_RO_FAULT),)
+$(error 未知 XV6_RO_FAULT，允许 short、id 或 status)
+endif
 CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
 
 # Disable PIE when possible (for Ubuntu 16.10 toolchain)
