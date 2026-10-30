@@ -18,8 +18,9 @@ XV6_EXT4_IMAGE=/home/beckham/Projects/Kernel_Competition/Whu-os/images/oscomp-pr
 
 运行器将输入文件只读绑定到容器 `/oscomp/disk.img`，QEMU 把它以
 `readonly=on` 连接到 `virtio-mmio-bus.1`；`bus.0` 仍为临时 xv6 盘。
-不传 `XV6_EXT4_IMAGE` 时不附加第二盘。基线只验证 xv6 原生 `opentest`，
-**目前内核尚未识别第二盘，不能据此声称 ext4 读取成功**。
+不传 `XV6_EXT4_IMAGE` 时不附加第二盘。基线只验证 xv6 原生 `opentest`。
+内核在首进程上下文从第二盘读取并解析 superblock；日志中的 `ext4-ro:
+geometry` 只验证几何，**不能据此声称 ext4 目录或文件读取成功**。
 
 `kernel/ext4_ro.c` 的 superblock 几何解析器不依赖块驱动，接受只读回调和
 设备容量；当前只接受 4 KiB、extent 及受支持 incompat 位，拒绝脏状态或
@@ -33,15 +34,17 @@ cc -std=c11 -Wall -Wextra -Werror -I. scripts/ext4-geometry-test.c kernel/ext4_r
 "$exe" /home/beckham/Projects/Kernel_Competition/Whu-os/images/oscomp-preliminary-riscv64.img
 ```
 
-## 拟实现的块层边界
+## 当前块层边界
 
-- 显式维护设备实例、队列、MMIO 地址、IRQ、容量和只读属性。第二设备缺失
-  是可选状态，不能破坏原生盘启动；设备存在但初始化失败必须报告。
-- 只读盘须确认设备声明只读并正确协商 VirtIO RO 特性；驱动在提交请求前
-  拒绝任何写操作。读取使用 64 位扇区号，检查乘加溢出和设备容量。
-- 设备响应错误应传到调用方，不将失败的数据标记为有效缓存；当前 `bread`
-  与 `virtio_disk_rw` 对错误处理不充分，不能不加改造直接用于不可信 ext4。
-- 完成 IRQ 分发及相应 MMIO 映射后，先验证两个盘并发请求及原生盘回归。
+`virtio_ro` 是独立于原生盘和 `bread` 的第二设备后端，仅暴露内核只读字节
+接口，检查容量和溢出并协商 RO 特性；不提供写入口。采用单队列与休眠锁串行
+请求，关闭队列中断，在进程上下文有界轮询并主动让出 CPU；错误或超时使设备
+下线并返回错误。调用失败时接收缓冲区可能含部分数据，调用方必须丢弃。
+当前超时依赖 QEMU virt 的 10 MHz timebase，尚未适配其他机器。
+
+缺盘不影响 xv6；真实初赛盘、坏 superblock 和缺盘已进行启动单测。仍需
+测试设备 I/O 错误、超时、并发读取和原生盘同时访问；今后若使用中断方式，
+须正确映射 PLIC IRQ，不能混淆设备号和 IRQ。
 
 ## 拟实现的 ext4 边界
 
