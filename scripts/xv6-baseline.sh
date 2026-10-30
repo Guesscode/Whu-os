@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 使用独立容器和临时 xv6 磁盘验证构建、启动、shell 与原生回归。
+# 使用独立容器和临时 xv6 磁盘验证构建、启动、shell 与单条原生测例。
 set -euo pipefail
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd "$root"
@@ -17,31 +17,49 @@ mkfifo "$fifo"
 # 读写打开 FIFO，避免 QEMU 尚未启动时写端阻塞或提前 EOF。
 exec 3<>"$fifo"
 pid=
+client_reaped=0
 cleanup() {
-  if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
-    docker kill "$name" >/dev/null 2>&1 || true
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
+  if [[ -n $pid ]]; then
+    # 先中断客户端，再按唯一名称清理，避免创建中的容器在首次清理后出现。
+    if (( ! client_reaped )); then
+      kill -KILL "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+    if timeout -k 1s 3s docker rm -f "$name" >/dev/null 2>&1; then
+      :
+    else
+      rc=$?
+      echo "提示：容器 $name 可能尚未创建或清理失败（状态 $rc）；请检查 Docker，容器内也设有超时" >&2
+    fi
   fi
   exec 3>&-
   rm -f -- "$fifo"
   rmdir -- "$tmp"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 printf '日志: %s\n' "$root/$log"
 printf '镜像: %s\n超时: %s 秒\n' "${F7LY_DEV_IMAGE:-zhouzhouyi/os-contest:20260510}" "$limit" > "$log"
-XV6_CONTAINER_NAME="$name" ./scripts/docker-run.sh riscv-qemu < "$fifo" >> "$log" 2>&1 &
+XV6_CONTAINER_NAME="$name" XV6_CONTAINER_TIMEOUT="$limit" \
+  ./scripts/docker-run.sh riscv-qemu < "$fifo" >> "$log" 2>&1 &
 pid=$!
 deadline=$((SECONDS + limit))
 wait_for() {
   local pattern=$1
-  until grep -Fq -- "$pattern" "$log"; do
-    if ! kill -0 "$pid" 2>/dev/null; then
-      echo "失败：容器提前退出，等待 $pattern；日志：$root/$log" >&2
-      return 1
-    fi
+  while :; do
     if (( SECONDS >= deadline )); then
       echo "失败：等待 $pattern 超时；日志：$root/$log" >&2
+      return 1
+    fi
+    if grep -Fq -- "$pattern" "$log"; then
+      # grep 也可能跨过截止时间，不能把迟到的标记判为通过。
+      if (( SECONDS < deadline )); then return 0; fi
+      echo "失败：等待 $pattern 超时；日志：$root/$log" >&2
+      return 1
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "失败：容器提前退出，等待 $pattern；日志：$root/$log" >&2
       return 1
     fi
     sleep 0.2
@@ -55,7 +73,7 @@ echo 'xv6 shell: 通过'
 printf 'usertests opentest\n' >&3
 wait_for 'test opentest: OK'
 wait_for 'ALL TESTS PASSED'
-echo '原生回归 usertests opentest: 通过'
+echo '原生单测 usertests opentest: 通过'
 # QEMU nographic 的退出序列；等待容器正常结束而不是把超时视作通过。
 printf '\001x' >&3
 while kill -0 "$pid" 2>/dev/null; do
@@ -65,10 +83,18 @@ while kill -0 "$pid" 2>/dev/null; do
   fi
   sleep 0.2
 done
+if (( SECONDS >= deadline )); then
+  echo "失败：QEMU 退出超时；日志：$root/$log" >&2
+  exit 1
+fi
 if ! wait "$pid"; then
-  pid=
+  client_reaped=1
   echo "失败：容器未正常退出；日志：$root/$log" >&2
   exit 1
 fi
 pid=
+if (( SECONDS >= deadline )); then
+  echo "失败：QEMU 退出超时；日志：$root/$log" >&2
+  exit 1
+fi
 echo '构建与 QEMU 正常退出: 通过'

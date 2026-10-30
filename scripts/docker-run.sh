@@ -22,8 +22,18 @@ if [ -n "${XV6_CONTAINER_NAME:-}" ]; then
 else
   set --
 fi
-exec docker run --rm "$tty" "$@" --mount "type=bind,src=$root,dst=/source,readonly" \
+case ${XV6_CONTAINER_TIMEOUT:-} in
+  '') ;;
+  *[!0-9]*|0*) echo 'XV6_CONTAINER_TIMEOUT 必须是正整数秒' >&2; exit 2 ;;
+esac
+exec docker run --rm "$tty" "$@" -e XV6_CONTAINER_TIMEOUT \
+  --mount "type=bind,src=$root,dst=/source,readonly" \
   -w /tmp "$image" sh -eu -c '
+    if [ -n "${XV6_CONTAINER_TIMEOUT:-}" ]; then
+      exec timeout -k 2s "${XV6_CONTAINER_TIMEOUT}s" sh -eu -c "$1"
+    fi
+    exec sh -eu -c "$1"
+  ' sh '
     mkdir work
     # 只复制源码，不复制既有镜像、目标文件和其他 worktree 的产物。
     tar -C /source -cf /tmp/xv6-source.tar --exclude="*.o" --exclude="*.d" \
