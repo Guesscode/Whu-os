@@ -15,7 +15,7 @@ call(long number, long arg)
 int
 main(int argc, char **argv)
 {
-  int ok = argc == 2 && call(LINUX_SYS_getpid, 0) > 0 &&
+  int ok = argc == 3 && call(LINUX_SYS_getpid, 0) == atoi(argv[2]) &&
            call(LINUX_SYS_getppid, 0) == atoi(argv[1]) &&
            call(LINUX_SYS_sched_yield, 0) == 0 &&
            call(11, 0) == -38 && call(17, 0) == -38 &&

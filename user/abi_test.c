@@ -24,10 +24,25 @@ main(int argc, char **argv)
   if (call(SYS_getpid) != pid || call(23) != -1)
     exit(1);
 
+  // mkdir 原子占用目录，碰到已有名称则跳过，绝不截断已有文件。
+  char dir[] = "abi_tmp0";
+  int slot;
+  for (slot = 0; slot < 10; slot++) {
+    dir[7] = '0' + slot;
+    if (mkdir(dir) == 0)
+      break;
+  }
+  if (slot == 10) {
+    printf("abi_test: 无可用临时目录\n");
+    exit(1);
+  }
+  char path[] = "abi_tmp0/elf";
+  path[7] = dir[7];
+
   // 制作普通 SYSV ELF：不能被误认为 xv6 镜像执行。
   char buf[512];
   int in = open("abi_test", O_RDONLY);
-  int out = open("abi_unknown", O_CREATE | O_WRONLY | O_TRUNC);
+  int out = open(path, O_CREATE | O_WRONLY);
   if (in < 0 || out < 0)
     exit(1);
   int n, first = 1;
@@ -45,10 +60,11 @@ main(int argc, char **argv)
   close(out);
   if (n < 0 || first)
     exit(1);
-  char *badargs[] = { "abi_unknown", 0 };
-  if (exec("abi_unknown", badargs) != -1 || getpid() != pid)
+  char *badargs[] = { path, 0 };
+  if (exec(path, badargs) != -1 || getpid() != pid)
     exit(1);
-  unlink("abi_unknown");
+  if (unlink(path) < 0 || unlink(dir) < 0)
+    exit(1);
 
   int child = fork();
   if (child < 0)

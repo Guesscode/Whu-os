@@ -8,7 +8,9 @@ getpid、getppid、sched_yield。
 
 加载器仅接受 ELF64 小端 RISC-V ET_EXEC，且 e_ident 的 OSABI 字节 7
 为 0xff、ABI version 字节 8 为 1（xv6）或 2（Linux syscall 测试）。
-这是本项目的私有、显式标记，不是 Linux ELF 标准。未标记的 SYSV、
+这是本项目的私有、显式标记，不是 Linux ELF 标准，也不是认证或安全边界：
+任何能够构造 ELF 的进程均可伪造标记，不能据此授予权限或信任内容。
+标记仅用于避免无意的 ABI 误识别。未标记的 SYSV、
 Linux、未知标记均拒绝，不能根据调用编号、路径或 OSABI=SYSV 猜测 ABI。
 动态段和解释器段被拒绝；当前使用 xv6 的 argc/a1 栈约定，不实现 Linux
 启动栈、auxv、动态链接或一般 Linux 程序运行。
