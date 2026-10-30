@@ -16,7 +16,13 @@ else
   tty=-i
 fi
 
-exec docker run --rm "$tty" --mount "type=bind,src=$root,dst=/source,readonly" \
+# 自动回归可指定唯一容器名，超时后由调用者清理容器。
+if [ -n "${XV6_CONTAINER_NAME:-}" ]; then
+  set -- --name "$XV6_CONTAINER_NAME"
+else
+  set --
+fi
+exec docker run --rm "$tty" "$@" --mount "type=bind,src=$root,dst=/source,readonly" \
   -w /tmp "$image" sh -eu -c '
     mkdir work
     # 只复制源码，不复制既有镜像、目标文件和其他 worktree 的产物。
