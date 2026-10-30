@@ -6,6 +6,9 @@
 #include "proc.h"
 #include "defs.h"
 #include "elf.h"
+#include "sleeplock.h"
+#include "fs.h"
+#include "file.h"
 
 static int loadseg(pde_t *, uint64, struct inode *, uint, uint);
 
@@ -28,8 +31,8 @@ int
 kexec(char *path, char **argv)
 {
   char *s, *last;
-  int i, off;
-  uint64 argc, sz = 0, sp, ustack[MAXARG], stackbase;
+  int i;
+  uint64 argc, sz = 0, sp, ustack[MAXARG], stackbase, off;
   struct elfhdr elf;
   enum syscall_abi new_abi;
   struct inode *ip;
@@ -55,6 +58,12 @@ kexec(char *path, char **argv)
       elf.elf[2] != 1 || elf.elf[3] != 0xff || elf.type != 2 ||
       elf.machine != 243 || elf.version != 1)
     goto bad;
+  // readi 使用 uint 偏移；以 inode 的 uint 文件长度界定全部范围，
+  // 先做减法检查，避免表长乘加溢出及隐式截断。
+  if (elf.ehsize != sizeof(elf) || elf.phentsize != sizeof(ph) ||
+      elf.phnum == 0 || elf.phoff > ip->size ||
+      elf.phnum > ((uint64)ip->size - elf.phoff) / sizeof(ph))
+    goto bad;
   // 仅接受明确标记的镜像；普通 Linux/SYSV ELF 绝不猜为 xv6。
   if (elf.elf[4] == 1)
     new_abi = ABI_XV6;
@@ -68,16 +77,20 @@ kexec(char *path, char **argv)
 
   // Load program into memory.
   for (i = 0, off = elf.phoff; i < elf.phnum; i++, off += sizeof(ph)) {
-    if (readi(ip, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph))
+    if (readi(ip, 0, (uint64)&ph, (uint)off, sizeof(ph)) != sizeof(ph))
       goto bad;
     // 不支持动态解释器；不能把动态 Linux ELF 当作静态测试镜像。
     if (ph.type == ELF_PROG_INTERP || ph.type == ELF_PROG_DYNAMIC)
       goto bad;
     if (ph.type != ELF_PROG_LOAD)
       continue;
-    if (ph.memsz < ph.filesz)
+    // 文件段必须完整落在文件及 readi 的 32 位可表达范围内。
+    if (ph.off > ip->size || ph.filesz > (uint64)ip->size - ph.off ||
+        ph.memsz < ph.filesz)
       goto bad;
-    if (ph.vaddr + ph.memsz < ph.vaddr)
+    // 为保护页与用户栈保留空间，避免加法溢出或越过用户空间。
+    if (ph.vaddr > TRAPFRAME - (USERSTACK + 1) * PGSIZE ||
+        ph.memsz > TRAPFRAME - (USERSTACK + 1) * PGSIZE - ph.vaddr)
       goto bad;
     if (ph.vaddr % PGSIZE != 0)
       goto bad;
@@ -86,7 +99,7 @@ kexec(char *path, char **argv)
                         flags2perm(ph.flags))) == 0)
       goto bad;
     sz = sz1;
-    if (loadseg(pagetable, ph.vaddr, ip, ph.off, ph.filesz) < 0)
+    if (loadseg(pagetable, ph.vaddr, ip, (uint)ph.off, (uint)ph.filesz) < 0)
       goto bad;
   }
   iunlockput(ip);

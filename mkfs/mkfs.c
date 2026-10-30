@@ -88,7 +88,8 @@ main(int argc, char *argv[])
   assert((BSIZE % sizeof(struct dinode)) == 0);
   assert((BSIZE % sizeof(struct dirent)) == 0);
 
-  fsfd = open(argv[1], O_RDWR | O_CREAT | O_TRUNC, 0666);
+  // 创建新镜像，绝不截断已有磁盘（包括符号链接）。
+  fsfd = open(argv[1], O_RDWR | O_CREAT | O_EXCL, 0666);
   if (fsfd < 0)
     die(argv[1]);
 

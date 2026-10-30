@@ -15,6 +15,9 @@ Linux、未知标记均拒绝，不能根据调用编号、路径或 OSABI=SYSV 
 动态段和解释器段被拒绝；当前使用 xv6 的 argc/a1 栈约定，不实现 Linux
 启动栈、auxv、动态链接或一般 Linux 程序运行。
 
+ELF 头和程序头的大小、表范围及每个 LOAD 文件范围均在 64 位下检查；
+只有确认落在 inode 文件长度内后才转换为 readi 使用的 32 位偏移。
+
 Makefile 在链接后给本项目用户程序标记 xv6；仅 linux_probe 标记 Linux，
 其入口遵循当前受控栈契约并用 Linux ecall。不要对一般 Linux 二进制
 简单打标冒充支持。将来实现 Linux ELF 加载时应另行定义装载和启动契约。

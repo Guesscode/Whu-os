@@ -11,6 +11,9 @@
 import argparse, os, inspect, re, signal, subprocess, sys, time
 from subprocess import run
 
+# 旧回归工具会删除 fs.img，且没有适配新版镜像契约；在迁移前禁止运行。
+sys.exit("test-xv6.py 已禁用：旧工具会删除用户镜像，需先完成隔离磁盘改造")
+
 sys.stdout.reconfigure(line_buffering=True)
 
 parser = argparse.ArgumentParser()

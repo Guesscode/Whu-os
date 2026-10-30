@@ -55,7 +55,7 @@ DOCKER 启动与原生单测（本分支）
   ./scripts/xv6-baseline.sh          # 构建、启动并运行 usertests opentest
 
 这两个脚本从脚本所在 worktree 只读挂载源码，在容器临时目录中生成独立的
-xv6 fs.img；不会使用或覆盖工作树中现有的 fs.img 或官方评测镜像。当前仅
+xv6 fs-abi-v1.img；不会使用或覆盖工作树中现有的 fs.img 或官方评测镜像。当前仅
 支持 RISC-V，LoongArch 入口会明确拒绝。可用 F7LY_DEV_IMAGE 选择已有镜像。
 
 基线脚本将完整输出保存到 worktree 的 logs/run/output_xv6_baseline_*.txt，
@@ -64,3 +64,10 @@ xv6 fs.img；不会使用或覆盖工作树中现有的 fs.img 或官方评测�
 返回非零。opentest 不是完整的 xv6 原生测试，更不代表通过官方 Linux 测试。
 超时清理时会按唯一标签有限次检查包含未启动的容器；若创建请求尚未确认或
 Docker 不可用，脚本会打印“无法确认”及后续检查命令，不声称清理成功。
+
+镜像契约升级：本内核需要带私有 ABI 标记的 xv6 用户程序，旧 fs.img
+里的 /init 不能启动新内核。默认生成并运行独立的 fs-abi-v1.img，
+不迁移或覆盖旧 fs.img。mkfs 拒绝覆盖任何已有文件；镜像已存在但需要
+重建时，请指定新路径，例如 make qemu FS_IMAGE=fs-abi-v1-next.img。
+make clean 不删除磁盘镜像。test-xv6.py 旧版会删除 fs.img，现已禁用；
+须先完成隔离磁盘改造才能恢复。
