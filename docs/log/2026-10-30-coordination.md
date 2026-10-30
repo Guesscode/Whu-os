@@ -23,6 +23,6 @@
 
 ## 下一步
 
-熊大继续推进只读 ext4：其分支已从独立 VirtIO 只读盘读取 superblock，尚不能读取目录或文件；熊二指出的特性协商与短 DMA 问题正在修复。熊二完成受限静态 Linux ELF 切片和 mkfs 原子发布，熊大静态 review 后已整合；协调者独立验证 mkfs、原生基线及 `linux_static`、`linux_p0`、`abi_test`，日志为 `logs/run/output_mkfs_integrated.txt`、`logs/run/output_xv6_baseline_20261030-165738_MUi6Jm.txt` 和 `logs/run/output_linux_static_integrated_20261030-165743.txt`。受限动态 ELF 尚未整合，真实 glibc loader 启动仍失败，不能视为兼容完成。
+熊大继续推进只读 ext4：其分支已读取真实盘目录与 `/musl/date.lua`，仍未接入用户态路径；熊二 review 后指出尾随斜杠语义和 metadata checksum 风险，熊大正在修复及规划。VirtIO 特性协商、短 DMA 和故障注入配置残留均已在其分支处理，尚待整合复验。熊二完成受限静态 Linux ELF 切片和 mkfs 原子发布，熊大静态 review 后已整合；协调者独立验证 mkfs、原生基线及 `linux_static`、`linux_p0`、`abi_test`，日志为 `logs/run/output_mkfs_integrated.txt`、`logs/run/output_xv6_baseline_20261030-165738_MUi6Jm.txt` 和 `logs/run/output_linux_static_integrated_20261030-165743.txt`。受限动态 ELF 尚未整合，真实 glibc loader 启动仍失败，不能视为兼容完成。
 
 协调者提交部分清单工具 `scripts/inventory-image-cases.sh`；只读提取 basic、LTP、libctest 和 BusyBox，当前候选共 6268 项，见 `logs/run/inventory_partial_20261030.tsv`。它不含其他测试组，不是总体分母，也不证明执行。盘内 LTP 脚本遍历测试目录，候选常规文件分别为 musl 2820、glibc 2840；需要补齐完整清单和实际启动证据。已整合 `make qemu` 默认快照并通过原生基线，日志 `logs/run/output_xv6_baseline_20261030-170136_uKpd2X.txt`。熊二在独立盘观察到真实 glibc loader 启动后以 127 退出，未进入主程序；正在补齐真实 syscall 依赖。熊大已提交 ext4 目录及文件读取，尚待内核侧验证；熊二指出 VirtIO 故障注入构建开关可能残留，已要求修复。
