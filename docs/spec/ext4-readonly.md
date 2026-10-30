@@ -19,13 +19,14 @@ XV6_EXT4_IMAGE=/home/beckham/Projects/Kernel_Competition/Whu-os/images/oscomp-pr
 运行器将输入文件只读绑定到容器 `/oscomp/disk.img`，QEMU 把它以
 `readonly=on` 连接到 `virtio-mmio-bus.1`；`bus.0` 仍为临时 xv6 盘。
 不传 `XV6_EXT4_IMAGE` 时不附加第二盘。基线只验证 xv6 原生 `opentest`。
-内核在首进程上下文从第二盘读取并解析 superblock；日志中的 `ext4-ro:
-geometry` 只验证几何，**不能据此声称 ext4 目录或文件读取成功**。
+内核在首进程上下文从第二盘读取 superblock、根目录中的 `musl` 与 `glibc`，
+并读取 `/musl/date.lua`。日志中的 `ext4-ro: geometry` 只验证几何；必须另外
+检查目录和文件结果。
 
 `kernel/ext4_ro.c` 的 superblock 几何解析器不依赖块驱动，接受只读回调和
 设备容量；当前只接受 4 KiB、extent 及受支持 incompat 位，拒绝脏状态或
-待 journal recovery。它尚未验证 metadata checksum、其他元数据或文件内容，
-不得将解析成功当成挂载成功。宿主机测试使用 `O_RDONLY`：
+待 journal recovery。几何解析本身不验证 metadata checksum 或其他元数据，
+不得将其成功当成挂载成功。宿主机测试使用 `O_RDONLY`：
 
 ```sh
 mkdir -p logs/tmp
@@ -51,14 +52,14 @@ cc -std=c11 -Wall -Wextra -Werror -I. scripts/ext4-geometry-test.c kernel/ext4_r
 今后若使用中断方式，
 须正确映射 PLIC IRQ，不能混淆设备号和 IRQ。
 
-## 拟实现的 ext4 边界
+## 当前 ext4 边界
 
-只读解析器使用清晰的设备读取接口和固定大小缓冲区，不调用 xv6 的
-`namei` 或 `bwrite`。以 ext4 superblock 的字节偏移、block size、inode
-大小和 group descriptor size 为准；64 位 group 元数据和 extent 树均须
-处理。支持根目录枚举、按路径查 inode、按文件偏移读取及 EOF；不支持的
-格式和能力返回错误。目录项的长度、对齐、inode 和名字长度必须校验；
-extent 节点、磁盘块范围、文件长度和算术溢出必须验证。
+只读解析器不调用 xv6 的 `namei` 或 `bwrite`，按 superblock 几何处理 64 位
+group 元数据和 extent 树。支持按路径查找目录项、读取普通文件和 EOF；对
+空洞、未写 extent、inline data、加密以及未知 ro-compat 特性明确拒绝。
+目录项长度、对齐、inode、名字长度、extent 节点和磁盘块范围需经过校验。
+目前是路径查找，不提供通用目录枚举 API 或用户态 VFS。调用失败时输出可能
+包含已读取的前缀，调用者须检查返回码并自行决定是否丢弃。
 
 本镜像带 metadata checksum：实现前需确定校验策略并测试损坏元数据，不能
 在未校验时宣称完整 ext4 校验支持。只读不等于可以忽略待恢复日志：遇到
@@ -69,8 +70,10 @@ extent 节点、磁盘块范围、文件长度和算术溢出必须验证。
 
 1. 显示第二块盘及容量，读 superblock，确认没有提交写请求；测试缺盘、
    块边界、I/O 错误及两个盘同时工作。
-2. 从内核枚举根目录并读取 `/musl/date.lua`；与 `debugfs` 的字节结果比较，
-   同时覆盖 `/glibc`、跨块文件、EOF、损坏元数据和未知特性。
+2. 已从内核查找根目录的 `musl`、`glibc` 并读取 `/musl/date.lua`，执行
+   `XV6_EXT4_IMAGE=<镜像路径> ./scripts/xv6-ext4-file-test.sh` 与 `debugfs`
+   逐字节比较并检查镜像哈希。宿主接口测试覆盖 EOF、目录和 extent 损坏及
+   I/O 错误；仍需覆盖跨块文件、所有目录项及更多损坏元数据。
 3. 运行 xv6 原生单测，不把它当作完整回归；记录日志和测试范围。
 4. 前后对原始评测镜像校验哈希，确认完全不变；后续访问官方测试还需另行
    设计用户态路径与 Linux ABI，不能把这个切片当作官方测试通过。
