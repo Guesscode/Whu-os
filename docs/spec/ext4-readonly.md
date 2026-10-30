@@ -21,6 +21,18 @@ XV6_EXT4_IMAGE=/home/beckham/Projects/Kernel_Competition/Whu-os/images/oscomp-pr
 不传 `XV6_EXT4_IMAGE` 时不附加第二盘。基线只验证 xv6 原生 `opentest`，
 **目前内核尚未识别第二盘，不能据此声称 ext4 读取成功**。
 
+`kernel/ext4_ro.c` 的 superblock 几何解析器不依赖块驱动，接受只读回调和
+设备容量；当前只接受 4 KiB、extent 及受支持 incompat 位，拒绝脏状态或
+待 journal recovery。它尚未验证 metadata checksum、其他元数据或文件内容，
+不得将解析成功当成挂载成功。宿主机测试使用 `O_RDONLY`：
+
+```sh
+mkdir -p logs/tmp
+exe=$(mktemp "$PWD/logs/tmp/ext4-geometry.XXXXXX")
+cc -std=c11 -Wall -Wextra -Werror -I. scripts/ext4-geometry-test.c kernel/ext4_ro.c -o "$exe"
+"$exe" /home/beckham/Projects/Kernel_Competition/Whu-os/images/oscomp-preliminary-riscv64.img
+```
+
 ## 拟实现的块层边界
 
 - 显式维护设备实例、队列、MMIO 地址、IRQ、容量和只读属性。第二设备缺失
