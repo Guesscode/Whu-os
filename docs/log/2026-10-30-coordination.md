@@ -18,9 +18,9 @@
 ## 第二轮审查与分工
 
 - 熊大修复启动脚本审查问题，提交至 `ceedb8e`；包括容器创建分离、有界清理及不确定时明确告警。已整合至 `xv6-test`，协调者独立运行 `scripts/xv6-baseline.sh`，QEMU、shell、单条 `opentest` 和正常退出通过，日志 `logs/run/output_xv6_baseline_20261030-164212_pTrzqj.txt`。已指派其推进只读 ext4 磁盘接入，保持原始镜像不变。
-- 熊二修复 ABI 测试入口残留和测试文件覆盖等问题，提交至 `625e186`；熊大复核指出 ELF 程序头偏移截断及旧 `fs.img` 覆盖风险，熊二正在修复。ABI 改动尚未整合验收。
+- 熊二修复 ABI 测试入口残留、测试文件覆盖、ELF 程序头偏移截断及旧 `fs.img` 覆盖风险，提交至 `b2c8f0e`；熊大静态复核未发现新的整合阻塞。已整合，协调者独立运行基线和 `abi_test`、`linux_p0`、`forktest` 均通过，日志分别为 `logs/run/output_xv6_baseline_20261030-164620_ouvJw1.txt` 和 `logs/run/output_xv6_abi_integrated_20261030-164710.txt`。首次固定等待过短未观察到测试完成，不计为通过。
 - 只读检查发现镜像 `/musl`、`/glibc` 均含 basic、LTP 和多个测试脚本；参考分支的初赛调度还涉及 libc、lua、网络、busybox 等，不能只用 basic 作为总体覆盖分母。抽样 `/musl/basic/getpid` 为带解释器的 RISC-V ET_DYN；私有标记测试不能代表该程序已支持。
 
 ## 下一步
 
-复核修复后整合至 `xv6-test`，核验干净构建、启动和原生回归；建立可复现的测试清单与覆盖率统计，并推进 Linux ELF、动态解释器和文件系统支持。
+熊大继续推进只读 ext4，熊二推进标准 Linux ELF 和启动栈。需建立可复现的测试清单与覆盖率统计；盘内 LTP 脚本遍历测试目录，候选常规文件分别为 musl 2820、glibc 2840，不能只统计 basic。最终仍需动态解释器及官方测试运行。
