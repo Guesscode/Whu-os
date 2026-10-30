@@ -6,7 +6,7 @@
 #include <unistd.h>
 #include "kernel/ext4_ro.h"
 
-struct source { int fd, fail, corrupt_dir, corrupt_extent; };
+struct source { int fd, fail, corrupt_dir, corrupt_extent, corrupt_group; };
 
 static int
 read_disk(void *ctx, unsigned long long off, void *data, unsigned int len)
@@ -15,6 +15,8 @@ read_disk(void *ctx, unsigned long long off, void *data, unsigned int len)
   if (s->fail || pread(s->fd, data, len, off) != (ssize_t)len)
     return -1;
   unsigned char *p = data;
+  if (s->corrupt_group && off == 4096 && len == 64)
+    p[8] ^= 1;
   if (s->corrupt_dir && len == 4096 && p[6] == 1 && p[8] == '.')
     p[4] = p[5] = 0;
   if (s->corrupt_extent && len == 128 && (p[1] & 0xf0) == 0x40)
@@ -58,7 +60,12 @@ main(int argc, char **argv)
     fprintf(stderr, "FAIL 尾随斜杠或中间非目录\n");
     return 1;
   }
-  s.corrupt_dir = 1;
+  s.corrupt_group = 1;
+  if (ext4_ro_open(&v, "/musl/date.lua", scratch, &file) != EXT4_RO_CHECKSUM) {
+    fprintf(stderr, "FAIL 损坏组描述符 checksum 未拒绝\n");
+    return 1;
+  }
+  s.corrupt_group = 0; s.corrupt_dir = 1;
   if (ext4_ro_open(&v, "/musl/date.lua", scratch, &file) != EXT4_RO_FORMAT) {
     fprintf(stderr, "FAIL 损坏目录未拒绝\n");
     return 1;
@@ -78,6 +85,6 @@ main(int argc, char **argv)
     return 1;
   }
   close(s.fd);
-  puts("PASS ext4 文件、路径语义、EOF、目录及 extent 损坏、I/O 错误");
+  puts("PASS ext4 文件、组描述符校验、路径语义及损坏输入");
   return 0;
 }

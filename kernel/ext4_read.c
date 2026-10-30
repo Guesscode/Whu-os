@@ -19,6 +19,15 @@ u32(const unsigned char *p)
          ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
 }
 
+static unsigned int
+crc_number(unsigned int crc, unsigned int value)
+{
+  unsigned char bytes[4];
+  for (unsigned int i = 0; i < 4; i++)
+    bytes[i] = value >> (8 * i);
+  return ext4_ro_crc32c(crc, bytes, sizeof(bytes));
+}
+
 static int
 read_bytes(const struct ext4_ro_volume *v, unsigned long long off,
            void *buf, unsigned int size)
@@ -46,11 +55,13 @@ read_inode(const struct ext4_ro_volume *v, unsigned int number,
   const struct ext4_ro_geometry *g = &v->geometry;
   unsigned char desc[64], raw[128];
   unsigned long long group, index, table, off, table_bytes;
-  unsigned int desc_read = (g->incompat & 0x80U) ? 64U : 32U;
+  unsigned int desc_read = g->descriptor_size;
   int rc;
 
   if (!number || number > g->inodes)
     return EXT4_RO_FORMAT;
+  if (desc_read > sizeof(desc))
+    return EXT4_RO_UNSUPPORTED;
   group = (number - 1) / g->inodes_per_group;
   index = (number - 1) % g->inodes_per_group;
   if (group > (v->capacity - BLOCK_SIZE) / g->descriptor_size)
@@ -58,6 +69,14 @@ read_inode(const struct ext4_ro_volume *v, unsigned int number,
   off = BLOCK_SIZE + group * g->descriptor_size;
   if ((rc = read_bytes(v, off, desc, desc_read)) != 0)
     return rc;
+  // 校验完整组描述符后才能使用 inode table 块号。
+  unsigned int expected = u16(desc + 30);
+  desc[30] = desc[31] = 0;
+  unsigned int crc = ext4_ro_crc32c(0xffffffffU, g->uuid, sizeof(g->uuid));
+  crc = crc_number(crc, (unsigned int)group);
+  crc = ext4_ro_crc32c(crc, desc, desc_read);
+  if ((crc & 0xffffU) != expected)
+    return EXT4_RO_CHECKSUM;
   table = u32(desc + 8);
   if (g->incompat & 0x80U)
     table |= (unsigned long long)u32(desc + 40) << 32;
@@ -190,8 +209,9 @@ ext4_ro_open(const struct ext4_ro_volume *v, const char *path,
       v->geometry.descriptor_size > BLOCK_SIZE || v->capacity < BLOCK_SIZE ||
       v->geometry.blocks > v->capacity / BLOCK_SIZE)
     return EXT4_RO_FORMAT;
-  // 未识别的只读兼容特性（例如 bigalloc）不能按普通 extent 解释。
-  if (v->geometry.ro_compat & ~0x46bU)
+  // 未校验或未识别的只读兼容特性不能按普通 extent 解释。
+  if (!(v->geometry.ro_compat & 0x400U) ||
+      (v->geometry.ro_compat & ~0x46bU))
     return EXT4_RO_UNSUPPORTED;
   int rc = read_inode(v, 2, inode);
   if (rc)
