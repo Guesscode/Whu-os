@@ -16,9 +16,9 @@ else
   tty=-i
 fi
 
-# 自动回归可指定唯一容器名，超时后由调用者清理容器。
+# 自动回归使用唯一名称和标签，便于定位创建中或未启动的容器。
 if [ -n "${XV6_CONTAINER_NAME:-}" ]; then
-  set -- --name "$XV6_CONTAINER_NAME"
+  set -- --name "$XV6_CONTAINER_NAME" --label "whu.xv6.baseline=$XV6_CONTAINER_NAME"
 else
   set --
 fi
@@ -26,7 +26,7 @@ case ${XV6_CONTAINER_TIMEOUT:-} in
   '') ;;
   *[!0-9]*|0*) echo 'XV6_CONTAINER_TIMEOUT 必须是正整数秒' >&2; exit 2 ;;
 esac
-exec docker run --rm "$tty" "$@" -e XV6_CONTAINER_TIMEOUT \
+set -- --rm "$tty" "$@" -e XV6_CONTAINER_TIMEOUT \
   --mount "type=bind,src=$root,dst=/source,readonly" \
   -w /tmp "$image" sh -eu -c '
     if [ -n "${XV6_CONTAINER_TIMEOUT:-}" ]; then
@@ -44,3 +44,11 @@ exec docker run --rm "$tty" "$@" -e XV6_CONTAINER_TIMEOUT \
     cd work
     exec make qemu
   '
+
+if [ -n "${XV6_CONTAINER_NAME:-}" ]; then
+  # create 成功后记录 ID；启动之前也可按标签找到尚未启动的容器。
+  cid=$(docker create "$@")
+  printf 'XV6_CONTAINER_CREATED=%s\n' "$cid"
+  exec docker start -ai "$cid"
+fi
+exec docker run "$@"

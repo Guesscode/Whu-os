@@ -20,16 +20,33 @@ pid=
 client_reaped=0
 cleanup() {
   if [[ -n $pid ]]; then
-    # 先中断客户端，再按唯一名称清理，避免创建中的容器在首次清理后出现。
+    local ids id round verified=0 created=0
+    # 停止独立进程组中的脚本及 create/start 客户端；守护进程可能仍在处理请求。
     if (( ! client_reaped )); then
-      kill -KILL "$pid" 2>/dev/null || true
+      kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
     fi
-    if timeout -k 1s 3s docker rm -f "$name" >/dev/null 2>&1; then
-      :
-    else
-      rc=$?
-      echo "提示：容器 $name 可能尚未创建或清理失败（状态 $rc）；请检查 Docker，容器内也设有超时" >&2
+    if grep -Eq '^XV6_CONTAINER_CREATED=[0-9a-f]{64}$' "$log"; then
+      created=1
+    fi
+    # 包含未启动容器；所有 Docker 操作均有上限，复查不代表异步创建已结束。
+    for round in 1 2 3; do
+      if ids=$(timeout -k 1s 3s docker ps -aq --filter "label=whu.xv6.baseline=$name"); then
+        if [[ -z $ids ]]; then
+          verified=1
+        else
+          verified=0
+          for id in $ids; do
+            timeout -k 1s 3s docker rm -f "$id" >/dev/null 2>&1 || true
+          done
+        fi
+      else
+        verified=0
+      fi
+      if (( round < 3 )); then sleep 1; fi
+    done
+    if (( ! verified || ! created )); then
+      echo "警告：无法确认容器清理完成；创建请求可能仍在处理中或 Docker 不可用。请稍后检查: docker ps -a --filter label=whu.xv6.baseline=$name" >&2
     fi
   fi
   exec 3>&-
@@ -42,7 +59,7 @@ trap 'exit 143' TERM
 printf '日志: %s\n' "$root/$log"
 printf '镜像: %s\n超时: %s 秒\n' "${F7LY_DEV_IMAGE:-zhouzhouyi/os-contest:20260510}" "$limit" > "$log"
 XV6_CONTAINER_NAME="$name" XV6_CONTAINER_TIMEOUT="$limit" \
-  ./scripts/docker-run.sh riscv-qemu < "$fifo" >> "$log" 2>&1 &
+  setsid ./scripts/docker-run.sh riscv-qemu < "$fifo" >> "$log" 2>&1 &
 pid=$!
 deadline=$((SECONDS + limit))
 wait_for() {
