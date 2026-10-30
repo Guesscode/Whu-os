@@ -3,12 +3,16 @@
 ## 范围和现状
 
 目标是运行标准 ELF64 小端 RISC-V ET_DYN/ET_EXEC 主程序与其 PT_INTERP
-解释器，不按路径或 syscall 编号推断 ABI。已有静态切片只覆盖页对齐、
-不共享页的 ET_EXEC、有限 auxv 和极少 syscall；不能运行普通动态程序。
+解释器，不按路径或 syscall 编号推断 ABI。当前仅覆盖页内偏移同余且
+不共享页的 LOAD、有限 auxv 和极少 syscall；不能运行普通动态程序。
 例如 `/musl/basic/getpid` 是 SYSV ET_DYN，解释器为
-`/lib/ld-linux-riscv64-lp64d.so.1`。目前只实现受限页对齐段的固定
+`/lib/ld-linux-riscv64-lp64d.so.1`。目前只实现受限 LOAD 段的固定
 bias、解释器映射及入口交接；自建无重定位解释器测试通过，不代表能
-执行真实 musl。下文为后续设计而非已实现能力。
+执行真实 musl。独立磁盘试验中，GNU RISC-V glibc 解释器实际进入
+`_start`，请求了 brk(214)、faccessat(48)、mmap(222)、writev(66) 和
+exit_group(94)。实现单线程 exit_group 后解释器以 127 退出，未进入
+主程序；上述其余调用尚未实现。试验将真实解释器放在独立 xv6 镜像的
+`/dyninterp`，不代表标准解释器路径或 ext4 已接通。下文为后续设计。
 
 ## 事务与校验
 

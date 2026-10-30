@@ -2,7 +2,8 @@
 
 进程的调用只查询自身 ABI 的表；Linux RISC-V 未实现调用返回 -ENOSYS，
 不回退 xv6 表。完整 64 位 a7 用于边界检查。当前 Linux 仅实现 exit、
-getpid、getppid、sched_yield；尚不能运行一般 libc 程序。
+exit_group、getpid、getppid、sched_yield；尚不能运行一般 libc 程序。
+当前无 Linux 线程组，exit/exit_group 均结束当前唯一线程并截取低 8 位。
 
 ## ELF 与 ABI
 
@@ -15,7 +16,7 @@ Linux 初始栈。其它标记拒绝。
 
 ELF 头和程序头尺寸、程序头表及 LOAD 文件范围先做 64 位溢出和文件
 边界检查，确认能由 readi 的 32 位偏移表达后才转换。Linux 静态路径
-目前只接受按地址升序、虚拟地址和文件偏移均页对齐且不共享页的 LOAD，
+目前只接受按地址升序、虚拟地址和文件偏移页内同余且不共享页的 LOAD，
 程序头表必须落在文件支持的 LOAD 内，入口必须位于可执行 LOAD。
 带 PT_INTERP 时可加载同样受限、无嵌套解释器的 ET_DYN 解释器，并从其
 入口启动；主程序 ET_DYN 固定 bias 0x200000，解释器固定于主程序之后

@@ -16,6 +16,16 @@ sys_exit(void)
   return 0; // not reached
 }
 
+// 当前内核没有 Linux 线程组；单线程 exit 与 exit_group 均结束进程。
+uint64
+sys_linux_exit(void)
+{
+  int status;
+  argint(0, &status);
+  kexit(status & 0xff);
+  return 0;
+}
+
 uint64
 sys_getpid(void)
 {

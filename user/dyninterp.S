@@ -1,5 +1,16 @@
 .globl _start
 _start:
+  lla t0, canary
+  ld t0, 0(t0)
+  li t1, 987
+  bne t0, t1, fail
+  lla t0, tail_canary
+  ld t0, 0(t0)
+  li t1, 654
+  bne t0, t1, fail
+  lla t0, zero_area
+  ld t0, 0(t0)
+  bnez t0, fail
   ld t0, 0(sp)
   addi t0, t0, 2
   slli t0, t0, 3
@@ -33,3 +44,15 @@ fail:
   li a7, 93
   ecall
 5: j 5b
+
+.data
+.align 3
+canary:
+  .dword 987
+  .fill 3072, 1, 0x5a
+tail_canary:
+  .dword 654
+.bss
+.align 3
+zero_area:
+  .space 64

@@ -126,11 +126,12 @@ kexec(char *path, char **argv, char **envp)
     if (ph.vaddr > TRAPFRAME - (USERSTACK + 1) * PGSIZE ||
         ph.memsz > TRAPFRAME - (USERSTACK + 1) * PGSIZE - ph.vaddr)
       goto bad;
-    if (ph.vaddr % PGSIZE != 0)
+    if (!linux_stack && ph.vaddr % PGSIZE != 0)
       goto bad;
     if (linux_stack) {
-      // 暂不支持共享页、无序段和非页对齐段，避免权限误合并。
-      if (ph.vaddr < PGROUNDUP(sz) || ph.off % PGSIZE != 0 ||
+      // 支持文件和虚拟地址同页偏移，但仍拒绝共享页和无序段。
+      if (PGROUNDDOWN(ph.vaddr) < PGROUNDUP(sz) ||
+          ph.vaddr % PGSIZE != ph.off % PGSIZE ||
           (ph.align > 1 && ((ph.align & (ph.align - 1)) ||
                            ((ph.vaddr - ph.off) & (ph.align - 1)))))
         goto bad;
@@ -303,7 +304,8 @@ loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
     ph.vaddr += *base;
     if (ph.vaddr > TRAPFRAME - (USERSTACK + 1) * PGSIZE ||
         ph.memsz > TRAPFRAME - (USERSTACK + 1) * PGSIZE - ph.vaddr ||
-        ph.vaddr % PGSIZE || ph.off % PGSIZE || ph.vaddr < PGROUNDUP(*sz) ||
+        ph.vaddr % PGSIZE != ph.off % PGSIZE ||
+        PGROUNDDOWN(ph.vaddr) < PGROUNDUP(*sz) ||
         (ph.align > 1 && ((ph.align & (ph.align - 1)) ||
                           ((ph.vaddr - ph.off) & (ph.align - 1)))))
       goto out;
@@ -324,9 +326,7 @@ out:
   return ok;
 }
 
-// Load an ELF program segment into pagetable at virtual address va.
-// va must be page-aligned
-// and the pages from va to va+sz must already be mapped.
+// 读取未必页对齐的文件段；目标页必须已经映射。
 // Returns 0 on success, -1 on failure.
 static int
 loadseg(pagetable_t pagetable, uint64 va, struct inode *ip, uint offset,
@@ -335,15 +335,15 @@ loadseg(pagetable_t pagetable, uint64 va, struct inode *ip, uint offset,
   uint i, n;
   uint64 pa;
 
-  for (i = 0; i < sz; i += PGSIZE) {
-    pa = walkaddr(pagetable, va + i);
+  for (i = 0; i < sz; i += n) {
+    uint64 addr = va + i;
+    pa = walkaddr(pagetable, addr);
     if (pa == 0)
       panic("loadseg: address should exist");
-    if (sz - i < PGSIZE)
+    n = PGSIZE - (addr % PGSIZE);
+    if (sz - i < n)
       n = sz - i;
-    else
-      n = PGSIZE;
-    if (readi(ip, 0, (uint64)pa, offset + i, n) != n)
+    if (readi(ip, 0, pa + (addr % PGSIZE), offset + i, n) != n)
       return -1;
   }
 

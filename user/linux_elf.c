@@ -46,7 +46,7 @@ linux_entry(word *s)
   }
   ok = ok && found;
   register long a0 __asm__("a0") = ok ? 42 : 1;
-  register long a7 __asm__("a7") = 93;
+  register long a7 __asm__("a7") = 94;
   __asm__ volatile("ecall" : "+r"(a0) : "r"(a7) : "memory");
   for (;;) {}
 }

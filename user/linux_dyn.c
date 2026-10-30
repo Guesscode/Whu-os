@@ -16,7 +16,7 @@ bad_interp(char *path, int variant)
     if (first) {
       struct elfhdr eh;
       struct proghdr ph, interp;
-      uint64 io = 0, dynamic = 0;
+      uint64 io = 0, dynamic = 0, load = 0;
       if (n < (int)sizeof(eh))
         return -1;
       memmove(&eh, buf, sizeof(eh));
@@ -31,8 +31,10 @@ bad_interp(char *path, int variant)
         }
         if (ph.type == ELF_PROG_DYNAMIC)
           dynamic = off;
+        if (ph.type == ELF_PROG_LOAD)
+          load = off;
       }
-      if (!io || !dynamic || interp.off > (uint64)n ||
+      if (!io || !dynamic || !load || interp.off > (uint64)n ||
           interp.filesz > (uint64)n - interp.off)
         return -1;
       if (variant == 0)
@@ -41,8 +43,16 @@ bad_interp(char *path, int variant)
         memmove(buf + interp.off, "/dynmain", 9);
         interp.filesz = 9;
         memmove(buf + io, &interp, sizeof(interp));
-      } else
+      } else if (variant == 2)
         memmove(buf + dynamic, &interp, sizeof(interp));
+      else {
+        memmove(&ph, buf + load, sizeof(ph));
+        if (variant == 3)
+          ph.vaddr++;
+        else
+          ph.off++;
+        memmove(buf + load, &ph, sizeof(ph));
+      }
       first = 0;
     }
     if (write(out, buf, n) != n)
@@ -67,7 +77,7 @@ main(void)
     exit(1);
   path[7] = dir[7];
   char *badargs[] = { path, 0 };
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < 5; i++) {
     if (bad_interp(path, i) < 0 || exec(path, badargs) != -1 ||
         getpid() != pid || unlink(path) < 0) {
       printf("linux_dyn: 错误解释器 %d 未拒绝\n", i);
