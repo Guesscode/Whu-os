@@ -132,6 +132,8 @@ kexec(char *path, char **argv)
   // Commit to the user image.
   oldpagetable = p->pagetable;
   p->pagetable = pagetable;
+  // 当前加载器只支持 xv6 用户镜像；失败时不得改变原 ABI。
+  p->syscall_abi = ABI_XV6;
   p->sz = sz;
   p->trapframe->epc = elf.entry; // initial program counter = ulib.c:start()
   p->trapframe->sp = sp;         // initial stack pointer

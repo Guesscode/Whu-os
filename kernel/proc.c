@@ -123,6 +123,7 @@ allocproc(void)
 
 found:
   p->pid = allocpid();
+  p->syscall_abi = ABI_XV6;
   p->state = USED;
 
   // Allocate a trapframe page.
@@ -274,6 +275,7 @@ kfork(void)
     return -1;
   }
   np->sz = p->sz;
+  np->syscall_abi = p->syscall_abi;
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);

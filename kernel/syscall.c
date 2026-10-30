@@ -132,6 +132,10 @@ static uint64 (*syscalls[])(void) = {
   [SYS_mkdir]   = sys_mkdir,
   [SYS_close]   = sys_close,
   [SYS_sync]    = sys_sync,
+};
+
+static uint64 (*linux_syscalls[])(void) = {
+  [LINUX_SYS_exit] = sys_exit,
   [LINUX_SYS_getpid] = sys_getpid,
   [LINUX_SYS_getppid] = sys_linux_getppid,
   [LINUX_SYS_sched_yield] = sys_linux_sched_yield,
@@ -141,16 +145,31 @@ static uint64 (*syscalls[])(void) = {
 void
 syscall(void)
 {
-  int num;
+  uint64 num;
   struct proc *p = myproc();
 
   num = p->trapframe->a7;
+  if (p->syscall_abi == ABI_LINUX) {
+    // 不得回退到 xv6 表：相同编号可能代表完全不同的调用。
+    if (num < NELEM(linux_syscalls) && linux_syscalls[num])
+      p->trapframe->a0 = linux_syscalls[num]();
+    else
+      p->trapframe->a0 = -38; // Linux ENOSYS
+    return;
+  }
+#ifdef ABI_TEST
+  if (num == SYS_test_linux_abi) {
+    p->syscall_abi = ABI_LINUX;
+    p->trapframe->a0 = 0;
+    return;
+  }
+#endif
   if (num > 0 && num < NELEM(syscalls) && syscalls[num]) {
     // Use num to lookup the system call function for num, call it,
     // and store its return value in p->trapframe->a0
     p->trapframe->a0 = syscalls[num]();
   } else {
-    printk("%d %s: unknown sys call %d\n", p->pid, p->name, num);
+    printk("%d %s: unknown sys call %d\n", p->pid, p->name, (int)num);
     p->trapframe->a0 = -1;
   }
 }

@@ -79,6 +79,9 @@ CFLAGS += -fno-builtin-free
 CFLAGS += -fno-builtin-memcpy -Wno-main
 CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
 CFLAGS += -I.
+ifeq ($(ABI_TEST),1)
+CFLAGS += -DABI_TEST
+endif
 CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
 
 # Disable PIE when possible (for Ubuntu 16.10 toolchain)
@@ -149,6 +152,7 @@ UPROGS=\
 	$U/_zombie\
 	$U/_logstress\
 	$U/_linux_p0\
+	$U/_abi_test\
 	$U/_forphan\
 	$U/_dorphan\
 	$U/_sync\
