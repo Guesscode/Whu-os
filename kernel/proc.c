@@ -528,6 +528,9 @@ forkret(void)
     // regular process (e.g., because it calls sleep), and thus cannot
     // be run from main().
     fsinit(ROOTDEV);
+    // 第二盘使用独立只读探测，不参与 xv6 根文件系统挂载。
+    extern void ext4_ro_probe(void);
+    ext4_ro_probe();
 
     // We can invoke kexec() now that file system is initialized.
     // Put the return value (argc) of kexec into a0.
