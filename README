@@ -46,3 +46,19 @@ You will need a RISC-V "newlib" tool chain from
 https://github.com/riscv/riscv-gnu-toolchain, and qemu compiled for
 riscv64-softmmu.  Once they are installed, and in your shell
 search path, you can run "make qemu".
+
+DOCKER 启动与原生回归（本分支）
+
+使用已有的 zhouzhouyi/os-contest:20260510 镜像，无需 sudo：
+
+  ./scripts/docker-run.sh riscv-qemu  # 交互启动；Ctrl-A 然后 X 退出 QEMU
+  ./scripts/xv6-baseline.sh          # 构建、启动并运行 usertests opentest
+
+这两个脚本从脚本所在 worktree 只读挂载源码，在容器临时目录中生成独立的
+xv6 fs.img；不会使用或覆盖工作树中现有的 fs.img 或官方评测镜像。当前仅
+支持 RISC-V，LoongArch 入口会明确拒绝。可用 F7LY_DEV_IMAGE 选择已有镜像。
+
+回归脚本将完整输出保存到 worktree 的 logs/run/output_xv6_baseline_*.txt，
+分别检查 QEMU 启动、xv6 shell 和 opentest，并要求 QEMU 正常退出。默认总
+超时 180 秒，可通过 XV6_BASELINE_TIMEOUT 设置正整数秒；超时或测试失败
+返回非零。这是 xv6 原生测试，不代表通过官方 Linux 测试。
