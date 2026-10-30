@@ -50,7 +50,7 @@ bad_elf(char *path, int variant)
       if (index == elf.phnum)
         return -1;
       switch (variant) {
-      case 0: elf.elf[3] = elf.elf[4] = 0; break;
+      case 0: elf.elf[3] = 0x7f; elf.elf[4] = 0; break;
       case 1: elf.phoff += 0x100000000ULL; break;
       case 2: elf.phoff = ~(uint64)0 - 8; break;
       case 3: elf.phentsize--; break;

@@ -21,6 +21,7 @@
 #define SYS_mkdir  20
 #define SYS_close  21
 #define SYS_sync   22
+#define SYS_execve 24
 
 // Linux RISC-V asm-generic 编号。
 #define LINUX_SYS_exit        93

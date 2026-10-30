@@ -28,11 +28,13 @@ flags2perm(int flags)
 // the implementation of the exec() system call
 //
 int
-kexec(char *path, char **argv)
+kexec(char *path, char **argv, char **envp)
 {
   char *s, *last;
   int i;
-  uint64 argc, sz = 0, sp, ustack[MAXARG], stackbase, off;
+  uint64 argc, envc, sz = 0, sp, ustack[MAXARG], envstack[MAXARG];
+  uint64 stackbase, off, phdr = 0;
+  int linux_stack = 0, entry_ok = 0;
   struct elfhdr elf;
   enum syscall_abi new_abi;
   struct inode *ip;
@@ -55,7 +57,7 @@ kexec(char *path, char **argv)
 
   // Is this really an ELF file?
   if (elf.magic != ELF_MAGIC || elf.elf[0] != 2 || elf.elf[1] != 1 ||
-      elf.elf[2] != 1 || elf.elf[3] != 0xff || elf.type != 2 ||
+      elf.elf[2] != 1 || elf.type != 2 ||
       elf.machine != 243 || elf.version != 1)
     goto bad;
   // readi 使用 uint 偏移；以 inode 的 uint 文件长度界定全部范围，
@@ -64,12 +66,15 @@ kexec(char *path, char **argv)
       elf.phnum == 0 || elf.phoff > ip->size ||
       elf.phnum > ((uint64)ip->size - elf.phoff) / sizeof(ph))
     goto bad;
-  // 仅接受明确标记的镜像；普通 Linux/SYSV ELF 绝不猜为 xv6。
-  if (elf.elf[4] == 1)
+  // 私有标记仅供 xv6 与旧测试；标准 SYSV/Linux ELF 明确使用 Linux ABI。
+  if (elf.elf[3] == 0xff && elf.elf[4] == 1)
     new_abi = ABI_XV6;
-  else if (elf.elf[4] == 2)
+  else if (elf.elf[3] == 0xff && elf.elf[4] == 2)
     new_abi = ABI_LINUX;
-  else
+  else if ((elf.elf[3] == 0 || elf.elf[3] == 3) && elf.elf[4] == 0) {
+    new_abi = ABI_LINUX;
+    linux_stack = 1;
+  } else
     goto bad;
 
   if ((pagetable = proc_pagetable(p)) == 0)
@@ -94,6 +99,18 @@ kexec(char *path, char **argv)
       goto bad;
     if (ph.vaddr % PGSIZE != 0)
       goto bad;
+    if (linux_stack) {
+      // 暂不支持共享页、无序段和非页对齐段，避免权限误合并。
+      if (ph.vaddr < PGROUNDUP(sz) || ph.off % PGSIZE != 0)
+        goto bad;
+      uint64 table_size = (uint64)elf.phnum * sizeof(ph);
+      if (elf.phoff >= ph.off && elf.phoff - ph.off <= ph.filesz &&
+          table_size <= ph.filesz - (elf.phoff - ph.off))
+        phdr = ph.vaddr + (elf.phoff - ph.off);
+      if ((ph.flags & ELF_PROG_FLAG_EXEC) && elf.entry >= ph.vaddr &&
+          elf.entry - ph.vaddr < ph.memsz)
+        entry_ok = 1;
+    }
     uint64 sz1;
     if ((sz1 = uvmalloc(pagetable, sz, ph.vaddr + ph.memsz,
                         flags2perm(ph.flags))) == 0)
@@ -102,6 +119,8 @@ kexec(char *path, char **argv)
     if (loadseg(pagetable, ph.vaddr, ip, (uint)ph.off, (uint)ph.filesz) < 0)
       goto bad;
   }
+  if (linux_stack && (!phdr || !entry_ok))
+    goto bad;
   iunlockput(ip);
   end_op();
   ip = 0;
@@ -135,19 +154,50 @@ kexec(char *path, char **argv)
   }
   ustack[argc] = 0;
 
-  // push a copy of ustack[], the array of argv[] pointers.
-  sp -= (argc + 1) * sizeof(uint64);
-  sp -= sp % 16;
-  if (sp < stackbase)
-    goto bad;
-  if (copyout(pagetable, sz, sp, (char *)ustack, (argc + 1) * sizeof(uint64)) <
-      0)
-    goto bad;
-
-  // a0 and a1 contain arguments to user main(argc, argv)
-  // argc is returned via the system call return
-  // value, which goes in a0.
-  p->trapframe->a1 = sp;
+  if (linux_stack) {
+    for (envc = 0; envp[envc]; envc++) {
+      if (envc >= MAXARG - 1)
+        goto bad;
+      sp -= strlen(envp[envc]) + 1;
+      if (sp < stackbase ||
+          copyout(pagetable, sz, sp, envp[envc], strlen(envp[envc]) + 1) < 0)
+        goto bad;
+      envstack[envc] = sp;
+    }
+    sp -= strlen(path) + 1;
+    if (sp < stackbase || copyout(pagetable, sz, sp, path, strlen(path) + 1) < 0)
+      goto bad;
+    uint64 execfn = sp;
+    uint64 words[2 * MAXARG + 32];
+    int n = 0;
+    words[n++] = argc;
+    for (i = 0; i < argc; i++) words[n++] = ustack[i];
+    words[n++] = 0;
+    for (i = 0; i < envc; i++) words[n++] = envstack[i];
+    words[n++] = 0;
+    // 仅提供已有确定值的 auxv；不伪造随机数或硬件能力。
+    words[n++] = 3; words[n++] = phdr;             // AT_PHDR
+    words[n++] = 4; words[n++] = sizeof(ph);       // AT_PHENT
+    words[n++] = 5; words[n++] = elf.phnum;        // AT_PHNUM
+    words[n++] = 6; words[n++] = PGSIZE;           // AT_PAGESZ
+    words[n++] = 7; words[n++] = 0;                // AT_BASE
+    words[n++] = 9; words[n++] = elf.entry;        // AT_ENTRY
+    words[n++] = 31; words[n++] = execfn;          // AT_EXECFN
+    words[n++] = 0; words[n++] = 0;                // AT_NULL
+    sp = (sp - n * sizeof(uint64)) & ~15ULL;
+    if (sp < stackbase || copyout(pagetable, sz, sp, (char *)words,
+                                  n * sizeof(uint64)) < 0)
+      goto bad;
+    p->trapframe->a1 = 0;
+  } else {
+    // xv6 和旧私有探针沿用 a0/a1 入口约定。
+    sp -= (argc + 1) * sizeof(uint64);
+    sp -= sp % 16;
+    if (sp < stackbase ||
+        copyout(pagetable, sz, sp, (char *)ustack, (argc + 1) * sizeof(uint64)) < 0)
+      goto bad;
+    p->trapframe->a1 = sp;
+  }
 
   // Save program name for debugging.
   for (last = s = path; *s; s++)

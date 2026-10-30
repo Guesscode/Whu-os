@@ -455,23 +455,27 @@ sys_chdir(void)
   return 0;
 }
 
-uint64
-sys_exec(void)
+static uint64
+exec_common(int with_env)
 {
-  char path[MAXPATH], *argv[MAXARG];
+  char path[MAXPATH], *argv[MAXARG], *envp[MAXARG];
   int i;
-  uint64 uargv, uarg;
+  uint64 uargv, uenvp = 0, uarg;
 
   argaddr(1, &uargv);
+  if (with_env)
+    argaddr(2, &uenvp);
   if (argstr(0, path, MAXPATH) < 0) {
     return -1;
   }
   memset(argv, 0, sizeof(argv));
+  memset(envp, 0, sizeof(envp));
   for (i = 0;; i++) {
     if (i >= NELEM(argv)) {
       goto bad;
     }
-    if (fetchaddr(uargv + sizeof(uint64) * i, (uint64 *)&uarg) < 0) {
+    if (uargv > ~(uint64)0 - sizeof(uint64) * i ||
+        fetchaddr(uargv + sizeof(uint64) * i, (uint64 *)&uarg) < 0) {
       goto bad;
     }
     if (uarg == 0) {
@@ -485,17 +489,43 @@ sys_exec(void)
       goto bad;
   }
 
-  int ret = kexec(path, argv);
-
-  for (i = 0; i < NELEM(argv) && argv[i] != 0; i++)
+  if (uenvp) {
+    for (i = 0;; i++) {
+      if (i >= NELEM(envp) || uenvp > ~(uint64)0 - sizeof(uint64) * i ||
+          fetchaddr(uenvp + sizeof(uint64) * i, &uarg) < 0)
+        goto bad;
+      if (uarg == 0)
+        break;
+      envp[i] = kalloc();
+      if (envp[i] == 0 || fetchstr(uarg, envp[i], PGSIZE) < 0)
+        goto bad;
+    }
+  }
+  int ret = kexec(path, argv, envp);
+  for (i = 0; i < NELEM(argv) && argv[i]; i++)
     kfree(argv[i]);
-
+  for (i = 0; i < NELEM(envp) && envp[i]; i++)
+    kfree(envp[i]);
   return ret;
 
 bad:
-  for (i = 0; i < NELEM(argv) && argv[i] != 0; i++)
+  for (i = 0; i < NELEM(argv) && argv[i]; i++)
     kfree(argv[i]);
+  for (i = 0; i < NELEM(envp) && envp[i]; i++)
+    kfree(envp[i]);
   return -1;
+}
+
+uint64
+sys_exec(void)
+{
+  return exec_common(0);
+}
+
+uint64
+sys_execve(void)
+{
+  return exec_common(1);
 }
 
 uint64

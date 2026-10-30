@@ -123,6 +123,9 @@ $U/_forktest: $U/forktest.o $(ULIB) Makefile
 	perl -0777 -pi -e 'substr($$_, 7, 2) = "\xff\x01"' $@
 	$(OBJDUMP) -S $U/_forktest > $U/forktest.asm
 
+$U/_linux_elf: $U/linux_elf.c Makefile
+	$(CC) -march=rv64gc -mabi=lp64d -msmall-data-limit=0 -O -ffreestanding -fno-stack-protector -nostdlib -static -no-pie -Wl,-z,max-page-size=4096 -o $@ $<
+
 $U/_linux_probe: $U/linux_probe.o $(ULIB) $U/user.ld Makefile
 	$(LD) $(LDFLAGS) -T $U/user.ld -o $@ $< $(ULIB)
 	perl -0777 -pi -e 'substr($$_, 7, 2) = "\xff\x02"' $@
@@ -155,6 +158,8 @@ UPROGS=\
 	$U/_zombie\
 	$U/_logstress\
 	$U/_linux_p0\
+	$U/_linux_elf\
+	$U/_linux_static\
 	$U/_linux_probe\
 	$U/_abi_test\
 	$U/_forphan\
