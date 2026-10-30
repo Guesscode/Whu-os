@@ -29,3 +29,4 @@
 #define LINUX_SYS_sched_yield 124
 #define LINUX_SYS_getpid      172
 #define LINUX_SYS_getppid     173
+#define LINUX_SYS_brk         214

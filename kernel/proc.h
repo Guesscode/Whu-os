@@ -97,6 +97,7 @@ struct proc {
   enum syscall_abi syscall_abi; // 当前用户镜像的系统调用 ABI
   uint64 kstack;               // Virtual address of kernel stack
   uint64 sz;                   // Size of process memory (bytes)
+  uint64 linux_brk_min;        // Linux 堆下界；不允许 brk 收缩到栈或镜像
   pagetable_t pagetable;       // User page table
   struct trapframe *trapframe; // data page for trampoline.S
   struct context context;      // swtch() here to run process

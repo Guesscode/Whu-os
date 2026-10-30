@@ -26,6 +26,28 @@ sys_linux_exit(void)
   return 0;
 }
 
+// Linux brk 的失败结果是原 break，不是 -errno。
+// 临时布局将堆放在解释器及栈之后；限制堆大小以防耗尽整个内核。
+#define LINUX_BRK_LIMIT (32ULL * 1024 * 1024)
+uint64
+sys_linux_brk(void)
+{
+  struct proc *p = myproc();
+  uint64 requested, old = p->sz;
+  argaddr(0, &requested);
+  if (!requested || requested < p->linux_brk_min || requested >= TRAPFRAME ||
+      requested - p->linux_brk_min > LINUX_BRK_LIMIT)
+    return old;
+  if (requested > old) {
+    if (!uvmalloc(p->pagetable, old, requested, PTE_W))
+      return old;
+  } else if (requested < old) {
+    uvmdealloc(p->pagetable, old, requested);
+  }
+  p->sz = requested;
+  return requested;
+}
+
 uint64
 sys_getpid(void)
 {

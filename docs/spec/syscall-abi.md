@@ -2,8 +2,10 @@
 
 进程的调用只查询自身 ABI 的表；Linux RISC-V 未实现调用返回 -ENOSYS，
 不回退 xv6 表。完整 64 位 a7 用于边界检查。当前 Linux 仅实现 exit、
-exit_group、getpid、getppid、sched_yield；尚不能运行一般 libc 程序。
+exit_group、getpid、getppid、sched_yield 和受限 brk；尚不能运行一般 libc 程序。
 当前无 Linux 线程组，exit/exit_group 均结束当前唯一线程并截取低 8 位。
+brk 堆起点暂放在镜像、解释器和栈之后，最多增长 32 MiB；失败返回原
+break，fork 继承、成功 exec 重置。待稀疏 VM 支持后应改为独立堆 VMA。
 
 ## ELF 与 ABI
 
@@ -35,7 +37,8 @@ AT_ENTRY、AT_EXECFN 和 AT_NULL；未实现 AT_RANDOM、身份和硬件能力�
 
 `linux_static` 以 xv6 execve 启动工具链生成、未经私有标记的标准静态
 Linux ELF `linux_elf`；该无 libc 程序从真实 _start 检查 argc、argv、
-envp、auxv 和程序头，再通过 Linux exit 返回 42，父进程核对后打印 PASS。
+envp、auxv、程序头及 brk 的扩张、收缩、失败与重新分配清零，再通过
+Linux exit_group 返回 42，父进程核对后打印 PASS。
 `linux_dyn` 使用受控 ET_DYN 主程序和解释器验证跳转及解释器错误回滚；
 `linux_p0`、`abi_test` 检验隔离与畸形 ELF；测试不能代表 libc、动态链接
 或官方测例通过。构建和测试应使用隔离副本和独立磁盘。

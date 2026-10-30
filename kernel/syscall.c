@@ -105,6 +105,7 @@ extern uint64 sys_mkdir(void);
 extern uint64 sys_close(void);
 extern uint64 sys_sync(void);
 extern uint64 sys_linux_exit(void);
+extern uint64 sys_linux_brk(void);
 extern uint64 sys_linux_getppid(void);
 extern uint64 sys_linux_sched_yield(void);
 
@@ -143,6 +144,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_getpid] = sys_getpid,
   [LINUX_SYS_getppid] = sys_linux_getppid,
   [LINUX_SYS_sched_yield] = sys_linux_sched_yield,
+  [LINUX_SYS_brk] = sys_linux_brk,
   // clang-format on
 };
 

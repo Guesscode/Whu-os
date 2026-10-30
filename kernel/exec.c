@@ -248,6 +248,7 @@ kexec(char *path, char **argv, char **envp)
   // 只有新镜像提交成功时才切换 ABI。
   p->syscall_abi = new_abi;
   p->sz = sz;
+  p->linux_brk_min = sz;
   p->trapframe->epc = entry;     // 动态程序先进入解释器
   p->trapframe->sp = sp;         // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);

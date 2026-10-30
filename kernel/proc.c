@@ -124,6 +124,7 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->syscall_abi = ABI_XV6;
+  p->linux_brk_min = 0;
   p->state = USED;
 
   // Allocate a trapframe page.
@@ -276,6 +277,7 @@ kfork(void)
   }
   np->sz = p->sz;
   np->syscall_abi = p->syscall_abi;
+  np->linux_brk_min = p->linux_brk_min;
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);

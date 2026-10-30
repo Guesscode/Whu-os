@@ -11,6 +11,15 @@ equal(const char *a, const char *b)
   return *a == *b;
 }
 
+static word
+brk_call(word value)
+{
+  register word a0 __asm__("a0") = value;
+  register word a7 __asm__("a7") = 214;
+  __asm__ volatile("ecall" : "+r"(a0) : "r"(a7) : "memory");
+  return a0;
+}
+
 void __attribute__((noreturn))
 linux_entry(word *s)
 {
@@ -45,6 +54,20 @@ linux_entry(word *s)
     }
   }
   ok = ok && found;
+  word start = brk_call(0);
+  if (!start || brk_call(start + 8192) != start + 8192)
+    ok = 0;
+  else {
+    volatile char *page = (char *)(start + 4096);
+    if (*page != 0)
+      ok = 0;
+    *page = 73;
+    if (brk_call(~0UL) != start + 8192 ||
+        brk_call(start - 1) != start + 8192 ||
+        brk_call(start) != start || brk_call(start + 8192) != start + 8192 ||
+        *page != 0 || brk_call(start) != start)
+      ok = 0;
+  }
   register long a0 __asm__("a0") = ok ? 42 : 1;
   register long a7 __asm__("a7") = 94;
   __asm__ volatile("ecall" : "+r"(a0) : "r"(a7) : "memory");
