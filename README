@@ -70,4 +70,5 @@ Docker 不可用，脚本会打印“无法确认”及后续检查命令，不�
 不迁移或覆盖旧 fs.img。mkfs 拒绝覆盖任何已有文件；镜像已存在但需要
 重建时，请指定新路径，例如 make qemu FS_IMAGE=fs-abi-v1-next.img。
 make clean 不删除磁盘镜像。test-xv6.py 旧版会删除 fs.img，现已禁用；
-须先完成隔离磁盘改造才能恢复。
+须先完成隔离磁盘改造才能恢复。QEMU 默认通过 -snapshot 写入临时层，
+包括显式指定的 FS_IMAGE；关闭 QEMU_SNAPSHOT 只允许用于临时磁盘副本。
