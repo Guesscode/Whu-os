@@ -26,3 +26,28 @@
 熊大只读 ext4 切片经 review 修复尾随斜杠、VirtIO 特性协商、短 DMA 和故障注入配置残留后已整合；协调者在真实盘验证目录及 `/musl/date.lua` 与 debugfs 一致，原镜像哈希不变，日志 `logs/run/output_xv6_baseline_20261030-171100_MqmI1J.txt`。短完成、错误 ID、错误状态与构建开关切换测试通过；切换日志 `logs/run/output_integrated_ro_switch.txt`。尚未接入用户态路径，metadata checksum 未实现，不能用于可信执行。熊二完成受限静态 Linux ELF 切片和 mkfs 原子发布，熊大静态 review 后已整合；协调者独立验证 mkfs、原生基线及 `linux_static`、`linux_p0`、`abi_test`，日志为 `logs/run/output_mkfs_integrated.txt`、`logs/run/output_xv6_baseline_20261030-165738_MUi6Jm.txt` 和 `logs/run/output_linux_static_integrated_20261030-165743.txt`。受限动态 ELF 尚未整合，真实 glibc loader 启动仍失败，不能视为兼容完成。
 
 协调者提交部分清单工具 `scripts/inventory-image-cases.sh`；只读提取 basic、LTP、libctest 和 BusyBox，当前候选共 6268 项，见 `logs/run/inventory_partial_20261030.tsv`。它不含其他测试组，不是总体分母，也不证明执行。盘内 LTP 脚本遍历测试目录，候选常规文件分别为 musl 2820、glibc 2840；需要补齐完整清单和实际启动证据。已整合 `make qemu` 默认快照并通过原生基线，日志 `logs/run/output_xv6_baseline_20261030-170136_uKpd2X.txt`。熊二在独立盘观察到真实 glibc loader 启动后以 127 退出，未进入主程序；正在补齐真实 syscall 依赖。熊大已提交 ext4 目录及文件读取，尚待内核侧验证；熊二指出 VirtIO 故障注入构建开关可能残留，已要求修复。
+
+## 第三轮分派（用量限制恢复后）
+
+协调者已整合两人全部已提交切片并独立复验：原生基线、`linux_static`、
+`linux_dyn`、`linux_p0`、`abi_test`、ext4 目录与文件读取（含 superblock
+CRC32C 与组描述符校验）均通过，日志
+`logs/run/output_xv6_baseline_20261030-171847_oJlt2v.txt`、
+`logs/run/output_linux_suite2_20261030-171855.txt`。
+
+- 熊大：只读 ext4 接入用户态。先做 Linux 只读 `openat/read/pread64/close/fstat`
+  纵向切片并在真实镜像上验证，再做 Linux `exec` 从 ext4 装载程序与解释器。
+- 熊二：真实动态装载所需 syscall（mmap/mprotect、TLS、set_tid_address、
+  set_robust_list、prlimit64、getrandom、faccessat、readlinkat、futex、
+  clock_gettime 等），目标是真实 `/musl/basic/getpid` 真正进入用户态执行。
+- 两人各自完成新提交后只读互审对方的提交；协调者负责整合与独立验证。
+
+实测的镜像事实已直接告知两人，暂不单独落文档：初赛盘根目录只有 `musl`、
+`glibc`，无 `/lib`；动态测例请求 `/lib/ld-linux-riscv64-lp64d.so.1`，该文件
+只在 `/glibc/lib/`；`/musl` 与 `/glibc` 同名测例字节相同；`/musl/busybox`
+静态链接。
+
+## 当前状态
+
+官方测例实际启动数仍为 0，覆盖率 0。Docker 基线、ABI 分流、静态 ELF、ext4
+只读读取已可用；动态装载、用户态文件访问和 exec-from-ext4 仍在进行。
