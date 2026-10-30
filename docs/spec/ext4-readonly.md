@@ -58,11 +58,14 @@ cc -std=c11 -Wall -Wextra -Werror -I. scripts/ext4-geometry-test.c kernel/ext4_r
 group 元数据和 extent 树。支持按路径查找目录项、读取普通文件和 EOF；对
 空洞、未写 extent、inline data、加密以及未知 ro-compat 特性明确拒绝。
 目录项长度、对齐、inode、名字长度、extent 节点和磁盘块范围需经过校验。
-目前是路径查找，不提供通用目录枚举 API 或用户态 VFS。调用失败时输出可能
-包含已读取的前缀，调用者须检查返回码并自行决定是否丢弃。
+目前是路径查找，不提供通用目录枚举 API 或用户态 VFS。尾随斜杠和中间
+路径分量均要求目录，非目录返回 `EXT4_RO_NOT_DIR`；未来 syscall 层应将其
+映射到 Linux `ENOTDIR`。调用失败时输出可能包含已读取的前缀，调用者须
+检查返回码并自行决定是否丢弃。
 
-本镜像带 metadata checksum：实现前需确定校验策略并测试损坏元数据，不能
-在未校验时宣称完整 ext4 校验支持。只读不等于可以忽略待恢复日志：遇到
+本镜像带 metadata checksum：当前没有校验，未验证的 ext4 元数据及文件
+不得进入执行加载路径；计划和强制门禁见 `docs/spec/ext4-metadata-checksum.md`。
+只读不等于可以忽略待恢复日志：遇到
 需要 journal recovery 的镜像应拒绝，不进行重放。块缓存引用和锁不能跨
 回调/错误路径泄漏。
 
