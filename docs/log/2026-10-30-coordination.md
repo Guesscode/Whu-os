@@ -25,4 +25,4 @@
 
 熊大继续推进只读 ext4：已在其分支完成几何解析器及宿主机测试，正在接入独立 VirtIO 只读盘；尚不能读取目录或文件。熊二完成受限静态 Linux ELF 切片及动态 ELF 设计，正推进动态装载；均尚待交叉 review 与整合。其 `3e3270b` 补充 mkfs 原子发布，待 review。
 
-需建立可复现的测试清单与覆盖率统计；盘内 LTP 脚本遍历测试目录，候选常规文件分别为 musl 2820、glibc 2840，不能只统计 basic。最终仍需动态解释器及官方测试运行。
+协调者提交部分清单工具 `scripts/inventory-image-cases.sh`；只读提取 basic、LTP、libctest 和 BusyBox，当前候选共 6268 项，见 `logs/run/inventory_partial_20261030.tsv`。它不含其他测试组，不是总体分母，也不证明执行。盘内 LTP 脚本遍历测试目录，候选常规文件分别为 musl 2820、glibc 2840；需要补齐完整清单和实际启动证据。最终仍需真实动态解释器及官方测试运行。
