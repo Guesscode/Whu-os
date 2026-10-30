@@ -148,6 +148,7 @@ UPROGS=\
 	$U/_wc\
 	$U/_zombie\
 	$U/_logstress\
+	$U/_linux_p0\
 	$U/_forphan\
 	$U/_dorphan\
 	$U/_sync\

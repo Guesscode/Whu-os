@@ -22,6 +22,28 @@ sys_getpid(void)
   return myproc()->pid;
 }
 
+// 父进程指针受 wait_lock 保护，退出重绑定也使用同一把锁。
+extern struct spinlock wait_lock;
+
+uint64
+sys_linux_getppid(void)
+{
+  struct proc *p = myproc();
+  int pid;
+
+  acquire(&wait_lock);
+  pid = p->parent ? p->parent->pid : 0;
+  release(&wait_lock);
+  return pid;
+}
+
+uint64
+sys_linux_sched_yield(void)
+{
+  yield();
+  return 0;
+}
+
 uint64
 sys_fork(void)
 {

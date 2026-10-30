@@ -103,6 +103,8 @@ extern uint64 sys_link(void);
 extern uint64 sys_mkdir(void);
 extern uint64 sys_close(void);
 extern uint64 sys_sync(void);
+extern uint64 sys_linux_getppid(void);
+extern uint64 sys_linux_sched_yield(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -130,6 +132,9 @@ static uint64 (*syscalls[])(void) = {
   [SYS_mkdir]   = sys_mkdir,
   [SYS_close]   = sys_close,
   [SYS_sync]    = sys_sync,
+  [LINUX_SYS_getpid] = sys_getpid,
+  [LINUX_SYS_getppid] = sys_linux_getppid,
+  [LINUX_SYS_sched_yield] = sys_linux_sched_yield,
   // clang-format on
 };
 

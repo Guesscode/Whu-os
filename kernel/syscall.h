@@ -21,3 +21,8 @@
 #define SYS_mkdir  20
 #define SYS_close  21
 #define SYS_sync   22
+
+// Linux asm-generic 编号；迁移期间保留 xv6 用户程序的原有入口。
+#define LINUX_SYS_sched_yield 124
+#define LINUX_SYS_getpid      172
+#define LINUX_SYS_getppid     173
