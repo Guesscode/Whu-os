@@ -72,3 +72,14 @@ logs/tmp/
 logs/*.txt
 *.mp4
 *.mkv
+
+# xv6 构建产物
+*.asm
+*~
+_*
+*.sym
+/mkfs/mkfs
+/kernel/kernel
+/user/usys.S
+.gdbinit
+TAGS
