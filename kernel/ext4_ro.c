@@ -1,5 +1,18 @@
 #include "ext4_ro.h"
 
+// 不做末尾异或，以便按 ext4 的中间 CRC 状态继续计算。
+unsigned int
+ext4_ro_crc32c(unsigned int crc, const void *data, unsigned int length)
+{
+  const unsigned char *p = data;
+  while (length--) {
+    crc ^= *p++;
+    for (unsigned int i = 0; i < 8; i++)
+      crc = (crc >> 1) ^ (0x82f63b78U & (0U - (crc & 1U)));
+  }
+  return crc;
+}
+
 // 磁盘数据不保证对齐；逐字节读取，避免直接解引用未对齐结构。
 static unsigned int
 le16(const unsigned char *p)
@@ -34,6 +47,12 @@ ext4_ro_geometry_read(ext4_ro_read_fn read, void *ctx,
   g.compat = le32(sb + 0x5c);
   g.incompat = le32(sb + 0x60);
   g.ro_compat = le32(sb + 0x64);
+  // 不接受未校验元数据；未知 checksum 算法或缺少 metadata_csum 均拒绝。
+  if (!(g.ro_compat & 0x400U) || sb[0x175] != 1 ||
+      ext4_ro_crc32c(0xffffffffU, sb, 1020) != le32(sb + 1020))
+    return -1;
+  for (unsigned int i = 0; i < sizeof(g.uuid); i++)
+    g.uuid[i] = sb[0x68 + i];
   // 初版只接受初赛镜像使用的 incompat 特性；尤其不能忽略 journal recovery。
   if (rev != 1 || log_block_size != 2 || (g.incompat & ~0x2c2U) != 0 ||
       !(g.incompat & 0x40U))

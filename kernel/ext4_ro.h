@@ -17,7 +17,11 @@ struct ext4_ro_geometry {
   unsigned int compat;
   unsigned int incompat;
   unsigned int ro_compat;
+  unsigned char uuid[16];
 };
+
+// ext4 CRC32C 的增量形式：使用者传入初值和继续计算的中间状态。
+unsigned int ext4_ro_crc32c(unsigned int seed, const void *data, unsigned int length);
 
 // 只解析并验证受支持的几何与特性，不代表元数据校验或挂载成功。
 int ext4_ro_geometry_read(ext4_ro_read_fn read, void *ctx,
@@ -29,6 +33,7 @@ int ext4_ro_geometry_read(ext4_ro_read_fn read, void *ctx,
 #define EXT4_RO_UNSUPPORTED (-3)
 #define EXT4_RO_NOT_FOUND   (-4)
 #define EXT4_RO_NOT_DIR     (-5)
+#define EXT4_RO_CHECKSUM    (-6)
 
 struct ext4_ro_volume {
   ext4_ro_read_fn read;

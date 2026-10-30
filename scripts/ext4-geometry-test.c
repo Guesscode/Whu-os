@@ -24,6 +24,14 @@ read_super(void *ctx, unsigned long long off, void *buf, unsigned int n)
 }
 
 static void
+resign(struct source *s)
+{
+  unsigned int crc = ext4_ro_crc32c(0xffffffffU, s->sb, 1020);
+  for (unsigned int i = 0; i < 4; i++)
+    s->sb[1020 + i] = crc >> (i * 8);
+}
+
+static void
 reject(struct source *s, unsigned long long size, const char *name)
 {
   struct ext4_ro_geometry g = {0};
@@ -47,6 +55,10 @@ main(int argc, char **argv)
     return 1;
   }
   s.fail = 0;
+  if (ext4_ro_crc32c(0xffffffffU, "123456789", 9) != 0x1cf96d7cU) {
+    fprintf(stderr, "FAIL CRC32C 已知向量\n");
+    return 1;
+  }
   memcpy(original, s.sb, sizeof(original));
   if (ext4_ro_geometry_read(read_super, &s, st.st_size, &g) ||
       g.block_size != 4096 || g.inode_size != 256 || g.descriptor_size != 64 ||
@@ -58,25 +70,35 @@ main(int argc, char **argv)
   reject(&s, st.st_size, "magic");
   memcpy(s.sb, original, sizeof(original));
   s.sb[0x60] |= 0x04;
+  resign(&s);
   reject(&s, st.st_size, "journal recovery");
   memcpy(s.sb, original, sizeof(original));
   s.sb[0x60] |= 0x10;
+  resign(&s);
   reject(&s, st.st_size, "unsupported incompat");
   memcpy(s.sb, original, sizeof(original));
   s.sb[0x3a] = 2;
   reject(&s, st.st_size, "dirty");
   memcpy(s.sb, original, sizeof(original));
   s.sb[0x58] = s.sb[0x59] = 0;
+  resign(&s);
   reject(&s, st.st_size, "inode size");
   memcpy(s.sb, original, sizeof(original));
   s.sb[0xfe] = 1;
   s.sb[0xff] = 0;
+  resign(&s);
   reject(&s, st.st_size, "descriptor size");
   memcpy(s.sb, original, sizeof(original));
   reject(&s, 2048, "capacity");
+  s.sb[0x68] ^= 1;
+  reject(&s, st.st_size, "superblock checksum");
+  memcpy(s.sb, original, sizeof(original));
+  s.sb[0x175] = 2;
+  resign(&s);
+  reject(&s, st.st_size, "unsupported checksum algorithm");
   s.fail = 1;
   reject(&s, st.st_size, "I/O");
   close(s.fd);
-  printf("PASS ext4 几何与损坏输入（未验证元数据校验和或文件读取）\n");
+  printf("PASS CRC32C 向量、superblock 校验和与损坏输入\n");
   return 0;
 }
