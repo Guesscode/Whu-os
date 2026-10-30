@@ -1,8 +1,29 @@
 #!/bin/sh
-# 在统一容器内运行 QEMU（需要 images/ 下有测试磁盘镜像）
-# 用法：./scripts/docker-run.sh riscv-qemu
-#      ./scripts/docker-run.sh loongarch-qemu
+# 在只读挂载的当前 worktree 上构建临时副本，运行 xv6 RISC-V。
 set -eu
-IMG="${F7LY_DEV_IMAGE:-zhouzhouyi/os-contest:20260510}"
-PROFILE="${1:-riscv-qemu}"
-exec docker run --rm -it -v "$(pwd)":/work -w /work "$IMG" make run PROFILE="$PROFILE"
+
+if [ "$#" -gt 1 ] || [ "${1:-riscv-qemu}" != riscv-qemu ]; then
+  echo '用法: ./scripts/docker-run.sh [riscv-qemu]（当前仅支持 RISC-V）' >&2
+  exit 2
+fi
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+image=${F7LY_DEV_IMAGE:-zhouzhouyi/os-contest:20260510}
+# 输入来自管道时不分配 TTY，便于自动化；交互终端保留 QEMU 控制台。
+if [ -t 0 ] && [ -t 1 ]; then
+  tty=-it
+else
+  tty=-i
+fi
+
+exec docker run --rm "$tty" --mount "type=bind,src=$root,dst=/source,readonly" \
+  -w /tmp "$image" sh -eu -c '
+    mkdir work
+    # 只复制源码，不复制既有镜像、目标文件和其他 worktree 的产物。
+    tar -C /source -cf - --exclude="*.o" --exclude="*.d" \
+      --exclude="*.asm" --exclude="*.sym" --exclude="kernel/kernel" \
+      --exclude="mkfs/mkfs" --exclude="user/_*" --exclude="user/usys.S" \
+      Makefile README kernel user mkfs | tar -C work -xf -
+    cd work
+    exec make qemu
+  '
