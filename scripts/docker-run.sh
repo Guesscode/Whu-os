@@ -26,10 +26,11 @@ exec docker run --rm "$tty" "$@" --mount "type=bind,src=$root,dst=/source,readon
   -w /tmp "$image" sh -eu -c '
     mkdir work
     # 只复制源码，不复制既有镜像、目标文件和其他 worktree 的产物。
-    tar -C /source -cf - --exclude="*.o" --exclude="*.d" \
+    tar -C /source -cf /tmp/xv6-source.tar --exclude="*.o" --exclude="*.d" \
       --exclude="*.asm" --exclude="*.sym" --exclude="kernel/kernel" \
       --exclude="mkfs/mkfs" --exclude="user/_*" --exclude="user/usys.S" \
-      Makefile README kernel user mkfs | tar -C work -xf -
+      Makefile README kernel user mkfs
+    tar -C work -xf /tmp/xv6-source.tar
     cd work
     exec make qemu
   '
