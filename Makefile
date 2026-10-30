@@ -31,6 +31,7 @@ OBJS = \
   $K/virtio_disk.o \
   $K/virtio_ro.o \
   $K/ext4_ro.o \
+  $K/ext4_read.o \
   $K/ext4_probe.o
 
 # riscv64-unknown-elf- or riscv64-linux-gnu-
