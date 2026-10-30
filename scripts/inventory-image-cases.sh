@@ -28,14 +28,16 @@ for libc in musl glibc; do
   done
   awk -v l="$libc" '
     /^tests="/ {inside=1; next} inside && /^"/ {inside=0; done=1; next}
-    inside && NF==1 {print l "\tbasic\t" ++n "\t" $1}
-    END {if (!done) exit 1}
+    inside && NF==1 {print l "\tbasic\t" ++n "\t" $1; next}
+    inside && NF {exit 1}
+    END {if (!done || !n) exit 1}
   ' "$tmp/basic_run-all.sh"
   for mode in static dynamic; do
     awk -v l="$libc" -v m="$mode" '
       /^\.\/runtest\.exe -w entry-(static|dynamic)\.exe / && NF==4 {
-        print l "\tlibctest-" m "\t" ++n "\t" $4
+        print l "\tlibctest-" m "\t" ++n "\t" $4; next
       }
+      NF && $0 !~ /^[[:space:]]*#/ {exit 1}
       END {if (!n) exit 1}
     ' "$tmp/run-$mode.sh"
   done
