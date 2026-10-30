@@ -24,4 +24,31 @@ int ext4_ro_geometry_read(ext4_ro_read_fn read, void *ctx,
                           unsigned long long capacity,
                           struct ext4_ro_geometry *result);
 
+#define EXT4_RO_IO          (-1)
+#define EXT4_RO_FORMAT      (-2)
+#define EXT4_RO_UNSUPPORTED (-3)
+#define EXT4_RO_NOT_FOUND   (-4)
+
+struct ext4_ro_volume {
+  ext4_ro_read_fn read;
+  void *ctx;
+  unsigned long long capacity;
+  struct ext4_ro_geometry geometry;
+};
+
+struct ext4_ro_inode {
+  unsigned long long size;
+  unsigned int mode;
+  unsigned int flags;
+  unsigned char extent_root[60];
+};
+
+// scratch 须独占且至少 4096 字节；输出缓冲区不能与 scratch 重叠。
+int ext4_ro_open(const struct ext4_ro_volume *volume, const char *path,
+                 void *scratch, struct ext4_ro_inode *inode);
+int ext4_ro_pread(const struct ext4_ro_volume *volume,
+                  const struct ext4_ro_inode *inode, unsigned long long offset,
+                  void *data, unsigned int length, void *scratch,
+                  unsigned int *actual);
+
 #endif
