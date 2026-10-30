@@ -26,7 +26,7 @@ extern char trampoline[]; // trampoline.S
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
 
-// Allocate a page for each process's kernel stack.
+// Allocate pages for each process's kernel stack.
 // Map it high in memory, followed by an invalid
 // guard page.
 void
@@ -35,11 +35,13 @@ proc_mapstacks(pagetable_t kpgtbl)
   struct proc *p;
 
   for (p = proc; p < &proc[NPROC]; p++) {
-    char *pa = kalloc();
-    if (pa == 0)
-      panic("kalloc");
     uint64 va = KSTACK((int)(p - proc));
-    kvmmap(kpgtbl, va, (uint64)pa, PGSIZE, PTE_R | PTE_W);
+    for (int page = 0; page < KSTACK_PAGES; page++) {
+      char *pa = kalloc();
+      if (pa == 0)
+        panic("kalloc");
+      kvmmap(kpgtbl, va + page * PGSIZE, (uint64)pa, PGSIZE, PTE_R | PTE_W);
+    }
   }
 }
 
@@ -125,6 +127,10 @@ found:
   p->pid = allocpid();
   p->syscall_abi = ABI_XV6;
   p->linux_brk_min = 0;
+  p->linux_brk = 0;
+  safestrcpy(p->linux_cwd, "/", sizeof(p->linux_cwd));
+  p->user_ticks = p->system_ticks = 0;
+  p->child_user_ticks = p->child_system_ticks = 0;
   p->state = USED;
 
   // Allocate a trapframe page.
@@ -146,7 +152,7 @@ found:
   // which returns to user space.
   memset(&p->context, 0, sizeof(p->context));
   p->context.ra = (uint64)forkret;
-  p->context.sp = p->kstack + PGSIZE;
+  p->context.sp = p->kstack + KSTACK_PAGES * PGSIZE;
 
   return p;
 }
@@ -258,7 +264,7 @@ growproc(int n)
 // Create a new process, copying the parent.
 // Sets up child kernel stack to return as if from fork() system call.
 int
-kfork(void)
+kclone(uint64 child_stack)
 {
   int i, pid;
   struct proc *np;
@@ -278,12 +284,15 @@ kfork(void)
   np->sz = p->sz;
   np->syscall_abi = p->syscall_abi;
   np->linux_brk_min = p->linux_brk_min;
+  np->linux_brk = p->linux_brk;
+  safestrcpy(np->linux_cwd, p->linux_cwd, sizeof(np->linux_cwd));
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
 
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
+  if (child_stack) np->trapframe->sp = child_stack;
 
   // increment reference counts on open file descriptors.
   for (i = 0; i < NOFILE; i++)
@@ -306,6 +315,12 @@ kfork(void)
   release(&np->lock);
 
   return pid;
+}
+
+int
+kfork(void)
+{
+  return kclone(0);
 }
 
 // Pass p's abandoned children to init.
@@ -370,8 +385,8 @@ kexit(int status)
 
 // Wait for a child process to exit and return its pid.
 // Return -1 if this process has no children.
-int
-kwait(uint64 addr)
+static int
+wait_common(uint64 addr, int target, int nohang, int linux_status)
 {
   struct proc *pp;
   int havekids, pid;
@@ -383,7 +398,7 @@ kwait(uint64 addr)
     // Scan through table looking for exited children.
     havekids = 0;
     for (pp = proc; pp < &proc[NPROC]; pp++) {
-      if (pp->parent == p) {
+      if (pp->parent == p && (target == -1 || pp->pid == target)) {
         // make sure the child isn't still in exit() or swtch().
         acquire(&pp->lock);
 
@@ -391,13 +406,16 @@ kwait(uint64 addr)
         if (pp->state == ZOMBIE) {
           // Found one.
           pid = pp->pid;
+          int status = linux_status ? (pp->xstate & 0xff) << 8 : pp->xstate;
           if (addr != 0 &&
-              copyout(p->pagetable, p->sz, addr, (char *)&pp->xstate,
-                      sizeof(pp->xstate)) < 0) {
+              copyout(p->pagetable, p->sz, addr, (char *)&status,
+                      sizeof(status)) < 0) {
             release(&pp->lock);
             release(&wait_lock);
-            return -1;
+            return linux_status ? -14 : -1;
           }
+          p->child_user_ticks += pp->user_ticks + pp->child_user_ticks;
+          p->child_system_ticks += pp->system_ticks + pp->child_system_ticks;
           pp->parent = 0;
           freeproc(pp);
           release(&pp->lock);
@@ -410,8 +428,14 @@ kwait(uint64 addr)
 
     // No point waiting if we don't have any children.
     if (!havekids || killed(p)) {
+      int err = !havekids ? -10 : -4;
       release(&wait_lock);
-      return -1;
+      return linux_status ? err : -1;
+    }
+
+    if (nohang) {
+      release(&wait_lock);
+      return 0;
     }
 
     // Wait for a child to exit.
@@ -420,6 +444,20 @@ kwait(uint64 addr)
     sleep();
     acquire(&wait_lock);
   }
+}
+
+int
+kwait(uint64 addr)
+{
+  return wait_common(addr, -1, 0, 0);
+}
+
+int
+linux_wait4(int pid, uint64 addr, int options)
+{
+  if (pid != -1 && pid <= 0) return -38;
+  if (options & ~1) return -22;
+  return wait_common(addr, pid, options & 1, 1);
 }
 
 // Per-CPU process scheduler.

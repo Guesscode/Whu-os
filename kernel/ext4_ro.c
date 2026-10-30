@@ -28,16 +28,16 @@ le32(const unsigned char *p)
 }
 
 int
-ext4_ro_geometry_read(ext4_ro_read_fn read, void *ctx,
-                      unsigned long long capacity,
-                      struct ext4_ro_geometry *result)
+ext4_ro_geometry_read_scratch(ext4_ro_read_fn read, void *ctx,
+                              unsigned long long capacity,
+                              struct ext4_ro_geometry *result, void *scratch)
 {
-  unsigned char sb[1024];
+  unsigned char *sb = scratch;
   struct ext4_ro_geometry g;
   unsigned int log_block_size, rev, inode_groups;
   unsigned long long block_groups;
 
-  if (!read || !result || capacity < 2048 || read(ctx, 1024, sb, sizeof(sb)))
+  if (!read || !result || !sb || capacity < 2048 || read(ctx, 1024, sb, 1024))
     return -1;
   if (le16(sb + 0x38) != 0xef53 || le16(sb + 0x3a) != 1)
     return -1; // 无效、非 clean 或待 fsck 的文件系统不能作为只读基线。
@@ -83,4 +83,13 @@ ext4_ro_geometry_read(ext4_ro_read_fn read, void *ctx,
     return -1;
   *result = g;
   return 0;
+}
+
+int
+ext4_ro_geometry_read(ext4_ro_read_fn read, void *ctx,
+                      unsigned long long capacity,
+                      struct ext4_ro_geometry *result)
+{
+  unsigned char scratch[1024];
+  return ext4_ro_geometry_read_scratch(read, ctx, capacity, result, scratch);
 }

@@ -1,5 +1,8 @@
+#include "param.h"
+#include "ext4_ro.h"
+
 struct file {
-  enum { FD_NONE, FD_PIPE, FD_INODE, FD_DEVICE } type;
+  enum { FD_NONE, FD_PIPE, FD_INODE, FD_DEVICE, FD_EXT4 } type;
   int ref; // reference count
   char readable;
   char writable;
@@ -7,6 +10,11 @@ struct file {
   struct inode *ip;  // FD_INODE and FD_DEVICE
   uint off;          // FD_INODE
   short major;       // FD_DEVICE
+  struct ext4_ro_volume ext4_volume;
+  struct ext4_ro_inode ext4_inode;
+  int ext4_dir_valid;
+  struct sleeplock ext4_lock; // protects shared offset on read-only ext4 handles
+  char linux_path[MAXPATH];   // canonical path for Linux directory descriptors
 };
 
 #define major(dev)  ((dev) >> 16 & 0xFFFF)

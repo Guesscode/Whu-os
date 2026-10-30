@@ -20,6 +20,8 @@
 // qemu puts UART registers here in physical memory.
 #define UART0     0x10000000L
 #define UART0_IRQ 10
+// QEMU virt goldfish real-time clock, nanoseconds since the Unix epoch.
+#define RTC0 0x00101000L
 
 // virtio mmio interface
 #define VIRTIO0     0x10001000
@@ -50,7 +52,8 @@
 
 // map kernel stacks beneath the trampoline,
 // each surrounded by invalid guard pages.
-#define KSTACK(p) (TRAMPOLINE - ((p) + 1) * 2 * PGSIZE)
+#define KSTACK_PAGES 2
+#define KSTACK(p) (TRAMPOLINE - ((p) + 1) * (KSTACK_PAGES + 1) * PGSIZE)
 
 // User memory layout.
 // Address zero first:

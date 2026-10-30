@@ -58,6 +58,14 @@ DOCKER 启动与原生单测（本分支）
 xv6 fs-abi-v1.img；不会使用或覆盖工作树中现有的 fs.img 或官方评测镜像。当前仅
 支持 RISC-V，LoongArch 入口会明确拒绝。可用 F7LY_DEV_IMAGE 选择已有镜像。
 
+basic 测例可通过以下命令运行（需要可读的 RISC-V 评测盘和 debugfs）：
+
+  ./scripts/basic-baseline.sh images/oscomp-preliminary-riscv64.img
+  ./scripts/basic-shared-runner.py images/oscomp-preliminary-riscv64.img
+
+前者逐项隔离 QEMU，后者在同一 QEMU 中按清单顺序运行。通过率统计包含
+失败和未验证项目，结果与当前兼容性限制见 docs/spec/basic-compatibility.md。
+
 基线脚本将完整输出保存到 worktree 的 logs/run/output_xv6_baseline_*.txt，
 分别检查 QEMU 启动、xv6 shell 和单条 opentest，并要求 QEMU 正常退出。默认总
 超时 180 秒，可通过 XV6_BASELINE_TIMEOUT 设置正整数秒；超时或测试失败

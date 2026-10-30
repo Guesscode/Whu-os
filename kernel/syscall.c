@@ -106,9 +106,31 @@ extern uint64 sys_close(void);
 extern uint64 sys_sync(void);
 extern uint64 sys_linux_exit(void);
 extern uint64 sys_linux_writev(void);
+extern uint64 sys_linux_write(void);
+extern uint64 sys_linux_read(void);
+extern uint64 sys_linux_close(void);
+extern uint64 sys_linux_dup(void);
+extern uint64 sys_linux_dup3(void);
+extern uint64 sys_linux_pipe2(void);
+extern uint64 sys_linux_openat(void);
+extern uint64 sys_linux_chdir(void);
+extern uint64 sys_linux_getcwd(void);
+extern uint64 sys_linux_execve(void);
+extern uint64 sys_linux_mkdirat(void);
+extern uint64 sys_linux_unlinkat(void);
+extern uint64 sys_linux_fstat(void);
+extern uint64 sys_linux_getdents64(void);
 extern uint64 sys_linux_brk(void);
 extern uint64 sys_linux_getppid(void);
 extern uint64 sys_linux_sched_yield(void);
+extern uint64 sys_linux_uname(void);
+extern uint64 sys_linux_mmap(void);
+extern uint64 sys_linux_clone(void);
+extern uint64 sys_linux_wait4(void);
+extern uint64 sys_linux_gettimeofday(void);
+extern uint64 sys_linux_clock_gettime(void);
+extern uint64 sys_linux_nanosleep(void);
+extern uint64 sys_linux_times(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -140,13 +162,35 @@ static uint64 (*syscalls[])(void) = {
 };
 
 static uint64 (*linux_syscalls[])(void) = {
+  [LINUX_SYS_getcwd] = sys_linux_getcwd,
+  [LINUX_SYS_dup] = sys_linux_dup,
+  [LINUX_SYS_dup3] = sys_linux_dup3,
+  [LINUX_SYS_mkdirat] = sys_linux_mkdirat,
+  [LINUX_SYS_unlinkat] = sys_linux_unlinkat,
+  [LINUX_SYS_chdir] = sys_linux_chdir,
+  [LINUX_SYS_openat] = sys_linux_openat,
+  [LINUX_SYS_close] = sys_linux_close,
+  [LINUX_SYS_pipe2] = sys_linux_pipe2,
+  [LINUX_SYS_getdents64] = sys_linux_getdents64,
+  [LINUX_SYS_read] = sys_linux_read,
+  [LINUX_SYS_write] = sys_linux_write,
   [LINUX_SYS_writev] = sys_linux_writev,
+  [LINUX_SYS_fstat] = sys_linux_fstat,
   [LINUX_SYS_exit] = sys_linux_exit,
   [LINUX_SYS_exit_group] = sys_linux_exit,
   [LINUX_SYS_getpid] = sys_getpid,
   [LINUX_SYS_getppid] = sys_linux_getppid,
+  [LINUX_SYS_nanosleep] = sys_linux_nanosleep,
+  [LINUX_SYS_clock_gettime] = sys_linux_clock_gettime,
   [LINUX_SYS_sched_yield] = sys_linux_sched_yield,
+  [LINUX_SYS_gettimeofday] = sys_linux_gettimeofday,
+  [LINUX_SYS_times] = sys_linux_times,
+  [LINUX_SYS_uname] = sys_linux_uname,
   [LINUX_SYS_brk] = sys_linux_brk,
+  [LINUX_SYS_mmap] = sys_linux_mmap,
+  [LINUX_SYS_clone] = sys_linux_clone,
+  [LINUX_SYS_execve] = sys_linux_execve,
+  [LINUX_SYS_wait4] = sys_linux_wait4,
   // clang-format on
 };
 
@@ -161,8 +205,10 @@ syscall(void)
     // 不得回退到 xv6 表：相同编号可能代表完全不同的调用。
     if (num < NELEM(linux_syscalls) && linux_syscalls[num])
       p->trapframe->a0 = linux_syscalls[num]();
-    else
+    else {
+      printk("linux syscall %d not implemented a0=%p a1=%p a2=%p a3=%p a4=%p a5=%p\n", (int)num, (void *)p->trapframe->a0, (void *)p->trapframe->a1, (void *)p->trapframe->a2, (void *)p->trapframe->a3, (void *)p->trapframe->a4, (void *)p->trapframe->a5);
       p->trapframe->a0 = -38; // Linux ENOSYS
+    }
     return;
   }
   if (num > 0 && num < NELEM(syscalls) && syscalls[num]) {

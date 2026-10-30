@@ -26,8 +26,9 @@ kvmmake(void)
   kpgtbl = (pagetable_t)kalloc();
   memset(kpgtbl, 0, PGSIZE);
 
-  // uart registers
+  // uart registers and QEMU virt real-time clock
   kvmmap(kpgtbl, UART0, UART0, PGSIZE, PTE_R | PTE_W);
+  kvmmap(kpgtbl, RTC0, RTC0, PGSIZE, PTE_R | PTE_W);
 
   // virtio mmio disk interface
   kvmmap(kpgtbl, VIRTIO0, VIRTIO0, PGSIZE, PTE_R | PTE_W);
@@ -462,6 +463,11 @@ vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
   uint64 mem;
 
   if (va >= psz)
+    return 0;
+  // Linux mappings are eagerly populated; holes, including the gap between
+  // brk and mmap, must not acquire xv6's lazy-sbrk permissions.
+  struct proc *p = myproc();
+  if (p && p->pagetable == pagetable && p->syscall_abi == ABI_LINUX)
     return 0;
   va = PGROUNDDOWN(va);
   if (ismapped(pagetable, va)) {

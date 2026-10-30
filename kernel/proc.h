@@ -98,6 +98,9 @@ struct proc {
   uint64 kstack;               // Virtual address of kernel stack
   uint64 sz;                   // Size of process memory (bytes)
   uint64 linux_brk_min;        // Linux 堆下界；不允许 brk 收缩到栈或镜像
+  uint64 linux_brk;            // current break, independent of mmap high-water mark
+  char linux_cwd[MAXPATH];     // Linux virtual filesystem working directory
+  uint64 user_ticks, system_ticks, child_user_ticks, child_system_ticks;
   pagetable_t pagetable;       // User page table
   struct trapframe *trapframe; // data page for trampoline.S
   struct context context;      // swtch() here to run process

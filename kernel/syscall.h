@@ -24,10 +24,32 @@
 #define SYS_execve 24
 
 // Linux RISC-V asm-generic 编号。
+#define LINUX_SYS_getcwd      17
+#define LINUX_SYS_dup         23
+#define LINUX_SYS_dup3        24
+#define LINUX_SYS_mkdirat     34
+#define LINUX_SYS_unlinkat    35
+#define LINUX_SYS_chdir       49
+#define LINUX_SYS_openat      56
+#define LINUX_SYS_close       57
+#define LINUX_SYS_pipe2       59
+#define LINUX_SYS_getdents64  61
+#define LINUX_SYS_read        63
+#define LINUX_SYS_write       64
 #define LINUX_SYS_writev      66
+#define LINUX_SYS_fstat       80
 #define LINUX_SYS_exit        93
 #define LINUX_SYS_exit_group  94
+#define LINUX_SYS_nanosleep   101
+#define LINUX_SYS_clock_gettime 113
 #define LINUX_SYS_sched_yield 124
+#define LINUX_SYS_times       153
+#define LINUX_SYS_uname       160
+#define LINUX_SYS_gettimeofday 169
 #define LINUX_SYS_getpid      172
 #define LINUX_SYS_getppid     173
 #define LINUX_SYS_brk         214
+#define LINUX_SYS_clone       220
+#define LINUX_SYS_execve      221
+#define LINUX_SYS_mmap        222
+#define LINUX_SYS_wait4       260

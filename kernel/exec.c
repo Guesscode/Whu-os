@@ -9,8 +9,67 @@
 #include "sleeplock.h"
 #include "fs.h"
 #include "file.h"
+#include "ext4_ro.h"
+#include "virtio_ro.h"
 
-static int loadseg(pde_t *, uint64, struct inode *, uint, uint);
+// Each read-only ext4 executable handle owns a scratch page.
+struct execfile {
+  struct inode *ip;
+  struct ext4_ro_volume volume;
+  struct ext4_ro_inode inode;
+  void *scratch;
+  uint64 size;
+};
+
+static int
+execopen(struct execfile *f, char *path)
+{
+  memset(f, 0, sizeof(*f));
+  int linux_path = myproc()->syscall_abi == ABI_LINUX ||
+                   strncmp(path, "/musl/", 6) == 0 ||
+                   strncmp(path, "/glibc/", 7) == 0;
+  if ((!linux_path || linux_overlay_compatible(path)) &&
+      (f->ip = namei(path)) != 0) {
+    ilock(f->ip);
+    f->size = f->ip->size;
+    return 0;
+  }
+  if (path[0] != '/' || !virtio_ro_available() || !(f->scratch = kalloc()))
+    return -1;
+  f->volume.read = virtio_ro_read;
+  f->volume.capacity = virtio_ro_capacity();
+  if (ext4_ro_geometry_read_scratch(virtio_ro_read, 0, f->volume.capacity,
+                                    &f->volume.geometry, f->scratch) ||
+      ext4_ro_open(&f->volume, path, f->scratch, &f->inode) ||
+      (f->inode.mode & 0xf000U) != 0x8000U || f->inode.size > 0xffffffffULL) {
+    kfree(f->scratch);
+    f->scratch = 0;
+    return -1;
+  }
+  f->size = f->inode.size;
+  return 0;
+}
+
+static void
+execclose(struct execfile *f)
+{
+  if (f->ip) iunlockput(f->ip);
+  if (f->scratch) kfree(f->scratch);
+  f->ip = 0;
+  f->scratch = 0;
+}
+
+static int
+execread(struct execfile *f, uint64 dst, uint off, uint len)
+{
+  unsigned int actual;
+  if (f->ip) return readi(f->ip, 0, dst, off, len);
+  if (ext4_ro_pread(&f->volume, &f->inode, off, (void *)dst, len,
+                    f->scratch, &actual)) return -1;
+  return actual;
+}
+
+static int loadseg(pde_t *, uint64, struct execfile *, uint, uint);
 static int loadinterp(pagetable_t, char *, uint64 *, uint64 *, uint64 *);
 
 // map ELF permissions to PTE permission bits.
@@ -40,7 +99,7 @@ kexec(char *path, char **argv, char **envp)
   char interp[MAXPATH];
   struct elfhdr elf;
   enum syscall_abi new_abi;
-  struct inode *ip;
+  struct execfile file = {0};
   struct proghdr ph;
   pagetable_t pagetable = 0, oldpagetable;
   struct proc *p = myproc();
@@ -48,14 +107,13 @@ kexec(char *path, char **argv, char **envp)
   begin_op();
 
   // Open the executable file.
-  if ((ip = namei(path)) == 0) {
+  if (execopen(&file, path) < 0) {
     end_op();
     return -1;
   }
-  ilock(ip);
 
   // Read the ELF header.
-  if (readi(ip, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf))
+  if (execread(&file, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf))
     goto bad;
 
   // Is this really an ELF file?
@@ -66,8 +124,8 @@ kexec(char *path, char **argv, char **envp)
   // readi 使用 uint 偏移；以 inode 的 uint 文件长度界定全部范围，
   // 先做减法检查，避免表长乘加溢出及隐式截断。
   if (elf.ehsize != sizeof(elf) || elf.phentsize != sizeof(ph) ||
-      elf.phnum == 0 || elf.phoff > ip->size ||
-      elf.phnum > ((uint64)ip->size - elf.phoff) / sizeof(ph))
+      elf.phnum == 0 || elf.phoff > file.size ||
+      elf.phnum > (file.size - elf.phoff) / sizeof(ph))
     goto bad;
   // 私有标记仅供 xv6 与旧测试；标准 SYSV/Linux ELF 明确使用 Linux ABI。
   if (elf.elf[3] == 0xff && elf.elf[4] == 1)
@@ -95,13 +153,13 @@ kexec(char *path, char **argv, char **envp)
 
   // Load program into memory.
   for (i = 0, off = elf.phoff; i < elf.phnum; i++, off += sizeof(ph)) {
-    if (readi(ip, 0, (uint64)&ph, (uint)off, sizeof(ph)) != sizeof(ph))
+    if (execread(&file, (uint64)&ph, (uint)off, sizeof(ph)) != sizeof(ph))
       goto bad;
     if (ph.type == ELF_PROG_INTERP) {
       if (!linux_stack || has_interp || ph.filesz < 2 ||
-          ph.filesz > sizeof(interp) || ph.off > ip->size ||
-          ph.filesz > (uint64)ip->size - ph.off ||
-          readi(ip, 0, (uint64)interp, (uint)ph.off, (uint)ph.filesz) != ph.filesz)
+          ph.filesz > sizeof(interp) || ph.off > file.size ||
+          ph.filesz > file.size - ph.off ||
+          execread(&file, (uint64)interp, (uint)ph.off, (uint)ph.filesz) != ph.filesz)
         goto bad;
       if (interp[0] != '/' || interp[ph.filesz - 1] != 0 ||
           strlen(interp) != ph.filesz - 1)
@@ -116,7 +174,7 @@ kexec(char *path, char **argv, char **envp)
     if (ph.type != ELF_PROG_LOAD)
       continue;
     // 文件段必须完整落在文件及 readi 的 32 位可表达范围内。
-    if (ph.off > ip->size || ph.filesz > (uint64)ip->size - ph.off ||
+    if (ph.off > file.size || ph.filesz > file.size - ph.off ||
         ph.memsz < ph.filesz)
       goto bad;
     if (ph.vaddr > TRAPFRAME - bias)
@@ -148,17 +206,25 @@ kexec(char *path, char **argv, char **envp)
                         flags2perm(ph.flags))) == 0)
       goto bad;
     sz = sz1;
-    if (loadseg(pagetable, ph.vaddr, ip, (uint)ph.off, (uint)ph.filesz) < 0)
+    if (loadseg(pagetable, ph.vaddr, &file, (uint)ph.off, (uint)ph.filesz) < 0)
       goto bad;
   }
   if ((linux_stack && (!phdr || !entry_ok)) ||
       (has_dynamic && !has_interp) || (elf.type == 3 && !has_interp))
     goto bad;
-  iunlockput(ip);
-  ip = 0;
+  execclose(&file);
   uint64 program_entry = entry;
-  if (has_interp && loadinterp(pagetable, interp, &sz, &interp_base, &entry) < 0)
-    goto bad;
+  if (has_interp) {
+    // The competition image places its glibc runtime under /glibc rather than
+    // at root. This explicit image layout alias applies only to its test trees;
+    // all other executable and interpreter paths retain exact lookup semantics.
+    char *interp_path = interp;
+    if ((strncmp(path, "/musl/", 6) == 0 || strncmp(path, "/glibc/", 7) == 0) &&
+        strncmp(interp, "/lib/ld-linux-riscv64-lp64d.so.1", sizeof("/lib/ld-linux-riscv64-lp64d.so.1")) == 0)
+      interp_path = "/glibc/lib/ld-linux-riscv64-lp64d.so.1";
+    if (loadinterp(pagetable, interp_path, &sz, &interp_base, &entry) < 0)
+      goto bad;
+  }
   end_op();
   in_op = 0;
 
@@ -249,6 +315,7 @@ kexec(char *path, char **argv, char **envp)
   p->syscall_abi = new_abi;
   p->sz = sz;
   p->linux_brk_min = sz;
+  p->linux_brk = sz;
   p->trapframe->epc = entry;     // 动态程序先进入解释器
   p->trapframe->sp = sp;         // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);
@@ -258,8 +325,7 @@ kexec(char *path, char **argv, char **envp)
 bad:
   if (pagetable)
     proc_freepagetable(pagetable, sz);
-  if (ip)
-    iunlockput(ip);
+  execclose(&file);
   if (in_op)
     end_op();
   return -1;
@@ -269,21 +335,20 @@ bad:
 static int
 loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
 {
-  struct inode *ip = namei(path);
+  struct execfile file = {0};
   struct elfhdr elf;
   struct proghdr ph;
   int found = 0, ok = -1;
-  if (!ip)
+  if (execopen(&file, path) < 0)
     return -1;
-  ilock(ip);
-  if (readi(ip, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf) ||
+  if (execread(&file, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf) ||
       elf.magic != ELF_MAGIC || elf.elf[0] != 2 || elf.elf[1] != 1 ||
       elf.elf[2] != 1 || (elf.elf[3] != 0 && elf.elf[3] != 3) ||
       elf.elf[4] != 0 || elf.type != 3 || elf.machine != 243 ||
       elf.version != 1 || elf.ehsize != sizeof(elf) ||
       elf.phentsize != sizeof(ph) || elf.phnum == 0 ||
-      elf.phoff > ip->size ||
-      elf.phnum > ((uint64)ip->size - elf.phoff) / sizeof(ph))
+      elf.phoff > file.size ||
+      elf.phnum > (file.size - elf.phoff) / sizeof(ph))
     goto out;
   if (*sz > TRAPFRAME - 0x400000)
     goto out;
@@ -293,13 +358,13 @@ loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
   *entry = *base + elf.entry;
   for (int i = 0; i < elf.phnum; i++) {
     uint64 off = elf.phoff + (uint64)i * sizeof(ph);
-    if (readi(ip, 0, (uint64)&ph, (uint)off, sizeof(ph)) != sizeof(ph))
+    if (execread(&file, (uint64)&ph, (uint)off, sizeof(ph)) != sizeof(ph))
       goto out;
     if (ph.type == ELF_PROG_INTERP)
       goto out;
     if (ph.type != ELF_PROG_LOAD)
       continue;
-    if (ph.off > ip->size || ph.filesz > (uint64)ip->size - ph.off ||
+    if (ph.off > file.size || ph.filesz > file.size - ph.off ||
         ph.memsz < ph.filesz || ph.vaddr > TRAPFRAME - *base)
       goto out;
     ph.vaddr += *base;
@@ -317,20 +382,20 @@ loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
     if (!next)
       goto out;
     *sz = next;
-    if (loadseg(pt, ph.vaddr, ip, (uint)ph.off, (uint)ph.filesz) < 0)
+    if (loadseg(pt, ph.vaddr, &file, (uint)ph.off, (uint)ph.filesz) < 0)
       goto out;
   }
   if (found)
     ok = 0;
 out:
-  iunlockput(ip);
+  execclose(&file);
   return ok;
 }
 
 // 读取未必页对齐的文件段；目标页必须已经映射。
 // Returns 0 on success, -1 on failure.
 static int
-loadseg(pagetable_t pagetable, uint64 va, struct inode *ip, uint offset,
+loadseg(pagetable_t pagetable, uint64 va, struct execfile *file, uint offset,
         uint sz)
 {
   uint i, n;
@@ -344,7 +409,7 @@ loadseg(pagetable_t pagetable, uint64 va, struct inode *ip, uint offset,
     n = PGSIZE - (addr % PGSIZE);
     if (sz - i < n)
       n = sz - i;
-    if (readi(ip, 0, pa + (addr % PGSIZE), offset + i, n) != n)
+    if (execread(file, pa + (addr % PGSIZE), offset + i, n) != n)
       return -1;
   }
 

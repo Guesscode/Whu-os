@@ -33,7 +33,7 @@ uint64
 sys_linux_brk(void)
 {
   struct proc *p = myproc();
-  uint64 requested, old = p->sz;
+  uint64 requested, old = p->linux_brk;
   argaddr(0, &requested);
   if (!requested || requested < p->linux_brk_min || requested >= TRAPFRAME ||
       requested - p->linux_brk_min > LINUX_BRK_LIMIT)
@@ -44,8 +44,33 @@ sys_linux_brk(void)
   } else if (requested < old) {
     uvmdealloc(p->pagetable, old, requested);
   }
-  p->sz = requested;
+  p->linux_brk = requested;
+  if (p->sz < requested) p->sz = requested;
   return requested;
+}
+
+// Initial mmap implementation: private anonymous mappings, eagerly allocated.
+// Reserve the preceding 32 MiB for brk so the two allocators never overlap.
+uint64
+sys_linux_mmap(void)
+{
+  struct proc *p = myproc();
+  uint64 addr, len, prot, flags, fd, off;
+  argaddr(0, &addr); argaddr(1, &len); argaddr(2, &prot);
+  argaddr(3, &flags); argaddr(4, &fd); argaddr(5, &off);
+  if (!len || len > LINUX_BRK_LIMIT || (prot & ~7ULL) ||
+      flags != 0x22 || fd != ~0ULL || off || addr)
+    return -22;
+  if (!(prot & 1) || ((prot & 2) && !(prot & 1)))
+    return -95; // unsupported protection, not a silently widened mapping
+  uint64 base = PGROUNDUP(p->linux_brk_min + LINUX_BRK_LIMIT);
+  if (base < PGROUNDUP(p->sz)) base = PGROUNDUP(p->sz);
+  uint64 end = base + PGROUNDUP(len);
+  if (end < base || end >= TRAPFRAME) return -12;
+  int perm = ((prot & 2) ? PTE_W : 0) | ((prot & 4) ? PTE_X : 0);
+  if (!uvmalloc(p->pagetable, base, end, perm)) return -12;
+  p->sz = end;
+  return base;
 }
 
 uint64
@@ -69,11 +94,145 @@ sys_linux_getppid(void)
   return pid;
 }
 
+// Linux ABI personality information; release denotes the compatibility ABI,
+// not a claim that this kernel is built from Linux sources.
+struct linux_time { long sec; long subsec; };
+
+static uint64
+realtime_ns(void)
+{
+  // Reading the low register latches the high register in QEMU's goldfish RTC.
+  volatile uint *rtc = (volatile uint *)RTC0;
+  uint low = rtc[0];
+  uint high = rtc[1];
+  return ((uint64)high << 32) | low;
+}
+
+uint64
+sys_linux_gettimeofday(void)
+{
+  uint64 addr, tz;
+  argaddr(0, &addr); argaddr(1, &tz);
+  struct proc *p = myproc();
+  uint64 ns = realtime_ns();
+  struct linux_time tv = { ns / 1000000000ULL, (ns % 1000000000ULL) / 1000 };
+  if (addr && copyout(p->pagetable, p->sz, addr, (char *)&tv, sizeof(tv)) < 0)
+    return -14;
+  if (tz) {
+    int zone[2] = {0, 0};
+    if (copyout(p->pagetable, p->sz, tz, (char *)zone, sizeof(zone)) < 0)
+      return -14;
+  }
+  return 0;
+}
+
+uint64
+sys_linux_clock_gettime(void)
+{
+  int clock;
+  uint64 addr, ns;
+  argint(0, &clock); argaddr(1, &addr);
+  if (clock == 0) ns = realtime_ns();
+  else if (clock == 1) ns = r_time() * 100; // QEMU virt timebase: 10 MHz
+  else return -22;
+  struct linux_time ts = { ns / 1000000000ULL, ns % 1000000000ULL };
+  struct proc *p = myproc();
+  return copyout(p->pagetable, p->sz, addr, (char *)&ts, sizeof(ts)) < 0 ? -14 : 0;
+}
+
+uint64
+sys_linux_nanosleep(void)
+{
+  uint64 addr, rem;
+  struct linux_time ts;
+  struct proc *p = myproc();
+  argaddr(0, &addr); argaddr(1, &rem);
+  if (copyin(p->pagetable, p->sz, (char *)&ts, addr, sizeof(ts)) < 0) return -14;
+  if (ts.sec < 0 || ts.subsec < 0 || ts.subsec >= 1000000000L ||
+      ts.sec > 0x7fffffffL / 10) return -22;
+  uint duration = ts.sec * 10 + (ts.subsec + 99999999) / 100000000;
+  acquire(&tickslock);
+  uint start = ticks;
+  while (ticks - start < duration) {
+    if (killed(p)) {
+      uint left = duration - (ticks - start);
+      release(&tickslock);
+      if (rem) {
+        struct linux_time rest = { left / 10, (left % 10) * 100000000L };
+        if (copyout(p->pagetable, p->sz, rem, (char *)&rest, sizeof(rest)) < 0)
+          return -14;
+      }
+      return -4;
+    }
+    sleep_prepare(&ticks);
+    release(&tickslock);
+    sleep();
+    acquire(&tickslock);
+  }
+  release(&tickslock);
+  return 0;
+}
+
+uint64
+sys_linux_times(void)
+{
+  uint64 addr;
+  argaddr(0, &addr);
+  struct proc *p = myproc();
+  // Timer interrupts account in 100 ms intervals; Linux CLOCK_TICK is 10 ms.
+  long tms[4] = { p->user_ticks * 10, p->system_ticks * 10,
+                  p->child_user_ticks * 10, p->child_system_ticks * 10 };
+  if (addr && copyout(p->pagetable, p->sz, addr, (char *)tms, sizeof(tms)) < 0)
+    return -14;
+  return r_time() / 100000; // 100 Hz on QEMU's 10 MHz timebase
+}
+
+uint64
+sys_linux_uname(void)
+{
+  struct { char name[6][65]; } u;
+  uint64 addr;
+  memset(&u, 0, sizeof(u));
+  safestrcpy(u.name[0], "Linux", 65);
+  safestrcpy(u.name[1], "xv6", 65);
+  safestrcpy(u.name[2], "5.10.0", 65);
+  safestrcpy(u.name[3], "xv6 Linux ABI", 65);
+  safestrcpy(u.name[4], "riscv64", 65);
+  argaddr(0, &addr);
+  struct proc *p = myproc();
+  if (copyout(p->pagetable, p->sz, addr, (char *)&u, sizeof(u)) < 0)
+    return -14;
+  return 0;
+}
+
 uint64
 sys_linux_sched_yield(void)
 {
   yield();
   return 0;
+}
+
+uint64
+sys_linux_clone(void)
+{
+  uint64 flags, stack;
+  argaddr(0, &flags);
+  argaddr(1, &stack);
+  // A separate address space with SIGCHLD is fork/clone without sharing.
+  if (flags != 17) return -22;
+  if (stack && (stack & 15)) return -22;
+  int pid = kclone(stack);
+  return pid < 0 ? -11 : pid;
+}
+
+uint64
+sys_linux_wait4(void)
+{
+  int pid, options;
+  uint64 addr, usage;
+  argint(0, &pid); argaddr(1, &addr); argint(2, &options); argaddr(3, &usage);
+  if (usage) return -38;
+  return linux_wait4(pid, addr, options);
 }
 
 uint64

@@ -26,6 +26,7 @@ OBJS = \
   $K/pipe.o \
   $K/exec.o \
   $K/sysfile.o \
+  $K/linux_fs.o \
   $K/kernelvec.o \
   $K/plic.o \
   $K/virtio_disk.o \
@@ -153,6 +154,9 @@ $U/_dynmain: $U/dynmain.o $U/dynmain.ld
 $U/_dyninterp: $U/dyninterp.o $U/dyninterp.ld
 	$(LINUX_TOOLPREFIX)ld -pie --no-dynamic-linker -z max-page-size=4096 -T $U/dyninterp.ld -o $@ $<
 
+$U/_basic_prep: $U/basic_prep.S Makefile
+	$(LINUX_TOOLPREFIX)gcc -march=rv64gc -mabi=lp64d -nostdlib -static -no-pie -Wl,-z,max-page-size=4096 -o $@ $<
+
 $U/_linux_elf: $U/linux_elf.c Makefile
 	$(CC) -march=rv64gc -mabi=lp64d -msmall-data-limit=0 -O -ffreestanding -fno-stack-protector -nostdlib -static -no-pie -Wl,-z,max-page-size=4096 -o $@ $<
 
@@ -187,6 +191,8 @@ UPROGS=\
 	$U/_wc\
 	$U/_zombie\
 	$U/_logstress\
+	$U/_basic_run\
+	$U/_basic_prep\
 	$U/_linux_p0\
 	$U/_linux_elf\
 	$U/_linux_static\

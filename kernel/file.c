@@ -23,6 +23,8 @@ void
 fileinit(void)
 {
   initlock(&ftable.lock, "ftable");
+  for (int i = 0; i < NFILE; i++)
+    initsleeplock(&ftable.file[i].ext4_lock, "ext4 file");
 }
 
 // Allocate a file structure.
@@ -35,6 +37,8 @@ filealloc(void)
   for (f = ftable.file; f < ftable.file + NFILE; f++) {
     if (f->ref == 0) {
       f->ref = 1;
+      f->linux_path[0] = 0;
+      f->ext4_dir_valid = 0;
       release(&ftable.lock);
       return f;
     }
@@ -122,6 +126,30 @@ fileread(struct file *f, uint64 addr, int n)
     if ((r = readi(f->ip, 1, addr, f->off, n)) > 0)
       f->off += r;
     iunlock(f->ip);
+  } else if (f->type == FD_EXT4) {
+    char *scratch = kalloc(), *data = kalloc();
+    if (!scratch || !data) {
+      if (scratch) kfree(scratch);
+      if (data) kfree(data);
+      return -1;
+    }
+    acquiresleep(&f->ext4_lock);
+    while (r < n) {
+      uint actual, chunk = n - r < PGSIZE ? n - r : PGSIZE;
+      if (ext4_ro_pread(&f->ext4_volume, &f->ext4_inode, f->off,
+                         data, chunk, scratch, &actual) ||
+          (actual && copyout(myproc()->pagetable, myproc()->sz, addr + r,
+                             data, actual) < 0)) {
+        if (!r) r = -1;
+        break;
+      }
+      f->off += actual;
+      r += actual;
+      if (actual < chunk) break;
+    }
+    releasesleep(&f->ext4_lock);
+    kfree(data);
+    kfree(scratch);
   } else {
     panic("fileread");
   }

@@ -55,6 +55,9 @@ struct {
   uint e; // Edit index
 } cons;
 
+// Serialise whole write calls even while UART transmission sleeps.
+static struct sleeplock console_write_lock;
+
 //
 // user write() system calls to the console go here.
 // uses sleep() and UART interrupts.
@@ -65,6 +68,7 @@ consolewrite(int user_src, uint64 src, int n)
   char buf[32]; // move batches from user space to uart.
   int i = 0;
 
+  acquiresleep(&console_write_lock);
   while (i < n) {
     int nn = sizeof(buf);
     if (nn > n - i)
@@ -74,6 +78,7 @@ consolewrite(int user_src, uint64 src, int n)
     uartwrite(buf, nn);
     i += nn;
   }
+  releasesleep(&console_write_lock);
 
   return i;
 }
@@ -193,6 +198,7 @@ void
 consoleinit(void)
 {
   initlock(&cons.lock, "cons");
+  initsleeplock(&console_write_lock, "console write");
 
   uartinit();
 

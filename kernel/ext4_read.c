@@ -89,8 +89,16 @@ read_inode(const struct ext4_ro_volume *v, unsigned int number,
   if ((rc = read_bytes(v, off, raw, sizeof(raw))) != 0)
     return rc;
   out->mode = u16(raw);
+  out->number = number;
+  out->links = u16(raw + 26);
+  out->uid = u16(raw + 2) | (u16(raw + 120) << 16);
+  out->gid = u16(raw + 24) | (u16(raw + 122) << 16);
+  out->atime = u32(raw + 8);
+  out->ctime = u32(raw + 12);
+  out->mtime = u32(raw + 16);
   out->flags = u32(raw + 32);
   out->size = u32(raw + 4) | ((unsigned long long)u32(raw + 108) << 32);
+  out->blocks = u32(raw + 28) | ((unsigned long long)u16(raw + 116) << 32);
   if (!(out->flags & EXTENTS_FLAG))
     return EXT4_RO_UNSUPPORTED;
   // 加密、压缩、inline data 等不能按普通 extent 文件解释。
@@ -101,7 +109,7 @@ read_inode(const struct ext4_ro_volume *v, unsigned int number,
   return 0;
 }
 
-// 查找逻辑块对应的物理块；对稀疏及未写 extent 显式拒绝，不伪造内容。
+// 查找逻辑块对应的物理块；物理块 0 表示稀疏或尚未写入的零块。
 static int
 map_extent(const struct ext4_ro_volume *v, const struct ext4_ro_inode *inode,
            unsigned int logical, unsigned char *scratch, unsigned long long *physical)
@@ -115,10 +123,15 @@ map_extent(const struct ext4_ro_volume *v, const struct ext4_ro_inode *inode,
     entries = u16(node + 2);
     maximum = u16(node + 4);
     depth = u16(node + 6);
-    if (depth > 5 || !entries || entries > maximum ||
+    if (depth > 5 || entries > maximum ||
         maximum > (bytes - 12) / 12 ||
         (expected_depth != 0xffff && depth != expected_depth))
       return EXT4_RO_FORMAT;
+    if (!entries) {
+      if (depth) return EXT4_RO_FORMAT;
+      *physical = 0;
+      return 0;
+    }
     unsigned int previous = 0;
     int candidate = -1;
     for (unsigned int i = 0; i < entries; i++) {
@@ -129,21 +142,26 @@ map_extent(const struct ext4_ro_volume *v, const struct ext4_ro_inode *inode,
       if (key <= logical)
         candidate = (int)i;
     }
-    if (candidate < 0)
-      return EXT4_RO_UNSUPPORTED;
+    if (candidate < 0) {
+      *physical = 0;
+      return 0;
+    }
     const unsigned char *entry = node + 12 + (unsigned int)candidate * 12;
     if (!depth) {
       unsigned int start = u32(entry), length = u16(entry + 4);
+      int unwritten = length > 32768;
+      if (unwritten) length -= 32768;
       unsigned long long block = u32(entry + 8) |
                                  ((unsigned long long)u16(entry + 6) << 32);
-      if (!length || length > 32768)
-        return EXT4_RO_UNSUPPORTED;
+      if (!length)
+        return EXT4_RO_FORMAT;
       if ((unsigned long long)start + length > 0x100000000ULL ||
           !block || block >= v->geometry.blocks || length > v->geometry.blocks - block)
         return EXT4_RO_FORMAT;
-      if ((unsigned long long)logical >= (unsigned long long)start + length)
-        return EXT4_RO_UNSUPPORTED;
-      *physical = block + (logical - start);
+      if ((unsigned long long)logical >= (unsigned long long)start + length || unwritten)
+        *physical = 0;
+      else
+        *physical = block + (logical - start);
       return 0;
     }
     unsigned long long child = u32(entry + 4) |
@@ -172,8 +190,9 @@ lookup(const struct ext4_ro_volume *v, const struct ext4_ro_inode *dir,
     if (lblock > 0xffffffffULL)
       return EXT4_RO_UNSUPPORTED;
     int rc = map_extent(v, dir, (unsigned int)lblock, scratch, &physical);
-    if (rc || (rc = read_block(v, physical, scratch)) != 0)
-      return rc;
+    if (rc) return rc;
+    if (!physical) return EXT4_RO_FORMAT; // directories cannot contain holes
+    if ((rc = read_block(v, physical, scratch)) != 0) return rc;
     unsigned int limit = dir->size - pos < BLOCK_SIZE ? (unsigned int)(dir->size - pos) : BLOCK_SIZE;
     for (unsigned int at = 0; at < limit;) {
       if (limit - at < 8)
@@ -242,6 +261,41 @@ ext4_ro_open(const struct ext4_ro_volume *v, const char *path,
 }
 
 int
+ext4_ro_readdir(const struct ext4_ro_volume *v, const struct ext4_ro_inode *dir,
+                unsigned long long *offset, void *scratch, struct ext4_ro_dirent *out)
+{
+  if (!v || !dir || !offset || !scratch || !out ||
+      (dir->mode & INODE_TYPE_MASK) != INODE_DIRECTORY)
+    return EXT4_RO_FORMAT;
+  unsigned char *block = scratch;
+  while (*offset < dir->size) {
+    unsigned long long logical = *offset / BLOCK_SIZE, physical;
+    if (logical > 0xffffffffULL) return EXT4_RO_UNSUPPORTED;
+    int rc = map_extent(v, dir, (unsigned int)logical, block, &physical);
+    if (rc) return rc;
+    if (!physical) return EXT4_RO_FORMAT;
+    if ((rc = read_block(v, physical, block)) != 0) return rc;
+    unsigned int at = *offset % BLOCK_SIZE;
+    unsigned int limit = dir->size - logical * BLOCK_SIZE < BLOCK_SIZE ?
+      (unsigned int)(dir->size - logical * BLOCK_SIZE) : BLOCK_SIZE;
+    if (at > limit || limit - at < 8) return EXT4_RO_FORMAT;
+    unsigned int number = u32(block + at), rec = u16(block + at + 4);
+    unsigned int len = block[at + 6];
+    if (rec < 8 || (rec & 3) || rec > limit - at || len > rec - 8 ||
+        number > v->geometry.inodes) return EXT4_RO_FORMAT;
+    *offset += rec;
+    if (!number) continue;
+    out->inode = number;
+    out->type = block[at + 7];
+    out->name_len = len;
+    for (unsigned int i = 0; i < len; i++) out->name[i] = block[at + 8 + i];
+    out->name[len] = 0;
+    return 0;
+  }
+  return 1;
+}
+
+int
 ext4_ro_pread(const struct ext4_ro_volume *v, const struct ext4_ro_inode *inode,
               unsigned long long offset, void *data, unsigned int length,
               void *scratch, unsigned int *actual)
@@ -264,9 +318,10 @@ ext4_ro_pread(const struct ext4_ro_volume *v, const struct ext4_ro_inode *inode,
       return EXT4_RO_UNSUPPORTED;
     if (n > length) n = length;
     int rc = map_extent(v, inode, (unsigned int)logical, block, &physical);
-    if (rc || (rc = read_block(v, physical, block)) != 0)
-      return rc;
-    for (unsigned int i = 0; i < n; i++) out[i] = block[inside + i];
+    if (rc) return rc;
+    if (physical && (rc = read_block(v, physical, block)) != 0) return rc;
+    for (unsigned int i = 0; i < n; i++)
+      out[i] = physical ? block[inside + i] : 0;
     out += n;
     offset += n;
     length -= n;

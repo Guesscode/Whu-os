@@ -18,7 +18,9 @@ main(int argc, char **argv)
   int ok = argc == 3 && call(LINUX_SYS_getpid, 0) == atoi(argv[2]) &&
            call(LINUX_SYS_getppid, 0) == atoi(argv[1]) &&
            call(LINUX_SYS_sched_yield, 0) == 0 &&
-           call(11, 0) == -38 && call(17, 0) == -38 &&
+           // Linux 17 is now getcwd; use still-unimplemented Linux 18
+           // to check that an xv6-number collision never falls back.
+           call(11, 0) == -38 && call(18, 0) == -38 &&
            call(0, 0) == -38 && call(0x1000000acL, 0) == -38;
   call(LINUX_SYS_exit, ok ? 0 : 1);
   for (;;)

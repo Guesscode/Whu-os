@@ -25,8 +25,8 @@ XV6_EXT4_IMAGE=/home/beckham/Projects/Kernel_Competition/Whu-os/images/oscomp-pr
 
 `kernel/ext4_ro.c` 的 superblock 几何解析器不依赖块驱动，接受只读回调和
 设备容量；当前只接受 4 KiB、extent 及受支持 incompat 位，拒绝脏状态或
-待 journal recovery。几何解析本身不验证 metadata checksum 或其他元数据，
-不得将其成功当成挂载成功。宿主机测试使用 `O_RDONLY`：
+待 journal recovery。几何解析校验 superblock checksum，但不校验其他
+元数据，不得将其成功当成完整挂载验证。宿主机测试使用 `O_RDONLY`：
 
 ```sh
 mkdir -p logs/tmp
@@ -55,17 +55,17 @@ cc -std=c11 -Wall -Wextra -Werror -I. scripts/ext4-geometry-test.c kernel/ext4_r
 ## 当前 ext4 边界
 
 只读解析器不调用 xv6 的 `namei` 或 `bwrite`，按 superblock 几何处理 64 位
-group 元数据和 extent 树。支持按路径查找目录项、读取普通文件和 EOF；对
-空洞、未写 extent、inline data、加密以及未知 ro-compat 特性明确拒绝。
-目录项长度、对齐、inode、名字长度、extent 节点和磁盘块范围需经过校验。
-目前是路径查找，不提供通用目录枚举 API 或用户态 VFS。尾随斜杠和中间
-路径分量均要求目录，非目录返回 `EXT4_RO_NOT_DIR`；未来 syscall 层应将其
-映射到 Linux `ENOTDIR`。调用失败时输出可能包含已读取的前缀，调用者须
-检查返回码并自行决定是否丢弃。
+group 元数据和 extent 树。支持路径查找、目录枚举、普通文件读取、EOF，
+空洞及未写 extent 按零读取；对 inline data、加密以及未知 ro-compat 特性
+明确拒绝。目录项长度、对齐、inode、名字长度、extent 节点和磁盘块范围会
+做部分校验。Linux 文件访问和 exec 已接入该读取器，但不是完整 VFS。尾随
+斜杠和中间路径分量在读取器中要求目录；Linux 路径规范化尚有语义限制。
+调用失败时输出可能包含已读取的前缀，调用者须检查返回码。
 
-本镜像带 metadata checksum：当前没有校验，未验证的 ext4 元数据及文件
-不得进入执行加载路径；计划和强制门禁见 `docs/spec/ext4-metadata-checksum.md`。
-只读不等于可以忽略待恢复日志：遇到
+本镜像带 metadata checksum：superblock 和组描述符已校验，但 inode、目录
+及 extent 元数据校验尚未完整实现。当前 exec 使用这些未完整校验的元数据，
+**只适用于可信测试镜像，不适用于不可信或损坏镜像**；这尚未满足
+`docs/spec/ext4-metadata-checksum.md` 所述的安全门禁。只读不等于可以忽略待恢复日志：遇到
 需要 journal recovery 的镜像应拒绝，不进行重放。块缓存引用和锁不能跨
 回调/错误路径泄漏。
 

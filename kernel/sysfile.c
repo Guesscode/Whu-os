@@ -34,6 +34,27 @@ argfd(int n, int *pfd, struct file **pf)
   return 0;
 }
 
+static int
+linux_resolve_at(int dirfd, const char *input, char *path)
+{
+  if (input[0] == '/' || dirfd == -100)
+    return linux_abspath(input, path);
+  struct proc *p = myproc();
+  if (dirfd < 0 || dirfd >= NOFILE || !p->ofile[dirfd]) return -9;
+  struct file *f = p->ofile[dirfd];
+  if (!f->linux_path[0]) return -20;
+  int isdir = 0;
+  if (f->type == FD_INODE) {
+    ilock(f->ip);
+    isdir = f->ip->type == T_DIR;
+    iunlock(f->ip);
+  } else if (f->type == FD_EXT4) {
+    isdir = (f->ext4_inode.mode & 0xf000U) == 0x4000U;
+  }
+  if (!isdir) return -20;
+  return linux_abspath_from(f->linux_path, input, path);
+}
+
 // Allocate a file descriptor for the given file.
 // Takes over file reference from caller on success.
 static int
@@ -92,6 +113,157 @@ sys_write(void)
     return -1;
 
   return filewrite(f, p, n);
+}
+
+struct linux_dirent64 {
+  uint64 ino;
+  long off;
+  ushort reclen;
+  uchar type;
+  char name[256];
+};
+
+uint64
+sys_linux_getdents64(void)
+{
+  struct file *f;
+  uint64 addr, count;
+  argaddr(1, &addr); argaddr(2, &count);
+  if (argfd(0, 0, &f) < 0) return -9;
+  if (f->type != FD_INODE) return -20;
+  ilock(f->ip);
+  int isdir = f->ip->type == T_DIR;
+  iunlock(f->ip);
+  if (!isdir) return -20;
+  if (count > 0x7ffff000ULL) count = 0x7ffff000ULL;
+  if (addr > ~(uint64)0 - count) return -14;
+  void *scratch = kalloc();
+  if (!scratch) return -12;
+  int written = 0, error = 0;
+  acquiresleep(&f->ext4_lock);
+  while ((uint64)written < count) {
+    struct linux_dirent64 entry;
+    uint next = f->off;
+    int namelen = 0;
+    memset(&entry, 0, sizeof(entry));
+    if (!(next & 0x80000000U)) {
+      struct dirent de;
+      ilock(f->ip);
+      int n = readi(f->ip, 0, (uint64)&de, next, sizeof(de));
+      iunlock(f->ip);
+      if (n == 0) {
+        if (!f->ext4_dir_valid) break;
+        f->off = 0x80000000U;
+        continue;
+      }
+      if (n != sizeof(de)) { error = -5; break; }
+      next += sizeof(de);
+      if (!de.inum) { f->off = next; continue; }
+      while (namelen < DIRSIZ && de.name[namelen]) {
+        entry.name[namelen] = de.name[namelen]; namelen++;
+      }
+      entry.ino = de.inum;
+      entry.type = 0; // xv6 directory entries do not encode type
+    } else {
+      if (!f->ext4_dir_valid) break;
+      unsigned long long ext_off = next & 0x7fffffffU;
+      struct ext4_ro_dirent de;
+      int rc = ext4_ro_readdir(&f->ext4_volume, &f->ext4_inode,
+                                &ext_off, scratch, &de);
+      if (rc == 1) break;
+      if (rc || ext_off >= 0x80000000ULL) { error = -5; break; }
+      next = 0x80000000U | (uint)ext_off;
+      // An overlay entry shadows the same name from the read-only layer.
+      if (de.name_len <= DIRSIZ) {
+        ilock(f->ip);
+        struct inode *shadow = dirlookup(f->ip, de.name, 0);
+        iunlock(f->ip);
+        if (shadow) { iput(shadow); f->off = next; continue; }
+      }
+      namelen = de.name_len;
+      memmove(entry.name, de.name, namelen);
+      entry.ino = de.inode;
+      const uchar dtypes[] = {0, 8, 4, 2, 6, 1, 12, 10};
+      entry.type = de.type < sizeof(dtypes) ? dtypes[de.type] : 0;
+    }
+    entry.reclen = (19 + namelen + 1 + 7) & ~7;
+    entry.off = next;
+    if (entry.reclen > count - written) { if (!written) error = -22; break; }
+    if (copyout(myproc()->pagetable, myproc()->sz, addr + written,
+                (char *)&entry, entry.reclen) < 0) { error = -14; break; }
+    written += entry.reclen;
+    f->off = next;
+  }
+  releasesleep(&f->ext4_lock);
+  kfree(scratch);
+  return written ? written : error;
+}
+
+uint64
+sys_linux_read(void)
+{
+  struct file *f;
+  uint64 addr, count;
+  argaddr(1, &addr); argaddr(2, &count);
+  if (argfd(0, 0, &f) < 0 || !f->readable) return -9;
+  if (count > 0x7ffff000ULL) count = 0x7ffff000ULL;
+  if (!count) return 0;
+  if (addr > ~(uint64)0 - count) return -14;
+  int n = fileread(f, addr, (int)count);
+  return n < 0 ? -5 : n;
+}
+
+uint64
+sys_linux_close(void)
+{
+  int fd;
+  struct file *f;
+  if (argfd(0, &fd, &f) < 0) return -9;
+  myproc()->ofile[fd] = 0;
+  fileclose(f);
+  return 0;
+}
+
+uint64
+sys_linux_dup(void)
+{
+  struct file *f;
+  if (argfd(0, 0, &f) < 0) return -9;
+  int fd = fdalloc(f);
+  if (fd < 0) return -24;
+  filedup(f);
+  return fd;
+}
+
+uint64
+sys_linux_dup3(void)
+{
+  int oldfd, newfd, flags;
+  struct file *f;
+  argint(1, &newfd); argint(2, &flags);
+  if (argfd(0, &oldfd, &f) < 0) return -9;
+  if (newfd < 0 || newfd >= NOFILE) return -9;
+  if (oldfd == newfd || flags != 0) return -22;
+  struct proc *p = myproc();
+  struct file *old = p->ofile[newfd];
+  p->ofile[newfd] = filedup(f);
+  if (old) fileclose(old);
+  return newfd;
+}
+
+uint64
+sys_linux_write(void)
+{
+  struct file *f;
+  uint64 addr, count;
+  argaddr(1, &addr);
+  argaddr(2, &count);
+  if (argfd(0, 0, &f) < 0 || !f->writable) return -9;
+  if (count > 0x7ffff000ULL) count = 0x7ffff000ULL;
+  if (!count) return 0;
+  if (addr > ~(uint64)0 - count) return -14;
+  int n = filewrite(f, addr, (int)count);
+  return n < 0 ? -5 : n == 0 ? -14 : n;
 }
 
 // Linux iovec 是两个 64 位字段；先复制并验证所有描述符再产生输出。
@@ -179,6 +351,46 @@ sys_close(void)
   myproc()->ofile[fd] = 0;
   fileclose(f);
   return 0;
+}
+
+struct linux_stat {
+  uint64 dev, ino;
+  uint mode, nlink, uid, gid;
+  uint64 rdev, pad1;
+  long size;
+  int blksize, pad2;
+  long blocks, atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns;
+  uint unused[2];
+};
+
+uint64
+sys_linux_fstat(void)
+{
+  struct file *f;
+  uint64 addr;
+  argaddr(1, &addr);
+  if (argfd(0, 0, &f) < 0) return -9;
+  struct linux_stat st;
+  memset(&st, 0, sizeof(st));
+  if (f->type == FD_EXT4) {
+    struct ext4_ro_inode *in = &f->ext4_inode;
+    st.dev = 2; st.ino = in->number; st.mode = in->mode; st.nlink = in->links;
+    st.uid = in->uid; st.gid = in->gid; st.size = in->size;
+    st.blksize = 4096; st.blocks = in->blocks;
+    st.atime = in->atime; st.mtime = in->mtime; st.ctime = in->ctime;
+  } else if (f->type == FD_INODE || f->type == FD_DEVICE) {
+    ilock(f->ip);
+    st.dev = f->ip->dev; st.ino = f->ip->inum; st.nlink = f->ip->nlink;
+    st.mode = (f->ip->type == T_DIR ? 0040000 :
+               f->ip->type == T_DEVICE ? 0020000 : 0100000) | 0777;
+    st.size = f->ip->size; st.blksize = BSIZE;
+    st.blocks = (f->ip->size + 511) / 512;
+    iunlock(f->ip);
+  } else if (f->type == FD_PIPE) {
+    st.mode = 0010000 | 0600; st.nlink = 1; st.blksize = PGSIZE;
+  } else return -9;
+  struct proc *p = myproc();
+  return copyout(p->pagetable, p->sz, addr, (char *)&st, sizeof(st)) < 0 ? -14 : 0;
 }
 
 uint64
@@ -272,16 +484,13 @@ isdirempty(struct inode *dp)
   return 1;
 }
 
-uint64
-sys_unlink(void)
+static int
+unlink_path(char *path, int linux_flags)
 {
   struct inode *ip, *dp;
   struct dirent de;
-  char name[DIRSIZ], path[MAXPATH];
+  char name[DIRSIZ];
   uint off;
-
-  if (argstr(0, path, MAXPATH) < 0)
-    return -1;
 
   begin_op();
   if ((dp = nameiparent(path, name)) == 0) {
@@ -299,6 +508,13 @@ sys_unlink(void)
     goto bad;
   ilock(ip);
 
+  if (linux_flags >= 0 && ((ip->type == T_DIR) != !!(linux_flags & 0x200))) {
+    int err = ip->type == T_DIR ? -21 : -20;
+    iunlockput(ip);
+    iunlockput(dp);
+    end_op();
+    return err;
+  }
   if (ip->nlink < 1)
     panic("unlink: nlink < 1");
   if (ip->type == T_DIR && !isdirempty(ip)) {
@@ -327,6 +543,32 @@ bad:
   iunlockput(dp);
   end_op();
   return -1;
+}
+
+uint64
+sys_unlink(void)
+{
+  char path[MAXPATH];
+  if (argstr(0, path, sizeof(path)) < 0) return -1;
+  return unlink_path(path, -1);
+}
+
+uint64
+sys_linux_unlinkat(void)
+{
+  char input[MAXPATH], path[MAXPATH];
+  int dirfd, flags;
+  argint(0, &dirfd); argint(2, &flags);
+  if (flags & ~0x200) return -22;
+  if (argstr(1, input, sizeof(input)) < 0) return -14;
+  int rc = linux_resolve_at(dirfd, input, path);
+  if (rc) return rc;
+  struct ext4_ro_volume volume;
+  struct ext4_ro_inode inode;
+  if (linux_ext4_open(path, &volume, &inode) == 0) return -30;
+  if (!linux_overlay_compatible(path)) return -36;
+  rc = unlink_path(path, flags);
+  return rc == -1 ? -2 : rc;
 }
 
 static struct inode *
@@ -397,6 +639,194 @@ fail:
   iunlockput(ip);
   iunlockput(dp);
   return 0;
+}
+
+// Materialise directory ancestors in the writable xv6 overlay, after the
+// corresponding directory was validated in the read-only image.
+static int
+linux_overlay_dirs(char *path)
+{
+  char work[MAXPATH];
+  safestrcpy(work, path, sizeof(work));
+  for (char *s = work + 1;; s++) {
+    if (*s != '/' && *s != 0) continue;
+    char saved = *s;
+    *s = 0;
+    struct inode *ip = namei(work);
+    if (!ip) {
+      ip = create(work, T_DIR, 0, 0);
+      if (!ip) return -1;
+    } else {
+      ilock(ip);
+      if (ip->type != T_DIR) {
+        iunlockput(ip);
+        return -1;
+      }
+    }
+    iunlockput(ip);
+    *s = saved;
+    if (!saved) break;
+  }
+  return 0;
+}
+
+uint64
+sys_linux_chdir(void)
+{
+  char input[MAXPATH], path[MAXPATH];
+  struct ext4_ro_volume volume;
+  struct ext4_ro_inode inode;
+  if (argstr(0, input, sizeof(input)) < 0) return -14;
+  int rc = linux_abspath(input, path);
+  if (rc) return rc;
+  if (!linux_overlay_compatible(path)) return -36;
+  begin_op();
+  struct inode *ip = namei(path);
+  if (ip) {
+    ilock(ip);
+    int isdir = ip->type == T_DIR;
+    iunlockput(ip);
+    if (!isdir) { end_op(); return -20; }
+  } else {
+    rc = linux_ext4_open(path, &volume, &inode);
+    if (rc || (inode.mode & 0xf000U) != 0x4000U) {
+      end_op();
+      return rc ? -2 : -20;
+    }
+    if (linux_overlay_dirs(path) < 0) { end_op(); return -5; }
+  }
+  end_op();
+  safestrcpy(myproc()->linux_cwd, path, MAXPATH);
+  return 0;
+}
+
+uint64
+sys_linux_mkdirat(void)
+{
+  char input[MAXPATH], path[MAXPATH];
+  int dirfd;
+  struct ext4_ro_volume volume;
+  struct ext4_ro_inode inode;
+  argint(0, &dirfd);
+  if (argstr(1, input, sizeof(input)) < 0) return -14;
+  int rc = linux_resolve_at(dirfd, input, path);
+  if (rc) return rc;
+  if (!linux_overlay_compatible(path)) return -36;
+  begin_op();
+  struct inode *ip = namei(path);
+  if (ip) { iput(ip); end_op(); return -17; }
+  if (linux_ext4_open(path, &volume, &inode) == 0) { end_op(); return -17; }
+  ip = create(path, T_DIR, 0, 0);
+  if (!ip) { end_op(); return -2; }
+  iunlockput(ip);
+  end_op();
+  return 0;
+}
+
+uint64
+sys_linux_getcwd(void)
+{
+  uint64 addr, size;
+  argaddr(0, &addr); argaddr(1, &size);
+  struct proc *p = myproc();
+  uint len = strlen(p->linux_cwd) + 1;
+  if (size < len) return -34;
+  if (copyout(p->pagetable, p->sz, addr, p->linux_cwd, len) < 0) return -14;
+  return len;
+}
+
+uint64
+sys_linux_openat(void)
+{
+  char input[MAXPATH], path[MAXPATH];
+  int dirfd, flags;
+  struct file *f;
+  struct inode *ip;
+  struct ext4_ro_volume volume;
+  struct ext4_ro_inode inode;
+  argint(0, &dirfd); argint(2, &flags);
+  if (argstr(1, input, sizeof(input)) < 0) return -14;
+  int rc = linux_resolve_at(dirfd, input, path);
+  if (rc) return rc;
+  // O_RDONLY/O_WRONLY/O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_DIRECTORY.
+  if ((flags & ~0x102c3) || (flags & 3) == 3) return -22;
+  int mode = flags & 3;
+  int create_flag = flags & 0x40;
+  int exclusive = flags & 0x80;
+  int trunc = flags & 0x200;
+  if (trunc && !mode) return -22;
+  int overlay_ok = linux_overlay_compatible(path);
+  begin_op();
+  ip = overlay_ok ? namei(path) : 0;
+  int ext_rc = ip ? EXT4_RO_NOT_FOUND : linux_ext4_open(path, &volume, &inode);
+  if (create_flag && exclusive && (ip || !ext_rc)) {
+    if (ip) iput(ip);
+    end_op(); return -17;
+  }
+  if (!ip && !ext_rc && (inode.mode & 0xf000U) == 0x4000U && !mode && overlay_ok) {
+    if (linux_overlay_dirs(path) < 0 || !(ip = namei(path))) {
+      end_op(); return -5;
+    }
+  }
+  if (!ip && !ext_rc && mode && !trunc) {
+    end_op(); return -30; // copy-up is not yet supported
+  }
+  if (!ip && (ext_rc || (mode && trunc))) {
+    if (!create_flag && ext_rc) { end_op(); return -2; }
+    if (!overlay_ok) { end_op(); return -36; }
+    ip = create(path, T_FILE, 0, 0);
+    if (!ip) { end_op(); return -2; }
+  } else if (ip) {
+    ilock(ip);
+  }
+  if (ip && ip->type == T_DIR && mode) {
+    iunlockput(ip); end_op(); return -21;
+  }
+  if (ip && ip->type == T_DIR && ext_rc != 0)
+    ext_rc = linux_ext4_open(path, &volume, &inode);
+  if (ip && (flags & 0x10000) && ip->type != T_DIR) {
+    iunlockput(ip); end_op(); return -20;
+  }
+  if (!ip && (flags & 0x10000) && (inode.mode & 0xf000U) != 0x4000U) {
+    end_op(); return -20;
+  }
+  if (!ip && (inode.mode & 0xf000U) != 0x8000U &&
+      (inode.mode & 0xf000U) != 0x4000U) {
+    end_op(); return -95;
+  }
+  if (!ip && inode.size > 0xffffffffULL) { end_op(); return -95; }
+  if (!(f = filealloc())) {
+    if (ip) iunlockput(ip);
+    end_op(); return -23;
+  }
+  int fd = fdalloc(f);
+  if (fd < 0) {
+    fileclose(f);
+    if (ip) iunlockput(ip);
+    end_op(); return -24;
+  }
+  f->off = 0;
+  safestrcpy(f->linux_path, path, sizeof(f->linux_path));
+  f->readable = mode != 1;
+  f->writable = mode != 0;
+  if (ip && ip->type == T_DIR && !ext_rc && (inode.mode & 0xf000U) == 0x4000U) {
+    f->ext4_dir_valid = 1;
+    f->ext4_volume = volume;
+    f->ext4_inode = inode;
+  }
+  if (ip) {
+    f->ip = ip;
+    if (ip->type == T_DEVICE) { f->type = FD_DEVICE; f->major = ip->major; }
+    else f->type = FD_INODE;
+    if (trunc && ip->type == T_FILE) itrunc(ip);
+    iunlock(ip);
+  } else {
+    f->type = FD_EXT4;
+    f->ext4_volume = volume;
+    f->ext4_inode = inode;
+  }
+  end_op();
+  return fd;
 }
 
 uint64
@@ -575,7 +1005,13 @@ exec_common(int with_env)
         goto bad;
     }
   }
-  int ret = kexec(path, argv, envp);
+  char absolute[MAXPATH];
+  char *exec_path = path;
+  if (myproc()->syscall_abi == ABI_LINUX) {
+    if (linux_abspath(path, absolute) < 0) goto bad;
+    exec_path = absolute;
+  }
+  int ret = kexec(exec_path, argv, envp);
   for (i = 0; i < NELEM(argv) && argv[i]; i++)
     kfree(argv[i]);
   for (i = 0; i < NELEM(envp) && envp[i]; i++)
@@ -600,6 +1036,13 @@ uint64
 sys_execve(void)
 {
   return exec_common(1);
+}
+
+uint64
+sys_linux_execve(void)
+{
+  long rc = exec_common(1);
+  return rc < 0 ? -2 : rc;
 }
 
 uint64
@@ -631,4 +1074,13 @@ sys_pipe(void)
     return -1;
   }
   return 0;
+}
+
+uint64
+sys_linux_pipe2(void)
+{
+  int flags;
+  argint(1, &flags);
+  if (flags) return -22;
+  return (long)sys_pipe() < 0 ? -24 : 0;
 }

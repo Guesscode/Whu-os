@@ -27,6 +27,10 @@ unsigned int ext4_ro_crc32c(unsigned int seed, const void *data, unsigned int le
 int ext4_ro_geometry_read(ext4_ro_read_fn read, void *ctx,
                           unsigned long long capacity,
                           struct ext4_ro_geometry *result);
+// 如调用栈空间有限，调用者可提供至少 1024 字节的临时缓冲区。
+int ext4_ro_geometry_read_scratch(ext4_ro_read_fn read, void *ctx,
+                                  unsigned long long capacity,
+                                  struct ext4_ro_geometry *result, void *scratch);
 
 #define EXT4_RO_IO          (-1)
 #define EXT4_RO_FORMAT      (-2)
@@ -44,8 +48,14 @@ struct ext4_ro_volume {
 
 struct ext4_ro_inode {
   unsigned long long size;
+  unsigned long long blocks;
   unsigned int mode;
   unsigned int flags;
+  unsigned int number;
+  unsigned int links;
+  unsigned int uid;
+  unsigned int gid;
+  unsigned int atime, mtime, ctime;
   unsigned char extent_root[60];
 };
 
@@ -56,5 +66,15 @@ int ext4_ro_pread(const struct ext4_ro_volume *volume,
                   const struct ext4_ro_inode *inode, unsigned long long offset,
                   void *data, unsigned int length, void *scratch,
                   unsigned int *actual);
+
+struct ext4_ro_dirent {
+  unsigned int inode;
+  unsigned char type;
+  unsigned char name_len;
+  char name[256];
+};
+// Returns 0 for an entry, 1 at EOF, or a negative error. Updates byte offset.
+int ext4_ro_readdir(const struct ext4_ro_volume *, const struct ext4_ro_inode *,
+                    unsigned long long *offset, void *scratch, struct ext4_ro_dirent *);
 
 #endif

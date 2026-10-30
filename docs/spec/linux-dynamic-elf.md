@@ -3,18 +3,19 @@
 ## 范围和现状
 
 目标是运行标准 ELF64 小端 RISC-V ET_DYN/ET_EXEC 主程序与其 PT_INTERP
-解释器，不按路径或 syscall 编号推断 ABI。当前仅覆盖页内偏移同余且
-不共享页的 LOAD、有限 auxv 和极少 syscall；不能运行普通动态程序。
+解释器，不按路径或 syscall 编号推断 ABI。当前 LOAD 段仍要求页内偏移
+同余且不共享页，auxv 和 syscall 实现有限；已能运行部分真实 basic 程序，
+但不支持一般动态程序。最新结果及镜像路径约定见 `basic-compatibility.md`。
 例如 `/musl/basic/getpid` 是 SYSV ET_DYN，解释器为
 `/lib/ld-linux-riscv64-lp64d.so.1`。目前只实现受限 LOAD 段的固定
-bias、解释器映射及入口交接；自建无重定位解释器测试通过，不代表能
-执行真实 musl。独立磁盘试验中，GNU RISC-V glibc 解释器实际进入
+bias、解释器映射及入口交接；自建无重定位解释器测试通过，不代表通用
+动态链接兼容。早期独立磁盘试验中，GNU RISC-V glibc 解释器实际进入
 `_start`，请求了 brk(214)、faccessat(48)、mmap(222)、writev(66) 和
 exit_group(94)。实现单线程 exit_group 与受限 brk 后解释器仍以 127
-退出，未进入主程序；faccessat、mmap 及文件/管道 writev 尚未实现。
-控制台 writev 已使真实 loader 的诊断“cannot allocate TLS data
-structures for initial thread”可见，TLS 内存分配仍需正确 mmap。试验将真实解释器放在独立 xv6 镜像的
-`/dyninterp`，不代表标准解释器路径或 ext4 已接通。下文为后续设计。
+退出，未进入主程序；当时控制台 writev 显示 TLS 内存分配失败。该试验
+将真实解释器放在独立 xv6 镜像的 `/dyninterp`。之后已接入受限匿名 mmap、
+只读 ext4 exec 和镜像解释器路径映射；文件/管道 writev、通用文件 mmap
+等仍未完成。下文是尚未全部实现的设计。
 
 ## 事务与校验
 
@@ -46,8 +47,8 @@ AT_PHDR/PHENT/PHNUM 描述主程序映射后的程序头，AT_ENTRY 是主程序
 身份、AT_SECURE、硬件能力和时钟值必须有真实语义后才提供。为不依赖
 程序头是否在 LOAD 内，须明确映射程序头或验证其已映射并可读。
 
-解释器路径先按 ELF 字符串精确打开；若未来需要发行版路径重写或多根
-文件系统，须单独规定规则及错误语义，不使用静默回退。动态加载器自身
+一般解释器路径按 ELF 字符串精确打开；初赛镜像中的 `/musl/` 和 `/glibc/`
+程序对指定解释器使用显式映射，规则见 `basic-compatibility.md`。动态加载器自身
 需要 openat、read、mmap、mprotect、brk、close 等 Linux ABI 和对应错误
 码；这些实现、ext4 挂载及真实随机源均是执行真实 musl 的前置条件。
 

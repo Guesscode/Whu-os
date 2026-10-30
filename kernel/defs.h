@@ -9,6 +9,8 @@ struct spinlock;
 struct sleeplock;
 struct stat;
 struct superblock;
+struct ext4_ro_volume;
+struct ext4_ro_inode;
 
 // bio.c
 void            binit(void);
@@ -61,6 +63,12 @@ void*           kalloc(void);
 void            kfree(void *);
 void            kinit(void);
 
+// linux_fs.c
+int             linux_abspath(const char*, char*);
+int             linux_abspath_from(const char*, const char*, char*);
+int             linux_overlay_compatible(const char*);
+int             linux_ext4_open(const char*, struct ext4_ro_volume*, struct ext4_ro_inode*);
+
 // log.c
 void            initlog(int, struct superblock*);
 void            log_write(struct buf*);
@@ -82,6 +90,8 @@ void            printkinit(void);
 int             cpuid(void);
 void            kexit(int);
 int             kfork(void);
+int             kclone(uint64);
+int             linux_wait4(int, uint64, int);
 int             growproc(int);
 void            proc_mapstacks(pagetable_t);
 pagetable_t     proc_pagetable(struct proc *);
