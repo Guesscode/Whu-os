@@ -49,14 +49,25 @@ virtio_ro_init(void)
   *RO_REG(VIRTIO_MMIO_STATUS) = status;
   status |= VIRTIO_CONFIG_S_DRIVER;
   *RO_REG(VIRTIO_MMIO_STATUS) = status;
+  *RO_REG(VIRTIO_MMIO_DEVICE_FEATURES_SEL) = 0;
   features = *RO_REG(VIRTIO_MMIO_DEVICE_FEATURES);
   if (!(features & (1U << VIRTIO_BLK_F_RO))) {
     printk("virtio-ro: 设备未声明只读，拒绝接入\n");
     *RO_REG(VIRTIO_MMIO_STATUS) = 0;
     return;
   }
-  // 仅协商只读语义；其他特性均不依赖。
+  // VirtIO 1.x 的 VERSION_1 位于特性高 32 位，必须显式协商。
+  *RO_REG(VIRTIO_MMIO_DEVICE_FEATURES_SEL) = 1;
+  features = *RO_REG(VIRTIO_MMIO_DEVICE_FEATURES);
+  if (!(features & (1U << (VIRTIO_F_VERSION_1 - 32)))) {
+    printk("virtio-ro: 设备不支持 VERSION_1，拒绝接入\n");
+    *RO_REG(VIRTIO_MMIO_STATUS) = 0;
+    return;
+  }
+  *RO_REG(VIRTIO_MMIO_DRIVER_FEATURES_SEL) = 0;
   *RO_REG(VIRTIO_MMIO_DRIVER_FEATURES) = 1U << VIRTIO_BLK_F_RO;
+  *RO_REG(VIRTIO_MMIO_DRIVER_FEATURES_SEL) = 1;
+  *RO_REG(VIRTIO_MMIO_DRIVER_FEATURES) = 1U << (VIRTIO_F_VERSION_1 - 32);
   status |= VIRTIO_CONFIG_S_FEATURES_OK;
   *RO_REG(VIRTIO_MMIO_STATUS) = status;
   if (!(*RO_REG(VIRTIO_MMIO_STATUS) & VIRTIO_CONFIG_S_FEATURES_OK))
@@ -161,8 +172,18 @@ read_sector(uint64 sector)
     io_fence();
   }
   io_fence();
-  if ((uint16)(ro.used->idx - ro.used_idx) != 1 ||
-      ro.used->ring[ro.used_idx % NUM].id != 0 || ro.status != 0)
+  uint32 id = ro.used->ring[ro.used_idx % NUM].id;
+  uint32 len = ro.used->ring[ro.used_idx % NUM].len;
+  unsigned char status = ro.status;
+#ifdef XV6_RO_FAULT
+  // 仅用于隔离构建的测试，模拟设备返回损坏的完成项。
+  if (XV6_RO_FAULT == 1) len = RO_SECTOR_SIZE;
+  if (XV6_RO_FAULT == 2) id = 1;
+  if (XV6_RO_FAULT == 3) status = 1;
+#endif
+  // read 请求的可写描述符为 512 字节数据和 1 字节状态。
+  if ((uint16)(ro.used->idx - ro.used_idx) != 1 || id != 0 ||
+      len != RO_SECTOR_SIZE + 1 || status != 0)
     goto fail;
   ro.used_idx++;
   return 0;
