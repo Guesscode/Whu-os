@@ -4,6 +4,7 @@
 #include <string.h>
 #include <fcntl.h>
 #include <assert.h>
+#include <signal.h>
 
 #define stat xv6_stat // avoid clash with host struct stat
 #include "kernel/types.h"
@@ -32,6 +33,24 @@ int nmeta;   // Number of meta blocks (boot, sb, nlog, inode, bitmap)
 int nblocks; // Number of data blocks
 
 int fsfd;
+static char *tmppath;
+static volatile sig_atomic_t temp_created;
+
+static void
+cleanup_temp(void)
+{
+  if (temp_created)
+    unlink(tmppath);
+}
+
+static void
+cleanup_signal(int sig)
+{
+  if (temp_created)
+    unlink(tmppath);
+  _exit(128 + sig);
+}
+
 struct superblock sb;
 char zeroes[BSIZE];
 uint freeinode = 1;
@@ -88,10 +107,22 @@ main(int argc, char *argv[])
   assert((BSIZE % sizeof(struct dinode)) == 0);
   assert((BSIZE % sizeof(struct dirent)) == 0);
 
-  // 创建新镜像，绝不截断已有磁盘（包括符号链接）。
-  fsfd = open(argv[1], O_RDWR | O_CREAT | O_EXCL, 0666);
+  // 临时文件与目标同目录；完整写入后以 link 原子发布且不覆盖。
+  tmppath = malloc(strlen(argv[1]) + sizeof(".tmp.XXXXXX"));
+  if (!tmppath)
+    die("malloc");
+  sprintf(tmppath, "%s.tmp.XXXXXX", argv[1]);
+  if (atexit(cleanup_temp) != 0) {
+    fprintf(stderr, "atexit failed\n");
+    exit(1);
+  }
+  fsfd = mkstemp(tmppath);
   if (fsfd < 0)
-    die(argv[1]);
+    die("mkstemp");
+  temp_created = 1;
+  signal(SIGINT, cleanup_signal);
+  signal(SIGTERM, cleanup_signal);
+  signal(SIGABRT, cleanup_signal);
 
   // 1 fs block = 1 disk sector
   nmeta = 2 + nlog + ninodeblocks + nbitmap;
@@ -163,8 +194,10 @@ main(int argc, char *argv[])
 
     while ((cc = read(fd, buf, sizeof(buf))) > 0)
       iappend(inum, buf, cc);
-
-    close(fd);
+    if (cc < 0)
+      die(argv[i]);
+    if (close(fd) < 0)
+      die("close input");
   }
 
   // fix size of root inode dir
@@ -176,6 +209,14 @@ main(int argc, char *argv[])
 
   balloc(freeblock);
 
+  if (fsync(fsfd) < 0 || close(fsfd) < 0)
+    die("sync image");
+  if (link(tmppath, argv[1]) < 0)
+    die("publish image");
+  // 发布后即使清理失败，目标也已是完整镜像。
+  if (unlink(tmppath) < 0)
+    die("unlink temporary image");
+  temp_created = 0;
   exit(0);
 }
 
