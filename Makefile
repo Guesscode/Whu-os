@@ -199,6 +199,12 @@ QEMUOPTS += -global virtio-mmio.force-legacy=false
 QEMUOPTS += -drive file=$(FS_IMAGE),if=none,format=raw,id=x0
 QEMUOPTS += -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
 
+# 可选的独立只读测试盘；不替代 xv6 自身的文件系统镜像。
+ifneq ($(XV6_TEST_EXT4),)
+QEMUOPTS += -drive file=$(XV6_TEST_EXT4),if=none,format=raw,readonly=on,id=x1
+QEMUOPTS += -device virtio-blk-device,drive=x1,bus=virtio-mmio-bus.1
+endif
+
 qemu: check-qemu-version $K/kernel $(FS_IMAGE)
 	$(QEMU) $(QEMUOPTS)
 

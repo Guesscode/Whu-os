@@ -26,6 +26,18 @@ case ${XV6_CONTAINER_TIMEOUT:-} in
   '') ;;
   *[!0-9]*|0*) echo 'XV6_CONTAINER_TIMEOUT 必须是正整数秒' >&2; exit 2 ;;
 esac
+if [ -n "${XV6_EXT4_IMAGE:-}" ]; then
+  disk=$(realpath -e -- "$XV6_EXT4_IMAGE") || exit 2
+  if [ ! -f "$disk" ] || [ ! -r "$disk" ]; then
+    echo 'XV6_EXT4_IMAGE 必须是可读的普通文件' >&2
+    exit 2
+  fi
+  case $disk in
+    *,*) echo '镜像路径不能包含逗号' >&2; exit 2 ;;
+  esac
+  set -- "$@" --mount "type=bind,src=$disk,dst=/oscomp/disk.img,readonly" \
+    -e XV6_TEST_EXT4=/oscomp/disk.img
+fi
 set -- --rm "$tty" "$@" -e XV6_CONTAINER_TIMEOUT \
   --mount "type=bind,src=$root,dst=/source,readonly" \
   -w /tmp "$image" sh -eu -c '
