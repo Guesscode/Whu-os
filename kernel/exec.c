@@ -11,6 +11,7 @@
 #include "file.h"
 
 static int loadseg(pde_t *, uint64, struct inode *, uint, uint);
+static int loadinterp(pagetable_t, char *, uint64 *, uint64 *, uint64 *);
 
 // map ELF permissions to PTE permission bits.
 int
@@ -33,8 +34,10 @@ kexec(char *path, char **argv, char **envp)
   char *s, *last;
   int i;
   uint64 argc, envc, sz = 0, sp, ustack[MAXARG], envstack[MAXARG];
-  uint64 stackbase, off, phdr = 0;
-  int linux_stack = 0, entry_ok = 0;
+  uint64 stackbase, off, phdr = 0, bias = 0, interp_base = 0, entry;
+  int linux_stack = 0, entry_ok = 0, has_interp = 0, has_dynamic = 0;
+  int in_op = 1;
+  char interp[MAXPATH];
   struct elfhdr elf;
   enum syscall_abi new_abi;
   struct inode *ip;
@@ -57,7 +60,7 @@ kexec(char *path, char **argv, char **envp)
 
   // Is this really an ELF file?
   if (elf.magic != ELF_MAGIC || elf.elf[0] != 2 || elf.elf[1] != 1 ||
-      elf.elf[2] != 1 || elf.type != 2 ||
+      elf.elf[2] != 1 || (elf.type != 2 && elf.type != 3) ||
       elf.machine != 243 || elf.version != 1)
     goto bad;
   // readi 使用 uint 偏移；以 inode 的 uint 文件长度界定全部范围，
@@ -77,6 +80,16 @@ kexec(char *path, char **argv, char **envp)
   } else
     goto bad;
 
+  if (elf.type == 3) {
+    if (!linux_stack)
+      goto bad;
+    // 过渡固定基址：后续由稀疏地址空间分配器替换。
+    bias = 0x200000;
+  }
+  if (elf.entry > TRAPFRAME - bias)
+    goto bad;
+  entry = elf.entry + bias;
+
   if ((pagetable = proc_pagetable(p)) == 0)
     goto bad;
 
@@ -84,15 +97,31 @@ kexec(char *path, char **argv, char **envp)
   for (i = 0, off = elf.phoff; i < elf.phnum; i++, off += sizeof(ph)) {
     if (readi(ip, 0, (uint64)&ph, (uint)off, sizeof(ph)) != sizeof(ph))
       goto bad;
-    // 不支持动态解释器；不能把动态 Linux ELF 当作静态测试镜像。
-    if (ph.type == ELF_PROG_INTERP || ph.type == ELF_PROG_DYNAMIC)
-      goto bad;
+    if (ph.type == ELF_PROG_INTERP) {
+      if (!linux_stack || has_interp || ph.filesz < 2 ||
+          ph.filesz > sizeof(interp) || ph.off > ip->size ||
+          ph.filesz > (uint64)ip->size - ph.off ||
+          readi(ip, 0, (uint64)interp, (uint)ph.off, (uint)ph.filesz) != ph.filesz)
+        goto bad;
+      if (interp[0] != '/' || interp[ph.filesz - 1] != 0 ||
+          strlen(interp) != ph.filesz - 1)
+        goto bad;
+      has_interp = 1;
+      continue;
+    }
+    if (ph.type == ELF_PROG_DYNAMIC) {
+      has_dynamic = 1;
+      continue;
+    }
     if (ph.type != ELF_PROG_LOAD)
       continue;
     // 文件段必须完整落在文件及 readi 的 32 位可表达范围内。
     if (ph.off > ip->size || ph.filesz > (uint64)ip->size - ph.off ||
         ph.memsz < ph.filesz)
       goto bad;
+    if (ph.vaddr > TRAPFRAME - bias)
+      goto bad;
+    ph.vaddr += bias;
     // 为保护页与用户栈保留空间，避免加法溢出或越过用户空间。
     if (ph.vaddr > TRAPFRAME - (USERSTACK + 1) * PGSIZE ||
         ph.memsz > TRAPFRAME - (USERSTACK + 1) * PGSIZE - ph.vaddr)
@@ -101,14 +130,16 @@ kexec(char *path, char **argv, char **envp)
       goto bad;
     if (linux_stack) {
       // 暂不支持共享页、无序段和非页对齐段，避免权限误合并。
-      if (ph.vaddr < PGROUNDUP(sz) || ph.off % PGSIZE != 0)
+      if (ph.vaddr < PGROUNDUP(sz) || ph.off % PGSIZE != 0 ||
+          (ph.align > 1 && ((ph.align & (ph.align - 1)) ||
+                           ((ph.vaddr - ph.off) & (ph.align - 1)))))
         goto bad;
       uint64 table_size = (uint64)elf.phnum * sizeof(ph);
       if (elf.phoff >= ph.off && elf.phoff - ph.off <= ph.filesz &&
           table_size <= ph.filesz - (elf.phoff - ph.off))
         phdr = ph.vaddr + (elf.phoff - ph.off);
-      if ((ph.flags & ELF_PROG_FLAG_EXEC) && elf.entry >= ph.vaddr &&
-          elf.entry - ph.vaddr < ph.memsz)
+      if ((ph.flags & ELF_PROG_FLAG_EXEC) && entry >= ph.vaddr &&
+          entry - ph.vaddr < ph.memsz)
         entry_ok = 1;
     }
     uint64 sz1;
@@ -119,11 +150,16 @@ kexec(char *path, char **argv, char **envp)
     if (loadseg(pagetable, ph.vaddr, ip, (uint)ph.off, (uint)ph.filesz) < 0)
       goto bad;
   }
-  if (linux_stack && (!phdr || !entry_ok))
+  if ((linux_stack && (!phdr || !entry_ok)) ||
+      (has_dynamic && !has_interp) || (elf.type == 3 && !has_interp))
     goto bad;
   iunlockput(ip);
-  end_op();
   ip = 0;
+  uint64 program_entry = entry;
+  if (has_interp && loadinterp(pagetable, interp, &sz, &interp_base, &entry) < 0)
+    goto bad;
+  end_op();
+  in_op = 0;
 
   p = myproc();
   uint64 oldsz = p->sz;
@@ -180,8 +216,8 @@ kexec(char *path, char **argv, char **envp)
     words[n++] = 4; words[n++] = sizeof(ph);       // AT_PHENT
     words[n++] = 5; words[n++] = elf.phnum;        // AT_PHNUM
     words[n++] = 6; words[n++] = PGSIZE;           // AT_PAGESZ
-    words[n++] = 7; words[n++] = 0;                // AT_BASE
-    words[n++] = 9; words[n++] = elf.entry;        // AT_ENTRY
+    words[n++] = 7; words[n++] = interp_base;      // AT_BASE
+    words[n++] = 9; words[n++] = program_entry;     // AT_ENTRY
     words[n++] = 31; words[n++] = execfn;          // AT_EXECFN
     words[n++] = 0; words[n++] = 0;                // AT_NULL
     sp = (sp - n * sizeof(uint64)) & ~15ULL;
@@ -211,7 +247,7 @@ kexec(char *path, char **argv, char **envp)
   // 只有新镜像提交成功时才切换 ABI。
   p->syscall_abi = new_abi;
   p->sz = sz;
-  p->trapframe->epc = elf.entry; // initial program counter = ulib.c:start()
+  p->trapframe->epc = entry;     // 动态程序先进入解释器
   p->trapframe->sp = sp;         // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);
 
@@ -220,11 +256,72 @@ kexec(char *path, char **argv, char **envp)
 bad:
   if (pagetable)
     proc_freepagetable(pagetable, sz);
-  if (ip) {
+  if (ip)
     iunlockput(ip);
+  if (in_op)
     end_op();
-  }
   return -1;
+}
+
+// 在主程序之后加载独立解释器；调用者持有文件系统事务。
+static int
+loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
+{
+  struct inode *ip = namei(path);
+  struct elfhdr elf;
+  struct proghdr ph;
+  int found = 0, ok = -1;
+  if (!ip)
+    return -1;
+  ilock(ip);
+  if (readi(ip, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf) ||
+      elf.magic != ELF_MAGIC || elf.elf[0] != 2 || elf.elf[1] != 1 ||
+      elf.elf[2] != 1 || (elf.elf[3] != 0 && elf.elf[3] != 3) ||
+      elf.elf[4] != 0 || elf.type != 3 || elf.machine != 243 ||
+      elf.version != 1 || elf.ehsize != sizeof(elf) ||
+      elf.phentsize != sizeof(ph) || elf.phnum == 0 ||
+      elf.phoff > ip->size ||
+      elf.phnum > ((uint64)ip->size - elf.phoff) / sizeof(ph))
+    goto out;
+  if (*sz > TRAPFRAME - 0x400000)
+    goto out;
+  *base = ((*sz + 0x1fffff) & ~0x1fffffULL) + 0x200000;
+  if (elf.entry > TRAPFRAME - *base)
+    goto out;
+  *entry = *base + elf.entry;
+  for (int i = 0; i < elf.phnum; i++) {
+    uint64 off = elf.phoff + (uint64)i * sizeof(ph);
+    if (readi(ip, 0, (uint64)&ph, (uint)off, sizeof(ph)) != sizeof(ph))
+      goto out;
+    if (ph.type == ELF_PROG_INTERP)
+      goto out;
+    if (ph.type != ELF_PROG_LOAD)
+      continue;
+    if (ph.off > ip->size || ph.filesz > (uint64)ip->size - ph.off ||
+        ph.memsz < ph.filesz || ph.vaddr > TRAPFRAME - *base)
+      goto out;
+    ph.vaddr += *base;
+    if (ph.vaddr > TRAPFRAME - (USERSTACK + 1) * PGSIZE ||
+        ph.memsz > TRAPFRAME - (USERSTACK + 1) * PGSIZE - ph.vaddr ||
+        ph.vaddr % PGSIZE || ph.off % PGSIZE || ph.vaddr < PGROUNDUP(*sz) ||
+        (ph.align > 1 && ((ph.align & (ph.align - 1)) ||
+                          ((ph.vaddr - ph.off) & (ph.align - 1)))))
+      goto out;
+    if ((ph.flags & ELF_PROG_FLAG_EXEC) && *entry >= ph.vaddr &&
+        *entry - ph.vaddr < ph.memsz)
+      found = 1;
+    uint64 next = uvmalloc(pt, *sz, ph.vaddr + ph.memsz, flags2perm(ph.flags));
+    if (!next)
+      goto out;
+    *sz = next;
+    if (loadseg(pt, ph.vaddr, ip, (uint)ph.off, (uint)ph.filesz) < 0)
+      goto out;
+  }
+  if (found)
+    ok = 0;
+out:
+  iunlockput(ip);
+  return ok;
 }
 
 // Load an ELF program segment into pagetable at virtual address va.

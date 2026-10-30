@@ -143,6 +143,16 @@ $U/_forktest: $U/forktest.o $(ULIB) Makefile
 	perl -0777 -pi -e 'substr($$_, 7, 2) = "\xff\x01"' $@
 	$(OBJDUMP) -S $U/_forktest > $U/forktest.asm
 
+LINUX_TOOLPREFIX ?= riscv64-linux-gnu-
+$U/dynmain.o $U/dyninterp.o: $U/%.o: $U/%.S
+	$(LINUX_TOOLPREFIX)gcc -march=rv64gc -mabi=lp64d -c -o $@ $<
+
+$U/_dynmain: $U/dynmain.o $U/dynmain.ld
+	$(LINUX_TOOLPREFIX)ld -pie --dynamic-linker /dyninterp -z max-page-size=4096 -T $U/dynmain.ld -o $@ $<
+
+$U/_dyninterp: $U/dyninterp.o $U/dyninterp.ld
+	$(LINUX_TOOLPREFIX)ld -pie --no-dynamic-linker -z max-page-size=4096 -T $U/dyninterp.ld -o $@ $<
+
 $U/_linux_elf: $U/linux_elf.c Makefile
 	$(CC) -march=rv64gc -mabi=lp64d -msmall-data-limit=0 -O -ffreestanding -fno-stack-protector -nostdlib -static -no-pie -Wl,-z,max-page-size=4096 -o $@ $<
 
@@ -180,6 +190,9 @@ UPROGS=\
 	$U/_linux_p0\
 	$U/_linux_elf\
 	$U/_linux_static\
+	$U/_linux_dyn\
+	$U/_dynmain\
+	$U/_dyninterp\
 	$U/_linux_probe\
 	$U/_abi_test\
 	$U/_forphan\

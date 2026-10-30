@@ -1,4 +1,4 @@
-# RISC-V Linux 动态 ELF 装载设计（未实现）
+# RISC-V Linux 动态 ELF 装载设计（部分原型）
 
 ## 范围和现状
 
@@ -6,7 +6,9 @@
 解释器，不按路径或 syscall 编号推断 ABI。已有静态切片只覆盖页对齐、
 不共享页的 ET_EXEC、有限 auxv 和极少 syscall；不能运行普通动态程序。
 例如 `/musl/basic/getpid` 是 SYSV ET_DYN，解释器为
-`/lib/ld-linux-riscv64-lp64d.so.1`。此文是设计而非通过声明。
+`/lib/ld-linux-riscv64-lp64d.so.1`。目前只实现受限页对齐段的固定
+bias、解释器映射及入口交接；自建无重定位解释器测试通过，不代表能
+执行真实 musl。下文为后续设计而非已实现能力。
 
 ## 事务与校验
 
