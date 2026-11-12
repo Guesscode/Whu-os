@@ -1,4 +1,4 @@
-"""Conservative output checks for the RISC-V basic image programs."""
+"""Conservative output checks for each architecture's basic image programs."""
 import re
 
 CHECKS = {
@@ -32,10 +32,12 @@ CHECKS = {
     'yield': [r'iteration 0\.', r'iteration 1\.', r'iteration 2\.'],
 }
 
-def validate(name, output):
+def validate(name, output, machine="riscv64"):
     checks = CHECKS.get(name)
     if checks is None:
         return 'unverified', 'no case-specific validator'
+    if name == "uname":
+        checks = [r"Uname: Linux .* " + re.escape(machine)]
     text = output.decode('utf-8', errors='replace')
     start = text.find('========== START test_')
     if start < 0:
