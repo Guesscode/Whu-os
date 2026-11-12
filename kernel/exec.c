@@ -310,7 +310,12 @@ kexec(char *path, char **argv, char **envp)
 
   // Commit to the user image.
   oldpagetable = p->pagetable;
+  push_off();
+  aspace_leave(&p->mm);
   p->pagetable = pagetable;
+  aspace_init(&p->mm, pagetable);
+  aspace_enter(&p->mm);
+  pop_off();
   // 只有新镜像提交成功时才切换 ABI。
   p->syscall_abi = new_abi;
   p->sz = sz;

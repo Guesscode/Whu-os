@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "boot/boot.h"
 
 struct cpu cpus[NCPU];
 
@@ -66,7 +67,7 @@ procinit(void)
 int
 cpuid()
 {
-  int id = r_tp();
+  int id = boot_cpu_id();
   return id;
 }
 
@@ -139,9 +140,11 @@ found:
     release(&p->lock);
     return 0;
   }
+  memset(p->trapframe,0,sizeof(*p->trapframe));
 
   // An empty user page table.
   p->pagetable = proc_pagetable(p);
+  aspace_init(&p->mm,p->pagetable);
   if (p->pagetable == 0) {
     freeproc(p);
     release(&p->lock);
@@ -492,6 +495,7 @@ scheduler(void)
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
+        aspace_enter(&p->mm);
         swtch(&c->context, &p->context);
 
         // Don't re-enable interrupts on release.
@@ -499,6 +503,7 @@ scheduler(void)
 
         // Process is done running for now.
         // It should have changed its p->state before coming back.
+        aspace_leave(&p->mm);
         c->proc = 0;
         found = 1;
       }
@@ -506,7 +511,7 @@ scheduler(void)
     }
     if (found == 0) {
       // nothing to run; stop running on this core until an interrupt.
-      asm volatile("wfi");
+      arch_idle();
     }
   }
 }
@@ -554,7 +559,6 @@ yield(void)
 void
 forkret(void)
 {
-  extern char userret[];
   static int first = 1;
   struct proc *p = myproc();
 
@@ -581,10 +585,7 @@ forkret(void)
   }
 
   // return to user space, mimicing usertrap()'s return.
-  prepare_return();
-  uint64 satp = MAKE_SATP(p->pagetable);
-  uint64 trampoline_userret = TRAMPOLINE + (userret - trampoline);
-  ((void (*)(uint64))trampoline_userret)(satp);
+  arch_user_return();
 }
 
 // Register current process as waiting for wakeups on chan.

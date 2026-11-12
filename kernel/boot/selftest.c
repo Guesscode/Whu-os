@@ -1,6 +1,7 @@
 #include "kernel/arch.h"
 #include "kernel/defs.h"
 #include "boot.h"
+#include "kernel/page.h"
 #if defined(__riscv)
 #include "kernel/arch/riscv/sbi.h"
 #endif
@@ -22,6 +23,20 @@ void boot_selftest(void)
     uint64 wall;
     if (boot_realtime_ns(&wall) || wall < 946684800000000000UL)
       panic("wall clock selftest");
+    void *batch[64];
+    if (page_batch_alloc(batch, 64, PAGE_ZERO) != 64)
+      panic("batch allocation selftest");
+    for (uint i = 0; i < 64; i++) {
+      if (!boot_page_usable(&boot_info.resources, kva_to_pa((uint64)batch[i])))
+        panic("batch reservation selftest");
+      for (uint j = 0; j < PGSIZE / sizeof(uint64); j++)
+        if (((uint64 *)batch[i])[j])
+          panic("zero page selftest");
+      for (uint j = 0; j < i; j++)
+        if (batch[j] == batch[i])
+          panic("duplicate page selftest");
+    }
+    page_batch_free(batch, 64);
     void *page = kalloc();
     if (!page || !boot_page_usable(&boot_info.resources,
                                     kva_to_pa((uint64)page)))

@@ -8,13 +8,17 @@
 #include "proc.h"
 #include "fs.h"
 #include "boot/boot.h"
+#include "page.h"
 
 /*
  * the kernel's page table.
  */
 pagetable_t kernel_pagetable;
 
-extern char etext[], erodata[];
+extern char etext[];
+#if defined(__riscv)
+extern char erodata[];
+#endif
 
 extern char trampoline[]; // trampoline.S
 
@@ -27,7 +31,8 @@ kvmmake(void)
   kpgtbl = (pagetable_t)kalloc();
   memset(kpgtbl, 0, PGSIZE);
 
-  // uart registers and QEMU virt real-time clock
+#if defined(__riscv)
+  // Device mappings are RISC-V platform resources; LA uses uncached DMW.
   kvmmap(kpgtbl, UART0, UART0, PGSIZE, PTE_R | PTE_W);
   kvmmap(kpgtbl, RTC0, RTC0, PGSIZE, PTE_R | PTE_W);
 
@@ -41,17 +46,14 @@ kvmmake(void)
   // map kernel text executable and read-only.
   kvmmap(kpgtbl, KERNBASE, KERNBASE, (uint64)etext - KERNBASE, PTE_R | PTE_X);
 
-  // Keep rodata read-only, then direct-map every RAM range declared by firmware.
-  kvmmap(kpgtbl, (uint64)etext, (uint64)etext,
-         (uint64)erodata - (uint64)etext, PTE_R);
-  for (uint i = 0; i < boot_info.resources.ram_count; i++) {
-    uint64 first = boot_info.resources.ram[i].start;
-    uint64 last = boot_info.resources.ram[i].end;
-    if (first < (uint64)erodata)
-      first = (uint64)erodata;
-    if (first < last)
-      kvmmap(kpgtbl, first, first, last - first, PTE_R | PTE_W);
+  kvmmap(kpgtbl,(uint64)etext,(uint64)etext,(uint64)erodata-(uint64)etext,PTE_R);
+  for(uint i=0;i<boot_info.resources.ram_count;i++) {
+    uint64 first=boot_info.resources.ram[i].start;
+    uint64 end=boot_info.resources.ram[i].end;
+    if(first<(uint64)erodata)first=(uint64)erodata;
+    if(first<end)kvmmap(kpgtbl,first,first,end-first,PTE_R|PTE_W);
   }
+#endif
 
   // map the trampoline for trap entry/exit to
   // the highest virtual address in the kernel.
@@ -85,6 +87,7 @@ kvminit(void)
 void
 kvminithart()
 {
+  // wait for any previous writes to the page table memory to finish.
   arch_vm_activate(kernel_pagetable);
 }
 
@@ -106,18 +109,35 @@ walk(pagetable_t pagetable, uint64 va, int alloc)
   if (va >= MAXVA)
     panic("walk");
 
-  for (int level = 2; level > 0; level--) {
+  for (int level = PTLEVELS - 1; level > 0; level--) {
     pte_t *pte = &pagetable[PX(level, va)];
     if (*pte & PTE_V) {
-      pagetable = (pagetable_t)PTE2PA(*pte);
+      if(pte_is_leaf(*pte))panic("walk: large leaf unsupported");
+      pagetable = (pagetable_t)pa_to_kva(PTE2PA(*pte));
     } else {
       if (!alloc || (pagetable = (pde_t *)kalloc()) == 0)
         return 0;
       memset(pagetable, 0, PGSIZE);
-      *pte = PA2PTE(pagetable) | PTE_V;
+      *pte = PA2PTE(kva_to_pa((uint64)pagetable)) | PTE_V;
     }
   }
   return &pagetable[PX(0, va)];
+}
+
+// 在稀疏地址空间中跳过缺失的整个下级树；避免按虚拟空洞逐页扫描。
+static pte_t *walk_span(pagetable_t root,uint64 va,uint64 *next)
+{
+  if(va>=MAXVA)panic("walk_span");
+  for(int level=PTLEVELS-1;level>0;level--) {
+    pte_t pte=root[PX(level,va)];
+    if(!(pte&PTE_V)) {
+      uint64 span=1UL<<(PGSHIFT+9*level);
+      *next=(va| (span-1))+1;return 0;
+    }
+    if(pte_is_leaf(pte))panic("walk_span: large leaf unsupported");
+    root=(void *)pa_to_kva(PTE2PA(pte));
+  }
+  *next=va+PGSIZE;return &root[PX(0,va)];
 }
 
 // Look up a virtual address, return the physical address,
@@ -137,10 +157,10 @@ walkaddr(pagetable_t pagetable, uint64 va)
     return 0;
   if ((*pte & PTE_V) == 0)
     return 0;
-  if ((*pte & PTE_U) == 0)
+  if (!pte_is_user(*pte))
     return 0;
   pa = PTE2PA(*pte);
-  return pa;
+  return pa_to_kva(pa); // kernel-accessible alias; never pass this directly to DMA.
 }
 
 // Create PTEs for virtual addresses starting at va that refer to
@@ -170,7 +190,7 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
       return -1;
     if (*pte & PTE_V)
       panic("mappages: remap");
-    *pte = PA2PTE(pa) | perm | PTE_V;
+    *pte = pte_leaf(kva_to_pa(pa),perm);
     if (a == last)
       break;
     a += PGSIZE;
@@ -204,17 +224,20 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
   if ((va % PGSIZE) != 0)
     panic("uvmunmap: not aligned");
 
-  for (a = va; a < va + npages * PGSIZE; a += PGSIZE) {
-    if ((pte = walk(pagetable, a, 0)) == 0) // leaf page table entry allocated?
+  struct tlb_gather gather;
+  tlb_gather_begin(&gather,pagetable);
+  if(va>=MAXVA || npages>(MAXVA-va)/PGSIZE)panic("uvmunmap: range");
+  uint64 next;
+  for (a = va; a < va + npages * PGSIZE; a = next) {
+    if ((pte = walk_span(pagetable,a,&next)) == 0) // leaf page table entry allocated?
       continue;
     if ((*pte & PTE_V) == 0) // has physical page been allocated?
       continue;
-    if (do_free) {
-      uint64 pa = PTE2PA(*pte);
-      kfree((void *)pa);
-    }
+    uint64 pa = PTE2PA(*pte);
     *pte = 0;
+    tlb_gather_add(&gather,a,pa,do_free);
   }
+  tlb_gather_finish(&gather);
 }
 
 // Allocate PTEs and physical memory to grow a process from oldsz to
@@ -230,12 +253,10 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
 
   oldsz = PGROUNDUP(oldsz);
   for (a = oldsz; a < newsz; a += PGSIZE) {
-    mem = kalloc();
-    if (mem == 0) {
+    if (page_alloc(0,PAGE_ZERO,(void **)&mem)) {
       uvmdealloc(pagetable, a, oldsz);
       return 0;
     }
-    memset(mem, 0, PGSIZE);
     if (mappages(pagetable, a, PGSIZE, (uint64)mem, PTE_R | PTE_U | xperm) !=
         0) {
       kfree(mem);
@@ -272,10 +293,10 @@ freewalk(pagetable_t pagetable)
   // there are 2^9 = 512 PTEs in a page table.
   for (int i = 0; i < 512; i++) {
     pte_t pte = pagetable[i];
-    if ((pte & PTE_V) && (pte & (PTE_R | PTE_W | PTE_X)) == 0) {
+    if ((pte & PTE_V) && !pte_is_leaf(pte)) {
       // this PTE points to a lower-level page table.
       uint64 child = PTE2PA(pte);
-      freewalk((pagetable_t)child);
+      freewalk((pagetable_t)pa_to_kva(child));
       pagetable[i] = 0;
     } else if (pte & PTE_V) {
       panic("freewalk: leaf");
@@ -308,8 +329,9 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   uint flags;
   char *mem;
 
-  for (i = 0; i < sz; i += PGSIZE) {
-    if ((pte = walk(old, i, 0)) == 0)
+  uint64 next;
+  for (i = 0; i < sz; i = next) {
+    if ((pte = walk_span(old,i,&next)) == 0)
       continue; // page table entry hasn't been allocated
     if ((*pte & PTE_V) == 0)
       continue; // physical page hasn't been allocated
@@ -317,7 +339,7 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
     flags = PTE_FLAGS(*pte);
     if ((mem = kalloc()) == 0)
       goto err;
-    memmove(mem, (char *)pa, PGSIZE);
+    memmove(mem, (char *)pa_to_kva(pa), PGSIZE);
     if (mappages(new, i, PGSIZE, (uint64)mem, flags) != 0) {
       kfree(mem);
       goto err;
@@ -341,6 +363,7 @@ uvmclear(pagetable_t pagetable, uint64 va)
   if (pte == 0)
     panic("uvmclear");
   *pte &= ~PTE_U;
+  arch_tlb_flush(pagetable,va,PGSIZE);
 }
 
 // Copy from kernel to user.

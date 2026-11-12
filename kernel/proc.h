@@ -1,4 +1,5 @@
 #include "arch/riscv/context.h"
+#include "mm.h"
 
 // Per-CPU state.
 struct cpu {
@@ -35,6 +36,7 @@ struct proc {
   uint64 linux_brk;            // current break, independent of mmap high-water mark
   char linux_cwd[MAXPATH];     // Linux virtual filesystem working directory
   uint64 user_ticks, system_ticks, child_user_ticks, child_system_ticks;
+  struct aspace mm;
   pagetable_t pagetable;       // User page table
   struct trapframe *trapframe; // data page for trampoline.S
   struct context context;      // swtch() here to run process
