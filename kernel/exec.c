@@ -93,7 +93,7 @@ kexec(char *path, char **argv, char **envp)
   char *s, *last;
   int i;
   uint64 argc, envc, sz = 0, sp, ustack[MAXARG], envstack[MAXARG];
-  uint64 stackbase, off, phdr = 0, bias = 0, interp_base = 0, entry;
+  uint64 stackbase, off, phdr = 0, bias = 0, interp_base = 0, entry, new_a1 = 0;
   uint stack_pages = USERSTACK;
   int linux_stack = 0, entry_ok = 0, has_interp = 0, has_dynamic = 0;
   int in_op = 1;
@@ -293,7 +293,7 @@ kexec(char *path, char **argv, char **envp)
     if (sp < stackbase || copyout(pagetable, sz, sp, (char *)words,
                                   n * sizeof(uint64)) < 0)
       goto bad;
-    p->trapframe->a1 = 0;
+    new_a1 = 0;
   } else {
     // xv6 和旧私有探针沿用 a0/a1 入口约定。
     sp -= (argc + 1) * sizeof(uint64);
@@ -301,7 +301,7 @@ kexec(char *path, char **argv, char **envp)
     if (sp < stackbase ||
         copyout(pagetable, sz, sp, (char *)ustack, (argc + 1) * sizeof(uint64)) < 0)
       goto bad;
-    p->trapframe->a1 = sp;
+    new_a1 = sp;
   }
 
   // All fallible image construction is complete. A failed mapping writeback
@@ -315,6 +315,7 @@ kexec(char *path, char **argv, char **envp)
   safestrcpy(p->name, last, sizeof(p->name));
 
   // Commit to the user image.
+  p->trapframe->a1 = new_a1;
   arch_icache_sync();
   memset(p->trapframe->fregs, 0, sizeof(p->trapframe->fregs));
   p->trapframe->fcsr = 0;

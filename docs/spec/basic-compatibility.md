@@ -80,11 +80,21 @@ basic-docker-loongarch-qemu-0DDjB4jY
 `MAXPATH=128` 限制；盘格式变更与验证见[名称契约](native-filenames.md)。
 这一结果不包含阶段 2 的内存映射实现。
 
+## 阶段 2B 增量
+
+同日最终候选的 Docker basic：两架构各 **60/64**，musl / glibc 各 30/32。
+原 56 项保留，文件 mmap / munmap 新增通过；结果、命令和源码标识见
+[映射契约](linux-memory-mapping.md)。基线已晋升为两架构各 60 个通过身份。
+剩余 mount 非零退出、umount 跳过卸载导致验证失败，各涉及两套 libc；按照用户
+选择保持现有测试环境，资源缺口见[挂载说明](mount-resources.md)。
+
 ## 剩余限制
 
 - 只读 ext4 与可写 xv6 层是受限联合视图，没有通用 copy-up、whiteout、完整符号
   链接、Linux 完整名称长度或 mount 语义。
-- mmap 只支持受限私有匿名映射；clone 只接受不共享地址空间且带 SIGCHLD 的形式。
+- mmap 支持受限私有匿名映射和原生普通文件 PRIVATE / SHARED；尚不支持 ext4
+  文件映射、msync、完整 EOF / SIGBUS 或映射中截断。clone 只接受不共享地址空间
+  且带 SIGCHLD 的形式。
 - 未支持 syscall 返回对应错误，不伪造成功。ext4 metadata checksum 尚未完整验证，
   当前只使用已核验的官方镜像。
-- 54/64 只表示上述 basic 清单，不代表完整 Linux ABI、全部官方测例或实机支持。
+- 上述 basic 数量只表示对应版本与清单，不代表完整 Linux ABI、全部官方测例或实机支持。

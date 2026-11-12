@@ -23,6 +23,7 @@ void
 fileinit(void)
 {
   initlock(&ftable.lock, "ftable");
+  linux_mmap_init();
   for (int i = 0; i < NFILE; i++)
     initsleeplock(&ftable.file[i].ext4_lock, "ext4 file");
 }
@@ -192,13 +193,13 @@ filewrite(struct file *f, uint64 addr, int n)
       iunlock(f->ip);
       end_op();
 
+      if (r > 0) i += r;
       if (r != n1) {
         // error from writei
         break;
       }
-      i += r;
     }
-    ret = (i == n ? n : -1);
+    ret = i || !n ? i : -1;
   } else {
     panic("filewrite");
   }
