@@ -38,6 +38,28 @@ writev_call(long fd, const struct iovec *v, long count)
   return a0;
 }
 
+static long call5(word number,word x0,word x1,word x2,word x3,word x4)
+{
+  register word a0 asm(UREG("a0"))=x0,a1 asm(UREG("a1"))=x1,a2 asm(UREG("a2"))=x2;
+  register word a3 asm(UREG("a3"))=x3,a4 asm(UREG("a4"))=x4,a7 asm(UREG("a7"))=number;
+  asm volatile(USER_SYSCALL:"+r"(a0):"r"(a1),"r"(a2),"r"(a3),"r"(a4),"r"(a7):"memory");
+  return a0;
+}
+static int statx_check(void)
+{
+  word sx[32],byfd[32];
+  long fd=call5(56,-100,(word)"README",0,0,0);
+  if(fd<0)return 0;
+  int ok=call5(291,-100,(word)"README",0,0x7ff,(word)sx)==0 &&
+         call5(291,fd,(word)"",0x1000,0x7ff,(word)byfd)==0 &&
+         sx[4]==byfd[4] && sx[5]>0 && (sx[0]&0x71f)==0x71f &&
+         call5(291,fd,(word)"",0x1000,0x7ff,~0UL)==-14 &&
+         call5(291,-1,(word)"",0x1000,0x7ff,(word)sx)==-9 &&
+         call5(291,fd,(word)"",0x80000000,0x7ff,(word)sx)==-22 &&
+         call5(291,-100,(word)"absent-statx-file",0,0x7ff,(word)sx)==-2;
+  call5(57,fd,0,0,0,0);return ok;
+}
+
 void __attribute__((noreturn))
 linux_entry(word *s)
 {
@@ -71,7 +93,7 @@ linux_entry(word *s)
         found = 1;
     }
   }
-  ok = ok && found;
+  ok = ok && found && statx_check();
   word start = brk_call(0);
   if (!start || brk_call(start + 8192) != start + 8192)
     ok = 0;

@@ -119,6 +119,7 @@ extern uint64 sys_linux_execve(void);
 extern uint64 sys_linux_mkdirat(void);
 extern uint64 sys_linux_unlinkat(void);
 extern uint64 sys_linux_fstat(void);
+extern uint64 sys_linux_statx(void);
 extern uint64 sys_linux_getdents64(void);
 extern uint64 sys_linux_brk(void);
 extern uint64 sys_linux_getppid(void);
@@ -176,6 +177,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_write] = sys_linux_write,
   [LINUX_SYS_writev] = sys_linux_writev,
   [LINUX_SYS_fstat] = sys_linux_fstat,
+  [LINUX_SYS_statx] = sys_linux_statx,
   [LINUX_SYS_exit] = sys_linux_exit,
   [LINUX_SYS_exit_group] = sys_linux_exit,
   [LINUX_SYS_getpid] = sys_getpid,

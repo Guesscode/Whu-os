@@ -363,34 +363,87 @@ struct linux_stat {
   uint unused[2];
 };
 
-uint64
-sys_linux_fstat(void)
+static int linux_file_stat(struct file *f,struct linux_stat *st)
 {
-  struct file *f;
-  uint64 addr;
-  argaddr(1, &addr);
-  if (argfd(0, 0, &f) < 0) return -9;
-  struct linux_stat st;
-  memset(&st, 0, sizeof(st));
+  memset(st,0,sizeof(*st));
   if (f->type == FD_EXT4) {
     struct ext4_ro_inode *in = &f->ext4_inode;
-    st.dev = 2; st.ino = in->number; st.mode = in->mode; st.nlink = in->links;
-    st.uid = in->uid; st.gid = in->gid; st.size = in->size;
-    st.blksize = 4096; st.blocks = in->blocks;
-    st.atime = in->atime; st.mtime = in->mtime; st.ctime = in->ctime;
+    st->dev = 2; st->ino = in->number; st->mode = in->mode; st->nlink = in->links;
+    st->uid = in->uid; st->gid = in->gid; st->size = in->size;
+    st->blksize = 4096; st->blocks = in->blocks;
+    st->atime = in->atime; st->mtime = in->mtime; st->ctime = in->ctime;
   } else if (f->type == FD_INODE || f->type == FD_DEVICE) {
     ilock(f->ip);
-    st.dev = f->ip->dev; st.ino = f->ip->inum; st.nlink = f->ip->nlink;
-    st.mode = (f->ip->type == T_DIR ? 0040000 :
+    st->dev = f->ip->dev; st->ino = f->ip->inum; st->nlink = f->ip->nlink;
+    st->mode = (f->ip->type == T_DIR ? 0040000 :
                f->ip->type == T_DEVICE ? 0020000 : 0100000) | 0777;
-    st.size = f->ip->size; st.blksize = BSIZE;
-    st.blocks = (f->ip->size + 511) / 512;
+    st->size = f->ip->size; st->blksize = BSIZE;
+    st->blocks = (f->ip->size + 511) / 512;
     iunlock(f->ip);
   } else if (f->type == FD_PIPE) {
-    st.mode = 0010000 | 0600; st.nlink = 1; st.blksize = PGSIZE;
+    st->mode = 0010000 | 0600; st->nlink = 1; st->blksize = PGSIZE;
   } else return -9;
-  struct proc *p = myproc();
-  return copyout(p->pagetable, p->sz, addr, (char *)&st, sizeof(st)) < 0 ? -14 : 0;
+  return 0;
+}
+uint64 sys_linux_fstat(void)
+{
+  struct file *f;uint64 addr;argaddr(1,&addr);
+  if(argfd(0,0,&f)<0)return -9;
+  struct linux_stat st;int rc=linux_file_stat(f,&st);if(rc)return rc;
+  struct proc *p=myproc();
+  return copyout(p->pagetable,p->sz,addr,(char *)&st,sizeof(st))<0?-14:0;
+}
+
+// LoongArch glibc 使用 statx 实现 fstat；复用相同的真实文件元数据。
+struct linux_statx_time {long sec;uint nsec;int reserved;};
+struct linux_statx {
+  uint mask,blksize;uint64 attributes;
+  uint nlink,uid,gid;ushort mode,pad;
+  uint64 ino,size,blocks,attributes_mask;
+  struct linux_statx_time atime,btime,ctime,mtime;
+  uint rdev_major,rdev_minor,dev_major,dev_minor;
+  uint64 mnt_id;uint dio_mem_align,dio_offset_align;uint64 spare[12];
+};
+_Static_assert(sizeof(struct linux_statx)==256,"Linux statx ABI size");
+_Static_assert(__builtin_offsetof(struct linux_statx,atime)==64,"Linux statx time ABI");
+uint64 sys_linux_statx(void)
+{
+  int dirfd,flags,mask;uint64 address;char input[MAXPATH],path[MAXPATH];
+  argint(0,&dirfd);argint(2,&flags);argint(3,&mask);argaddr(4,&address);
+  if(flags&~(0x100|0x800|0x1000|0x6000) || (flags&0x6000)==0x6000 || (uint)mask&0x80000000U)return -22;
+  if(flags&(0x100|0x2000))return -95;
+  if(argstr(1,input,sizeof(input))<0)return -14;
+  struct linux_stat st;int rc,external=0;
+  if(!input[0]) {
+    struct proc *p=myproc();
+    if(!(flags&0x1000))return -2;
+    if(dirfd<0 || dirfd>=NOFILE || !p->ofile[dirfd])return -9;
+    struct file *f=p->ofile[dirfd];external=f->type==FD_EXT4;
+    rc=linux_file_stat(f,&st);
+  } else {
+    rc=linux_resolve_at(dirfd,input,path);if(rc)return rc;
+    struct file metadata;memset(&metadata,0,sizeof(metadata));
+    begin_op();
+    struct inode *ip=linux_overlay_compatible(path)?namei(path):0;
+    if(ip){metadata.type=FD_INODE;metadata.ip=ip;}
+    else {
+      metadata.type=FD_EXT4;external=1;
+      rc=linux_ext4_open(path,&metadata.ext4_volume,&metadata.ext4_inode);
+      if(rc){end_op();return -2;}
+    }
+    rc=linux_file_stat(&metadata,&st);
+    if(ip)iput(ip);
+    end_op();
+  }
+  if(rc)return rc;
+  struct linux_statx sx;memset(&sx,0,sizeof(sx));
+  sx.mask=external?0x7ff:0x71f;sx.blksize=st.blksize;
+  sx.nlink=st.nlink;sx.uid=st.uid;sx.gid=st.gid;sx.mode=st.mode;
+  sx.ino=st.ino;sx.size=st.size;sx.blocks=st.blocks;
+  sx.atime.sec=st.atime;sx.mtime.sec=st.mtime;sx.ctime.sec=st.ctime;
+  sx.dev_minor=st.dev;
+  struct proc *p=myproc();
+  return copyout(p->pagetable,p->sz,address,(char *)&sx,sizeof(sx))<0?-14:0;
 }
 
 uint64
