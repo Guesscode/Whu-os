@@ -11,7 +11,7 @@ static uint64 iocsr_read(uint32 reg)
 { uint64 v;asm volatile("iocsrrd.d %0, %1":"=r"(v):"r"(reg));return v; }
 static volatile uchar *const pic=(void *)0x8000000010000000UL;
 static uint64 sources;
-void plic_platform_init(void)
+void platform_irq_init(void)
 {
   sources=0;
   *(volatile uint64 *)(pic+0x20)=~0UL;
@@ -30,14 +30,14 @@ void plic_platform_init(void)
   iocsr32(0x1600,(uint32)sources);iocsr32(0x1604,sources>>32);
   *(volatile uint64 *)(pic+0x20)=~sources;
 }
-void plic_enable(uint irq)
+void platform_irq_enable(uint irq)
 {
   sources|=1UL<<irq;
   iocsr32(0x1600,(uint32)sources);iocsr32(0x1604,sources>>32);
   *(volatile uint64 *)(pic+0x20)=~sources;
 }
-void plicinithart(void) { }
-int plic_claim(void)
+void platform_irq_init_cpu(void) { }
+int platform_irq_claim(void)
 {
   uint64 pending=iocsr_read(0x1800);
   if(!pending)return 0;
@@ -47,5 +47,5 @@ int plic_claim(void)
   iocsr64(0x1800,1UL<<irq);
   return irq;
 }
-void plic_complete(int irq)
+void platform_irq_complete(int irq)
 { (void)irq;io_fence(); }

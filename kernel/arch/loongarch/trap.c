@@ -21,9 +21,9 @@ static int devintr(uint64 status)
   if(status&(1UL<<11)){boot_clock_tick((la_prmd()&3)==3);return 2;}
   if(status&(1UL<<12)){arch_ipi_ack();return 1;}
   if(status&0x3fc) {
-    int irq=plic_claim();
+    int irq=platform_irq_claim();
     if(irq && !irq_dispatch(irq))printk("unexpected external IRQ %d\n",irq);
-    if(irq)plic_complete(irq);
+    if(irq)platform_irq_complete(irq);
     return 1;
   }
   // ECODE=0 已确定是异步中断。进入后设备可以撤销 pending，不能把空快照

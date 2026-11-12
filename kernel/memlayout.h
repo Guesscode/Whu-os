@@ -11,7 +11,6 @@
 #define VIRTIO0 platform_virtio_base[0]
 #define VIRTIO1 platform_virtio_base[1]
 #define VIRTIO0_IRQ 1
-#define VIRTIO1_IRQ 2
 #define PLIC platform_plic_base
 #define TRAMPOLINE (MAXVA - PGSIZE)
 #define KSTACK_PAGES 2

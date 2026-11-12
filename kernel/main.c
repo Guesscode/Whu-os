@@ -16,8 +16,8 @@ void kernel_main(void)
     printk("WHU-OS %s boot-hwid=%lu cpus=%u hz=%lu dtb=%lu bytes\n",
       ARCH_NAME,boot_hartid,boot_info.cpu_count,
       clock_frequency(),boot_info.resources.dtb_size);
-    kinit();kvminit();procinit();trapinit();irqinit();
-    kvminithart();trapinithart();plicinithart();boot_realtime_init();
+    kinit();kvminit();procinit();trapinit();irq_init();
+    kvminithart();trapinithart();platform_irq_init_cpu();boot_realtime_init();
     binit();iinit();fileinit();virtio_disk_init();virtio_ro_init();userinit();
     boot_cpu_online();
     printk("cpu %d hwid=%lu online timer=%s\n",cpuid(),boot_hartid,
@@ -28,7 +28,7 @@ void kernel_main(void)
     printk("BOOT: online=0x%lx scheduler-ready\n",(uint64)boot_online_mask);
     boot_release_scheduler();    // 释放调度器，次核 CPU 现在可以进入调度器。
   } else {
-    kvminithart();trapinithart();plicinithart();
+    kvminithart();trapinithart();platform_irq_init_cpu();
     boot_cpu_online();
     printk("cpu %d hwid=%lu online\n",cpuid(),(uint64)cpuid());
     boot_wait_scheduler();

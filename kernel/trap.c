@@ -178,21 +178,15 @@ devintr()
     // this is a supervisor external interrupt, via PLIC.
 
     // irq indicates which device interrupted.
-    int irq = plic_claim();
+    int irq = platform_irq_claim();
 
-    if (irq == UART0_IRQ) {
-      uartintr();
-    } else if (irq == VIRTIO0_IRQ) {
-      virtio_disk_intr();
-    } else if (irq) {
-      printk("unexpected interrupt irq=%d\n", irq);
-    }
+    if(irq && !irq_dispatch(irq))printk("unexpected interrupt irq=%d\n",irq);
 
     // the PLIC allows each device to raise at most one
     // interrupt at a time; tell the PLIC the device is
     // now allowed to interrupt again.
     if (irq)
-      plic_complete(irq);
+      platform_irq_complete(irq);
 
     return 1;
   } else if (scause == 0x8000000000000001UL) {

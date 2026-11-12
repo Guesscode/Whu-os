@@ -6,10 +6,10 @@ int irq_register(uint,irq_handler,void *);
 int irq_dispatch(uint);
 uint64 irq_registered_mask(void);
 // Public initialization and platform controller operations; see the instruction map.
-void irqinit(void);
-void plic_platform_init(void);
-void plic_enable(uint);
-void plicinithart(void);
-int plic_claim(void);
-void plic_complete(int);
+void irq_init(void);
+void platform_irq_init(void);
+void platform_irq_enable(uint);
+void platform_irq_init_cpu(void);
+int platform_irq_claim(void);
+void platform_irq_complete(int);
 #endif

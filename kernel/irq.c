@@ -15,7 +15,7 @@ int irq_register(uint source,irq_handler handler,void *context)
     if(owners[source][i].handler==handler && owners[source][i].context==context)return -17;
     if(!owners[source][i].handler) {
       owners[source][i]=(struct owner){handler,context};enabled|=1UL<<source;
-      io_fence();if(controller_ready)plic_enable(source);return 0;
+      io_fence();if(controller_ready)platform_irq_enable(source);return 0;
     }
   }
   return -28;
@@ -27,9 +27,9 @@ int irq_dispatch(uint source)
   for(uint i=0;i<4 && owners[source][i].handler;i++)owners[source][i].handler(owners[source][i].context);
   return 1;
 }
-void irqinit(void)
+void irq_init(void)
 {
   if(irq_register(platform_uart_irq,console_irq,0))panic("UART IRQ owner");
-  plic_platform_init();controller_ready=1;
-  for(uint i=1;i<64;i++)if(enabled&(1UL<<i))plic_enable(i);
+  platform_irq_init();controller_ready=1;
+  for(uint i=1;i<64;i++)if(enabled&(1UL<<i))platform_irq_enable(i);
 }
