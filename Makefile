@@ -71,6 +71,7 @@ $(KERNEL): $(OBJECTS) $(LINKER)
 NAMES := cat echo forktest grep init kill ln ls mkdir rm sh stressfs usertests grind wc zombie logstress basic_run basic_prep linux_p0 linux_elf linux_static linux_dyn dynmain dyninterp linux_probe abi_test forphan dorphan sync fp_test bench
 NAMES += linux_names
 NAMES += linux_vmtest linux_vm
+NAMES += linux_run
 UPROGS := $(addprefix $(B)/user/_,$(NAMES))
 ULIB := $(addprefix $(B)/user/,ulib.o usys.o printf.o umalloc.o)
 KERNEL_HEADERS := $(shell find kernel -type f -name '*.h' | sort)
