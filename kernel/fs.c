@@ -42,6 +42,8 @@ void
 fsinit(int dev)
 {
   readsb(dev, &sb);
+  if (sb.magic == FSMAGIC_V1)
+    panic("native fs v1: rebuild separate image");
   if (sb.magic != FSMAGIC)
     panic("invalid file system");
   initlog(dev, &sb);
@@ -692,6 +694,14 @@ static struct inode *
 namex(char *path, int nameiparent, char *name)
 {
   struct inode *ip, *next;
+
+  // Reject an overlong component before looking up any truncated prefix.
+  // Exact DIRSIZ-byte names remain valid non-NUL-terminated disk fields.
+  int len = 0;
+  for (char *s = path; *s; s++) {
+    if (*s == '/') len = 0;
+    else if (++len > DIRSIZ) return 0;
+  }
 
   if (*path == '/')
     ip = iget(ROOTDEV, ROOTINO);

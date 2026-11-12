@@ -73,10 +73,17 @@ basic-docker-loongarch-qemu-0DDjB4jY
 - `statx` 复用真实原生/ext4 元数据并检查 path/fd/flags/error，但不表示完整
   Linux 文件系统语义。
 
+## 阶段 1 增量
+
+2026-11-13 的独立阶段 1 Docker 验收：两架构各 56/64，musl / glibc 的 `openat`
+新增通过，原 54 个通过身份全部保留。原生名称分量上限为 62 字节，路径仍受
+`MAXPATH=128` 限制；盘格式变更与验证见[名称契约](native-filenames.md)。
+这一结果不包含阶段 2 的内存映射实现。
+
 ## 剩余限制
 
 - 只读 ext4 与可写 xv6 层是受限联合视图，没有通用 copy-up、whiteout、完整符号
-  链接、长可写文件名或 mount 语义。
+  链接、Linux 完整名称长度或 mount 语义。
 - mmap 只支持受限私有匿名映射；clone 只接受不共享地址空间且带 SIGCHLD 的形式。
 - 未支持 syscall 返回对应错误，不伪造成功。ext4 metadata checksum 尚未完整验证，
   当前只使用已核验的官方镜像。
