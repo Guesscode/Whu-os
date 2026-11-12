@@ -309,6 +309,9 @@ kexec(char *path, char **argv, char **envp)
   safestrcpy(p->name, last, sizeof(p->name));
 
   // Commit to the user image.
+  arch_icache_sync();
+  memset(p->trapframe->fregs, 0, sizeof(p->trapframe->fregs));
+  p->trapframe->fcsr = 0;
   oldpagetable = p->pagetable;
   push_off();
   aspace_leave(&p->mm);

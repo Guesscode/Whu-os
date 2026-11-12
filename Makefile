@@ -68,7 +68,7 @@ $(KERNEL): $(OBJECTS) $(LINKER)
 	$(OBJDUMP) -d $@ > $(B)/kernel.asm
 	$(OBJDUMP) -t $@ > $(B)/kernel.sym
 
-NAMES := cat echo forktest grep init kill ln ls mkdir rm sh stressfs usertests grind wc zombie logstress basic_run basic_prep linux_p0 linux_elf linux_static linux_dyn dynmain dyninterp linux_probe abi_test forphan dorphan sync
+NAMES := cat echo forktest grep init kill ln ls mkdir rm sh stressfs usertests grind wc zombie logstress basic_run basic_prep linux_p0 linux_elf linux_static linux_dyn dynmain dyninterp linux_probe abi_test forphan dorphan sync fp_test
 UPROGS := $(addprefix $(B)/user/_,$(NAMES))
 ULIB := $(addprefix $(B)/user/,ulib.o usys.o printf.o umalloc.o)
 KERNEL_HEADERS := $(shell find kernel -type f -name '*.h' | sort)
@@ -93,6 +93,9 @@ $(B)/user/usys.o: $(B)/user/usys.S $(B)/user-config.stamp
 	$(CC) $(UFLAGS) -c -o $@ $<
 $(B)/user/_%: $(B)/user/%.o $(ULIB) user/user.ld
 	$(LD) $(LDFLAGS) -T user/user.ld -o $@ $< $(ULIB)
+	perl -0777 -pi -e 'substr($$_,7,2)="\xff\x01"' $@
+$(B)/user/_fp_test: $(B)/user/fp_test.o $(B)/user/fpstate.o $(ULIB) user/user.ld
+	$(LD) $(LDFLAGS) -T user/user.ld -o $@ $(filter %.o,$^)
 	perl -0777 -pi -e 'substr($$_,7,2)="\xff\x01"' $@
 $(B)/user/_linux_probe: $(B)/user/linux_probe.o $(ULIB) user/user.ld
 	$(LD) $(LDFLAGS) -T user/user.ld -o $@ $< $(ULIB)
