@@ -21,6 +21,18 @@ Docker Desktop 客户端；客户端不能 bind WSL 路径时，同时设置
 缺少验证器均不计通过。`basic-compare.py` 按架构、libc 和测例身份核对已知通过项，
 不能只比较总数。
 
+可加 `--shared` 在同一个单核 QEMU 和同一原生磁盘快照中顺序运行全部测例：
+
+```sh
+bash scripts/boot/docker-basic.sh riscv-qemu /path/to/oscomp-preliminary-riscv64.img --shared
+bash scripts/boot/docker-basic.sh loongarch-qemu /path/to/oscomp-preliminary-loongarch64.img --shared
+```
+
+运行器为每项切分串口输出、匹配真实子进程状态并等到 shell 返回；超时后停止发送
+后续命令并将其标为 `not-run`，避免混用输出。timeout / not-run / exec-failed 使
+执行入口返回非零；预期的已知能力失败仍由逐项基线比较器判断。此模式检查状态残留，
+不代表多核同时执行测试。Docker basic / smoke 均记录镜像 ID 和实际源码散列。
+
 ## 入口阶段已归档结果
 
 | 画像 | musl | glibc | 合计 |
@@ -87,6 +99,10 @@ basic-docker-loongarch-qemu-0DDjB4jY
 [映射契约](linux-memory-mapping.md)。基线已晋升为两架构各 60 个通过身份。
 剩余 mount 非零退出、umount 跳过卸载导致验证失败，各涉及两套 libc；按照用户
 选择保持现有测试环境，资源缺口见[挂载说明](mount-resources.md)。
+
+同一候选的 `--shared` 两架构也各 60/64，按晋升后的 60 项基线再比较均无回退。
+日志分别为 `logs/run/final/basic-docker-riscv-qemu-ezCXvkJX` 和
+`logs/run/final/basic-docker-loongarch-qemu-DZN0rNmC`。
 
 ## 剩余限制
 
