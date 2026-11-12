@@ -16,7 +16,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 ## Linux 已分派接口
 
-阶段 0 核对的分派表共 **30 个入口**。相同函数可承接多个入口，例如 `exit` 与
+阶段 2A 后分派表共 **31 个入口**（阶段 0 为 30 个）。相同函数可承接多个入口，例如 `exit` 与
 `exit_group`，两者不意味着已经实现线程组。
 
 | 编号 | 调用 | 当前能力与限制 |
@@ -40,21 +40,24 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 160 | `uname` | 返回当前架构及兼容 ABI 标识，不表示内核源自所报 Linux 版本 |
 | 172、173 | `getpid`、`getppid` | 读取进程及父进程身份 |
 | 214 | `brk` | 堆位于镜像 / 解释器 / 栈之后，增长上限 32 MiB；失败返回原 break |
+| 215 | `munmap` | 解除 mmap 区域，支持部分解除及区间拆分；不解除 ELF / 堆 / 栈 |
 | 220 | `clone` | 只接受 flags=`SIGCHLD`（17），复制独立地址空间；可传 16 字节对齐的新栈，不支持 `CLONE_VM` / 线程 |
 | 221 | `execve` | 已支持 path / argv / envp 并进入共享 ELF 装载器；失败当前统一返回 `ENOENT`，错误码尚未完整细分 |
 | 222 | `mmap` | 仅受限匿名私有映射，详见下节 |
 | 260 | `wait4` | 支持指定正 pid 或 -1、可选 `WNOHANG`；不支持进程组等待或非空 rusage |
 
-`mount`（40）、`umount2`（39）、`munmap`（215）、`mprotect`（226）尚未分派。
+`mount`（40）、`umount2`（39）、`mprotect`（226）尚未分派。
 `faccessat`（48）、`set_tid_address`（96）、`set_robust_list`（99）也未实现；
 当前 basic 验证器允许真实 loader 的这些探测日志，不代表相应 syscall 完成。
 
 ## 内存边界
 
-`brk` 在 fork 中继承，成功 exec 后重置；分配失败返回原 break。当前 `mmap`
-仅接受 addr=0、flags=`MAP_PRIVATE | MAP_ANONYMOUS`（0x22）、fd=-1、offset=0，
-单次长度不超过 32 MiB，保护位仅可包含 R/W/X 且必须可读。映射立即分配，位于
-堆预留区及当前地址上界之后，没有区间复用、文件映射或解除映射能力。
+`brk` 在 fork 中继承，成功 exec 后重置；分配失败返回原 break。阶段 2A 的 `mmap`
+支持 flags=`MAP_PRIVATE | MAP_ANONYMOUS`（0x22）、fd=-1、offset=0，允许忽略
+非固定地址提示。单次长度不超过 32 MiB，保护位仅可包含 R/W/X 且必须可读。
+每进程最多 32 个映射区间，立即分配，在堆预留区之后寻找可用空洞；`munmap` 支持
+部分解除、拆分和空洞复用，fork / exec / exit 维护其生命周期。文件映射将在阶段 2B
+扩展；边界与错误码见[映射契约](linux-memory-mapping.md)。
 
 Linux 的 `vmfault` 不为地址空洞补页。ELF 装载器本身仍连续分配至段末，段间空白
 可能已有页和宽于 ELF 段的权限；这与“空洞访问不会自动懒分配”不是一回事，不能

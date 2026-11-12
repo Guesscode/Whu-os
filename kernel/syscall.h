@@ -49,6 +49,7 @@
 #define LINUX_SYS_getpid      172
 #define LINUX_SYS_getppid     173
 #define LINUX_SYS_brk         214
+#define LINUX_SYS_munmap      215
 #define LINUX_SYS_clone       220
 #define LINUX_SYS_execve      221
 #define LINUX_SYS_mmap        222

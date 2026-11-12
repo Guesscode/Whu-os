@@ -70,6 +70,7 @@ $(KERNEL): $(OBJECTS) $(LINKER)
 
 NAMES := cat echo forktest grep init kill ln ls mkdir rm sh stressfs usertests grind wc zombie logstress basic_run basic_prep linux_p0 linux_elf linux_static linux_dyn dynmain dyninterp linux_probe abi_test forphan dorphan sync fp_test bench
 NAMES += linux_names
+NAMES += linux_vmtest linux_vm
 UPROGS := $(addprefix $(B)/user/_,$(NAMES))
 ULIB := $(addprefix $(B)/user/,ulib.o usys.o printf.o umalloc.o)
 KERNEL_HEADERS := $(shell find kernel -type f -name '*.h' | sort)
@@ -108,6 +109,9 @@ $(B)/user/_linux_elf: user/linux_elf.c $(B)/user-config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(UFLAGS) -nostdlib -static -no-pie -Wl,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
 $(B)/user/_linux_names: user/linux_names.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -nostdlib -static -no-pie -Wl,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_vmtest: user/linux_vmtest.c $(B)/user-config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(UFLAGS) -nostdlib -static -no-pie -Wl,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
 $(B)/user/_basic_prep: $(B)/user/basic_prep.o

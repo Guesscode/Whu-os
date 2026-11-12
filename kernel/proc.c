@@ -129,6 +129,7 @@ found:
   p->syscall_abi = ABI_XV6;
   p->linux_brk_min = 0;
   p->linux_brk = 0;
+  memset(p->vma, 0, sizeof(p->vma));
   safestrcpy(p->linux_cwd, "/", sizeof(p->linux_cwd));
   p->user_ticks = p->system_ticks = 0;
   p->child_user_ticks = p->child_system_ticks = 0;
@@ -277,9 +278,18 @@ kclone(uint64 child_stack)
   if ((np = allocproc()) == 0) {
     return -1;
   }
+  // USED is not runnable. File-backed VM copies may sleep; do not hold the
+  // child's scheduler spinlock across allocation or file reference work.
+  release(&np->lock);
 
   // Copy user memory from parent to child.
-  if (uvmcopy(p->pagetable, np->pagetable, p->sz) < 0) {
+  uint64 ordinary = p->sz;
+  if (p->syscall_abi == ABI_LINUX && ordinary > linux_mmap_base(p))
+    ordinary = linux_mmap_base(p);
+  np->sz = p->sz;
+  if (uvmcopy(p->pagetable, np->pagetable, ordinary) < 0 ||
+      linux_mmap_fork(p, np) < 0) {
+    acquire(&np->lock);
     freeproc(np);
     release(&np->lock);
     return -1;
@@ -306,8 +316,6 @@ kclone(uint64 child_stack)
   safestrcpy(np->name, p->name, sizeof(p->name));
 
   pid = np->pid;
-
-  release(&np->lock);
 
   acquire(&wait_lock);
   np->parent = p;
@@ -351,6 +359,12 @@ kexit(int status)
 
   if (p == initproc)
     panic("init exiting");
+
+  if (linux_mmap_clear(p, 1) < 0) {
+    printk("mmap: exit writeback failed pid=%d\n", p->pid);
+    status = -1;
+    linux_mmap_clear(p, 0);
+  }
 
   // Close all open files.
   for (int fd = 0; fd < NOFILE; fd++) {

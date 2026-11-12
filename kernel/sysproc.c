@@ -29,7 +29,6 @@ sys_linux_exit(void)
 
 // Linux brk 的失败结果是原 break，不是 -errno。
 // 临时布局将堆放在解释器及栈之后；限制堆大小以防耗尽整个内核。
-#define LINUX_BRK_LIMIT (32ULL * 1024 * 1024)
 uint64
 sys_linux_brk(void)
 {
@@ -50,8 +49,6 @@ sys_linux_brk(void)
   return requested;
 }
 
-// Initial mmap implementation: private anonymous mappings, eagerly allocated.
-// Reserve the preceding 32 MiB for brk so the two allocators never overlap.
 uint64
 sys_linux_mmap(void)
 {
@@ -59,19 +56,15 @@ sys_linux_mmap(void)
   uint64 addr, len, prot, flags, fd, off;
   argaddr(0, &addr); argaddr(1, &len); argaddr(2, &prot);
   argaddr(3, &flags); argaddr(4, &fd); argaddr(5, &off);
-  if (!len || len > LINUX_BRK_LIMIT || (prot & ~7ULL) ||
-      flags != 0x22 || fd != ~0ULL || off || addr)
-    return -22;
-  if (!(prot & 1) || ((prot & 2) && !(prot & 1)))
-    return -95; // unsupported protection, not a silently widened mapping
-  uint64 base = PGROUNDUP(p->linux_brk_min + LINUX_BRK_LIMIT);
-  if (base < PGROUNDUP(p->sz)) base = PGROUNDUP(p->sz);
-  uint64 end = base + PGROUNDUP(len);
-  if (end < base || end >= TRAPFRAME) return -12;
-  int perm = ((prot & 2) ? PTE_W : 0) | ((prot & 4) ? PTE_X : 0);
-  if (!uvmalloc(p->pagetable, base, end, perm)) return -12;
-  p->sz = end;
-  return base;
+  return linux_mmap(p, addr, len, prot, flags, fd, off);
+}
+
+uint64
+sys_linux_munmap(void)
+{
+  uint64 addr, len;
+  argaddr(0, &addr); argaddr(1, &len);
+  return linux_munmap(myproc(), addr, len);
 }
 
 uint64

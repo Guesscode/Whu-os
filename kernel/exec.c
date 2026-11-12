@@ -304,6 +304,10 @@ kexec(char *path, char **argv, char **envp)
     p->trapframe->a1 = sp;
   }
 
+  // All fallible image construction is complete. A failed mapping writeback
+  // leaves the old address space intact, and the new image is discarded.
+  if (linux_mmap_clear(p, 1) < 0) goto bad;
+
   // Save program name for debugging.
   for (last = s = path; *s; s++)
     if (*s == '/')
