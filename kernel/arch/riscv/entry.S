@@ -1,21 +1,22 @@
-        # qemu -kernel loads the kernel at 0x80000000
-        # and causes each hart (i.e. CPU) to jump there.
-        # kernel.ld causes the following code to
-        # be placed at 0x80000000.
-.section .text
-.global _entry
+#include "param.h"
+.section .text.entry
+.globl _entry
 _entry:
-        # set up a stack for C.
-        # stack0 is declared in start.c,
-        # with a 4096-byte stack per CPU.
-        # sp = stack0 + ((hartid + 1) * 4096)
+        li a2, 0
+        j setup
+.globl _secondary_entry
+_secondary_entry:
+        li a2, 1
+setup:
+        csrci sstatus, 2
+        la t0, boot_early_park
+        csrw stvec, t0
+        mv tp, a0
+        li t0, NCPU
+        bgeu tp, t0, boot_bad_cpu
         la sp, stack0
-        li a0, 1024*4
-        csrr a1, mhartid
-        addi a1, a1, 1
-        mul a0, a0, a1
-        add sp, sp, a0
-        # jump to start() in start.c
+        addi t0, tp, 1
+        slli t0, t0, 13
+        add sp, sp, t0
         call start
-spin:
-        j spin
+        j boot_early_park

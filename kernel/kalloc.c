@@ -1,82 +1,95 @@
-// Physical memory allocator, for user processes,
-// kernel stacks, page-table pages,
-// and pipe buffers. Allocates whole 4096-byte pages.
-
 #include "types.h"
 #include "param.h"
+#include "arch.h"
 #include "memlayout.h"
 #include "spinlock.h"
-#include "arch.h"
 #include "defs.h"
+#include "boot/boot.h"
 
-void freerange(void *pa_start, void *pa_end);
+struct run { struct run *next; };
 
-extern char end[]; // first address after kernel.
-                   // defined by kernel.ld.
-
-struct run {
-  struct run *next;
-};
-
-struct {
+static struct {
   struct spinlock lock;
-  struct run *freelist;
+  struct run *free;
+  struct boot_range usable[BOOT_MAX_RAM + BOOT_MAX_RESERVED];
+  uint usable_count;
 } kmem;
 
-void
-kinit()
+static void add_usable(uint64 first, uint64 end)
 {
-  initlock(&kmem.lock, "kmem");
-  freerange(end, (void *)PHYSTOP);
+  if (first > ~0UL - (PGSIZE - 1))
+    return;
+  first = PGROUNDUP(first);
+  end = PGROUNDDOWN(end);
+  if (first >= end)
+    return;
+  if (kmem.usable_count == BOOT_MAX_RAM + BOOT_MAX_RESERVED)
+    panic("usable memory capacity");
+  kmem.usable[kmem.usable_count++] = (struct boot_range){first, end};
+  for (uint64 pa = first; pa < end; pa += PGSIZE) {
+    struct run *r = (void *)pa_to_kva(pa);
+    r->next = kmem.free;
+    kmem.free = r;
+  }
 }
 
-void
-freerange(void *pa_start, void *pa_end)
+void kinit(void)
 {
-  char *p;
-  p = (char *)PGROUNDUP((uint64)pa_start);
-  for (; p + PGSIZE <= (char *)pa_end; p += PGSIZE)
-    kfree(p);
+  initlock(&kmem.lock, "pages");
+  const struct boot_resources *b = &boot_info.resources;
+  for (uint i = 0; i < b->ram_count; i++) {
+    uint64 cursor = b->ram[i].start, end = b->ram[i].end;
+    for (uint j = 0; j < b->reserved_count && cursor < end; j++) {
+      uint64 lo = PGROUNDDOWN(b->reserved[j].start);
+      if (b->reserved[j].end > ~0UL - (PGSIZE - 1))
+        panic("reserved memory overflow");
+      uint64 hi = PGROUNDUP(b->reserved[j].end);
+      if (hi <= cursor || lo >= end)
+        continue;
+      if (lo > cursor)
+        add_usable(cursor, lo < end ? lo : end);
+      if (hi > cursor)
+        cursor = hi;
+    }
+    add_usable(cursor, end);
+  }
 }
 
-// Free the page of physical memory pointed at by pa,
-// which normally should have been returned by a
-// call to kalloc().  (The exception is when
-// initializing the allocator; see kinit above.)
-void
-kfree(void *pa)
+static int owns_page(uint64 pa)
 {
-  struct run *r;
+  if (pa & (PGSIZE - 1))
+    return 0;
+  uint lo = 0, hi = kmem.usable_count;
+  while (lo < hi) {
+    uint mid = lo + (hi - lo) / 2;
+    if (pa < kmem.usable[mid].start)
+      hi = mid;
+    else if (pa >= kmem.usable[mid].end)
+      lo = mid + 1;
+    else
+      return 1;
+  }
+  return 0;
+}
 
-  if (((uint64)pa % PGSIZE) != 0 || (char *)pa < end || (uint64)pa >= PHYSTOP)
-    panic("kfree");
-
-  // Fill with junk to catch dangling refs.
-  memset(pa, 1, PGSIZE);
-
-  r = (struct run *)pa;
-
+void *kalloc(void)
+{
   acquire(&kmem.lock);
-  r->next = kmem.freelist;
-  kmem.freelist = r;
+  struct run *r = kmem.free;
+  if (r)
+    kmem.free = r->next;
   release(&kmem.lock);
+  return r;
 }
 
-// Allocate one 4096-byte page of physical memory.
-// Returns a pointer that the kernel can use.
-// Returns 0 if the memory cannot be allocated.
-void *
-kalloc(void)
+void kfree(void *p)
 {
-  struct run *r;
-
+  if (!p || pa_to_kva(kva_to_pa((uint64)p)) != (uint64)p ||
+      !owns_page(kva_to_pa((uint64)p)))
+    panic("kfree: page not owned by allocator");
+  struct run *r = p;
   acquire(&kmem.lock);
-  r = kmem.freelist;
-  if (r)
-    kmem.freelist = r->next;
+  r->next = kmem.free;
+  kmem.free = r;
   release(&kmem.lock);
-
-  if (r)
-    memset((char *)r, 5, PGSIZE); // fill with junk
-  return (void *)r;
 }

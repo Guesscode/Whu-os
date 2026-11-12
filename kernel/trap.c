@@ -5,9 +5,8 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "boot/boot.h"
 
-struct spinlock tickslock;
-uint ticks;
 
 extern char trampoline[], uservec[];
 
@@ -16,17 +15,12 @@ void kernelvec();
 
 extern int devintr();
 
-void
-trapinit(void)
-{
-  initlock(&tickslock, "time");
-}
-
 // set up to take exceptions and traps while in the kernel.
 void
 trapinithart(void)
 {
   w_stvec((uint64)kernelvec);
+  arch_timer_init();
 }
 
 //
@@ -164,24 +158,9 @@ kerneltrap()
 }
 
 void
-clockintr()
+clockintr(void)
 {
-  struct proc *p = myproc();
-  if (p) {
-    if (r_sstatus() & SSTATUS_SPP) p->system_ticks++;
-    else p->user_ticks++;
-  }
-  if (cpuid() == 0) {
-    acquire(&tickslock);
-    ticks++;
-    wakeup(&ticks);
-    release(&tickslock);
-  }
-
-  // ask for the next timer interrupt. this also clears
-  // the interrupt request. 1000000 is about a tenth
-  // of a second.
-  w_stimecmp(r_time() + 1000000);
+  boot_clock_tick(!(r_sstatus() & SSTATUS_SPP));
 }
 
 // check if it's an external interrupt or software interrupt,
@@ -215,6 +194,9 @@ devintr()
       plic_complete(irq);
 
     return 1;
+  } else if (scause == 0x8000000000000001UL) {
+    arch_ipi_ack();
+    return 1;
   } else if (scause == 0x8000000000000005L) {
     // timer interrupt.
     clockintr();
@@ -222,4 +204,13 @@ devintr()
   } else {
     return 0;
   }
+}
+
+void arch_user_return(void)
+{
+  extern char userret[];
+  prepare_return();
+  uint64 address=TRAMPOLINE+(userret-trampoline);
+  ((void (*)(uint64))address)(MAKE_SATP(myproc()->pagetable));
+  panic("user return returned");
 }

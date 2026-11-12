@@ -7,13 +7,14 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "fs.h"
+#include "boot/boot.h"
 
 /*
  * the kernel's page table.
  */
 pagetable_t kernel_pagetable;
 
-extern char etext[]; // kernel.ld sets this to end of kernel code.
+extern char etext[], erodata[];
 
 extern char trampoline[]; // trampoline.S
 
@@ -40,9 +41,17 @@ kvmmake(void)
   // map kernel text executable and read-only.
   kvmmap(kpgtbl, KERNBASE, KERNBASE, (uint64)etext - KERNBASE, PTE_R | PTE_X);
 
-  // map kernel data and the physical RAM we'll make use of.
-  kvmmap(kpgtbl, (uint64)etext, (uint64)etext, PHYSTOP - (uint64)etext,
-         PTE_R | PTE_W);
+  // Keep rodata read-only, then direct-map every RAM range declared by firmware.
+  kvmmap(kpgtbl, (uint64)etext, (uint64)etext,
+         (uint64)erodata - (uint64)etext, PTE_R);
+  for (uint i = 0; i < boot_info.resources.ram_count; i++) {
+    uint64 first = boot_info.resources.ram[i].start;
+    uint64 last = boot_info.resources.ram[i].end;
+    if (first < (uint64)erodata)
+      first = (uint64)erodata;
+    if (first < last)
+      kvmmap(kpgtbl, first, first, last - first, PTE_R | PTE_W);
+  }
 
   // map the trampoline for trap entry/exit to
   // the highest virtual address in the kernel.
@@ -76,13 +85,7 @@ kvminit(void)
 void
 kvminithart()
 {
-  // wait for any previous writes to the page table memory to finish.
-  sfence_vma();
-
-  w_satp(MAKE_SATP(kernel_pagetable));
-
-  // flush stale entries from the TLB.
-  sfence_vma();
+  arch_vm_activate(kernel_pagetable);
 }
 
 // Return the address of the PTE in page table pagetable

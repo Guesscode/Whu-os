@@ -1,5 +1,6 @@
 #include "types.h"
 #include "arch.h"
+#include "boot/boot.h"
 #include "defs.h"
 #include "param.h"
 #include "memlayout.h"
@@ -98,23 +99,14 @@ sys_linux_getppid(void)
 // not a claim that this kernel is built from Linux sources.
 struct linux_time { long sec; long subsec; };
 
-static uint64
-realtime_ns(void)
-{
-  // Reading the low register latches the high register in QEMU's goldfish RTC.
-  volatile uint *rtc = (volatile uint *)RTC0;
-  uint low = rtc[0];
-  uint high = rtc[1];
-  return ((uint64)high << 32) | low;
-}
-
 uint64
 sys_linux_gettimeofday(void)
 {
   uint64 addr, tz;
   argaddr(0, &addr); argaddr(1, &tz);
   struct proc *p = myproc();
-  uint64 ns = realtime_ns();
+  uint64 ns;int error=boot_realtime_ns(&ns);
+  if(error)return error;
   struct linux_time tv = { ns / 1000000000ULL, (ns % 1000000000ULL) / 1000 };
   if (addr && copyout(p->pagetable, p->sz, addr, (char *)&tv, sizeof(tv)) < 0)
     return -14;
@@ -132,8 +124,8 @@ sys_linux_clock_gettime(void)
   int clock;
   uint64 addr, ns;
   argint(0, &clock); argaddr(1, &addr);
-  if (clock == 0) ns = realtime_ns();
-  else if (clock == 1) ns = r_time() * 100; // QEMU virt timebase: 10 MHz
+  if (clock == 0) {int error=boot_realtime_ns(&ns);if(error)return error;}
+  else if (clock == 1) ns = clock_ticks_to_ns(r_time());
   else return -22;
   struct linux_time ts = { ns / 1000000000ULL, ns % 1000000000ULL };
   struct proc *p = myproc();
@@ -184,7 +176,7 @@ sys_linux_times(void)
                   p->child_user_ticks * 10, p->child_system_ticks * 10 };
   if (addr && copyout(p->pagetable, p->sz, addr, (char *)tms, sizeof(tms)) < 0)
     return -14;
-  return r_time() / 100000; // 100 Hz on QEMU's 10 MHz timebase
+  return r_time() / (clock_frequency()/100);
 }
 
 uint64
@@ -197,7 +189,7 @@ sys_linux_uname(void)
   safestrcpy(u.name[1], "xv6", 65);
   safestrcpy(u.name[2], "5.10.0", 65);
   safestrcpy(u.name[3], "xv6 Linux ABI", 65);
-  safestrcpy(u.name[4], "riscv64", 65);
+  safestrcpy(u.name[4], ARCH_NAME, 65);
   argaddr(0, &addr);
   struct proc *p = myproc();
   if (copyout(p->pagetable, p->sz, addr, (char *)&u, sizeof(u)) < 0)
