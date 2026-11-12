@@ -5,7 +5,7 @@
 [ADR 0005](../adr/0005-firmware-dual-architecture-entry.md)。入门背景见
 [第 02 讲](../lecture/02-architecture-and-headers.md)。
 
-## 1. 命名规则与本次整理
+## 1. 命名规则与前后对照
 
 公共名称表达“需要完成什么操作”；架构内部保留真实寄存器和指令名称。
 `intr_on()`、`r_sp()` 等名称能表达两种架构共有的含义，继续保留 xv6 的简洁风格。
@@ -18,7 +18,7 @@
 | `plic_claim()` | `platform_irq_claim()` | 获取待处理外部中断源，细节由平台决定 |
 | `plic_complete()` | `platform_irq_complete()` | 完成本次外部中断处理，细节由平台决定 |
 
-这次仅整理名称、声明归属及调用位置，不改变指令、控制器访问顺序或同步算法。
+这些公共名称只改变名称、声明归属及调用位置，不改变指令、控制器访问顺序或同步算法。
 没有保留旧名称别名，也没有引入运行期函数表或独立 HAL。
 RV 后端文件仍叫 `kernel/plic.c`，因为该文件操作的硬件确实是 PLIC。
 
@@ -163,7 +163,7 @@ LA 在分发 handler **之前**确认控制器 pending，这是现有实现为�
 
 ## 8. 验证方式
 
-本次名称整理的验收使用 `zhouzhouyi/os-contest:20260510` 中的双架构工具链和 QEMU。
+公共架构接口的验收使用 `zhouzhouyi/os-contest:20260510` 中的双架构工具链和 QEMU。
 每个命令均在容器私有源码副本中重新构建，磁盘使用 QEMU snapshot：
 
 ```sh
@@ -181,10 +181,10 @@ services 自检覆盖跨 CPU TLB / 指令同步与 IPI；用户测例覆盖异�
 2026-11-12 实测结果：两架构均重新构建成功，启动与六项用户命令均通过。
 实际 Docker 镜像 ID 为 `sha256:85dec949df7cef41fd03d30c6ad69f952204540e18d2c62bced9d2e262fef12d`。
 
-| 画像 | CPU 数 | 本轮结果 | 证据 |
+| 画像 | CPU 数 | 结果 | 证据 |
 | --- | --- | --- | --- |
-| `riscv-qemu` | 4 | 7/7 分组通过；services、ABI/ELF/FP 与 quick 集合通过 | [results.json](../../logs/run/smoke-docker-riscv-qemu-nQDMz8jP/guest/results.json)、[构建日志](../../logs/run/smoke-docker-riscv-qemu-nQDMz8jP/build.log) |
-| `loongarch-qemu` | 4 | 7/7 分组通过；包含 spurious IRQ 分类自检 | [results.json](../../logs/run/smoke-docker-loongarch-qemu-BRpKmDfu/guest/results.json)、[构建日志](../../logs/run/smoke-docker-loongarch-qemu-BRpKmDfu/build.log) |
+| `riscv-qemu` | 4 | 7/7 分组通过；services、ABI/ELF/FP 与 quick 集合通过 | `logs/run/smoke-docker-riscv-qemu-nQDMz8jP` |
+| `loongarch-qemu` | 4 | 7/7 分组通过；包含 spurious IRQ 分类自检 | `logs/run/smoke-docker-loongarch-qemu-BRpKmDfu` |
 
 分组指启动和 `abi_test`、`linux_p0`、`linux_static`、`linux_dyn`、`fp_test`、`usertests -q`。
 `usertests -q` 各自执行完整 quick 集合并输出 `ALL TESTS PASSED`，并非只运行其中一个子测例。

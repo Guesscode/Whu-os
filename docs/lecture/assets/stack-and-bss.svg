@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="650" viewBox="0 0 1120 650" role="img" aria-labelledby="title desc">
+<title id="title">启动栈与 BSS：清零不能清掉正在使用的栈</title><desc id="desc">示意布局，大小不按比例；实际边界由两个架构的链接脚本定义。</desc>
+<defs><marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 Z" fill="#64748b"/></marker></defs>
+<style>text{font-family:"Microsoft YaHei UI","Microsoft YaHei","Noto Sans CJK SC",sans-serif;fill:#17243b} .muted{fill:#53647d}</style>
+<rect width="1120" height="650" rx="16" fill="#f8fafc"/>
+<text x="30" y="43" font-size="25" text-anchor="start" font-weight="700">启动栈与 BSS：清零不能清掉正在使用的栈</text>
+<text x="30" y="76" font-size="15" text-anchor="start" font-weight="400" class="muted">示意布局，大小不按比例；实际边界由两个架构的链接脚本定义。</text>
+<text x="45" y="112" font-size="14" text-anchor="start" font-weight="400" class="muted">较低地址</text>
+<rect x="45" y="125" width="470" height="65" rx="12" fill="#eef2f6" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="280.0" y="163.1" font-size="16" text-anchor="middle" font-weight="600">.text / .rodata：代码与只读数据</text>
+<rect x="45" y="200" width="470" height="85" rx="12" fill="#e8f1ff" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="280.0" y="234.6" font-size="16" text-anchor="middle" font-weight="600">.data / .data.boot</text>
+<text x="280.0" y="261.6" font-size="16" text-anchor="middle" font-weight="400">已初始化数据与早期故障记录</text>
+<rect x="45" y="295" width="470" height="120" rx="12" fill="#e7f7ef" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="280.0" y="333.6" font-size="16" text-anchor="middle" font-weight="600">.bss.stack：独立栈段</text>
+<text x="280.0" y="360.6" font-size="16" text-anchor="middle" font-weight="400">每核 8 KiB 启动栈 + 2 KiB 异常栈</text>
+<text x="280.0" y="387.6" font-size="16" text-anchor="middle" font-weight="400">先有可用栈，才进入普通 C 函数</text>
+<rect x="45" y="425" width="470" height="120" rx="12" fill="#fff4df" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="280.0" y="463.6" font-size="16" text-anchor="middle" font-weight="600">普通 .bss</text>
+<text x="280.0" y="490.6" font-size="16" text-anchor="middle" font-weight="400">[bss_start, bss_end)</text>
+<text x="280.0" y="517.6" font-size="16" text-anchor="middle" font-weight="400">只清这个区间，建立零初始化状态</text>
+<text x="45" y="574" font-size="14" text-anchor="start" font-weight="400" class="muted">较高地址</text>
+<rect x="625" y="170" width="435" height="110" rx="12" fill="#e8f1ff" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="842.5" y="202.95" font-size="17" text-anchor="middle" font-weight="600">主核 start</text>
+<text x="842.5" y="230.95" font-size="17" text-anchor="middle" font-weight="400">安装早期向量 → boot_clear_bss</text>
+<text x="842.5" y="258.95" font-size="17" text-anchor="middle" font-weight="400">只执行一次全局清零</text>
+<rect x="625" y="332" width="435" height="100" rx="12" fill="#e7f7ef" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="842.5" y="373.95" font-size="17" text-anchor="middle" font-weight="600">次核 start</text>
+<text x="842.5" y="401.95" font-size="17" text-anchor="middle" font-weight="400">跳过全局清零，加入已有内核</text>
+<text x="625" y="305" font-size="16" text-anchor="start" font-weight="400" class="muted">栈段必须在清零区间之外</text>
+<path d="M625,485 L530,485" fill="none" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+<text x="630" y="479" font-size="16" text-anchor="start" font-weight="400">memset 只写普通 BSS</text>
+<text x="45" y="620" font-size="17" text-anchor="start" font-weight="400" class="muted">验证真实 ELF 的段边界，比只看数组声明更可靠。</text>
+</svg>

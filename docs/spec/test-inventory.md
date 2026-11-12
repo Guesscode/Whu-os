@@ -1,33 +1,90 @@
-# 初赛镜像部分测例清单
+# 测试资源与执行清单
 
-`scripts/inventory-image-cases.sh <镜像>` 使用 `debugfs` 只读读取 ext4，
-输出 TSV：libc、组别、组内序号、测例；序号保留脚本中的重复命令。
-LTP 序号只标识目录枚举位置，不保证与 shell glob 的执行顺序相同。
-BusyBox 项为命令表原始行，不是 `read` 处理转义和空白后的实际命令。它提取 `/musl`、`/glibc` 的 basic 清单、
-LTP 测试目录普通文件、libctest static/dynamic 脚本及 BusyBox 命令表。
+本文区分“磁盘中有什么”和“内核实际运行通过什么”。资源清单工具只读镜像，
+不启动测例；执行结果见[双架构验收](firmware-dual-entry-validation.md)和
+[basic 兼容性](basic-compatibility.md)。
 
-输出是**部分候选清单**，不包含 lua、网络、lmbench、iozone、cyclictest
-等组，不能用作总体覆盖率分母，更不代表任何测试已启动或通过。后续须
-结合完整测试入口和实际执行日志，区分启动、通过、失败和未支持。
+## 清单工具
 
-LTP 目录出现符号链接时工具拒绝继续，避免把与脚本 `[ -f ]` 语义不同的
-枚举误当成完整清单。它不挂载、不写入源镜像；需要宿主机 `debugfs`。
+`scripts/inventory-image-cases.sh <镜像>` 使用 `debugfs` 只读提取 `/musl`、
+`/glibc` 的 basic、LTP、libctest 和 BusyBox 候选，输出 libc、组别、序号与测例。
+它不包含 lua、网络、lmbench、iozone、cyclictest 等全部组，不能作为总体覆盖率
+分母。遇到 LTP 目录符号链接会拒绝继续，避免把不等价的枚举当成完整脚本行为。
 
-`scripts/basic-image-inventory.sh <镜像>` 单独提取两套 basic 脚本中的
-入口，检查每个文件可读取且可由 `readelf` 解析，输出路径、SHA-256 和
-ELF 解释器。它需要 `debugfs`、`readelf` 和 `sha256sum`，不执行测例，
-也不验证解释器是否存在。解析或读取出错时返回非零，输出可能不完整。
-对当前 RISC-V 评测盘，两套各 32 项，同名程序哈希均一致，64 项均请求
-`/lib/ld-linux-riscv64-lp64d.so.1`；盘根没有该路径。测试执行仍须单独统计。
-
-原始基线（`logs/run/basic-getpid-attempt.txt`）中，ext4 探针可读文件但
-`exec` 失败。之后已接入受限 ext4 exec 及 Linux ABI；最新逐项结果、
-运行口径和未支持项见 `docs/spec/basic-compatibility.md`。
-
-例如，将输出保存到忽略的日志目录：
+`scripts/basic-image-inventory.sh <镜像>` 提取两套 basic 清单，检查 ELF 可读取、
+记录 SHA-256 与解释器；需要 `debugfs`、`readelf`、`sha256sum`。它不执行程序，
+也不验证解释器是否在盘内。
 
 ```sh
 mkdir -p logs/run
+./scripts/basic-image-inventory.sh images/oscomp-preliminary-riscv64.img \
+  > logs/run/output_rv_basic_inventory.tsv
 ./scripts/inventory-image-cases.sh images/oscomp-preliminary-riscv64.img \
-  > logs/run/inventory_partial.tsv
+  > logs/run/output_rv_partial_inventory.tsv
 ```
+
+## RISC-V 测试资源
+
+- 工作镜像：`images/oscomp-preliminary-riscv64.img`。
+- 已核验 SHA-256：
+  `95973543db6b84a9a5e70f30da466ce292867aff5b689fb14c88dc9406e378b8`。
+- `/musl`、`/glibc` 各含 32 项 basic；程序请求
+  `/lib/ld-linux-riscv64-lp64d.so.1`。
+
+## LoongArch 测试资源
+
+项目沿用 `pre-2025` 测试源码和 `pre-20250615` 官方初赛磁盘：
+
+- 源码：<https://github.com/oscomp/testsuits-for-oskernel/tree/pre-2025>，
+  已核验提交 `8b58dd16d26d30f7c74d48d5832d870d3051b703`。
+- 官方压缩包：
+  <https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-la.img.xz>。
+- 工作副本：`images/oscomp-preliminary-loongarch64.img`。
+- 基线副本：`images/bak/oscomp-preliminary-loongarch64.img`。
+- 解压后大小：`4294967296` 字节（4 GiB）。
+
+```text
+sdcard-la.img.xz: 3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b
+oscomp-preliminary-loongarch64.img: 1aa79d03cf41e2a80ae4ed43771101c1e67ec8db41c3c20b77792fe6b1b85b50
+```
+
+2026-11-08 的资源核验确认两份本地镜像散列一致，`e2fsck -fn` 通过；
+`/musl`、`/glibc` 各有 12 个 `*_testcode.sh` 入口和 32 项 basic。抽查 ELF
+为 LoongArch ELF64，解释器为 `/lib64/ld-linux-loongarch-lp64d.so.1`。
+这些是资源完整性结果，不计入内核通过率。
+
+只读核验命令：
+
+```sh
+sha256sum images/oscomp-preliminary-loongarch64.img \
+  images/bak/oscomp-preliminary-loongarch64.img
+e2fsck -fn images/oscomp-preliminary-loongarch64.img
+./scripts/basic-image-inventory.sh images/oscomp-preliminary-loongarch64.img \
+  > logs/run/output_la_basic_inventory.tsv
+./scripts/inventory-image-cases.sh images/oscomp-preliminary-loongarch64.img \
+  > logs/run/output_la_partial_inventory.tsv
+```
+
+需要 `e2fsprogs`、`binutils`，并让 `debugfs`、`e2fsck` 位于 `PATH`。
+镜像被 Git 忽略，切换分支会保留本机文件，新克隆不会自带；缺失时应从官方 URL
+下载并先后核对压缩包与解压镜像，不能覆盖已有磁盘或用其他年份镜像替代。
+
+## 实际执行入口
+
+```sh
+# 双架构构建、入口、多核、ABI/ELF/FP、usertests、故障及性能
+bash scripts/firmware-entry-test.sh
+
+# 指定画像冒烟
+bash scripts/boot/docker-smoke.sh riscv-qemu --cpus 4 --bootargs boot.selftest=services
+bash scripts/boot/docker-smoke.sh loongarch-qemu --cpus 4 --bootargs boot.selftest=services
+
+# 官方 basic 逐项运行
+bash scripts/boot/docker-basic.sh riscv-qemu images/oscomp-preliminary-riscv64.img
+bash scripts/boot/docker-basic.sh loongarch-qemu images/oscomp-preliminary-loongarch64.img
+```
+
+官方盘在 Docker 和 QEMU 两层只读，脚本核对测试前后散列；原生文件系统使用
+QEMU snapshot。当前双架构各 54/64 basic 通过，详情与未支持项见兼容性文档。
+磁盘中存在程序、清单工具成功、QEMU 进入 shell 和测试退出 0 都是不同证据，
+报告时必须分别表述。

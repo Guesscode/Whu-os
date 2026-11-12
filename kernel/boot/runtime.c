@@ -7,7 +7,7 @@
 #include "kernel/arch/riscv/sbi.h"
 #endif
 
-// Docker QEMU boot contract: docs/spec/docker-boot-simplification.md.
+// Firmware and Docker/QEMU boot contract: docs/spec/boot-firmware-contract.md.
 struct boot_info boot_info;
 struct boot_cpu boot_cpus[NCPU];
 volatile uint64 boot_online_mask;

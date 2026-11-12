@@ -1,4 +1,4 @@
-// 汇编偏移与 C 布局编译期核对。见 docs/spec/boot-architecture-integration.md.
+// 汇编偏移与 C 布局编译期核对。见 docs/spec/boot-firmware-contract.md.
 #ifndef WHU_CONTEXT_RISCV_H
 #define WHU_CONTEXT_RISCV_H
 #define TF_KERNEL_SATP 0
