@@ -21,7 +21,7 @@ Docker Desktop 客户端；客户端不能 bind WSL 路径时，同时设置
 缺少验证器均不计通过。`basic-compare.py` 按架构、libc 和测例身份核对已知通过项，
 不能只比较总数。
 
-## 当前结果
+## 入口阶段已归档结果
 
 | 画像 | musl | glibc | 合计 |
 | --- | --- | --- | --- |
@@ -29,15 +29,39 @@ Docker Desktop 客户端；客户端不能 bind WSL 路径时，同时设置
 | LoongArch | 27/32 | 27/32 | 54/64 |
 
 两套均有 8 项非零退出、2 项未验证。每套 libc 的非零项是 mmap、mount、munmap、
-openat；umount 虽退出 0，但没有可靠内容验证，因此仍不计通过。没有以假成功、
+openat。旧 umount 日志的前置 mount 返回 -38，程序跳过卸载并退出 0；因此不能
+据其退出码认为卸载已实现。旧记录中因缺少验证器归为未验证。没有以假成功、
 按测例名分支或降低断言消除这些差异。
 
-日志根：
+这些运行的日志已从移除的 merge-prep worktree 归档到主工作区
+`logs/archive/merge-prep-20261113/logs/run/`，下面是其下的目录名：
 
 ```text
-logs/run/basic-docker-riscv-qemu-cbDQKcG4
-logs/run/basic-docker-loongarch-qemu-0DDjB4jY
+basic-docker-riscv-qemu-cbDQKcG4
+basic-docker-loongarch-qemu-0DDjB4jY
 ```
+
+## 结果判定
+
+在原有退出码检查之外，`basic_validate.py` 对文件映射与挂载检查以下证据：
+
+| 测例 | 必须出现的成功证据 |
+| --- | --- |
+| mmap | 预期文件长度和实际映射内容，不能只出现开始 / 结束标记 |
+| munmap | 文件长度、解除映射返回 0 及成功分支 |
+| mount | 挂载返回 0、成功分支，以及随后的卸载返回 0 |
+| umount | 前置挂载返回 0、卸载成功分支与返回 0 |
+
+这四类证据必须位于对应测例的 START / END 区间内，不借用后续程序的输出。
+断言失败、异常、未实现的必要调用或负返回不能因其他成功文本而忽略。
+验证器只证明这些程序实际检查到的范围；例如内容读取不等于验证了完整 MAP_SHARED
+一致性，挂载返回成功也不等于验证了所有忙卸载及引用回收路径。
+
+阶段 0 用新验证器回放上述旧日志，两架构均保留 54 个原通过身份；8 个非零退出
+不变，2 个 umount 从 `unverified` 变为 `validation-failed`。这是判定规则补齐后的
+历史日志回放，**不是新一轮 Docker 或 QEMU 运行**，更不是内核功能回退。
+执行方式与回归记录见[阶段 0 计划](../plans/stage-0-validation.md)，决策见
+[ADR 0006](../adr/0006-linux-compatibility-validation.md)。
 
 ## 已实现的入口与 ABI
 

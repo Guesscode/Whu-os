@@ -1,48 +1,93 @@
-# syscall ABI 与 ELF 契约
+# 双架构 syscall ABI 与 ELF 契约
 
-进程的调用只查询自身 ABI 的表；Linux RISC-V 未实现调用返回 -ENOSYS，
-不回退 xv6 表。完整 64 位 a7 用于边界检查。当前 Linux 仅实现 exit、
-exit_group、getpid、getppid、sched_yield、受限 brk 和控制台 writev；
-尚不能运行一般 libc 程序。
-当前无 Linux 线程组，exit/exit_group 均结束当前唯一线程并截取低 8 位。
-brk 堆起点暂放在镜像、解释器和栈之后，最多增长 32 MiB；失败返回原
-break，fork 继承、成功 exec 重置。待稀疏 VM 支持后应改为独立堆 VMA。
-writev 仅支持控制台设备，预先校验 iovec、累计长度和错误参数，并返回
-实际写入量；文件和管道返回 -ENOSYS，尚不具备完整 Linux writev 语义。
+本页描述 `kernel/syscall.c`、`kernel/sysfile.c`、`kernel/sysproc.c` 和
+`kernel/exec.c` 的实际支持范围。表中“已分派”表示有处理函数，不代表完整 Linux
+语义。测试盘结果另见 [basic 兼容性](basic-compatibility.md)。
 
-## ELF 与 ABI
+## 分派与架构边界
 
-私有 OSABI=0xff、ABI version=1 的镜像使用 xv6 ABI 和 a0/a1 入口；
-version=2 的旧测试镜像使用 Linux syscall 表，但仍使用 xv6 入口。
-标准 SYSV（OSABI=0）或 Linux（OSABI=3）、ABI version=0 的 RISC-V
-ELF64 小端 ET_EXEC 或带 PT_INTERP 的 ET_DYN 使用 Linux syscall 表和
-Linux 初始栈。其它标记拒绝。
-这些标记不是认证或安全边界：任何能构造 ELF 的进程都可伪造。
+进程根据自身 `syscall_abi` 查询 xv6 或 Linux 表，不跨表回退。两架构使用共同的
+Linux asm-generic 调用编号；完整 64 位 `a7` 先做表边界检查，参数取 `a0`–`a5`，
+返回值写入 `a0`。RISC-V 通过 `ecall`，LoongArch 通过 `syscall 0` 进入各自异常
+入口，trapframe 布局由架构头文件及汇编偏移校验约束。
 
-ELF 头和程序头尺寸、程序头表及 LOAD 文件范围先做 64 位溢出和文件
-边界检查，确认能由 readi 的 32 位偏移表达后才转换。Linux 静态路径
-目前只接受按地址升序、虚拟地址和文件偏移页内同余且不共享页的 LOAD，
-程序头表必须落在文件支持的 LOAD 内，入口必须位于可执行 LOAD。
-带 PT_INTERP 时可加载同样受限、无嵌套解释器的 ET_DYN 解释器，并从其
-入口启动；主程序 ET_DYN 固定 bias 0x200000，解释器固定于主程序之后
-2 MiB 对齐区域。无解释器的 ET_DYN 或含 PT_DYNAMIC 主程序暂时拒绝。
-没有 ASLR、完整动态重定位和通用 Linux 装载支持。当前 VM 仍从 0 到
-最高段连续分配，间隙权限不精确，不可视为安全隔离。
+Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`。错误码是 ABI
+返回值，不能因 libc 探测某个可选调用而改为恒定成功。
 
-标准 Linux 的初始 sp 为 16 字节对齐，依次放 argc、argv、NULL、envp、
-NULL、auxv。提供 AT_PHDR、AT_PHENT、AT_PHNUM、AT_PAGESZ、AT_BASE、
-AT_ENTRY、AT_EXECFN 和 AT_NULL；未实现 AT_RANDOM、身份和硬件能力等，
-因此不声称兼容 musl/glibc 启动。xv6 exec 传空环境；xv6 execve（24）
-允许传入环境，Linux execve 尚未实现。fork 继承 ABI，exec 只在新镜像
-提交时切换；失败保持原 ABI。没有 ABI_TEST 切换 syscall。
+## Linux 已分派接口
 
-## 验证
+阶段 0 核对的分派表共 **30 个入口**。相同函数可承接多个入口，例如 `exit` 与
+`exit_group`，两者不意味着已经实现线程组。
 
-`linux_static` 以 xv6 execve 启动工具链生成、未经私有标记的标准静态
-Linux ELF `linux_elf`；该无 libc 程序从真实 _start 检查 argc、argv、
-envp、auxv、程序头及 brk 的扩张、收缩、失败与重新分配清零，再通过
-Linux exit_group 返回 42，父进程核对后打印 PASS；其中也验证控制台
-writev 的输出、参数错误和部分写返回值。
-`linux_dyn` 使用受控 ET_DYN 主程序和解释器验证跳转及解释器错误回滚；
-`linux_p0`、`abi_test` 检验隔离与畸形 ELF；测试不能代表 libc、动态链接
-或官方测例通过。构建和测试应使用隔离副本和独立磁盘。
+| 编号 | 调用 | 当前能力与限制 |
+| --- | --- | --- |
+| 17 | `getcwd` | 返回维护的 Linux 绝对工作目录，检查缓冲区长度 |
+| 23、24 | `dup`、`dup3` | 复制文件引用；`dup3` 只接受 flags=0，拒绝同一 fd |
+| 34、35 | `mkdirat`、`unlinkat` | 在可写 xv6 层操作，支持已声明的 dirfd / 路径解析；只读 ext4 不可删除，无完整权限及 whiteout 语义 |
+| 49 | `chdir` | 验证目录并维护 Linux 路径及可写目录视图 |
+| 56 | `openat` | 支持读 / 写模式、`O_CREAT`、`O_EXCL`、`O_TRUNC`、`O_DIRECTORY`；可写路径受 `DIRSIZ` / `MAXPATH` 约束，无通用 copy-up、符号链接及完整 flags |
+| 57 | `close` | 释放 fd 持有的文件引用 |
+| 59 | `pipe2` | 建立管道，只支持 flags=0 |
+| 61 | `getdents64` | 将已有目录视图转成 Linux 目录记录，受当前文件后端与路径模型限制 |
+| 63、64 | `read`、`write` | 使用真实文件 / 管道 / 设备后端；ext4 只读；部分后端错误统一折算，尚非完整 Linux 错误细分 |
+| 66 | `writev` | 仅支持控制台；检查 iovec、长度与部分写入，文件和管道返回 `ENOSYS` |
+| 80、291 | `fstat`、`statx` | 转换原生 / ext4 元数据；`statx` 支持限定 path / fd / flags，不能外推完整身份、时间戳或文件系统能力 |
+| 93、94 | `exit`、`exit_group` | 结束当前唯一线程并截取低 8 位退出状态，无 Linux 线程组 |
+| 101 | `nanosleep` | 基于既有 tick 的等待，检查时间范围；不是高精度定时接口 |
+| 113、169 | `clock_gettime`、`gettimeofday` | 使用启动时钟服务；`clock_gettime` 仅支持 realtime / monotonic 两类 |
+| 124 | `sched_yield` | 交出当前 CPU |
+| 153 | `times` | 基于进程 tick 统计转换为 Linux 时钟单位，精度受内核调度 tick 限制 |
+| 160 | `uname` | 返回当前架构及兼容 ABI 标识，不表示内核源自所报 Linux 版本 |
+| 172、173 | `getpid`、`getppid` | 读取进程及父进程身份 |
+| 214 | `brk` | 堆位于镜像 / 解释器 / 栈之后，增长上限 32 MiB；失败返回原 break |
+| 220 | `clone` | 只接受 flags=`SIGCHLD`（17），复制独立地址空间；可传 16 字节对齐的新栈，不支持 `CLONE_VM` / 线程 |
+| 221 | `execve` | 已支持 path / argv / envp 并进入共享 ELF 装载器；失败当前统一返回 `ENOENT`，错误码尚未完整细分 |
+| 222 | `mmap` | 仅受限匿名私有映射，详见下节 |
+| 260 | `wait4` | 支持指定正 pid 或 -1、可选 `WNOHANG`；不支持进程组等待或非空 rusage |
+
+`mount`（40）、`umount2`（39）、`munmap`（215）、`mprotect`（226）尚未分派。
+`faccessat`（48）、`set_tid_address`（96）、`set_robust_list`（99）也未实现；
+当前 basic 验证器允许真实 loader 的这些探测日志，不代表相应 syscall 完成。
+
+## 内存边界
+
+`brk` 在 fork 中继承，成功 exec 后重置；分配失败返回原 break。当前 `mmap`
+仅接受 addr=0、flags=`MAP_PRIVATE | MAP_ANONYMOUS`（0x22）、fd=-1、offset=0，
+单次长度不超过 32 MiB，保护位仅可包含 R/W/X 且必须可读。映射立即分配，位于
+堆预留区及当前地址上界之后，没有区间复用、文件映射或解除映射能力。
+
+Linux 的 `vmfault` 不为地址空洞补页。ELF 装载器本身仍连续分配至段末，段间空白
+可能已有页和宽于 ELF 段的权限；这与“空洞访问不会自动懒分配”不是一回事，不能
+据此声称已有严格稀疏映射或完整隔离。后续映射区间工作应同时维护这些区别。
+
+## ELF 与初始栈
+
+两架构均校验 ELF64 小端、版本、机器类型及头 / 文件范围：RISC-V 的 machine
+为 243，LoongArch 为 258。私有 OSABI=0xff、ABI version=1 使用 xv6 ABI；
+version=2 的旧探针使用 Linux syscall 表但仍沿用 xv6 的 `a0/a1` 入口。
+标准 SYSV / Linux、ABI version=0 使用 Linux syscall 表及 Linux 初始栈。
+这些标记不是认证或安全边界。
+
+标准 ELF 接受受限 ET_EXEC，或带单一 PT_INTERP 的 ET_DYN。主程序 ET_DYN 固定
+bias=0x200000；解释器置于主程序之后的独立 2 MiB 对齐区域，进入解释器入口。
+无解释器 ET_DYN、需要解释器但缺失 PT_INTERP、无序 / 共享页 LOAD 等情况拒绝。
+装载细节与路径别名见[动态 ELF 契约](linux-dynamic-elf.md)。
+
+标准 Linux 使用 64 KiB 用户栈和 guard，初始 sp 16 字节对齐，依次为 argc、argv、
+NULL、envp、NULL、auxv。当前提供 `AT_PHDR/PHENT/PHNUM/PAGESZ/BASE/ENTRY/EXECFN`
+及 `AT_NULL`，未提供 `AT_RANDOM`、完整身份和硬件能力项。现有镜像中的部分 libc
+程序能够运行，不等于所有 libc 启动路径都可使用。
+
+fork 继承 ABI；exec 在新镜像成功提交时切换 ABI、页表、入口和 sp，失败保留旧镜像。
+标量浮点状态在 exec 时初始化，具体保存 / 恢复由各架构处理。原生 xv6 用户栈不因
+Linux 栈大小调整而改变。
+
+## 验证与维护
+
+`abi_test`、`linux_p0` 验证 ABI 分派与畸形输入；`linux_static` 验证真实 Linux
+初始栈、auxv、brk 及控制台 writev；`linux_dyn` 使用受控解释器验证入口与回滚。
+官方 basic 则分别报告两架构、两套 libc 的实际结果，不能用上述原生探针替代。
+
+新增 syscall 时必须同时维护分派、参数 / 错误码、底层生命周期、对应测试及本表。
+阶段 0 的能力核对和验证器变更见 [ADR 0006](../adr/0006-linux-compatibility-validation.md)
+与[阶段计划](../plans/stage-0-validation.md)。
