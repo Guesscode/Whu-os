@@ -47,5 +47,8 @@ for profile,cpus in (('riscv-qemu',8),('loongarch-qemu',12)):
         '--bootargs','boot.selftest=services',
         '--commands','abi_test,linux_p0,linux_static,linux_dyn,fp_test,usertests -q','--logs',str(out/name)])
 run('negative-boot-power',[sys.executable,'scripts/boot/negative.py','--logs',str(out/'negative')])
+for profile in ('riscv-qemu','loongarch-qemu'):
+    run(profile+'-performance',[sys.executable,'scripts/boot/perf.py','--profile',profile,
+      '--runs','7','--logs',str(out/(profile+'-performance'))])
 print('验证记录:',out,flush=True)
 raise SystemExit(int(any(r['status']=='failed' for r in results)))
