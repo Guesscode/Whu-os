@@ -90,7 +90,8 @@ LoongArch 初赛资源使用 `images/oscomp-preliminary-loongarch64.img`，基�
 
 Docker 脚本从当前源码建立私有快照，在镜像内使用固定工具链和 QEMU。官方盘
 同时以只读卷和 QEMU snapshot 打开，并核对运行前后散列；原生盘也使用 snapshot。
-当前官方 basic 的已知结果为两架构各 54/64，失败和未验证项不能视为通过。
+当前官方 basic 为两架构各 60/64，独立启动与 --shared 连续运行结果一致。
+剩余 mount/umount 按已确认的资源边界保留真实失败；详见 basic 兼容性说明。
 
 文档入口
 
@@ -98,5 +99,6 @@ Docker 脚本从当前源码建立私有快照，在镜像内使用固定工具�
 - `docs/spec/boot-firmware-contract.md`：固件、入口、内存、SMP、IRQ 和 ABI 契约。
 - `docs/spec/architecture-instruction-map.md`：RV/LA 公共接口与真实指令映射。
 - `docs/spec/firmware-dual-entry-validation.md`：Docker 环境、命令、结果与边界。
+- `docs/plans/README.md`：Linux 兼容性各阶段计划、ADR/spec、提交及最终结果。
 - `docs/lecture/README.md`：面向新手的逐模块讲义。
 - `kernel/boot/README.md`：boot 目录逐文件和调用关系说明。

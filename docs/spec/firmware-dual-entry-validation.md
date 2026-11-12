@@ -3,6 +3,15 @@
 状态：当前合并候选已在固定 Docker 环境中完成入口矩阵、故障回归、原生压力、
 官方 basic 和性能复验。本文只陈述实际运行范围，不把 QEMU 结果外推到实机。
 
+2026-11-13 的 Linux 兼容性增量在相同镜像上再次完成完整入口矩阵 **18/18**，
+FDT 25/25、故障 / 电源 27/27 和两架构高核数 usertests 均通过。新日志：
+`logs/run/final/firmware-validation-i1lqO8Qu/firmware-full-f6bwnn6d`。
+新 basic 已为两架构各 60/64，独立 / 连续启动结果一致，详见
+[basic 兼容性](basic-compatibility.md)和[阶段索引](../plans/README.md)。
+下文 2026-11-12 的命令、样本和 54/64 是原入口阶段基线，不替代这次增量记录。
+原入口日志已归档到主工作区 `logs/archive/merge-prep-20261113/logs/run/`，旧
+merge-prep worktree 已移除；下文历史日志名在该归档中查找。
+
 ## 环境
 
 - 日期：2026-11-12（Asia/Shanghai）。

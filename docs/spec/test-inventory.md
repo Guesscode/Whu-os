@@ -82,9 +82,20 @@ bash scripts/boot/docker-smoke.sh loongarch-qemu --cpus 4 --bootargs boot.selfte
 # 官方 basic 逐项运行
 bash scripts/boot/docker-basic.sh riscv-qemu images/oscomp-preliminary-riscv64.img
 bash scripts/boot/docker-basic.sh loongarch-qemu images/oscomp-preliminary-loongarch64.img
+
+# 同一单核客体中连续运行 basic
+bash scripts/boot/docker-basic.sh riscv-qemu images/oscomp-preliminary-riscv64.img --shared
+bash scripts/boot/docker-basic.sh loongarch-qemu images/oscomp-preliminary-loongarch64.img --shared
+
+# 小型真实 BusyBox 探针，结果不是完整套件通过率
+bash scripts/boot/docker-workloads.sh riscv-qemu images/oscomp-preliminary-riscv64.img
+bash scripts/boot/docker-workloads.sh loongarch-qemu images/oscomp-preliminary-loongarch64.img
 ```
 
 官方盘在 Docker 和 QEMU 两层只读，脚本核对测试前后散列；原生文件系统使用
-QEMU snapshot。当前双架构各 54/64 basic 通过，详情与未支持项见兼容性文档。
+QEMU snapshot。当前双架构各 60/64 basic 通过，独立 / 连续运行均已验证；详情与
+未支持项见兼容性文档。长名和 VM 专项使用 `linux_names`、`linux_vm`，后者覆盖
+共享页、生命周期、失败写入、容量与 OOM 回滚。BusyBox 探针结果见
+[负载契约](workload-probes.md)，不与 basic 数量混算。
 磁盘中存在程序、清单工具成功、QEMU 进入 shell 和测试退出 0 都是不同证据，
 报告时必须分别表述。
