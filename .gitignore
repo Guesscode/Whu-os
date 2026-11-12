@@ -83,3 +83,7 @@ _*
 /user/usys.S
 .gdbinit
 TAGS
+
+# Python validation runner artifacts
+__pycache__/
+*.py[cod]

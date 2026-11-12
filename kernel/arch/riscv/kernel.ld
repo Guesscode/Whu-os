@@ -10,7 +10,7 @@ SECTIONS
   . = 0x80000000;
 
   .text : {
-    kernel/entry.o(_entry)
+    *entry.s.o(.text)
     *(.text .text.*)
     . = ALIGN(0x1000);
     _trampoline = .;

@@ -1,6 +1,6 @@
 #include "types.h"
 #include "param.h"
-#include "riscv.h"
+#include "arch.h"
 #include "memlayout.h"
 #include "spinlock.h"
 #include "sleeplock.h"

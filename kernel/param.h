@@ -1,5 +1,7 @@
 #define NPROC       64                // maximum number of processes
-#define NCPU        8                 // maximum number of CPUs
+#ifndef NCPU
+#define NCPU        8                 // profile may override the CPU capacity
+#endif
 #define NOFILE      128               // open file descriptors per process
 #define NFILE       100               // open files per system
 #define NINODE      50                // maximum number of active i-nodes
