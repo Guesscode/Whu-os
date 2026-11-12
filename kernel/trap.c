@@ -2,6 +2,7 @@
 #include "param.h"
 #include "memlayout.h"
 #include "arch.h"
+#include "irq.h"
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"

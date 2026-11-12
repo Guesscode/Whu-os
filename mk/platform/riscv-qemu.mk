@@ -7,7 +7,7 @@ ASM_ARCH_FLAGS := -march=rv64gc -mabi=lp64 -mcmodel=medany
 USER_ARCH_FLAGS := -march=rv64gc -mabi=lp64d -mcmodel=medany -msmall-data-limit=0
 ARCH_C := kernel/arch/riscv/start.c kernel/arch/riscv/sbi.c kernel/arch/riscv/timer.c
 ARCH_S := kernel/arch/riscv/entry.S kernel/arch/riscv/bootvec.S kernel/arch/riscv/timer.S kernel/swtch.S kernel/trampoline.S kernel/kernelvec.S
-DEVICE_C := kernel/plic.c
+DEVICE_C := kernel/plic.c kernel/platform/riscv/qemu/virtio.c
 QEMU := qemu-system-riscv64
 QEMU_CPU ?= rv64
 QEMU_BIOS ?= default

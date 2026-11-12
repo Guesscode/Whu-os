@@ -7,16 +7,16 @@
 #include "defs.h"
 #include "virtio.h"
 #include "virtio_ro.h"
+#include "platform/virtio_transport.h"
+#include "boot/boot.h"
+#include "irq.h"
 
 // 独立于 xv6 原生盘：单队列、单请求，只向已协商 RO 的设备提交读请求。
-#define RO_REG(r) ((volatile uint32 *)(VIRTIO1 + (r)))
-#define VIRTIO_CONFIG_GENERATION 0xfc
-#define VIRTIO_BLK_CAPACITY      0x100
 #define RO_SECTOR_SIZE           512U
 #define RO_AVAIL_NO_INTERRUPT    1
-#define RO_TIMEOUT_TICKS         20000000ULL // QEMU virt 的 timebase 为 10 MHz
 
 static struct {
+  struct virtio_transport transport;
   struct sleeplock lock;
   struct virtq_desc *desc;
   struct virtq_avail *avail;
@@ -29,102 +29,32 @@ static struct {
   int ready;
 } ro;
 
+static void ro_irq(void *context) {(void)context;vt_ack(&ro.transport);}
+
 void
 virtio_ro_init(void)
 {
-  uint32 status, features, generation, low, high;
-  initsleeplock(&ro.lock, "virtio_ro");
-  if (*RO_REG(VIRTIO_MMIO_MAGIC_VALUE) != 0x74726976 ||
-      *RO_REG(VIRTIO_MMIO_DEVICE_ID) == 0)
-    return; // 没有第二盘时不影响 xv6 原生启动。
-  if (*RO_REG(VIRTIO_MMIO_VERSION) != 2 ||
-      *RO_REG(VIRTIO_MMIO_DEVICE_ID) != 2 ||
-      *RO_REG(VIRTIO_MMIO_VENDOR_ID) != 0x554d4551) {
-    printk("virtio-ro: 非预期设备，拒绝接入\n");
-    return;
-  }
-
-  *RO_REG(VIRTIO_MMIO_STATUS) = 0;
-  status = VIRTIO_CONFIG_S_ACKNOWLEDGE;
-  *RO_REG(VIRTIO_MMIO_STATUS) = status;
-  status |= VIRTIO_CONFIG_S_DRIVER;
-  *RO_REG(VIRTIO_MMIO_STATUS) = status;
-  *RO_REG(VIRTIO_MMIO_DEVICE_FEATURES_SEL) = 0;
-  features = *RO_REG(VIRTIO_MMIO_DEVICE_FEATURES);
-  if (!(features & (1U << VIRTIO_BLK_F_RO))) {
-    printk("virtio-ro: 设备未声明只读，拒绝接入\n");
-    *RO_REG(VIRTIO_MMIO_STATUS) = 0;
-    return;
-  }
-  // VirtIO 1.x 的 VERSION_1 位于特性高 32 位，必须显式协商。
-  *RO_REG(VIRTIO_MMIO_DEVICE_FEATURES_SEL) = 1;
-  features = *RO_REG(VIRTIO_MMIO_DEVICE_FEATURES);
-  if (!(features & (1U << (VIRTIO_F_VERSION_1 - 32)))) {
-    printk("virtio-ro: 设备不支持 VERSION_1，拒绝接入\n");
-    *RO_REG(VIRTIO_MMIO_STATUS) = 0;
-    return;
-  }
-  *RO_REG(VIRTIO_MMIO_DRIVER_FEATURES_SEL) = 0;
-  *RO_REG(VIRTIO_MMIO_DRIVER_FEATURES) = 1U << VIRTIO_BLK_F_RO;
-  *RO_REG(VIRTIO_MMIO_DRIVER_FEATURES_SEL) = 1;
-  *RO_REG(VIRTIO_MMIO_DRIVER_FEATURES) = 1U << (VIRTIO_F_VERSION_1 - 32);
-  status |= VIRTIO_CONFIG_S_FEATURES_OK;
-  *RO_REG(VIRTIO_MMIO_STATUS) = status;
-  if (!(*RO_REG(VIRTIO_MMIO_STATUS) & VIRTIO_CONFIG_S_FEATURES_OK))
-    goto fail;
-
-  *RO_REG(VIRTIO_MMIO_QUEUE_SEL) = 0;
-  if (*RO_REG(VIRTIO_MMIO_QUEUE_READY) || *RO_REG(VIRTIO_MMIO_QUEUE_NUM_MAX) < NUM)
-    goto fail;
-  ro.desc = kalloc();
-  ro.avail = kalloc();
-  ro.used = kalloc();
-  ro.bounce = kalloc();
-  if (!ro.desc || !ro.avail || !ro.used || !ro.bounce)
-    goto fail;
-  memset(ro.desc, 0, PGSIZE);
-  memset(ro.avail, 0, PGSIZE);
-  memset(ro.used, 0, PGSIZE);
-  ro.avail->flags = RO_AVAIL_NO_INTERRUPT;
-  *RO_REG(VIRTIO_MMIO_QUEUE_NUM) = NUM;
-  *RO_REG(VIRTIO_MMIO_QUEUE_DESC_LOW) = (uint64)ro.desc;
-  *RO_REG(VIRTIO_MMIO_QUEUE_DESC_HIGH) = (uint64)ro.desc >> 32;
-  *RO_REG(VIRTIO_MMIO_DRIVER_DESC_LOW) = (uint64)ro.avail;
-  *RO_REG(VIRTIO_MMIO_DRIVER_DESC_HIGH) = (uint64)ro.avail >> 32;
-  *RO_REG(VIRTIO_MMIO_DEVICE_DESC_LOW) = (uint64)ro.used;
-  *RO_REG(VIRTIO_MMIO_DEVICE_DESC_HIGH) = (uint64)ro.used >> 32;
-  *RO_REG(VIRTIO_MMIO_QUEUE_READY) = 1;
-  // config generation 确保容量高低字来自同一份设备配置。
-  for (int i = 0; i < 8; i++) {
-    generation = *RO_REG(VIRTIO_CONFIG_GENERATION);
-    io_fence();
-    low = *RO_REG(VIRTIO_BLK_CAPACITY);
-    high = *RO_REG(VIRTIO_BLK_CAPACITY + 4);
-    io_fence();
-    if (generation == *RO_REG(VIRTIO_CONFIG_GENERATION)) {
-      uint64 sectors = ((uint64)high << 32) | low;
-      if (!sectors || sectors > (~(uint64)0 / RO_SECTOR_SIZE))
-        goto fail;
-      ro.capacity = sectors * RO_SECTOR_SIZE;
-      *RO_REG(VIRTIO_MMIO_STATUS) = status | VIRTIO_CONFIG_S_DRIVER_OK;
-      __atomic_store_n(&ro.ready, 1, __ATOMIC_RELEASE);
-      printk("virtio-ro: 只读第二盘就绪，容量 %lu 字节\n", ro.capacity);
-      return;
-    }
-  }
+  initsleeplock(&ro.lock,"virtio_ro");
+  if(vt_open(&ro.transport,1,1))return;
+  ro.desc=kalloc();ro.avail=kalloc();ro.used=kalloc();ro.bounce=kalloc();
+  if(!ro.desc||!ro.avail||!ro.used||!ro.bounce)goto fail;
+  memset(ro.desc,0,PGSIZE);memset(ro.avail,0,PGSIZE);memset(ro.used,0,PGSIZE);
+  ro.avail->flags=RO_AVAIL_NO_INTERRUPT;
+  if(vt_queue(&ro.transport,kva_to_pa((uint64)ro.desc),
+     kva_to_pa((uint64)ro.avail),kva_to_pa((uint64)ro.used),NUM))goto fail;
+  ro.capacity=ro.transport.capacity;vt_ready(&ro.transport);
+  if(irq_register(ro.transport.irq,ro_irq,0))goto fail;
+  __atomic_store_n(&ro.ready,1,__ATOMIC_RELEASE);
+  printk("virtio-ro: read-only secondary disk ready, capacity %lu bytes\n",ro.capacity);
+  return;
 fail:
-  // 先复位以结束设备 DMA，再回收尚未对外暴露的队列内存。
-  *RO_REG(VIRTIO_MMIO_STATUS) = 0;
-  io_fence();
+  vt_reset(&ro.transport);
   if (ro.desc) kfree(ro.desc);
   if (ro.avail) kfree(ro.avail);
   if (ro.used) kfree(ro.used);
   if (ro.bounce) kfree(ro.bounce);
-  ro.desc = 0;
-  ro.avail = 0;
-  ro.used = 0;
-  ro.bounce = 0;
-  printk("virtio-ro: 初始化失败\n");
+  ro.desc=0;ro.avail=0;ro.used=0;ro.bounce=0;
+  printk("virtio-ro: initialization failed\n");
 }
 
 int
@@ -147,15 +77,15 @@ read_sector(uint64 sector)
   ro.request.reserved = 0;
   ro.request.sector = sector;
   ro.status = 0xff;
-  ro.desc[0].addr = (uint64)&ro.request;
+  ro.desc[0].addr = kva_to_pa((uint64)&ro.request);
   ro.desc[0].len = sizeof(ro.request);
   ro.desc[0].flags = VRING_DESC_F_NEXT;
   ro.desc[0].next = 1;
-  ro.desc[1].addr = (uint64)ro.bounce;
+  ro.desc[1].addr = kva_to_pa((uint64)ro.bounce);
   ro.desc[1].len = RO_SECTOR_SIZE;
   ro.desc[1].flags = VRING_DESC_F_NEXT | VRING_DESC_F_WRITE;
   ro.desc[1].next = 2;
-  ro.desc[2].addr = (uint64)&ro.status;
+  ro.desc[2].addr = kva_to_pa((uint64)&ro.status);
   ro.desc[2].len = 1;
   ro.desc[2].flags = VRING_DESC_F_WRITE;
   ro.desc[2].next = 0;
@@ -163,10 +93,10 @@ read_sector(uint64 sector)
   io_fence();
   ro.avail->idx++;
   io_fence();
-  *RO_REG(VIRTIO_MMIO_QUEUE_NOTIFY) = 0;
+  vt_notify(&ro.transport);
   uint64 start = r_time();
   while (ro.used->idx == ro.used_idx) {
-    if (r_time() - start >= RO_TIMEOUT_TICKS)
+    if (r_time() - start >= clock_frequency()*2)
       goto fail;
     yield();
     io_fence();
@@ -189,7 +119,7 @@ read_sector(uint64 sector)
   return 0;
 fail:
   __atomic_store_n(&ro.ready, 0, __ATOMIC_RELEASE);
-  *RO_REG(VIRTIO_MMIO_STATUS) = 0;
+  vt_reset(&ro.transport);
   io_fence();
   return -1;
 }

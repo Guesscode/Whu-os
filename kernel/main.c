@@ -3,6 +3,7 @@
 #include "arch.h"
 #include "memlayout.h"
 #include "defs.h"
+#include "irq.h"
 #include "boot/boot.h"
 #include "virtio_ro.h"
 
@@ -15,7 +16,7 @@ void kernel_main(void)
     printk("WHU-OS %s boot-hwid=%lu cpus=%u hz=%lu dtb=%lu bytes\n",
       ARCH_NAME,boot_hartid,boot_info.cpu_count,
       clock_frequency(),boot_info.resources.dtb_size);
-    kinit();kvminit();procinit();trapinit();plicinit();
+    kinit();kvminit();procinit();trapinit();irqinit();
     kvminithart();trapinithart();plicinithart();boot_realtime_init();
     binit();iinit();fileinit();virtio_disk_init();virtio_ro_init();userinit();
     boot_cpu_online();
