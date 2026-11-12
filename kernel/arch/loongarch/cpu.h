@@ -1,0 +1,65 @@
+#ifndef WHU_LOONGARCH_CPU_H
+#define WHU_LOONGARCH_CPU_H
+#define PTLEVELS 4
+#define MAXVA (1UL << 46)
+// R/X 使用架构允许的软件位；pte_leaf 显式生成硬件 NR/NX 权限。
+#define PTE_V (1UL << 0)
+#define PTE_D (1UL << 1)
+#define PTE_U (3UL << 2)
+#define PTE_MAT (1UL << 4)
+#define PTE_P (1UL << 7)
+#define PTE_W (1UL << 8)
+#define PTE_R (1UL << 10)
+#define PTE_X (1UL << 11)
+#define PTE_FLAGS(p) ((p) & 0xfffUL)
+#define PAMASK 0x0000fffffffff000UL
+#define PA2PTE(p) ((uint64)(p) & PAMASK)
+#define PTE2PA(p) ((p) & PAMASK)
+#ifndef __ASSEMBLER__
+#define LA_READ(name, csr) static inline uint64 name(void) { uint64 v; asm volatile("csrrd %0, " #csr : "=r"(v)); return v; }
+#define LA_WRITE(name, csr) static inline void name(uint64 v) { asm volatile("csrwr %0, " #csr : "+r"(v) :: "memory"); }
+LA_READ(la_crmd, 0x0) LA_WRITE(la_set_crmd, 0x0)
+LA_READ(la_prmd, 0x1) LA_WRITE(la_set_prmd, 0x1)
+LA_READ(la_estat, 0x5) LA_READ(la_badv, 0x7)
+LA_READ(la_era, 0x6) LA_WRITE(la_set_era, 0x6)
+LA_READ(la_cpuid, 0x20)
+LA_READ(la_pgdl, 0x19) LA_WRITE(la_set_pgdl, 0x19)
+LA_WRITE(la_set_pgdh, 0x1a)
+LA_WRITE(la_set_ecfg, 0x4) LA_READ(la_ecfg, 0x4)
+LA_WRITE(la_set_eentry, 0xc) LA_WRITE(la_set_tlbrentry, 0x88)
+LA_WRITE(la_set_merrentry, 0x93)
+LA_WRITE(la_set_pwcl, 0x1c) LA_WRITE(la_set_pwch, 0x1d)
+LA_WRITE(la_set_stlbps, 0x1e) LA_WRITE(la_set_tlbrehi, 0x8e)
+LA_WRITE(la_set_asid, 0x18) LA_WRITE(la_set_tcfg, 0x41)
+LA_WRITE(la_set_ticlr, 0x44) LA_WRITE(la_set_euen, 0x2)
+#undef LA_READ
+#undef LA_WRITE
+static inline uint64 la_cpucfg(uint64 n) { uint64 v; asm volatile("cpucfg %0, %1" : "=r"(v) : "r"(n)); return v; }
+static inline uint64 r_time(void) { uint64 v; asm volatile("rdtime.d %0, $zero" : "=r"(v)); return v; }
+static inline int arch_irq_save(void) { uint64 v = 0, mask = 4; asm volatile("csrxchg %0, %1, 0x0" : "+r"(v) : "r"(mask) : "memory"); return !!(v & 4); }
+static inline int intr_get(void) { return !!(la_crmd() & 4); }
+static inline void intr_on(void) { la_set_crmd(la_crmd() | 4); }
+static inline void intr_off(void) { la_set_crmd(la_crmd() & ~4UL); }
+static inline uint64 r_tp(void) { uint64 v; asm volatile("move %0, $tp" : "=r"(v)); return v; }
+static inline void w_tp(uint64 v) { asm volatile("move $tp, %0" :: "r"(v)); }
+static inline uint64 r_sp(void) { uint64 v; asm volatile("move %0, $sp" : "=r"(v)); return v; }
+static inline uint64 r_ra(void) { uint64 v; asm volatile("move %0, $ra" : "=r"(v)); return v; }
+static inline void io_fence(void) { asm volatile("dbar 0" ::: "memory"); }
+// Local CPU only; cross-CPU synchronization belongs to arch_tlb_flush().
+static inline void arch_tlb_flush_local_all(void) { asm volatile("invtlb 0x0, $zero, $zero" ::: "memory"); }
+static inline void icache_fence(void) { asm volatile("ibar 0" ::: "memory"); }
+static inline uint64 kva_to_pa(uint64 v) { return v & 0x0000ffffffffffffUL; }
+static inline uint64 pa_to_kva(uint64 v) { return (v & 0x0000ffffffffffffUL) | 0x9000000000000000UL; }
+static inline uint64 pte_leaf(uint64 pa, uint64 perm) {
+  return PA2PTE(pa) | (perm & 0xfffUL) | PTE_V | PTE_P | PTE_MAT |
+    ((perm & PTE_W) ? PTE_D : 0) |
+    ((perm & PTE_R) ? 0 : (1UL << 61)) | ((perm & PTE_X) ? 0 : (1UL << 62));
+}
+static inline int pte_is_leaf(uint64 p) { return !!(p & PTE_P); }
+static inline int pte_is_user(uint64 p) { return (p & PTE_U) == PTE_U; }
+#define ELF_MACHINE 258
+#define ARCH_NAME "loongarch64"
+#define LINUX_INTERP "/lib64/ld-linux-loongarch-lp64d.so.1"
+#define LINUX_INTERP_IMAGE "/glibc/lib/ld-linux-loongarch-lp64d.so.1"
+#endif
+#endif

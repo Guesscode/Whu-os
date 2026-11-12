@@ -1,6 +1,11 @@
+#include "syscall_arch.h"
 // 无 libc 的标准 Linux RISC-V 静态 ELF；入口只依赖 Linux 初始栈与 ecall。
 typedef unsigned long word;
+#if defined(__loongarch__)
+__asm__(".global _start\n_start:\n move $a0, $sp\n b linux_entry\n");
+#else
 __asm__(".global _start\n_start:\n mv a0, sp\n tail linux_entry\n");
+#endif
 
 extern char _start[];
 
@@ -16,7 +21,7 @@ brk_call(word value)
 {
   register word a0 __asm__("a0") = value;
   register word a7 __asm__("a7") = 214;
-  __asm__ volatile("ecall" : "+r"(a0) : "r"(a7) : "memory");
+  __asm__ volatile(USER_SYSCALL : "+r"(a0) : "r"(a7) : "memory");
   return a0;
 }
 
@@ -29,7 +34,7 @@ writev_call(long fd, const struct iovec *v, long count)
   register const struct iovec *a1 __asm__("a1") = v;
   register long a2 __asm__("a2") = count;
   register long a7 __asm__("a7") = 66;
-  __asm__ volatile("ecall" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a7) : "memory");
+  __asm__ volatile(USER_SYSCALL : "+r"(a0) : "r"(a1), "r"(a2), "r"(a7) : "memory");
   return a0;
 }
 
@@ -102,6 +107,6 @@ linux_entry(word *s)
   }
   register long a0 __asm__("a0") = ok ? 42 : 1;
   register long a7 __asm__("a7") = 94;
-  __asm__ volatile("ecall" : "+r"(a0) : "r"(a7) : "memory");
+  __asm__ volatile(USER_SYSCALL : "+r"(a0) : "r"(a7) : "memory");
   for (;;) {}
 }

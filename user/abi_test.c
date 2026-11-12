@@ -1,3 +1,4 @@
+#include "syscall_arch.h"
 #include "kernel/types.h"
 #include "kernel/fcntl.h"
 #include "kernel/syscall.h"
@@ -7,9 +8,9 @@
 static long
 call(long number)
 {
-  register long a0 asm("a0") = 0;
-  register long a7 asm("a7") = number;
-  asm volatile("ecall" : "+r"(a0) : "r"(a7) : "memory");
+  register long a0 asm(UREG("a0")) = 0;
+  register long a7 asm(UREG("a7")) = number;
+  asm volatile(USER_SYSCALL : "+r"(a0) : "r"(a7) : "memory");
   return a0;
 }
 

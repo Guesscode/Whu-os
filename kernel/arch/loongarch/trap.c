@@ -1,0 +1,110 @@
+#include "kernel/arch.h"
+#include "kernel/param.h"
+#include "kernel/memlayout.h"
+#include "kernel/spinlock.h"
+#include "kernel/proc.h"
+#include "kernel/defs.h"
+#include "kernel/boot/boot.h"
+#include "kernel/irq.h"
+
+extern char uservec[],kernelvec[],handle_tlbr[];
+void trapinithart(void)
+{
+  la_set_eentry((uint64)kernelvec);
+  la_set_tlbrentry(kva_to_pa((uint64)handle_tlbr));
+  la_set_merrentry((uint64)kernelvec);
+  arch_timer_init();
+}
+static int devintr(uint64 status)
+{
+  if((status>>16)&0x3f)return 0;
+  if(status&(1UL<<11)){boot_clock_tick((la_prmd()&3)==3);return 2;}
+  if(status&(1UL<<12)){arch_ipi_ack();return 1;}
+  if(status&0x3fc) {
+    int irq=plic_claim();
+    if(irq && !irq_dispatch(irq))printk("unexpected external IRQ %d\n",irq);
+    if(irq)plic_complete(irq);
+    return 1;
+  }
+  // ECODE=0 已确定是异步中断。进入后设备可以撤销 pending，不能把空快照
+  // 当成同步故障；尤其其它 CPU 写 UART THR 时可能撤销已接受的 THRE。
+  return 1;
+}
+void loongarch_trap_selftest(void)
+{
+  if(devintr(0)!=1 || devintr((0xbUL<<16)|(1UL<<11)|(1UL<<12)|4)!=0)
+    panic("LoongArch interrupt classification selftest");
+  printk("BOOT-SELFTEST: spurious IRQ classification PASS\n");
+}
+uint64 usertrap(void)
+{
+  if((la_prmd()&3)!=3)panic("usertrap: previous PLV is not user");
+  la_set_eentry((uint64)kernelvec);
+  struct proc *p=myproc();
+  uint64 status=la_estat();
+  uint ecode=(status>>16)&0x3f;
+  p->trapframe->epc=la_era();
+  int device=0,handled=0;
+  if(ecode==0xb) {
+    if(killed(p))kexit(-1);
+    p->trapframe->epc+=4;
+    intr_on();syscall();handled=1;
+  } else if((device=devintr(status))!=0)handled=1;
+  else if(ecode>=1 && ecode<=7) {
+    uint64 va=la_badv();
+    pte_t *pte=va<MAXVA?walk(p->pagetable,va,0):0;
+    if(pte && (*pte&PTE_V) && pte_is_user(*pte)) {
+      int allowed=ecode==4 && (*pte&PTE_W) && !(*pte&PTE_D);
+      if(allowed) {
+        if(ecode==4)*pte|=PTE_D;
+        uint64 pair=va&~8191UL,asid=0;
+        asm volatile("invtlb 0x6, %0, %1"::"r"(asid),"r"(pair):"memory");
+        handled=1;
+      }
+    } else if((ecode==1 || ecode==2) && vmfault(p->pagetable,p->sz,va,ecode==1))handled=1;
+  }
+  if(!handled) {
+    uint64 pc=la_era(),address=walkaddr(p->pagetable,pc);
+    printk("usertrap: ecode=%u era=%lx badv=%lx pid=%d instruction=%x\n",ecode,pc,la_badv(),p->pid,
+      address?*(uint *)(address+(pc&4095)):0);
+    setkilled(p);
+  }
+  if(killed(p))kexit(-1);
+  if(device==2)yield();
+  prepare_return();
+  return kva_to_pa((uint64)p->pagetable);
+}
+void prepare_return(void)
+{
+  struct proc *p=myproc();
+  extern pagetable_t kernel_pagetable;
+  intr_off();
+  p->trapframe->kernel_satp=kva_to_pa((uint64)kernel_pagetable);
+  p->trapframe->kernel_sp=p->kstack+KSTACK_PAGES*PGSIZE;
+  p->trapframe->kernel_trap=(uint64)usertrap;
+  p->trapframe->kernel_hartid=cpuid();
+  la_set_eentry((uint64)uservec);
+  la_set_prmd(3|4);
+  la_set_era(p->trapframe->epc);
+  uint64 tf=(uint64)p->trapframe;
+  asm volatile("csrwr %0, 0x30":"+r"(tf)::"memory");
+}
+void arch_user_return(void)
+{
+  extern void userret(uint64);
+  prepare_return();
+  userret(kva_to_pa((uint64)myproc()->pagetable));
+  panic("userret returned");
+}
+void kerneltrap(void)
+{
+  uint64 status=la_estat(),pc=la_era(),prmd=la_prmd();
+  if((prmd&3)||intr_get())panic("kerneltrap: invalid privilege/IRQ state");
+  int device=devintr(status);
+  if(!device) {
+    printk("kerneltrap: estat=%lx era=%lx badv=%lx\n",status,pc,la_badv());
+    panic("kerneltrap");
+  }
+  if(device==2 && myproc())yield();
+  la_set_era(pc);la_set_prmd(prmd);
+}

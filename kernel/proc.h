@@ -1,4 +1,9 @@
+#if defined(__riscv)
 #include "arch/riscv/context.h"
+#else
+#include "arch/loongarch/context.h"
+#endif
+
 #include "mm.h"
 
 // Per-CPU state.

@@ -16,6 +16,10 @@ void boot_selftest(void)
     platform_shutdown(test == 4);
   }
   if (test == 1) {
+#if defined(__loongarch__)
+    extern void loongarch_trap_selftest(void);
+    loongarch_trap_selftest();
+#endif
     if (clock_ticks_to_ns(clock_frequency()) != 1000000000UL ||
         clock_ns_to_ticks(1000000000UL) != clock_frequency() ||
         clock_ns_to_ticks(1) != 1)
