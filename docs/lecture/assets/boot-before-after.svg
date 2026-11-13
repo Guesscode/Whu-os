@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="650" viewBox="0 0 1160 650" role="img" aria-labelledby="title desc">
+<title id="title">启动路径：原单 RV 与当前双架构</title><desc id="desc">按实际职责对比；箭头表示控制权交接，不是所有服务的完整调用图。</desc>
+<defs><marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 Z" fill="#64748b"/></marker></defs>
+<style>text{font-family:"Microsoft YaHei UI","Microsoft YaHei","Noto Sans CJK SC",sans-serif;fill:#17243b} .muted{fill:#53647d}</style>
+<rect width="1160" height="650" rx="16" fill="#f8fafc"/>
+<text x="30" y="43" font-size="25" text-anchor="start" font-weight="700">启动路径：原单 RV 与当前双架构</text>
+<text x="30" y="76" font-size="15" text-anchor="start" font-weight="400" class="muted">按实际职责对比；箭头表示控制权交接，不是所有服务的完整调用图。</text>
+<text x="36" y="107" font-size="17" text-anchor="start" font-weight="700">原 RV：内核自行准备 M 态</text>
+<rect x="36" y="122" width="224" height="90" rx="12" fill="#eef2f6" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="148.0" y="159.25" font-size="15" text-anchor="middle" font-weight="600">QEMU / bios none</text>
+<text x="148.0" y="185.25" font-size="15" text-anchor="middle" font-weight="400">加载 0x80000000</text>
+<path d="M260,167 L312,167" fill="none" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="324" y="122" width="224" height="90" rx="12" fill="#eef2f6" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="436.0" y="159.25" font-size="15" text-anchor="middle" font-weight="600">M 态 entry</text>
+<text x="436.0" y="185.25" font-size="15" text-anchor="middle" font-weight="400">建立每核栈</text>
+<path d="M548,167 L600,167" fill="none" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="612" y="122" width="224" height="90" rx="12" fill="#eef2f6" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="724.0" y="159.25" font-size="15" text-anchor="middle" font-weight="600">M 态 start</text>
+<text x="724.0" y="185.25" font-size="15" text-anchor="middle" font-weight="400">PMP / 委派 / mret</text>
+<path d="M836,167 L888,167" fill="none" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="900" y="122" width="224" height="90" rx="12" fill="#eef2f6" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="1012.0" y="159.25" font-size="15" text-anchor="middle" font-weight="600">S 态 main</text>
+<text x="1012.0" y="185.25" font-size="15" text-anchor="middle" font-weight="400">调度与用户程序</text>
+<text x="36" y="283" font-size="17" text-anchor="start" font-weight="700">当前 RV：OpenSBI 代理 M 态</text>
+<rect x="36" y="298" width="224" height="90" rx="12" fill="#e8f1ff" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="148.0" y="335.25" font-size="15" text-anchor="middle" font-weight="600">OpenSBI / bios default</text>
+<text x="148.0" y="361.25" font-size="15" text-anchor="middle" font-weight="400">先完成 M 态准备</text>
+<path d="M260,343 L312,343" fill="none" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="324" y="298" width="224" height="90" rx="12" fill="#e8f1ff" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="436.0" y="335.25" font-size="15" text-anchor="middle" font-weight="600">S 态 entry / start</text>
+<text x="436.0" y="361.25" font-size="15" text-anchor="middle" font-weight="400">0x80200000，安全建栈</text>
+<path d="M548,343 L600,343" fill="none" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="612" y="298" width="224" height="90" rx="12" fill="#e8f1ff" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="724.0" y="335.25" font-size="15" text-anchor="middle" font-weight="600">boot_primary</text>
+<text x="724.0" y="361.25" font-size="15" text-anchor="middle" font-weight="400">解析资源、保留内存</text>
+<path d="M836,343 L888,343" fill="none" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="900" y="298" width="224" height="90" rx="12" fill="#e8f1ff" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="1012.0" y="335.25" font-size="15" text-anchor="middle" font-weight="600">公共 kernel_main</text>
+<text x="1012.0" y="361.25" font-size="15" text-anchor="middle" font-weight="400">上线次核与用户程序</text>
+<text x="36" y="459" font-size="17" text-anchor="start" font-weight="700">当前 LA：使用本架构的入口约定</text>
+<rect x="36" y="474" width="224" height="90" rx="12" fill="#e7f7ef" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="148.0" y="511.25" font-size="15" text-anchor="middle" font-weight="600">QEMU direct-ELF</text>
+<text x="148.0" y="537.25" font-size="15" text-anchor="middle" font-weight="400">内核从 PLV0 运行</text>
+<path d="M260,519 L312,519" fill="none" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="324" y="474" width="224" height="90" rx="12" fill="#e7f7ef" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="436.0" y="511.25" font-size="15" text-anchor="middle" font-weight="600">LA entry / start</text>
+<text x="436.0" y="537.25" font-size="15" text-anchor="middle" font-weight="400">先配 DMW，再建栈</text>
+<path d="M548,519 L600,519" fill="none" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="612" y="474" width="224" height="90" rx="12" fill="#e7f7ef" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="724.0" y="511.25" font-size="15" text-anchor="middle" font-weight="600">平台参数 → 公共启动</text>
+<text x="724.0" y="537.25" font-size="15" text-anchor="middle" font-weight="400">保留真实 CPU ID</text>
+<path d="M836,519 L888,519" fill="none" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="900" y="474" width="224" height="90" rx="12" fill="#e7f7ef" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="1012.0" y="511.25" font-size="15" text-anchor="middle" font-weight="600">公共 kernel_main</text>
+<text x="1012.0" y="537.25" font-size="15" text-anchor="middle" font-weight="400">复用进程与文件系统</text>
+<text x="36" y="620" font-size="16" text-anchor="start" font-weight="400" class="muted">相同职责可以共享 C 代码；CPU 指令、特权级和平台设备仍需各自实现。</text>
+</svg>

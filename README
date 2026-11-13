@@ -40,43 +40,63 @@ Please send errors and suggestions to Frans Kaashoek and Robert Morris
 operating system for MIT's 6.1810, so we are more interested in
 simplifications and clarifications than new features.
 
-BUILDING AND RUNNING XV6
+WHU-OS 双架构内核
 
-You will need a RISC-V "newlib" tool chain from
-https://github.com/riscv/riscv-gnu-toolchain, and qemu compiled for
-riscv64-softmmu.  Once they are installed, and in your shell
-search path, you can run "make qemu".
+WHU-OS 在 xv6 C 内核上提供两个 QEMU 画像：RISC-V 由 OpenSBI 代理 M 态，
+内核从 S 态进入；LoongArch 使用 QEMU virt direct-ELF/PLV0 入口。两套架构
+共享调度、文件系统和 syscall 内核，架构寄存器、页表、trap 与平台设备分别
+放在 `kernel/arch/` 和 `kernel/platform/`。
 
-DOCKER 启动与原生单测（本分支）
+统一开发与测试镜像：
 
-使用已有的 zhouzhouyi/os-contest:20260510 镜像，无需 sudo：
+```text
+zhouzhouyi/os-contest:20260510
+sha256:85dec949df7cef41fd03d30c6ad69f952204540e18d2c62bced9d2e262fef12d
+```
 
-  ./scripts/docker-run.sh riscv-qemu  # 交互启动；Ctrl-A 然后 X 退出 QEMU
-  ./scripts/xv6-baseline.sh          # 构建、启动并运行 usertests opentest
+构建与运行
 
-这两个脚本从脚本所在 worktree 只读挂载源码，在容器临时目录中生成独立的
-xv6 fs-abi-v1.img；不会使用或覆盖工作树中现有的 fs.img 或官方评测镜像。当前仅
-支持 RISC-V，LoongArch 入口会明确拒绝。可用 F7LY_DEV_IMAGE 选择已有镜像。
+```sh
+make build PROFILE=riscv-qemu
+make build PROFILE=loongarch-qemu
+make all
+make qemu PROFILE=riscv-qemu BOOT_ARGS='boot.selftest=services'
+make qemu PROFILE=loongarch-qemu BOOT_ARGS='boot.selftest=services'
+```
 
-basic 测例可通过以下命令运行（需要可读的 RISC-V 评测盘和 debugfs）：
+产物位于 `build/<profile>/`。默认文件系统镜像由实际用户态输入散列命名，
+已有镜像不会被截断；QEMU 默认使用 `-snapshot`，`make clean` 保留磁盘镜像。
+需要复用显式 `FS_IMAGE` 时只能指向已核对的镜像或新的目标路径。
 
-  ./scripts/basic-baseline.sh images/oscomp-preliminary-riscv64.img
-  ./scripts/basic-shared-runner.py images/oscomp-preliminary-riscv64.img
+Docker 测试
 
-前者逐项隔离 QEMU，后者在同一 QEMU 中按清单顺序运行。通过率统计包含
-失败和未验证项目，结果与当前兼容性限制见 docs/spec/basic-compatibility.md。
+```sh
+# 双架构入口、FDT、多核、ABI/ELF/FP、usertests、故障与性能
+bash scripts/firmware-entry-test.sh
 
-基线脚本将完整输出保存到 worktree 的 logs/run/output_xv6_baseline_*.txt，
-分别检查 QEMU 启动、xv6 shell 和单条 opentest，并要求 QEMU 正常退出。默认总
-超时 180 秒，可通过 XV6_BASELINE_TIMEOUT 设置正整数秒；超时或测试失败
-返回非零。opentest 不是完整的 xv6 原生测试，更不代表通过官方 Linux 测试。
-超时清理时会按唯一标签有限次检查包含未启动的容器；若创建请求尚未确认或
-Docker 不可用，脚本会打印“无法确认”及后续检查命令，不声称清理成功。
+# 单画像冒烟
+bash scripts/boot/docker-smoke.sh riscv-qemu --cpus 4 --bootargs boot.selftest=services
+bash scripts/boot/docker-smoke.sh loongarch-qemu --cpus 4 --bootargs boot.selftest=services
 
-镜像契约升级：本内核需要带私有 ABI 标记的 xv6 用户程序，旧 fs.img
-里的 /init 不能启动新内核。默认生成并运行独立的 fs-abi-v1.img，
-不迁移或覆盖旧 fs.img。mkfs 拒绝覆盖任何已有文件；镜像已存在但需要
-重建时，请指定新路径，例如 make qemu FS_IMAGE=fs-abi-v1-next.img。
-make clean 不删除磁盘镜像。test-xv6.py 旧版会删除 fs.img，现已禁用；
-须先完成隔离磁盘改造才能恢复。QEMU 默认通过 -snapshot 写入临时层，
-包括显式指定的 FS_IMAGE；关闭 QEMU_SNAPSHOT 只允许用于临时磁盘副本。
+# 官方 basic（磁盘只读，按项独立运行）
+bash scripts/boot/docker-basic.sh riscv-qemu images/oscomp-preliminary-riscv64.img
+bash scripts/boot/docker-basic.sh loongarch-qemu images/oscomp-preliminary-loongarch64.img
+```
+
+LoongArch 初赛资源使用 `images/oscomp-preliminary-loongarch64.img`，基线副本
+可放在 `images/bak/`。镜像被 Git 忽略，新克隆需单独从官方来源准备。下载地址、
+大小、SHA-256 与只读核验命令见 `docs/spec/test-inventory.md`；不得用其他年份
+的镜像静默替代。
+
+Docker 脚本从当前源码建立私有快照，在镜像内使用固定工具链和 QEMU。官方盘
+同时以只读卷和 QEMU snapshot 打开，并核对运行前后散列；原生盘也使用 snapshot。
+当前官方 basic 的已知结果为两架构各 54/64，失败和未验证项不能视为通过。
+
+文档入口
+
+- `docs/spec/firmware-dual-entry.md`：原内核与双架构最终状态对比。
+- `docs/spec/boot-firmware-contract.md`：固件、入口、内存、SMP、IRQ 和 ABI 契约。
+- `docs/spec/architecture-instruction-map.md`：RV/LA 公共接口与真实指令映射。
+- `docs/spec/firmware-dual-entry-validation.md`：Docker 环境、命令、结果与边界。
+- `docs/lecture/README.md`：面向新手的逐模块讲义。
+- `kernel/boot/README.md`：boot 目录逐文件和调用关系说明。

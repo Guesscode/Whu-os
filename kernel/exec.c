@@ -1,7 +1,7 @@
 #include "types.h"
 #include "param.h"
 #include "memlayout.h"
-#include "riscv.h"
+#include "arch.h"
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
@@ -94,6 +94,7 @@ kexec(char *path, char **argv, char **envp)
   int i;
   uint64 argc, envc, sz = 0, sp, ustack[MAXARG], envstack[MAXARG];
   uint64 stackbase, off, phdr = 0, bias = 0, interp_base = 0, entry;
+  uint stack_pages = USERSTACK;
   int linux_stack = 0, entry_ok = 0, has_interp = 0, has_dynamic = 0;
   int in_op = 1;
   char interp[MAXPATH];
@@ -119,7 +120,7 @@ kexec(char *path, char **argv, char **envp)
   // Is this really an ELF file?
   if (elf.magic != ELF_MAGIC || elf.elf[0] != 2 || elf.elf[1] != 1 ||
       elf.elf[2] != 1 || (elf.type != 2 && elf.type != 3) ||
-      elf.machine != 243 || elf.version != 1)
+      elf.machine != ELF_MACHINE || elf.version != 1)
     goto bad;
   // readi 使用 uint 偏移；以 inode 的 uint 文件长度界定全部范围，
   // 先做减法检查，避免表长乘加溢出及隐式截断。
@@ -148,6 +149,7 @@ kexec(char *path, char **argv, char **envp)
     goto bad;
   entry = elf.entry + bias;
 
+  stack_pages=linux_stack?LINUX_USERSTACK:USERSTACK;
   if ((pagetable = proc_pagetable(p)) == 0)
     goto bad;
 
@@ -181,8 +183,8 @@ kexec(char *path, char **argv, char **envp)
       goto bad;
     ph.vaddr += bias;
     // 为保护页与用户栈保留空间，避免加法溢出或越过用户空间。
-    if (ph.vaddr > TRAPFRAME - (USERSTACK + 1) * PGSIZE ||
-        ph.memsz > TRAPFRAME - (USERSTACK + 1) * PGSIZE - ph.vaddr)
+    if (ph.vaddr > TRAPFRAME - (stack_pages + 1) * PGSIZE ||
+        ph.memsz > TRAPFRAME - (stack_pages + 1) * PGSIZE - ph.vaddr)
       goto bad;
     if (!linux_stack && ph.vaddr % PGSIZE != 0)
       goto bad;
@@ -220,8 +222,8 @@ kexec(char *path, char **argv, char **envp)
     // all other executable and interpreter paths retain exact lookup semantics.
     char *interp_path = interp;
     if ((strncmp(path, "/musl/", 6) == 0 || strncmp(path, "/glibc/", 7) == 0) &&
-        strncmp(interp, "/lib/ld-linux-riscv64-lp64d.so.1", sizeof("/lib/ld-linux-riscv64-lp64d.so.1")) == 0)
-      interp_path = "/glibc/lib/ld-linux-riscv64-lp64d.so.1";
+        strncmp(interp, LINUX_INTERP, sizeof(LINUX_INTERP)) == 0)
+      interp_path = LINUX_INTERP_IMAGE;
     if (loadinterp(pagetable, interp_path, &sz, &interp_base, &entry) < 0)
       goto bad;
   }
@@ -236,13 +238,13 @@ kexec(char *path, char **argv, char **envp)
   // Use the rest as the user stack.
   sz = PGROUNDUP(sz);
   uint64 sz1;
-  if ((sz1 = uvmalloc(pagetable, sz, sz + (USERSTACK + 1) * PGSIZE, PTE_W)) ==
+  if ((sz1 = uvmalloc(pagetable, sz, sz + (stack_pages + 1) * PGSIZE, PTE_W)) ==
       0)
     goto bad;
   sz = sz1;
-  uvmclear(pagetable, sz - (USERSTACK + 1) * PGSIZE);
+  uvmclear(pagetable, sz - (stack_pages + 1) * PGSIZE);
   sp = sz;
-  stackbase = sp - USERSTACK * PGSIZE;
+  stackbase = sp - stack_pages * PGSIZE;
 
   // Copy argument strings into new stack, remember their
   // addresses in ustack[].
@@ -309,8 +311,19 @@ kexec(char *path, char **argv, char **envp)
   safestrcpy(p->name, last, sizeof(p->name));
 
   // Commit to the user image.
+  arch_icache_sync();
+  memset(p->trapframe->fregs, 0, sizeof(p->trapframe->fregs));
+  p->trapframe->fcsr = 0;
+#if defined(__loongarch__)
+  p->trapframe->fcc = 0;
+#endif
   oldpagetable = p->pagetable;
+  push_off();
+  aspace_leave(&p->mm);
   p->pagetable = pagetable;
+  aspace_init(&p->mm,pagetable);
+  aspace_enter(&p->mm);
+  pop_off();
   // 只有新镜像提交成功时才切换 ABI。
   p->syscall_abi = new_abi;
   p->sz = sz;
@@ -344,7 +357,7 @@ loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
   if (execread(&file, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf) ||
       elf.magic != ELF_MAGIC || elf.elf[0] != 2 || elf.elf[1] != 1 ||
       elf.elf[2] != 1 || (elf.elf[3] != 0 && elf.elf[3] != 3) ||
-      elf.elf[4] != 0 || elf.type != 3 || elf.machine != 243 ||
+      elf.elf[4] != 0 || elf.type != 3 || elf.machine != ELF_MACHINE ||
       elf.version != 1 || elf.ehsize != sizeof(elf) ||
       elf.phentsize != sizeof(ph) || elf.phnum == 0 ||
       elf.phoff > file.size ||
@@ -368,8 +381,8 @@ loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
         ph.memsz < ph.filesz || ph.vaddr > TRAPFRAME - *base)
       goto out;
     ph.vaddr += *base;
-    if (ph.vaddr > TRAPFRAME - (USERSTACK + 1) * PGSIZE ||
-        ph.memsz > TRAPFRAME - (USERSTACK + 1) * PGSIZE - ph.vaddr ||
+    if (ph.vaddr > TRAPFRAME - (LINUX_USERSTACK + 1) * PGSIZE ||
+        ph.memsz > TRAPFRAME - (LINUX_USERSTACK + 1) * PGSIZE - ph.vaddr ||
         ph.vaddr % PGSIZE != ph.off % PGSIZE ||
         PGROUNDDOWN(ph.vaddr) < PGROUNDUP(*sz) ||
         (ph.align > 1 && ((ph.align & (ph.align - 1)) ||

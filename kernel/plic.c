@@ -1,48 +1,27 @@
 #include "types.h"
 #include "param.h"
+#include "arch.h"
 #include "memlayout.h"
-#include "riscv.h"
 #include "defs.h"
+#include "boot/boot.h"
+#include "irq.h"
 
-//
-// the riscv Platform Level Interrupt Controller (PLIC).
-//
-
-void
-plicinit(void)
+static uint64 context_base(void)
+{ return PLIC+0x200000UL+boot_cpus[cpuid()].plic_context*0x1000UL; }
+void platform_irq_init(void) { }
+void platform_irq_enable(uint source)
 {
-  // set desired IRQ priorities non-zero (otherwise disabled).
-  *(volatile uint32 *)(PLIC + UART0_IRQ * 4) = 1;
-  *(volatile uint32 *)(PLIC + VIRTIO0_IRQ * 4) = 1;
+  *(volatile uint32 *)(PLIC+source*4)=1;
+  uint64 enable=PLIC+0x2000UL+boot_cpus[boot_hartid].plic_context*0x80UL;
+  *(volatile uint32 *)(enable+(source/32)*4)|=1U<<(source%32);
 }
-
-void
-plicinithart(void)
+void platform_irq_init_cpu(void)
 {
-  int hart = cpuid();
-
-  // set enable bits for this hart's S-mode
-  // for the uart and virtio disk.
-  *(volatile uint32 *)PLIC_SENABLE(hart) =
-    (1 << UART0_IRQ) | (1 << VIRTIO0_IRQ);
-
-  // set this hart's S-mode priority threshold to 0.
-  *(volatile uint32 *)PLIC_SPRIORITY(hart) = 0;
+  uint64 enable=PLIC+0x2000UL+boot_cpus[cpuid()].plic_context*0x80UL;
+  uint64 mask=(uint)cpuid()==boot_hartid?irq_registered_mask():0;
+  *(volatile uint32 *)enable=mask;
+  *(volatile uint32 *)(enable+4)=mask>>32;
+  *(volatile uint32 *)context_base()=0;
 }
-
-// ask the PLIC what interrupt we should serve.
-int
-plic_claim(void)
-{
-  int hart = cpuid();
-  int irq = *(volatile uint32 *)PLIC_SCLAIM(hart);
-  return irq;
-}
-
-// tell the PLIC we've served this IRQ.
-void
-plic_complete(int irq)
-{
-  int hart = cpuid();
-  *(volatile uint32 *)PLIC_SCLAIM(hart) = irq;
-}
+int platform_irq_claim(void) { return *(volatile uint32 *)(context_base()+4); }
+void platform_irq_complete(int irq) { *(volatile uint32 *)(context_base()+4)=irq; }

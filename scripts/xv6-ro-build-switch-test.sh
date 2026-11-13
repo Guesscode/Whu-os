@@ -9,7 +9,7 @@ exec docker run --rm --mount "type=bind,src=$root,dst=/source,readonly" \
     tar -C /source -cf /tmp/source.tar --exclude="*.o" --exclude="*.d" \
       --exclude="*.asm" --exclude="*.sym" --exclude="kernel/kernel" \
       --exclude="mkfs/mkfs" --exclude="user/_*" --exclude="user/usys.S" \
-      Makefile README kernel user mkfs
+      Makefile README kernel user mkfs scripts mk
     tar -C work -xf /tmp/source.tar
     cd work
     printf original-xv6-disk > fs.img
@@ -17,23 +17,23 @@ exec docker run --rm --mount "type=bind,src=$root,dst=/source,readonly" \
     before=$(sha256sum fs.img fs-abi-v1.img)
     marker="virtio-ro-test: PASS fault="
     make -s kernel/kernel
-    if strings kernel/ext4_probe.o | grep -Fq "$marker"; then
+    if strings build/riscv-qemu/kernel/ext4_probe.o | grep -Fq "$marker"; then
       echo "FAIL 普通构建包含注入入口" >&2; exit 1
     fi
     make -s XV6_RO_FAULT=short kernel/kernel
-    if ! strings kernel/ext4_probe.o | grep -Fq "$marker"; then
+    if ! strings build/riscv-qemu/kernel/ext4_probe.o | grep -Fq "$marker"; then
       echo "FAIL 注入构建缺少入口" >&2; exit 1
     fi
     make -s kernel/kernel
-    if strings kernel/ext4_probe.o | grep -Fq "$marker"; then
+    if strings build/riscv-qemu/kernel/ext4_probe.o | grep -Fq "$marker"; then
       echo "FAIL 普通构建残留注入入口" >&2; exit 1
     fi
     make -s XV6_RO_FAULT=status kernel/kernel
-    if ! strings kernel/ext4_probe.o | grep -Fq "$marker"; then
+    if ! strings build/riscv-qemu/kernel/ext4_probe.o | grep -Fq "$marker"; then
       echo "FAIL 二次注入构建缺少入口" >&2; exit 1
     fi
     make -s kernel/kernel
-    if strings kernel/ext4_probe.o | grep -Fq "$marker"; then
+    if strings build/riscv-qemu/kernel/ext4_probe.o | grep -Fq "$marker"; then
       echo "FAIL 二次普通构建残留注入入口" >&2; exit 1
     fi
     after=$(sha256sum fs.img fs-abi-v1.img)

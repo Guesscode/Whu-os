@@ -53,3 +53,5 @@
 #define LINUX_SYS_execve      221
 #define LINUX_SYS_mmap        222
 #define LINUX_SYS_wait4       260
+
+#define LINUX_SYS_statx 291

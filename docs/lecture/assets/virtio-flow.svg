@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="780" viewBox="0 0 1120 780" role="img" aria-labelledby="title desc">
+<title id="title">VirtIO：共享请求格式，隔离平台寄存器与接线</title><desc id="desc">编译时选择一份 transport；不是每次磁盘 I/O 都重新判断平台或枚举 PCI。</desc>
+<defs><marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 Z" fill="#64748b"/></marker></defs>
+<style>text{font-family:"Microsoft YaHei UI","Microsoft YaHei","Noto Sans CJK SC",sans-serif;fill:#17243b} .muted{fill:#53647d}</style>
+<rect width="1120" height="780" rx="16" fill="#f8fafc"/>
+<text x="30" y="43" font-size="25" text-anchor="start" font-weight="700">VirtIO：共享请求格式，隔离平台寄存器与接线</text>
+<text x="30" y="76" font-size="15" text-anchor="start" font-weight="400" class="muted">编译时选择一份 transport；不是每次磁盘 I/O 都重新判断平台或枚举 PCI。</text>
+<rect x="100" y="125" width="400" height="90" rx="12" fill="#e8f1ff" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="300.0" y="161.95" font-size="17" text-anchor="middle" font-weight="600">原生可写盘：virtio_disk.c</text>
+<text x="300.0" y="189.95" font-size="17" text-anchor="middle" font-weight="400">保留异步队列与完成唤醒</text>
+<rect x="620" y="125" width="400" height="90" rx="12" fill="#e7f7ef" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="820.0" y="161.95" font-size="17" text-anchor="middle" font-weight="600">官方只读盘：virtio_ro.c</text>
+<text x="820.0" y="189.95" font-size="17" text-anchor="middle" font-weight="400">单请求 / bounce / 完成检查</text>
+<path d="M300,215 L300,240 L450,240 L450,265" fill="none" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+<path d="M820,215 L820,240 L670,240 L670,265" fill="none" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="280" y="265" width="560" height="100" rx="12" fill="#eef2f6" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="560.0" y="306.8" font-size="18" text-anchor="middle" font-weight="600">公共 vt_* 接口</text>
+<text x="560.0" y="335.8" font-size="18" text-anchor="middle" font-weight="400">open / queue / ready / notify / ack / reset</text>
+<path d="M450,365 L450,390 L300,390 L300,420" fill="none" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+<path d="M670,365 L670,390 L820,390 L820,420" fill="none" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="100" y="420" width="400" height="95" rx="12" fill="#e8f1ff" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="300.0" y="459.3" font-size="18" text-anchor="middle" font-weight="600">RV QEMU transport</text>
+<text x="300.0" y="488.3" font-size="18" text-anchor="middle" font-weight="400">modern virtio-mmio</text>
+<rect x="620" y="420" width="400" height="95" rx="12" fill="#e7f7ef" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="820.0" y="459.6" font-size="16" text-anchor="middle" font-weight="600">LA QEMU transport</text>
+<text x="820.0" y="486.6" font-size="16" text-anchor="middle" font-weight="400">PCI ECAM / BAR / capabilities / INTx</text>
+<path d="M300,515 L300,555 L450,555 L450,590" fill="none" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+<path d="M820,515 L820,555 L670,555 L670,590" fill="none" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="310" y="590" width="500" height="90" rx="12" fill="#fff4df" stroke="#c5d2e1" stroke-width="1.3"/>
+<text x="560.0" y="627.1" font-size="16" text-anchor="middle" font-weight="600">队列 / 数据描述符交给设备</text>
+<text x="560.0" y="654.1" font-size="16" text-anchor="middle" font-weight="400">DMA 地址必须是 PA，不能直接用 LA 高地址 KVA</text>
+<text x="40" y="727" font-size="16" text-anchor="start" font-weight="400" class="muted">普通盘：IRQ → owner → 驱动完成；只读盘：轮询 used，IRQ handler 负责 ack。</text>
+<text x="40" y="758" font-size="16" text-anchor="start" font-weight="400" class="muted">CPU 访问 KVA；设备 DMA 访问 PA。两者可能指向同一块物理内存，数值却不同。</text>
+</svg>

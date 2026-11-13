@@ -1,4 +1,3 @@
-OUTPUT_ARCH(riscv)
 ENTRY(_start)
 PHDRS {
   text PT_LOAD FILEHDR PHDRS FLAGS(5);
@@ -7,7 +6,7 @@ PHDRS {
 }
 SECTIONS {
   . = SIZEOF_HEADERS;
-  .text : { *(.text*) } :text
+  .text ALIGN(16) : { *(.text*) } :text
   .dynsym : { *(.dynsym) } :text
   .dynstr : { *(.dynstr) } :text
   .hash : { *(.hash) } :text

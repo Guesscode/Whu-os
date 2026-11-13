@@ -11,10 +11,11 @@ mkdir -p "$root/logs/run"
 out=$(mktemp -d "$root/logs/run/basic-baseline-XXXXXXXX")
 "$root/scripts/basic-image-inventory.sh" "$disk" > "$out/manifest.tsv"
 echo "日志: $out"
-docker run --rm \
+"${DOCKER_BIN:-docker}" run --rm \
   --mount "type=bind,src=$root,dst=/source,readonly" \
   --mount "type=bind,src=$disk,dst=/evaluation/disk.img,readonly" \
   --mount "type=bind,src=$out,dst=/results" \
+  -e WHU_PROFILE="${WHU_PROFILE:-riscv-qemu}" \
   -e BASIC_CASE_TIMEOUT="${BASIC_CASE_TIMEOUT:-15}" \
   -e BASIC_CASE_FILTER="${BASIC_CASE_FILTER:-}" \
   "${F7LY_DEV_IMAGE:-zhouzhouyi/os-contest:20260510}" sh -eu -c '
@@ -22,11 +23,13 @@ docker run --rm \
     tar -C /source -cf /tmp/source.tar --exclude="*.o" --exclude="*.d" \
       --exclude="*.asm" --exclude="*.sym" --exclude="kernel/kernel" \
       --exclude="mkfs/mkfs" --exclude="user/_*" --exclude="user/usys.S" \
-      Makefile README kernel user mkfs
+      Makefile README kernel user mkfs scripts mk
     tar -C /tmp/work -xf /tmp/source.tar
     cd /tmp/work
-    make kernel/kernel fs-abi-v1.img > /results/build.log 2>&1
-    exec python3 /source/scripts/basic-runner.py --disk /evaluation/disk.img \
+    make build PROFILE="$WHU_PROFILE" > /results/build.log 2>&1
+    python3 -m venv --without-pip /tmp/basic-venv
+    . /tmp/basic-venv/bin/activate
+    exec python scripts/boot/basic.py --profile "$WHU_PROFILE" --disk /evaluation/disk.img \
       --manifest /results/manifest.tsv --logs /results --timeout "$BASIC_CASE_TIMEOUT" \
       --filter "$BASIC_CASE_FILTER"
   '

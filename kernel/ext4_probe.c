@@ -1,5 +1,5 @@
 #include "types.h"
-#include "riscv.h"
+#include "arch.h"
 #include "defs.h"
 #include "ext4_ro.h"
 #include "virtio_ro.h"

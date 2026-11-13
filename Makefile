@@ -1,269 +1,158 @@
-K=kernel
-U=user
-
-OBJS = \
-  $K/entry.o \
-  $K/start.o \
-  $K/console.o \
-  $K/printk.o \
-  $K/uart.o \
-  $K/kalloc.o \
-  $K/spinlock.o \
-  $K/string.o \
-  $K/main.o \
-  $K/vm.o \
-  $K/proc.o \
-  $K/swtch.o \
-  $K/trampoline.o \
-  $K/trap.o \
-  $K/syscall.o \
-  $K/sysproc.o \
-  $K/bio.o \
-  $K/fs.o \
-  $K/log.o \
-  $K/sleeplock.o \
-  $K/file.o \
-  $K/pipe.o \
-  $K/exec.o \
-  $K/sysfile.o \
-  $K/linux_fs.o \
-  $K/kernelvec.o \
-  $K/plic.o \
-  $K/virtio_disk.o \
-  $K/virtio_ro.o \
-  $K/ext4_ro.o \
-  $K/ext4_read.o \
-  $K/ext4_probe.o
-
-# riscv64-unknown-elf- or riscv64-linux-gnu-
-# perhaps in /opt/riscv/bin
-#TOOLPREFIX = 
-
-# Try to infer the correct TOOLPREFIX if not set
-ifndef TOOLPREFIX
-TOOLPREFIX := $(shell if riscv64-unknown-elf-objdump -i 2>&1 | grep 'elf64-big' >/dev/null 2>&1; \
-	then echo 'riscv64-unknown-elf-'; \
-	elif riscv64-elf-objdump -i 2>&1 | grep 'elf64-big' >/dev/null 2>&1; \
-	then echo 'riscv64-elf-'; \
-	elif riscv64-none-elf-objdump -i 2>&1 | grep 'elf64-big' >/dev/null 2>&1; \
-	then echo 'riscv64-none-elf-'; \
-	elif riscv64-linux-gnu-objdump -i 2>&1 | grep 'elf64-big' >/dev/null 2>&1; \
-	then echo 'riscv64-linux-gnu-'; \
-	elif riscv64-unknown-linux-gnu-objdump -i 2>&1 | grep 'elf64-big' >/dev/null 2>&1; \
-	then echo 'riscv64-unknown-linux-gnu-'; \
-	else echo "***" 1>&2; \
-	echo "*** Error: Couldn't find a riscv64 version of GCC/binutils." 1>&2; \
-	echo "*** To turn off this error, run 'gmake TOOLPREFIX= ...'." 1>&2; \
-	echo "***" 1>&2; exit 1; fi)
+.DEFAULT_GOAL := build
+PROFILE ?= riscv-qemu
+ifeq ($(wildcard mk/platform/$(PROFILE).mk),)
+$(error 不支持的 PROFILE=$(PROFILE))
 endif
-
-QEMU = qemu-system-riscv64
-MIN_QEMU_VERSION = 7.2
-
-CC = $(TOOLPREFIX)gcc
-LD = $(TOOLPREFIX)ld
-OBJCOPY = $(TOOLPREFIX)objcopy
-OBJDUMP = $(TOOLPREFIX)objdump
-
-# Deterministic builds.
-DETFLAGS = -ffile-prefix-map=$(CURDIR)=.
-
-CFLAGS = -Wall -Werror -Wno-unknown-attributes -O -fno-omit-frame-pointer -ggdb -gdwarf-2
-CFLAGS += $(DETFLAGS)
-CFLAGS += -march=rv64gc
-CFLAGS += -std=gnu99
-CFLAGS += -MD
-CFLAGS += -mcmodel=medany
-CFLAGS += -ffreestanding
-CFLAGS += -fno-common -nostdlib
-CFLAGS += -fno-delete-null-pointer-checks
-CFLAGS += -fno-builtin-strncpy -fno-builtin-strncmp -fno-builtin-strlen -fno-builtin-memset
-CFLAGS += -fno-builtin-memmove -fno-builtin-memcmp -fno-builtin-log -fno-builtin-bzero
-CFLAGS += -fno-builtin-strchr -fno-builtin-exit -fno-builtin-malloc -fno-builtin-putc
-CFLAGS += -fno-builtin-free
-CFLAGS += -fno-builtin-memcpy -Wno-main
-CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
-CFLAGS += -I.
-# 注入宏仅作用于两个设备测试文件，切换模式时必须重编。
+include mk/platform/$(PROFILE).mk
+TOOLPREFIX ?= $(DEFAULT_TOOLPREFIX)
+CC := $(TOOLPREFIX)gcc
+LD := $(TOOLPREFIX)ld
+DYN_LD ?= $(LD)
+OBJDUMP := $(TOOLPREFIX)objdump
+B := build/$(PROFILE)
+KERNEL := $(B)/kernel.elf
+LINKER := kernel/arch/$(ARCH)/kernel.ld
+COMMON_C := $(filter-out kernel/trap.c kernel/plic.c,$(wildcard kernel/*.c))
+ifeq ($(ARCH),riscv)
+ARCH_C += kernel/trap.c
+endif
+SOURCES := $(COMMON_C) $(wildcard kernel/boot/*.c) $(ARCH_C) $(DEVICE_C)
+OBJECTS := $(addprefix $(B)/,$(SOURCES:.c=.o) $(ARCH_S:.S=.s.o))
+BASE_FLAGS := -O2 -g -std=gnu11 -Wall -Werror -Wno-unknown-attributes -Wno-main \
+  -ffreestanding -fno-builtin -fno-common -fno-stack-protector -fno-pie \
+  -fno-omit-frame-pointer -ffile-prefix-map=$(CURDIR)=. -I. -Ikernel -MMD -MP
+CFLAGS := $(BASE_FLAGS) $(KERNEL_ARCH_FLAGS) -DNCPU=$(MAX_CPUS)
+ASFLAGS := -MMD -MP -g -I. -Ikernel -DNCPU=$(MAX_CPUS) $(ASM_ARCH_FLAGS)
+UFLAGS := $(BASE_FLAGS) $(USER_ARCH_FLAGS)
+LDFLAGS := -z max-page-size=4096
+ifeq ($(PERF_DIAG),1)
+CFLAGS += -DPERF_DIAG
+endif
+ifeq ($(PAGE_POISON),1)
+CFLAGS += -DPAGE_POISON
+endif
+ifneq ($(XV6_RO_FAULT),)
 ifeq ($(XV6_RO_FAULT),short)
-RO_FAULT_CFLAGS = -DXV6_RO_FAULT=1
+CFLAGS += -DXV6_RO_FAULT=1
 else ifeq ($(XV6_RO_FAULT),id)
-RO_FAULT_CFLAGS = -DXV6_RO_FAULT=2
+CFLAGS += -DXV6_RO_FAULT=2
 else ifeq ($(XV6_RO_FAULT),status)
-RO_FAULT_CFLAGS = -DXV6_RO_FAULT=3
-else ifneq ($(XV6_RO_FAULT),)
-$(error 未知 XV6_RO_FAULT，允许 short、id 或 status)
+CFLAGS += -DXV6_RO_FAULT=3
+else
+$(error 无效 XV6_RO_FAULT=$(XV6_RO_FAULT))
 endif
-CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
-
-# Disable PIE when possible (for Ubuntu 16.10 toolchain)
-ifneq ($(shell $(CC) -dumpspecs 2>/dev/null | grep -e '[^f]no-pie'),)
-CFLAGS += -fno-pie -no-pie
-endif
-ifneq ($(shell $(CC) -dumpspecs 2>/dev/null | grep -e '[^f]nopie'),)
-CFLAGS += -fno-pie -nopie
 endif
 
-LDFLAGS = -z max-page-size=4096
+.PHONY: build all run qemu config-force print-config check-qemu-version
+build: $(KERNEL) $(FS_IMAGE)
+all:
+	$(MAKE) build PROFILE=riscv-qemu
+	$(MAKE) build PROFILE=loongarch-qemu
 
-$K/kernel: $(OBJS) $K/kernel.ld
-	$(LD) $(LDFLAGS) -T $K/kernel.ld -o $K/kernel $(OBJS) 
-	$(OBJDUMP) -S $K/kernel > $K/kernel.asm
-	$(OBJDUMP) -t $K/kernel | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $K/kernel.sym
+# 分离内核/用户配置，诊断开关不改写已有用户镜像。
+$(B)/kernel-config.stamp $(B)/user-config.stamp: config-force
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(CC)' '$(LD)' '$(DYN_LD)' '$(LDFLAGS)' '$(if $(findstring kernel-config,$@),$(CFLAGS) $(ASFLAGS),$(UFLAGS))' > $@.tmp
+	@$(CC) -dumpfullversion >> $@.tmp
+	@sha256sum Makefile mk/platform/$(PROFILE).mk >> $@.tmp
+	@cmp -s $@ $@.tmp || mv $@.tmp $@
+	@rm -f $@.tmp
+$(B)/%.o: %.c $(B)/kernel-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -c -o $@ $<
+$(B)/%.s.o: %.S $(B)/kernel-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(ASFLAGS) -c -o $@ $<
+$(KERNEL): $(OBJECTS) $(LINKER)
+	$(LD) $(LDFLAGS) -T $(LINKER) -o $@ $(OBJECTS)
+	$(OBJDUMP) -d $@ > $(B)/kernel.asm
+	$(OBJDUMP) -t $@ > $(B)/kernel.sym
 
-# make 不跟踪编译选项；始终重编这两个文件以保证双向切换安全。
-.PHONY: xv6-ro-config-force
-xv6-ro-config-force:
-$K/virtio_ro.o $K/ext4_probe.o: CFLAGS += $(RO_FAULT_CFLAGS)
-$K/virtio_ro.o $K/ext4_probe.o: xv6-ro-config-force
-
-$K/%.o: $K/%.S
-	$(CC) -march=rv64gc -g $(DETFLAGS) -c -o $@ $<
-
-tags: $(OBJS)
-	etags kernel/*.S kernel/*.c
-
-ULIB = $U/ulib.o $U/usys.o $U/printf.o $U/umalloc.o
-
-_%: %.o $(ULIB) $U/user.ld Makefile
-	$(LD) $(LDFLAGS) -T $U/user.ld -o $@ $< $(ULIB)
-	perl -0777 -pi -e 'substr($$_, 7, 2) = "\xff\x01"' $@
-	$(OBJDUMP) -S $@ > $*.asm
-	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $*.sym
-
-$U/usys.S : $U/usys.pl
-	perl $U/usys.pl > $U/usys.S
-
-$U/usys.o : $U/usys.S
-	$(CC) $(CFLAGS) -c -o $U/usys.o $U/usys.S
-
-$U/_forktest: $U/forktest.o $(ULIB) Makefile
-	# forktest has less library code linked in - needs to be small
-	# in order to be able to max out the proc table.
-	$(LD) $(LDFLAGS) -N -e main -Ttext 0 -o $U/_forktest $U/forktest.o $U/ulib.o $U/usys.o
-	perl -0777 -pi -e 'substr($$_, 7, 2) = "\xff\x01"' $@
-	$(OBJDUMP) -S $U/_forktest > $U/forktest.asm
-
-LINUX_TOOLPREFIX ?= riscv64-linux-gnu-
-$U/dynmain.o $U/dyninterp.o: $U/%.o: $U/%.S
-	$(LINUX_TOOLPREFIX)gcc -march=rv64gc -mabi=lp64d -c -o $@ $<
-
-$U/_dynmain: $U/dynmain.o $U/dynmain.ld
-	$(LINUX_TOOLPREFIX)ld -pie --dynamic-linker /dyninterp -z max-page-size=4096 -T $U/dynmain.ld -o $@ $<
-
-$U/_dyninterp: $U/dyninterp.o $U/dyninterp.ld
-	$(LINUX_TOOLPREFIX)ld -pie --no-dynamic-linker -z max-page-size=4096 -T $U/dyninterp.ld -o $@ $<
-
-$U/_basic_prep: $U/basic_prep.S Makefile
-	$(LINUX_TOOLPREFIX)gcc -march=rv64gc -mabi=lp64d -nostdlib -static -no-pie -Wl,-z,max-page-size=4096 -o $@ $<
-
-$U/_linux_elf: $U/linux_elf.c Makefile
-	$(CC) -march=rv64gc -mabi=lp64d -msmall-data-limit=0 -O -ffreestanding -fno-stack-protector -nostdlib -static -no-pie -Wl,-z,max-page-size=4096 -o $@ $<
-
-$U/_linux_probe: $U/linux_probe.o $(ULIB) $U/user.ld Makefile
-	$(LD) $(LDFLAGS) -T $U/user.ld -o $@ $< $(ULIB)
-	perl -0777 -pi -e 'substr($$_, 7, 2) = "\xff\x02"' $@
-
-mkfs/mkfs: mkfs/mkfs.c $K/fs.h $K/param.h
-	gcc -Wno-unknown-attributes -I. -o mkfs/mkfs mkfs/mkfs.c
-
-# Prevent deletion of intermediate files, e.g. cat.o, after first build, so
-# that disk image changes after first build are persistent until clean.  More
-# details:
-# http://www.gnu.org/software/make/manual/html_node/Chained-Rules.html
-.PRECIOUS: %.o
-
-UPROGS=\
-	$U/_cat\
-	$U/_echo\
-	$U/_forktest\
-	$U/_grep\
-	$U/_init\
-	$U/_kill\
-	$U/_ln\
-	$U/_ls\
-	$U/_mkdir\
-	$U/_rm\
-	$U/_sh\
-	$U/_stressfs\
-	$U/_usertests\
-	$U/_grind\
-	$U/_wc\
-	$U/_zombie\
-	$U/_logstress\
-	$U/_basic_run\
-	$U/_basic_prep\
-	$U/_linux_p0\
-	$U/_linux_elf\
-	$U/_linux_static\
-	$U/_linux_dyn\
-	$U/_dynmain\
-	$U/_dyninterp\
-	$U/_linux_probe\
-	$U/_abi_test\
-	$U/_forphan\
-	$U/_dorphan\
-	$U/_sync\
-
-# 私有 ELF 标记与旧镜像不兼容；镜像始终由 mkfs 独占创建。
-FS_IMAGE ?= fs-abi-v1.img
-$(FS_IMAGE): mkfs/mkfs README $(UPROGS)
-	@echo '生成新镜像 $@；若已存在，请指定新的 FS_IMAGE。'
-	mkfs/mkfs "$@" README $(UPROGS)
-
--include kernel/*.d user/*.d
-
-clean: 
-	rm -f *.tex *.dvi *.idx *.aux *.log *.ind *.ilg \
-	*/*.o */*.d */*.asm */*.sym \
-	$K/kernel \
-	mkfs/mkfs .gdbinit \
-        $U/usys.S \
-	$(UPROGS)
-
-# try to generate a unique GDB port
-GDBPORT = $(shell expr `id -u` % 5000 + 25000)
-# QEMU's gdb stub command line changed in 0.11
-QEMUGDB = $(shell if $(QEMU) -help | grep -q '^-gdb'; \
-	then echo "-gdb tcp::$(GDBPORT)"; \
-	else echo "-s -p $(GDBPORT)"; fi)
-ifndef CPUS
-CPUS := 3
+NAMES := cat echo forktest grep init kill ln ls mkdir rm sh stressfs usertests grind wc zombie logstress basic_run basic_prep linux_p0 linux_elf linux_static linux_dyn dynmain dyninterp linux_probe abi_test forphan dorphan sync fp_test bench
+UPROGS := $(addprefix $(B)/user/_,$(NAMES))
+ULIB := $(addprefix $(B)/user/,ulib.o usys.o printf.o umalloc.o)
+KERNEL_HEADERS := $(shell find kernel -type f -name '*.h' | sort)
+USER_INPUTS := $(filter-out user/usys.S,$(wildcard user/*.c user/*.h user/*.S user/*.pl user/*.ld))
+FS_KEY := $(shell { printf '%s\n' '$(CC)' '$(DYN_LD)' '$(UFLAGS)' '$(LDFLAGS)'; $(CC) -dumpfullversion; sha256sum $(USER_INPUTS) $(KERNEL_HEADERS) Makefile README mkfs/mkfs.c mk/platform/$(PROFILE).mk; } | sha256sum | cut -c1-12)
+FS_IMAGE ?= $(B)/fs-$(FS_KEY).img
+# FS_IMAGE 在目标声明前展开；build 依赖在此补入。
+build: $(FS_IMAGE)
+	@printf 'PROFILE=%s\nARCH=%s\nKERNEL=%s\nFS_IMAGE=%s\n' '$(PROFILE)' '$(ARCH)' '$(KERNEL)' '$(FS_IMAGE)' > $(B)/run.conf.tmp
+	@cmp -s $(B)/run.conf $(B)/run.conf.tmp || mv $(B)/run.conf.tmp $(B)/run.conf
+	@rm -f $(B)/run.conf.tmp
+$(B)/user/%.o: user/%.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -c -o $@ $<
+$(B)/user/%.o: user/%.S $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -c -o $@ $<
+$(B)/user/usys.S: user/usys.pl
+	@mkdir -p $(@D)
+	perl $< $(ARCH) > $@
+$(B)/user/usys.o: $(B)/user/usys.S $(B)/user-config.stamp
+	$(CC) $(UFLAGS) -c -o $@ $<
+$(B)/user/_%: $(B)/user/%.o $(ULIB) user/user.ld
+	$(LD) $(LDFLAGS) -T user/user.ld -o $@ $< $(ULIB)
+	perl -0777 -pi -e 'substr($$_,7,2)="\xff\x01"' $@
+$(B)/user/_bench: $(B)/user/bench.o user/user.ld
+	$(LD) $(LDFLAGS) -T user/user.ld -o $@ $<
+	perl -0777 -pi -e 'substr($$_,7,2)="\xff\x02"' $@
+$(B)/user/_fp_test: $(B)/user/fp_test.o $(B)/user/fpstate.o $(ULIB) user/user.ld
+	$(LD) $(LDFLAGS) -T user/user.ld -o $@ $(filter %.o,$^)
+	perl -0777 -pi -e 'substr($$_,7,2)="\xff\x01"' $@
+$(B)/user/_linux_probe: $(B)/user/linux_probe.o $(ULIB) user/user.ld
+	$(LD) $(LDFLAGS) -T user/user.ld -o $@ $< $(ULIB)
+	perl -0777 -pi -e 'substr($$_,7,2)="\xff\x02"' $@
+$(B)/user/_linux_elf: user/linux_elf.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -nostdlib -static -no-pie -Wl,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_basic_prep: $(B)/user/basic_prep.o
+	$(LD) $(LDFLAGS) -static -e _start -Ttext=0x10000 -o $@ $<
+$(B)/user/_dynmain: $(B)/user/dynmain.o user/dynmain.ld
+	$(DYN_LD) $(LDFLAGS) -pie --dynamic-linker /dyninterp -T user/dynmain.ld -o $@ $<
+$(B)/user/_dyninterp: $(B)/user/dyninterp.o user/dyninterp.ld
+	$(DYN_LD) $(LDFLAGS) -pie --no-dynamic-linker -T user/dyninterp.ld -o $@ $<
+$(B)/host/mkfs: mkfs/mkfs.c kernel/fs.h kernel/param.h
+	@mkdir -p $(@D)
+	gcc -Wno-unknown-attributes -I. -o $@ $<
+$(FS_IMAGE): $(B)/host/mkfs README $(UPROGS)
+	@mkdir -p $(@D)
+ifeq ($(origin FS_IMAGE),file)
+	@test -e $@ || $(B)/host/mkfs $@ README $(UPROGS)
+else
+	$(B)/host/mkfs $@ README $(UPROGS)
 endif
 
-# 默认所有磁盘使用临时写时复制层；仅对用户明确准备的临时副本可关闭。
+ifeq ($(ARCH),riscv)
+kernel/kernel: $(KERNEL)
+	ln -sfn ../$(KERNEL) $@
+user/_%: $(B)/user/_%
+	cp $< $@
+endif
 QEMU_SNAPSHOT ?= -snapshot
-QEMUOPTS = -machine virt -bios none -kernel $K/kernel -m 128M -smp $(CPUS) -nographic $(QEMU_SNAPSHOT)
-QEMUOPTS += -global virtio-mmio.force-legacy=false
-QEMUOPTS += -drive file=$(FS_IMAGE),if=none,format=raw,id=x0
-QEMUOPTS += -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
-
-# 可选的独立只读测试盘；不替代 xv6 自身的文件系统镜像。
+QEMUOPTS = $(MACHINE_ARGS) -kernel $(KERNEL) -m $(QEMU_MEM) -smp $(CPUS) -nographic $(QEMU_SNAPSHOT)
+QEMUOPTS += -drive file=$(FS_IMAGE),if=none,format=raw,id=x0 $(DISK_ARGS)
 ifneq ($(XV6_TEST_EXT4),)
-QEMUOPTS += -drive file=$(XV6_TEST_EXT4),if=none,format=raw,readonly=on,id=x1
-QEMUOPTS += -device virtio-blk-device,drive=x1,bus=virtio-mmio-bus.1
+QEMUOPTS += -drive file=$(XV6_TEST_EXT4),if=none,format=raw,readonly=on,id=x1 $(RO_DISK_ARGS)
 endif
-
-qemu: check-qemu-version $K/kernel $(FS_IMAGE)
+ifneq ($(BOOT_ARGS),)
+QEMUOPTS += -append "$(BOOT_ARGS)"
+endif
+run qemu: build
 	$(QEMU) $(QEMUOPTS)
-
-.gdbinit: .gdbinit.tmpl-riscv
-	sed "s/:1234/:$(GDBPORT)/" < $^ > $@
-
-qemu-gdb: $K/kernel .gdbinit $(FS_IMAGE)
-	@echo "*** Now run 'gdb' in another window." 1>&2
-	$(QEMU) $(QEMUOPTS) -S $(QEMUGDB)
-
-print-gdbport:
-	@echo $(GDBPORT)
-
-QEMU_VERSION := $(shell $(QEMU) --version | head -n 1 | sed -E 's/^QEMU emulator version ([0-9]+\.[0-9]+)\..*/\1/')
+qemu-gdb: build
+	$(QEMU) $(QEMUOPTS) -S -gdb tcp::1234
 check-qemu-version:
-	@if [ "$(shell echo "$(QEMU_VERSION) >= $(MIN_QEMU_VERSION)" | bc)" -eq 0 ]; then \
-		echo "ERROR: Need qemu version >= $(MIN_QEMU_VERSION)"; \
-		exit 1; \
-	fi
+	@$(QEMU) --version
+print-config:
+	@printf 'PROFILE=%s\nARCH=%s\nKERNEL=%s\nFS_IMAGE=%s\n' '$(PROFILE)' '$(ARCH)' '$(KERNEL)' '$(FS_IMAGE)'
+clean:
+	rm -f $(OBJECTS) $(OBJECTS:.o=.d) $(KERNEL) $(B)/kernel.asm $(B)/kernel.sym
+	rm -f $(B)/*-config.stamp $(B)/user/*.o $(B)/user/*.d $(B)/user/usys.S
+	@echo '保留 $(B)/fs-*.img、用户可执行文件和日志；镜像使用排他创建。'
+.PRECIOUS: $(B)/user/%.o
+-include $(OBJECTS:.o=.d) $(wildcard $(B)/user/*.d)
 
-.PHONY: fmt
-fmt:
-	clang-format -i $(wildcard kernel/*.[ch] user/*.[ch] mkfs/*.c)
+.PHONY: print-targets
+print-targets:
+	@printf '%s\n' $(KERNEL) $(UPROGS) $(B)/host/mkfs $(FS_IMAGE)

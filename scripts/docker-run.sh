@@ -1,11 +1,16 @@
 #!/bin/sh
-# 在只读挂载的当前 worktree 上构建临时副本，运行 xv6 RISC-V。
+# 在只读挂载的当前 worktree 上构建临时副本，按画像运行完整内核。
 set -eu
 
-if [ "$#" -gt 1 ] || [ "${1:-riscv-qemu}" != riscv-qemu ]; then
-  echo '用法: ./scripts/docker-run.sh [riscv-qemu]（当前仅支持 RISC-V）' >&2
+if [ "$#" -gt 1 ]; then
+  echo '用法: ./scripts/docker-run.sh [riscv-qemu|loongarch-qemu]' >&2
   exit 2
 fi
+profile=${1:-riscv-qemu}
+case $profile in
+  riscv-qemu|loongarch-qemu) ;;
+  *) echo "不支持的画像: $profile" >&2; exit 2 ;;
+esac
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 image=${F7LY_DEV_IMAGE:-zhouzhouyi/os-contest:20260510}
@@ -38,7 +43,7 @@ if [ -n "${XV6_EXT4_IMAGE:-}" ]; then
   set -- "$@" --mount "type=bind,src=$disk,dst=/oscomp/disk.img,readonly" \
     -e XV6_TEST_EXT4=/oscomp/disk.img
 fi
-set -- --rm "$tty" "$@" -e XV6_CONTAINER_TIMEOUT -e XV6_RO_FAULT \
+set -- --rm "$tty" "$@" -e XV6_CONTAINER_TIMEOUT -e XV6_RO_FAULT -e WHU_PROFILE="$profile" \
   --mount "type=bind,src=$root,dst=/source,readonly" \
   -w /tmp "$image" sh -eu -c '
     if [ -n "${XV6_CONTAINER_TIMEOUT:-}" ]; then
@@ -51,16 +56,16 @@ set -- --rm "$tty" "$@" -e XV6_CONTAINER_TIMEOUT -e XV6_RO_FAULT \
     tar -C /source -cf /tmp/xv6-source.tar --exclude="*.o" --exclude="*.d" \
       --exclude="*.asm" --exclude="*.sym" --exclude="kernel/kernel" \
       --exclude="mkfs/mkfs" --exclude="user/_*" --exclude="user/usys.S" \
-      Makefile README kernel user mkfs
+      Makefile README kernel user mkfs scripts mk
     tar -C work -xf /tmp/xv6-source.tar
     cd work
-    exec make qemu
+    exec make qemu PROFILE="$WHU_PROFILE"
   '
 
 if [ -n "${XV6_CONTAINER_NAME:-}" ]; then
   # create 成功后记录 ID；启动之前也可按标签找到尚未启动的容器。
-  cid=$(docker create "$@")
+  cid=$("${DOCKER_BIN:-docker}" create "$@")
   printf 'XV6_CONTAINER_CREATED=%s\n' "$cid"
-  exec docker start -ai "$cid"
+  exec "${DOCKER_BIN:-docker}" start -ai "$cid"
 fi
-exec docker run "$@"
+exec "${DOCKER_BIN:-docker}" run "$@"

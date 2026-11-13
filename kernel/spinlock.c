@@ -4,7 +4,7 @@
 #include "param.h"
 #include "memlayout.h"
 #include "spinlock.h"
-#include "riscv.h"
+#include "arch.h"
 #include "proc.h"
 #include "defs.h"
 
@@ -35,7 +35,7 @@ acquire(struct spinlock *lk)
   // past this point, to ensure that the critical section's memory
   // references happen strictly after the lock is acquired.
   while (__atomic_exchange_n(&lk->locked, 1, __ATOMIC_ACQUIRE) != 0)
-    ;
+    arch_tlb_poll();
 
   // Record info about lock acquisition for holding() and debugging.
   lk->cpu = mycpu();
@@ -94,8 +94,7 @@ push_off(void)
 {
   // disable interrupts to prevent an involuntary context
   // switch while using mycpu().
-  uint64 flags = rc_sstatus(SSTATUS_SIE);
-  int old = !!(flags & SSTATUS_SIE);
+  int old = arch_irq_save();
 
   if (mycpu()->noff == 0)
     mycpu()->intena = old;

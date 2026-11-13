@@ -1,4 +1,3 @@
-OUTPUT_ARCH(riscv)
 ENTRY(_start)
 PHDRS {
   interp PT_INTERP;
@@ -8,7 +7,7 @@ PHDRS {
 SECTIONS {
   . = SIZEOF_HEADERS;
   .interp : { *(.interp) } :text :interp
-  .text : { *(.text*) } :text
+  .text ALIGN(16) : { *(.text*) } :text
   .dynsym : { *(.dynsym) } :text
   .dynstr : { *(.dynstr) } :text
   .hash : { *(.hash) } :text

@@ -1,0 +1,189 @@
+# 第 12 讲：源码怎样变成两套可运行内核
+
+[课程目录](README.md) · [上一讲](11-floating-point-context.md) · [下一讲](13-validation-and-design-boundaries.md)
+
+## 1. 编译、链接、启动、测试是四件事
+
+编译器把 C/汇编变成目标文件，链接器把目标文件拼成 ELF 并确定地址。
+QEMU 提供虚拟 CPU/设备并装载内核，测试再检查运行行为。
+编译通过并不表示 QEMU 启动成功；启动成功也不表示用户程序和磁盘路径正确。
+
+```mermaid
+flowchart LR
+    SRC["C / 汇编 / 头文件"] --> CC["交叉编译器"]
+    CC --> O[".o 目标文件"]
+    O --> LD["链接器 + .ld 地址布局"]
+    LD --> ELF["kernel.elf"]
+    ELF --> Q["相应架构 QEMU"]
+    FS["原生盘 / 官方只读盘"] --> Q
+    Q --> LOG["运行日志与测试结果"]
+```
+
+交叉编译的意思是：宿主电脑可以是 x86，编译出的却是 RV 或 LA 指令。
+Docker 提供装好工具的环境，QEMU 才是运行目标机器的模拟器，二者职责不同。
+
+## 2. 原来的文件为什么不能让两架构共用
+
+原来对象文件、内核和用户程序主要生成在 `kernel/`、`user/` 等固定路径。
+如果 RV 和 LA 都写 `kernel/proc.o`，第二次构建就可能覆盖第一次。
+更危险的是构建工具错误复用旧对象，表面上没有重新编译，却混入另一架构内容。
+
+当前 profile 是一份构建画像，指定目标架构、工具、源文件、链接布局和 QEMU 参数。
+
+```text
+mk/platform/riscv-qemu.mk     → build/riscv-qemu/...
+mk/platform/loongarch-qemu.mk → build/loongarch-qemu/...
+```
+
+| 项目 | RV profile | LA profile |
+| --- | --- | --- |
+| 架构 | riscv | loongarch |
+| CPU 容量 NCPU | 8 | 12 |
+| 默认运行核数 | 3 | 4 |
+| 默认 RAM | 128 MiB | 256 MiB |
+| 固件/交接 | OpenSBI、S 态 | QEMU direct-ELF、PLV0 |
+| 块传输 | MMIO VirtIO | PCI VirtIO |
+
+默认值是当前配置，不是 Docker 镜像替内核自动发现的评测要求，也不是任意平台支持承诺。
+
+## 3. Makefile 怎样选择唯一一套机器实现
+
+当前 [Makefile](../../Makefile) 源码摘录：
+
+```make
+PROFILE ?= riscv-qemu
+include mk/platform/$(PROFILE).mk
+B := build/$(PROFILE)
+KERNEL := $(B)/kernel.elf
+LINKER := kernel/arch/$(ARCH)/kernel.ld
+```
+
+`PROFILE ?=` 是没显式指定时的默认值；`include` 读取对应画像。
+画像登记 `ARCH_C/ARCH_S/DEVICE_C`，所以同名 `vt_notify` 只链接当前平台实现。
+这也是前面反复说“编译期选择”的构建依据。
+
+```text
+build/riscv-qemu/kernel.elf
+build/riscv-qemu/kernel/arch/riscv/start.o
+build/riscv-qemu/user/_sh
+build/riscv-qemu/run.conf
+
+build/loongarch-qemu/kernel.elf
+build/loongarch-qemu/kernel/arch/loongarch/start.o
+build/loongarch-qemu/user/_sh
+build/loongarch-qemu/run.conf
+```
+
+保留了部分旧 RV 目标的兼容入口，例如 `kernel/kernel` 指向新位置；
+这不表示 LA 对象也重新回到公共目录。
+
+## 4. IDE 里出现的 start.d 到底是什么
+
+`.d` 是编译器生成的头文件依赖清单，告诉 Make：这个 `.o` 依赖哪些源文件/头文件。
+它不是启动代码，也不应该手工修改。
+
+教学示例，实际输出可能更多：
+
+```make
+build/riscv-qemu/kernel/arch/riscv/start.o: \
+  kernel/arch/riscv/start.c kernel/arch.h kernel/boot/boot.h
+```
+
+改 `boot.h` 后，对应对象需要重建。汇编也生成依赖，因为汇编可能引用 context 偏移宏。
+当前 kernel 与 user 配置戳记录编译器、版本、参数及构建规则输入，
+防止切换 `PERF_DIAG` 等配置时复用错误对象。
+
+## 5. 为什么文件系统镜像名带散列
+
+用户程序放进原生 xv6 镜像后，QEMU 运行时从镜像读取它们。
+若改了用户程序却仍挂载一张旧镜像，测试的可能不是你刚写的程序。
+
+当前默认文件名为 `fs-<输入散列>.img`，散列输入包括用户程序、相关头、工具参数、
+Makefile、README 和 mkfs 等。相同输入复用已有对应镜像，输入变化得到新名字。
+`run.conf` 记录实际内核和镜像路径，运行器读取它，不自己猜文件名。
+
+```text
+源输入版本 A → fs-aaaaaaaaaaaa.img
+源输入版本 B → fs-bbbbbbbbbbbb.img
+```
+
+这是教学文件名。它帮助避免误用旧盘，不是把当前可写文件系统的所有内容都做成不可变对象。
+QEMU 快照等机制继续保护测试运行中的基盘。
+
+`mkfs.c` 改为取路径 basename：`build/loongarch-qemu/user/_sh` 最后取 `_sh`，
+再沿用已有用户文件命名处理。否则旧代码只会去掉开头的 `user/`，无法接受新目录。
+
+## 6. clean 为什么不等于删掉所有东西
+
+当前 `make clean` 清理选定 profile 的对象、依赖、内核和配置戳，保留镜像、用户可执行文件和日志。
+磁盘可能承载有价值的数据，不能把“清编译缓存”误当作“覆盖测试资源”。
+mkfs 的排他创建等已有安全语义保留，不能把镜像哈希命名误解成首次引入磁盘保护。
+
+教学例子：切换诊断开关，应重建受影响内核；不应该因此把官方 4 GiB 测试盘格式化。
+测试脚本还应保证用户目标、配置和真正挂载镜像一致。
+
+## 7. Docker 运行器如何隔离测试
+
+```mermaid
+flowchart TD
+    H["宿主 worktree 的源码"] --> T["流式打包：排除旧 .o/.d 和产物"]
+    T --> C["指定 Docker 镜像里的私有目录"]
+    C --> B["用镜像工具链重新构建"]
+    B --> Q["运行 QEMU"]
+    R["官方盘：只读来源"] --> Q
+    Q --> L["结果/原日志/镜像 ID/源码散列带回宿主"]
+```
+
+完整验证包装复制源码到容器私有目录，避免宿主旧对象和不同工具版本混入结果。
+Docker 客户端可通过 `DOCKER_BIN` 指定 WSL 的 Windows `docker.exe`。
+官方盘可只读 bind 或共享已有容器卷，宿主无需再装交叉工具链。
+
+并不是所有名为 `docker-*.sh` 的脚本都提供同一层隔离：
+`docker-build.sh` 主要转发构建命令；完整源码快照回归由 `firmware-entry-test.sh` 等提供。
+
+## 8. 常用命令要知道在做什么
+
+以下是使用示例，写讲义时没有执行这些命令：
+
+```sh
+# 在已具备镜像工具链的容器内：
+make build PROFILE=riscv-qemu
+make build PROFILE=loongarch-qemu
+make all
+
+# 在宿主 worktree，用统一镜像执行入口回归：
+bash scripts/firmware-entry-test.sh
+
+# 只做指定画像冒烟，参数由现有运行器接收：
+bash scripts/boot/docker-smoke.sh riscv-qemu --commands abi_test,linux_static,linux_dyn,fp_test
+```
+
+WSL 如果默认 `docker` 不可用，要先按本机情况设置 `DOCKER_BIN`；
+官方 basic 还需要对应架构的测试盘，详细命令见下一讲。
+每个测试的结果应绑定实际源码和镜像 ID，不能凭“用了同一个 tag”认定版本没变。
+
+## 9. 脚本变化也要看语义
+
+旧 `basic-runner.py` 变成 profile-aware runner 的兼容入口，避免维护两套逻辑。
+`basic_validate.py` 的 uname 校验按架构选择，而不是允许任意输出就算通过。
+
+`build-matrix.sh` 改调用双画像 build-check，检查构建隔离、增量和配置往返；
+它不再输出旧逐目标 `pass_percent`，也不再顺带覆盖旧脚本的两项宿主 ext4 编译。
+所以新矩阵并不自动包含所有旧专项。
+`check-qemu-version` 目前仅打印版本，不是强制最低版本的门禁。
+
+相关源文件：[Makefile](../../Makefile)、[build-check.py](../../scripts/boot/build-check.py)、
+[docker-basic.sh](../../scripts/boot/docker-basic.sh)、[mkfs.c](../../mkfs/mkfs.c)。
+设计映射见 [固件与启动契约](../spec/boot-firmware-contract.md)。
+
+## 10. 为什么还有一些看起来不起眼的文件修改
+
+`.gitignore` 增加 Python 的 `__pycache__/` 和 `*.py[cod]`，防止测试解释器生成的缓存进入源码提交。
+忽略生成物不等于忽略测试脚本，也不会令测试自动通过。
+
+`docker-run.sh` 接受两套 profile，快照要带上新增的 `mk/` 和必要脚本，否则容器里找不到画像。
+`docker-build.sh` 支持 `DOCKER_BIN` 是宿主工具路径适配，不是在内核中增加 Windows 专用逻辑。
+
+`xv6-ro-build-switch-test.sh` 把原 `kernel/ext4_probe.o` 检查位置改为
+`build/riscv-qemu/kernel/ext4_probe.o`，继续检查故障注入开关切换是否残留。
+文件路径改对只说明脚本能指向新产物；当前验收未把这个专项单独列为通过项。
