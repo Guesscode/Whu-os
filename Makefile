@@ -9,7 +9,13 @@ CC := $(TOOLPREFIX)gcc
 LD := $(TOOLPREFIX)ld
 DYN_LD ?= $(LD)
 OBJDUMP := $(TOOLPREFIX)objdump
-B := build/$(PROFILE)
+SUBMISSION ?= 0
+ifneq ($(SUBMISSION),0)
+ifneq ($(SUBMISSION),1)
+$(error SUBMISSION 必须为 0 或 1)
+endif
+endif
+B := build/$(if $(filter 1,$(SUBMISSION)),submission/)$(PROFILE)
 KERNEL := $(B)/kernel.elf
 LINKER := kernel/arch/$(ARCH)/kernel.ld
 COMMON_C := $(filter-out kernel/trap.c kernel/plic.c,$(wildcard kernel/*.c))
@@ -24,6 +30,10 @@ BASE_FLAGS := -O2 -g -std=gnu11 -Wall -Werror -Wno-unknown-attributes -Wno-main 
 CFLAGS := $(BASE_FLAGS) $(KERNEL_ARCH_FLAGS) -DNCPU=$(MAX_CPUS)
 ASFLAGS := -MMD -MP -g -I. -Ikernel -DNCPU=$(MAX_CPUS) $(ASM_ARCH_FLAGS)
 UFLAGS := $(BASE_FLAGS) $(USER_ARCH_FLAGS)
+ifeq ($(SUBMISSION),1)
+CFLAGS += -DPLATFORM_SUBMISSION
+UFLAGS += -DPLATFORM_SUBMISSION
+endif
 LDFLAGS := -z max-page-size=4096
 ifeq ($(PERF_DIAG),1)
 CFLAGS += -DPERF_DIAG
@@ -43,11 +53,23 @@ $(error 无效 XV6_RO_FAULT=$(XV6_RO_FAULT))
 endif
 endif
 
-.PHONY: build all run qemu config-force print-config check-qemu-version
+.PHONY: build all submission submission-riscv submission-loongarch run qemu config-force print-config check-qemu-version
 build: $(KERNEL) $(FS_IMAGE)
-all:
-	$(MAKE) build PROFILE=riscv-qemu
-	$(MAKE) build PROFILE=loongarch-qemu
+all: submission-riscv submission-loongarch
+submission-riscv:
+	$(MAKE) submission PROFILE=riscv-qemu SUBMISSION=1
+submission-loongarch:
+	$(MAKE) submission PROFILE=loongarch-qemu SUBMISSION=1
+
+# 平台只收集根目录中的 ELF 和辅助盘；每次由本轮构建产物原子替换。
+SUBMIT_KERNEL := kernel-$(if $(filter riscv,$(ARCH)),rv,la)
+SUBMIT_DISK := $(if $(filter riscv,$(ARCH)),disk.img,disk-la.img)
+submission: build
+	@test '$(SUBMISSION)' = 1 || { echo '请使用 make all，或 make submission SUBMISSION=1 PROFILE=...'; exit 1; }
+	cp $(KERNEL) $(SUBMIT_KERNEL).tmp
+	mv $(SUBMIT_KERNEL).tmp $(SUBMIT_KERNEL)
+	cp $(FS_IMAGE) $(SUBMIT_DISK).tmp
+	mv $(SUBMIT_DISK).tmp $(SUBMIT_DISK)
 
 # 分离内核/用户配置，诊断开关不改写已有用户镜像。
 $(B)/kernel-config.stamp $(B)/user-config.stamp: config-force
@@ -69,6 +91,9 @@ $(KERNEL): $(OBJECTS) $(LINKER)
 	$(OBJDUMP) -t $@ > $(B)/kernel.sym
 
 NAMES := cat echo forktest grep init kill ln ls mkdir rm sh stressfs usertests grind wc zombie logstress basic_run basic_prep linux_p0 linux_elf linux_static linux_dyn dynmain dyninterp linux_probe abi_test forphan dorphan sync fp_test bench
+ifeq ($(SUBMISSION),1)
+NAMES += contest
+endif
 UPROGS := $(addprefix $(B)/user/_,$(NAMES))
 ULIB := $(addprefix $(B)/user/,ulib.o usys.o printf.o umalloc.o)
 KERNEL_HEADERS := $(shell find kernel -type f -name '*.h' | sort)
@@ -139,8 +164,10 @@ ifneq ($(BOOT_ARGS),)
 QEMUOPTS += -append "$(BOOT_ARGS)"
 endif
 run qemu: build
+	@test '$(SUBMISSION)' = 0 || { echo '提交模式请按 docs/spec/platform-submission.md 的磁盘顺序运行'; exit 1; }
 	$(QEMU) $(QEMUOPTS)
 qemu-gdb: build
+	@test '$(SUBMISSION)' = 0 || { echo '提交模式请按 docs/spec/platform-submission.md 的磁盘顺序运行'; exit 1; }
 	$(QEMU) $(QEMUOPTS) -S -gdb tcp::1234
 check-qemu-version:
 	@$(QEMU) --version

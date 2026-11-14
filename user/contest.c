@@ -1,0 +1,102 @@
+#include "kernel/types.h"
+#include "user/user.h"
+
+// Order from pre-20250615 /{musl,glibc}/basic/run-all.sh. This reproduces
+// that script's invocations, not its results; each test is a real disk ELF.
+static char *cases[] = {
+  "brk", "chdir", "clone", "close", "dup2", "dup", "execve", "exit",
+  "fork", "fstat", "getcwd", "getdents", "getpid", "getppid",
+  "gettimeofday", "mkdir_", "mmap", "mount", "munmap", "openat", "open",
+  "pipe", "read", "sleep", "times", "umount", "uname", "unlink", "wait",
+  "waitpid", "write", "yield",
+};
+
+// There are ten global ticks per second in the current boot clock contract.
+#define CASE_TIMEOUT_TICKS 300
+
+// 0: child exited zero; 1: child failed; 2: stop (timeout/harness error).
+static int
+run_case(char *path)
+{
+  printf("contest: start %s\n", path);
+  int child = fork();
+  if (child < 0) {
+    printf("contest: error %s fork failed\n", path);
+    return 2;
+  }
+  if (child == 0) {
+    char *args[] = {"basic_prep", path, 0};
+    exec("basic_prep", args);
+    printf("contest: error %s launcher exec failed\n", path);
+    exit(127);
+  }
+
+  int watchdog = fork();
+  if (watchdog < 0) {
+    kill(child);
+    printf("contest: error %s watchdog fork failed\n", path);
+    return 2;
+  }
+  if (watchdog == 0) {
+    pause(CASE_TIMEOUT_TICKS);
+    exit(124);
+  }
+
+  int child_status = -1;
+  int child_done = 0;
+  for (int remaining = 2; remaining; remaining--) {
+    int status;
+    int pid = wait(&status);
+    if (pid == child) {
+      child_status = status;
+      child_done = 1;
+      // Reap the watchdog before starting another case; its PID cannot leak
+      // into a later run. Killing a zombie does not overwrite its exit code.
+      kill(watchdog);
+    } else if (pid == watchdog && status == 124) {
+      kill(child);
+      printf("contest: timeout %s\n", path);
+      // A test may have descendants and xv6 has no process-group kill. Stop
+      // the suite and power off instead of running another test beside them.
+      return 2;
+    } else if (pid != watchdog || !child_done) {
+      kill(child);
+      kill(watchdog);
+      printf("contest: error %s wait failed\n", path);
+      return 2;
+    }
+  }
+  printf("contest: end %s exit=%d\n", path, child_status);
+  return child_status != 0;
+}
+
+int
+main(void)
+{
+  char *libcs[] = {"musl", "glibc"};
+  int executed = 0, failed = 0;
+  for (uint libc = 0; libc < sizeof(libcs) / sizeof(libcs[0]); libc++) {
+    printf("submission: libc=%s\n", libcs[libc]);
+    printf("#### OS COMP TEST GROUP START basic-%s ####\n", libcs[libc]);
+    for (uint i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      char path[128];
+      strcpy(path, "/");
+      strcpy(path + strlen(path), libcs[libc]);
+      strcpy(path + strlen(path), "/basic/");
+      strcpy(path + strlen(path), cases[i]);
+      printf("Testing %s :\n", cases[i]);
+      int result = run_case(path);
+      if (result == 2) {
+        printf("#### OS COMP TEST GROUP END basic-%s ####\n", libcs[libc]);
+        printf("submission: aborted; remaining tests not run\n");
+        exit(2);
+      }
+      executed++;
+      failed += result;
+    }
+    printf("#### OS COMP TEST GROUP END basic-%s ####\n", libcs[libc]);
+  }
+  printf("contest: complete executed=%d nonzero=%d; other groups not run\n",
+         executed, failed);
+  exit(failed != 0);
+}
