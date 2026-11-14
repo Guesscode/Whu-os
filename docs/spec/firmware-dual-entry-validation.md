@@ -3,6 +3,13 @@
 状态：当前合并候选已在固定 Docker 环境中完成入口矩阵、故障回归、原生压力、
 官方 basic 和性能复验。本文只陈述实际运行范围，不把 QEMU 结果外推到实机。
 
+2026-11-15 阶段 5 最终源码的完整入口为 **19/19**：新增 ChaCha20 向量，FDT
+扩为 37/37，故障/电源仍为 27/27；双架构高核 usertests 及其余既定项目通过。
+日志 `logs/run/firmware-validation-vudNEjyW/firmware-full-jhq9p5k5`，环境仍为下述
+固定镜像。该矩阵没有执行 NX 故障专项，不能覆盖原版 QEMU 9.2.1/10.0.2 的 LA PNX
+递归；专项及独立辅助 QEMU 证据见[阶段 5 计划](../plans/stage-5-elf-and-page-protection.md)。
+源码、原失败记录及平台两版本复验均在该计划中分开列出；下文历史结果保持原版本含义。
+
 2026-11-14 平台与兼容性 worktree 的整合验收单独记录在
 [平台提交契约](platform-submission.md#兼容性阶段整合验收2026-11-14)，不能沿用旧日志作为新测试。
 

@@ -342,6 +342,88 @@ linux_munmap(struct proc *p, uint64 start, uint64 len)
 }
 
 int
+linux_mprotect(struct proc *p, uint64 start, uint64 len, uint64 prot)
+{
+  if (start % PGSIZE || start >= TRAPFRAME || (prot & ~7UL) ||
+      len > TRAPFRAME - start) return -22;
+  // Keeping R avoids unsupported PROT_NONE and execute-only copyin semantics.
+  if (!(prot & 1)) return -95;
+  if (!len) return 0;
+  uint64 end = start + PGROUNDUP(len);
+  if (end > TRAPFRAME) return -22;
+
+  // This mm has no CLONE_VM peer. Its PTEs and VMAs stay stable over the
+  // preflight and any sleeping file operations; do not hold a spinlock here.
+  int executable = 0;
+  for (uint64 a = start; a < end; a += PGSIZE) {
+    pte_t *pte = walk(p->pagetable, a, 0);
+    if (!pte || !(*pte & PTE_V) || !pte_is_leaf(*pte) || !pte_is_user(*pte))
+      return -12;
+    if ((prot & 4) && !(*pte & PTE_X)) executable = 1;
+  }
+  int slots = 0, needed = 0;
+  for (int i = 0; i < LINUX_VMAS; i++) {
+    struct linux_vma *v = &p->vma[i];
+    if (!v->end) { slots++; continue; }
+    if (v->start >= end || v->end <= start) continue;
+    if (v->file && v->flags == LINUX_MAP_SHARED && (prot & 2) &&
+        !v->file->writable) return -13;
+    if (v->prot != prot)
+      needed += (v->start < start) + (v->end > end);
+  }
+  if (needed > slots) return -12;
+
+  // flush_range tests the old WRITE permission. Complete every potentially
+  // failing writeback before changing any PTE, VMA or mapping reference.
+  for (int i = 0; i < LINUX_VMAS; i++) {
+    struct linux_vma *v = &p->vma[i];
+    if (!v->end || v->start >= end || v->end <= start || !(v->prot & 2) ||
+        (prot & 2)) continue;
+    if (flush_range(v, v->start > start ? v->start : start,
+                       v->end < end ? v->end : end)) return -5;
+  }
+
+  // No fallible operation remains. Each additional file fragment owns a file
+  // reference; splitting does not add or remove physical-page references.
+  for (int i = 0; i < LINUX_VMAS; i++) {
+    struct linux_vma *v = &p->vma[i];
+    if (!v->end || v->start >= end || v->end <= start || v->prot == prot)
+      continue;
+    struct linux_vma old = *v;
+    uint64 lo = old.start > start ? old.start : start;
+    uint64 hi = old.end < end ? old.end : end;
+    if (old.start < lo) {
+      struct linux_vma head = old;
+      head.end = lo;
+      hold_file(&head);
+      p->vma[free_slot(p)] = head;
+    }
+    if (old.end > hi) {
+      struct linux_vma tail = old;
+      tail.start = hi;
+      tail.offset += hi - old.start;
+      hold_file(&tail);
+      p->vma[free_slot(p)] = tail;
+    }
+    v->offset += lo - old.start;
+    v->start = lo;
+    v->end = hi;
+    v->prot = prot;
+  }
+  merge_anonymous(p);
+
+  int perm = PTE_R | ((prot & 2) ? PTE_W : 0) | ((prot & 4) ? PTE_X : 0);
+  for (uint64 a = start; a < end; a += PGSIZE) {
+    pte_t *pte = walk(p->pagetable, a, 0);
+    *pte = pte_reprotect(*pte, perm);
+  }
+  // Publish a new generation so a later migration also discards old permissions.
+  tlb_flush_mm_range(&p->mm, start, end - start);
+  if (executable) arch_icache_sync();
+  return 0;
+}
+
+int
 linux_mmap_clear(struct proc *p, int writeback)
 {
   if (writeback)

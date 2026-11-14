@@ -16,7 +16,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 ## Linux 已分派接口
 
-阶段 2A 后分派表共 **31 个入口**（阶段 0 为 30 个）。相同函数可承接多个入口，例如 `exit` 与
+阶段 5B 分派表共 **32 个入口**（阶段 2A 为 31 个）。相同函数可承接多个入口，例如 `exit` 与
 `exit_group`，两者不意味着已经实现线程组。
 
 | 编号 | 调用 | 当前能力与限制 |
@@ -44,9 +44,10 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 220 | `clone` | 只接受 flags=`SIGCHLD`（17），复制独立地址空间；可传 16 字节对齐的新栈，不支持 `CLONE_VM` / 线程 |
 | 221 | `execve` | 已支持 path / argv / envp 并进入共享 ELF 装载器；失败当前统一返回 `ENOENT`，错误码尚未完整细分 |
 | 222 | `mmap` | 受限匿名私有映射及原生普通文件的 PRIVATE / SHARED，详见下节 |
+| 226 | `mprotect` | 真实修改已有用户页的 R/RW/RX/RWX，预检、共享写回、VMA 拆分及架构同步；验收状态见[阶段 5](elf-and-page-protection.md) |
 | 260 | `wait4` | 支持指定正 pid 或 -1、可选 `WNOHANG`；不支持进程组等待或非空 rusage |
 
-`mount`（40）、`umount2`（39）、`mprotect`（226）尚未分派。
+`mount`（40）、`umount2`（39）尚未分派。
 `faccessat`（48）、`set_tid_address`（96）、`set_robust_list`（99）也未实现；
 当前 basic 验证器允许真实 loader 的这些探测日志，不代表相应 syscall 完成。
 

@@ -1,6 +1,6 @@
 # ADR 0012：按真实负载补齐稀疏 ELF 与页保护
 
-状态：**已批准，含 AT_RANDOM 前置补充；5A 完成，5B 待实施**。日期：2026-11-15。
+状态：**已实施；公共回归通过，固定 QEMU 的 LA NX 验收受环境阻塞**。日期：2026-11-15。
 
 本轮用户已明确启动阶段 5。实施与验收状态分增量记录，未完成部分仍不作为当前能力。
 
@@ -46,6 +46,11 @@ RISC-V glibc BusyBox 在 RELRO 初始化时需要真实 mprotect，现有 syscal
 ChaCha20 为每次标准 Linux exec 提供独立 16 字节 AT_RANDOM；缺源拒绝该 exec，
 不增加设备、syscall 或通用熵池。初始化后擦除 DTB 种子，block 计数器到界限即失败，
 不回绕复用；失败 exec 可消耗随机输出，但保留旧镜像。具体边界见 ELF / boot 契约。
+
+5B 的真实执行故障测试还发现两项固定 QEMU 缺陷：ldpte 裁掉 NR/NX，内核改用完整
+leaf pair 写入 TLBRELO；随后 QEMU 的 PNX 分支在进入内核前再次取指 NX 页并循环。
+前者通过局部架构实现避免，后者保留为环境阻塞，不修改内核来放行不可执行页，
+也不降低实际故障断言。源码完成与固定画像验收分别记录。
 
 实施与验收见[阶段 5 计划](../plans/stage-5-elf-and-page-protection.md)和
 [契约](../spec/elf-and-page-protection.md)。实现边界同步维护于

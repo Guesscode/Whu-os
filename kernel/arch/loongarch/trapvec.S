@@ -269,8 +269,19 @@ handle_tlbr:
         lddir $t0, $t0, 1
         beqz $t0, refill_invalid
         addi.d $t0, $t0, -1
-        ldpte $t0, 0
-        ldpte $t0, 1
+        // QEMU 9.2/10.0 LDPTE masks leaf entries to 48 bits, losing NR/NX.
+        // Load the complete even/odd pair; arch_vm_activate fixes PS at 12.
+        // SAVE1 is reserved for refill scratch; SAVE0 belongs to uservec.
+        csrwr $t1, 0x31
+        csrrd $t1, 0x89
+        bstrpick.d $t1, $t1, 20, 13
+        slli.d $t1, $t1, 4
+        add.d $t0, $t0, $t1
+        ld.d $t1, $t0, 0
+        csrwr $t1, 0x8c
+        ld.d $t1, $t0, 8
+        csrwr $t1, 0x8d
+        csrrd $t1, 0x31
         tlbfill
         csrrd $t0, 0x8b
         ertn

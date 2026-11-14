@@ -43,7 +43,7 @@ bash scripts/boot/docker-workloads.sh loongarch-qemu <LoongArch 官方盘>
 - `logs/run/final/workloads-docker-loongarch-qemu-F1Ca46S9`。
 - `logs/run/final/elf-audit` 保存实际提取 ELF 的 SHA-256 及 readelf 头 / 段信息。
 
-## 已识别依赖
+## 阶段 4 已识别依赖（历史）
 
 **RISC-V glibc：缺少真实页保护。** 实际 BusyBox 是静态 ET_EXEC，无 PT_INTERP，
 并非缺少解释器。四项日志均显示 syscall 226 请求
@@ -74,3 +74,47 @@ ET_EXEC、flags=0x43，无 PT_INTERP / PT_DYNAMIC；LOAD 有序且不共享页�
 
 关联[阶段计划](../plans/stage-4-workload-probes.md)及
 [ADR 0011](../adr/0011-workload-driven-abi.md)。
+
+## 阶段 5A 初次复验（2026-11-14，补 AT_RANDOM 前）
+
+`fix/platform-submission / 945cef8` 加稀疏 LOAD 实现和本轮未提交工作区快照，使用
+`zhouzhouyi/os-contest:20260510`（ID `sha256:85dec949df7cef41fd03d30c6ad69f952204540e18d2c62bced9d2e262fef12d`）。
+通过上述 `docker-workloads.sh` 分别传入 `/home/sevailen/whu-os/images/` 下的
+`oscomp-preliminary-riscv64.img` / `oscomp-preliminary-loongarch64.img`，单核、RV 128 MiB / LA 256 MiB。
+两架构 musl 各 4/4；glibc 各 4 项用户故障，合计各 4/8，运行器均返回 1。
+官方盘前后散列保持一致；没有改变 RAM 或重写测试 ELF。
+
+LA 已越过原连续分配导致的 exec 阻塞。两架构 glibc 的当前首个故障均读取虚拟地址 1，
+尚未到 mprotect：实际 ELF 的 auxv 分发表把 AT_RANDOM(25) 写入全局指针，随后读取
+该指针的 16 字节生成 canary；现有 auxv 未提供 25，全局初值为 0。稀疏前错误覆盖页 0
+的连续分配掩盖了此访问，现在保持空洞如实失败。随后两架构 shared basic 的 64 项
+也全部在地址 1 故障，原 60 项身份全部回退，见 `basic-docker-riscv-qemu-p6JK59YV`
+和 `basic-docker-loongarch-qemu-NyliBEsA`。因此随机源/AT_RANDOM 已成为保持阶段 5
+验收基线的必要前提，需要具体范围调整；不能以伪造随机内容、恢复页 0 或降低基线绕过。
+
+当前工作树中的证据（每轮含源码散列、镜像散列及真实命令）：
+
+- `logs/run/workloads-docker-riscv-qemu-2Go4sRef/`。
+- `logs/run/workloads-docker-loongarch-qemu-4YzO0yUz/`。
+- `logs/run/stage5-glibc-triage-48mlPx2k/`：只读提取 ELF、故障指令和 auxv 指针数据流；
+  RV PC `0xd0db2`、LA PC `0x12018e15c`，详见 `auxv-dataflow.txt`。
+
+这些是 5A 的局部负载结果，5B 和完整阶段验收另记于[阶段 5 计划](../plans/stage-5-elf-and-page-protection.md)。
+
+## AT_RANDOM 与 mprotect 接入后的复验
+
+同日、同 Docker ID、单核 RV 128 MiB / LA 256 MiB 和同一只读官方盘，运行器仍正确
+返回 1：musl 各 4/4，glibc 各 4 项 guest-error，合计各 4/8。源码包含稀疏 LOAD、
+真实 AT_RANDOM 及 syscall 226；每次运行的 `source.sha256` 记录完整未提交快照。
+
+- RV：`logs/run/workloads-docker-riscv-qemu-k6Xyf3FE/`。
+- LA：`logs/run/workloads-docker-loongarch-qemu-GoKOVh26/`。
+
+glibc 已越过旧 canary 空指针和 RELRO 的 ENOSYS 阻塞，但现在在更后的启动路径
+发生低地址取指故障：RV `sepc=stval=2`，LA `ecode=3, era=badv=0`。
+日志包含身份、readlinkat、prlimit64、getrandom 等未支持调用；仅凭出现 ENOSYS
+不能证明其中哪一个导致最后故障。本轮不新增这些 syscall，也不把原 4/8 误写成
+全 BusyBox 通过。两架构 shared basic 则各恢复 60/64，原 60 个身份全部保留。
+
+上面 glibc 故障发生在未映射低页，并非 LoongArch 专项的 QEMU PNX 异常递归；
+两个问题分别记录，不把用户 ABI 缺口归为模拟器问题。官方盘测试前后散列一致。

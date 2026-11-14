@@ -31,7 +31,8 @@ LOAD 要求 `filesz <= memsz`，虚拟地址与文件偏移的页内偏移相同
 Linux 用户访问和用户拷贝不会用原生 lazy-sbrk 规则补洞。
 
 LOAD 继续使用已有可读权限集合，尚未支持共享页 LOAD、ASLR 或完整动态链接器接口。
-阶段 2B 文件映射仅支持原生普通文件，不能替代 ext4 文件映射；mprotect 仍待阶段 5B，具体计划见[阶段 5 契约](elf-and-page-protection.md)。
+阶段 2B 文件映射仅支持原生普通文件，不能替代 ext4 文件映射；mprotect 已接入真实
+用户页，当前架构验收状态见[阶段 5 契约](elf-and-page-protection.md)。
 初始 auxv 已加入 AT_RANDOM。此前未补该项的稀疏候选使解释器读取空随机源指针，
 导致 basic 回退；失败记录保留，补充后的实测结果另见阶段计划。
 

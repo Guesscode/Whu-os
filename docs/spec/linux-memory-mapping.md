@@ -60,7 +60,23 @@ writei 将源片段限制在单用户页内，校验失败不回填磁盘旧数�
 设计见 [ADR 0008](../adr/0008-linux-mapping-regions.md)与
 [ADR 0009](../adr/0009-file-mapping-shared-pages.md)。
 
-## Docker 验收记录
+## mprotect 页保护
+
+Linux syscall 226 已接入 `linux_mprotect()`。支持 R/RW/RX/RWX，范围包括 mmap、
+ELF、已映射堆和栈；长度按页向上取整，必须全部为有效用户叶页。guard 和空洞返回
+ENOMEM。首版不支持 PROT_NONE 或撤销读权限，未改变 mmap 的保护组合边界。
+
+先预检完整范围、文件写许可和拆分槽位，再写回撤销 W 的 SHARED 区间，最后提交
+VMA 与 PTE，并发布 mm generation 和 TLB 失效；新增 X 时同步指令。写回失败返回
+EIO，PTE / VMA 权限不变，已完成的磁盘写入不能撤销。拆分保留文件偏移，每个新增
+片段持有自己的 file 引用，不增加物理共享页引用；关闭 fd 后仍检查该 file 的写许可。
+
+`linux_protect` / `user/linux_protecttest.c` 覆盖实际写入及执行故障、copyout 拒绝、
+权限升级、拆分容量、共享写回及 fork/exec/exit 回收。跨核与 EIO 使用记录补丁的
+私有诊断快照取证，不能把四核启动等同于已经迁移。完整错误码和当前验收状态见
+[阶段 5 契约](elf-and-page-protection.md)与[阶段计划](../plans/stage-5-elf-and-page-protection.md)。
+
+## 阶段 2B Docker 验收记录（历史）
 
 2026-11-13，固定镜像 `zhouzhouyi/os-contest:20260510`（ID 见总体计划）。最终候选
 源码逐文件与开发 worktree 的 kernel/user/mkfs/scripts/mk/Makefile/README 核对一致；

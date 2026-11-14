@@ -117,6 +117,7 @@ arch_tlb_flush(root, va, size);
 | `PA2PTE()` / `PTE2PA()` | 在物理页地址与 PTE 的 PPN 编码之间移位 | 用 `PAMASK` 提取 / 保留页对齐物理地址字段 |
 | `PTE_R` / `PTE_X` | 对应硬件原生 R / X 位 | 位 10 / 11 是软件权限标记，由 `pte_leaf()` 转成硬件 NR / NX 位 |
 | `pte_leaf(pa, perm)` | 组合 PPN、权限、V / A，写页增加 D | 组合物理地址、V / P / MAT、权限，写页增加 D，并生成 NR / NX |
+| `pte_reprotect(pte, rwx)` | 保留 PPN 等字段，替换 R/W/X 和由 W 派生的 D | 保留 PA / PLV / MAT 等字段，替换软件 R/W/X 及硬件 D / NR / NX |
 | `pte_is_leaf()` | 检查 R / W / X 位 | 检查 P 位 |
 | `pte_is_user()` | 检查 U 位 | 检查 PLV 是否为用户级 |
 | `kva_to_pa()` | 当前支持的内核 RAM 地址转换为恒等形式 | 去除当前 DMW 高地址别名部分 |
@@ -130,6 +131,13 @@ pte_t entry = pte_leaf(pa, PTE_R | PTE_X);
 
 RV 直接设置硬件 R / X；LA 保留软件 R / X 标记，并清除硬件 NR（不可读）、NX（不可执行）。
 公共名称表达权限请求，最终 PTE 的硬件编码由后端产生，不能跨架构复制原始 PTE 数值。
+
+LA 当前仅使用 4 KiB leaf。TLB refill 沿原四级目录 walker 找到叶表后，从 TLBRBADV
+的 bits 20:13 计算偶数项偏移，完整读取偶 / 奇两个 64 位项并写入 TLBRELO0/1。
+SAVE1 只在 refill 中暂存 t1，SAVE0 仍归 uservec；不改变 PA、PLV 或 MAT。
+这避免已确认 QEMU 9.2.1 / 10.0.2 的 `ldpte` 裁切 NR/NX 高位。
+这两版 QEMU 另外存在 PNX 异常投递递归，完整 NX 故障验收目前受环境阻塞，
+详见[阶段 5 计划](../plans/stage-5-elf-and-page-protection.md)，不以返回 0 代替执行故障证据。
 
 ## 6. 外部中断控制器：主要是设备访问
 

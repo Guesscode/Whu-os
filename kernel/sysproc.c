@@ -77,6 +77,14 @@ sys_linux_munmap(void)
 }
 
 uint64
+sys_linux_mprotect(void)
+{
+  uint64 addr, len, prot;
+  argaddr(0, &addr); argaddr(1, &len); argaddr(2, &prot);
+  return linux_mprotect(myproc(), addr, len, prot);
+}
+
+uint64
 sys_getpid(void)
 {
   return myproc()->pid;

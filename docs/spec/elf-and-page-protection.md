@@ -1,11 +1,13 @@
 # ELF 稀疏装载与 mprotect：契约及验收
 
-状态：**5A 稀疏 LOAD 与 AT_RANDOM 已实现，独立双架构回归通过；5B 待实施**。
-日期：2026-11-15；基线 `945cef8`。本次 5A 增量不含页保护实现。
+状态：**5A 与 5B 源码已实现；basic 已恢复，固定 QEMU 的 LoongArch NX 故障投递仍阻塞验收**。
+日期：2026-11-14—15；本轮基线：`945cef8`。源码交付和固定画像验收分别记录。
 
-当前标准 Linux LOAD 已稀疏分配，并提供真实 AT_RANDOM；syscall 226 尚未分派。
-以下 5A 是实际行为，5B 是已批准的目标契约。关联[阶段计划](../plans/stage-5-elf-and-page-protection.md)、
-[ADR 0012](../adr/0012-sparse-elf-and-page-protection.md)、[ELF 契约](linux-dynamic-elf.md)。
+当前标准 Linux LOAD 已稀疏分配，syscall 226 已接入真实 PTE / VMA 权限修改。
+下文描述实现契约，AT_RANDOM 前置已获授权并通过双架构真实交接与缺源测试，
+并与 [ELF 契约](linux-dynamic-elf.md)和[内存映射契约](linux-memory-mapping.md)同步。
+关联[阶段计划](../plans/stage-5-elf-and-page-protection.md)及
+[ADR 0012](../adr/0012-sparse-elf-and-page-protection.md)。
 
 ## 1. 5A 当前行为：高地址不等于需要大量物理内存
 
@@ -20,11 +22,11 @@
 - `p->sz` 仍是地址上界，不能用 `addr < p->sz` 推断页面存在。Linux 空洞不会自动补页。
   fork 只复制实际映射页，释放跳过空洞；失败 exec 的临时页和页表可回收，旧镜像保持有效。
 
-## 2. 5B 目标：mprotect 修改真实访问权限
+## 2. 5B 实现：mprotect 修改真实访问权限
 
-拟实现 Linux syscall 226：`mprotect(addr, len, prot)`，仅修改当前进程地址空间。
+Linux syscall 226：`mprotect(addr, len, prot)`，仅修改当前进程地址空间。
 
-| 输入 / 场景 | 拟议结果 |
+| 输入 / 场景 | 实现结果 |
 | --- | --- |
 | 页对齐地址、非零有效长度、R/RW/RX/RWX | 长度向上按页取整，完整预检后修改对应用户页 |
 | 地址页对齐且低于 TRAPFRAME、保护组合合法，len 为 0 | 无操作成功，不要求该地址已映射，不发生页表修改 |
@@ -79,10 +81,19 @@ VMA.prot 和 PTE。否则原 `flush_range()` 在看到只读 prot 后会跳过�
 违反页权限目前沿现有用户故障处理终止进程，不把它写成已支持完整 SIGSEGV 信号交付。
 测试应使用子进程的实际退出 / 故障证据；不只检查 mprotect 返回 0。
 
+### 固定 QEMU 的 LoongArch 限制
+
+9.2.1 / 10.0.2 的 `ldpte` 会裁掉 NR/NX，当前 refill 用完整 64 位 leaf pair 保留
+硬件权限。但这两版 QEMU 在处理 PNX 时再次从 NX 页取指，重复触发异常，无法进入
+内核。因此完整 `linux_protect` 在固定画像仍受环境阻塞，不能记为通过。
+只回移上游 PNX 修复的独立 QEMU 上，同一内核已通过实际 NX 故障、权限升级和
+全部生命周期专项；该辅助证据不替代固定版本验收，日志及上游提交见阶段计划。
+
 ## 4. 运行器与验收方式
 
 以下是总体验收入口，分阶段实际执行结果见阶段计划，不能将命令清单当作通过证据。
-5A 专项已接入 smoke：`--commands linux_sparse`；5B 专项随实现增量加入。
+两项专项已接入 smoke：`--commands linux_sparse,linux_protect`。
+`linux_protect io-fail` 只用于归档了注入补丁的私有故障快照，不能对产品构建声称通过。
 
 ```sh
 # 双架构分别执行；指定本 worktree 的实际源码。

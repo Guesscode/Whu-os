@@ -16,6 +16,7 @@ struct linux_vma {
 uint64 linux_mmap_base(struct proc *);
 uint64 linux_mmap(struct proc *, uint64, uint64, uint64, uint64, uint64, uint64);
 int linux_munmap(struct proc *, uint64, uint64);
+int linux_mprotect(struct proc *, uint64, uint64, uint64);
 int linux_mmap_clear(struct proc *, int);
 int linux_mmap_fork(struct proc *, struct proc *);
 #endif

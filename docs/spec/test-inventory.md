@@ -100,5 +100,15 @@ QEMU snapshot。当前双架构各 60/64 basic 通过，独立 / 连续运行均
 未支持项见兼容性文档。长名和 VM 专项使用 `linux_names`、`linux_vm`，后者覆盖
 共享页、生命周期、失败写入、容量与 OOM 回滚。BusyBox 探针结果见
 [负载契约](workload-probes.md)，不与 basic 数量混算。
+阶段 5 增加 `linux_sparse`（高地址 ELF、空洞、OOM/exec、AT_RANDOM 生命周期）和
+`linux_protect`（真实权限故障、拆分、共享写回、fork/exec/exit）。这两项需显式通过
+smoke 的 `--commands` 选择；完整入口另增加 RFC 8439 向量并将 FDT 夹具扩为 37 项。
+`linux_protect io-fail` 仅适用于归档注入补丁的私有快照。迁移证据来自诊断日志的
+实际 CPU / generation / 故障链，不只依据 CPU 数。
+
+2026-11-15 的阶段 5 候选完整入口 19/19，但固定 QEMU 9.2.1/10.0.2 的 LA NX
+故障投递仍阻塞完整页保护专项；辅助 QEMU 的通过成绩单列于
+[阶段 5 计划](../plans/stage-5-elf-and-page-protection.md)。新增两个标准 ELF fixture
+不携带 DWARF，保持原生盘 FSSIZE=2000 且容纳原 writebig；没有改官方盘或测试断言。
 磁盘中存在程序、清单工具成功、QEMU 进入 shell 和测试退出 0 都是不同证据，
 报告时必须分别表述。

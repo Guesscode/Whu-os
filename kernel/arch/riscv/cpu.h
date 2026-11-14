@@ -51,6 +51,12 @@ static inline void icache_fence(void) { asm volatile("fence.i" ::: "memory"); }
 static inline uint64 kva_to_pa(uint64 v) { return v; }
 static inline uint64 pa_to_kva(uint64 v) { return v; }
 static inline uint64 pte_leaf(uint64 pa, uint64 perm) { return PA2PTE(pa) | perm | PTE_V | PTE_A | ((perm & PTE_W) ? PTE_D : 0); }
+// Change a leaf's access permissions without changing its address or other flags.
+static inline uint64 pte_reprotect(uint64 pte, uint64 rwx) {
+  rwx &= PTE_R | PTE_W | PTE_X;
+  return (pte & ~(PTE_R | PTE_W | PTE_X | PTE_D)) | rwx |
+    ((rwx & PTE_W) ? PTE_D : 0);
+}
 static inline int pte_is_leaf(uint64 p) { return !!(p & (PTE_R | PTE_W | PTE_X)); }
 static inline int pte_is_user(uint64 p) { return !!(p & PTE_U); }
 #define ELF_MACHINE 243
