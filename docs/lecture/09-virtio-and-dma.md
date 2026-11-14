@@ -31,7 +31,7 @@ void vt_reset(struct virtio_transport *);
 
 | 平台 | 启动时做的不同工作 |
 | --- | --- |
-| RV QEMU | 访问 modern virtio-mmio，协商并设置队列寄存器 |
+| RV QEMU | 按 MMIO 版本使用 legacy PFN/连续队列或 modern 队列地址寄存器 |
 | LA QEMU | 经 PCI ECAM 找设备，读取 BAR 与 VirtIO capability，取得队列/通知等寄存器地址 |
 
 BAR 描述设备的寄存器窗口；capability 告诉驱动某种设备能力与寄存器区域在哪里。
@@ -123,7 +123,9 @@ if ((uint16)(ro.used->idx - ro.used_idx) != 1 || id != 0 ||
 
 ## 8. “只读”有多层保护
 
-驱动要求相应 RO 能力、只发读请求；Docker/QEMU 又把官方盘只读共享给客体。
+驱动只发读请求，设备若宣告 RO 则协商该能力，但不再要求设备必须宣告 RO。
+日常运行器以 `readonly=on` 接入官方盘；平台复现用只读源卷与 snapshot，
+同时保留平台所用的可写设备特征，验证软件只读路径。详见[提交契约](../spec/platform-submission.md)。
 运行器比较宿主和容器内测试前后散列，确认没有改官方盘。
 原生可写层使用快照，其写入不等于官方 ext4 已经变成可写文件系统。
 
