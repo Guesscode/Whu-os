@@ -8,6 +8,15 @@
 #include "proc.h"
 #include "vm.h"
 
+// Native init's completion path; this is not a Linux reboot implementation.
+uint64
+sys_poweroff(void)
+{
+  if (myproc()->pid != 1)
+    return -1;
+  platform_shutdown(0);
+}
+
 uint64
 sys_exit(void)
 {

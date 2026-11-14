@@ -104,6 +104,7 @@ extern uint64 sys_link(void);
 extern uint64 sys_mkdir(void);
 extern uint64 sys_close(void);
 extern uint64 sys_sync(void);
+extern uint64 sys_poweroff(void);
 extern uint64 sys_linux_exit(void);
 extern uint64 sys_linux_writev(void);
 extern uint64 sys_linux_write(void);
@@ -160,6 +161,7 @@ static uint64 (*syscalls[])(void) = {
   [SYS_mkdir]   = sys_mkdir,
   [SYS_close]   = sys_close,
   [SYS_sync]    = sys_sync,
+  [SYS_poweroff] = sys_poweroff,
 };
 
 static uint64 (*linux_syscalls[])(void) = {

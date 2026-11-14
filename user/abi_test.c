@@ -84,7 +84,8 @@ main(int argc, char **argv)
   }
 
   int pid = getpid(), status;
-  if (call(SYS_getpid) != pid || call(23) != -1)
+  // Ordinary user processes must not be able to terminate the machine.
+  if (call(SYS_getpid) != pid || call(23) != -1 || poweroff() != -1)
     exit(1);
 
   // mkdir 原子占用目录，碰到已有名称则跳过，绝不截断已有文件。
