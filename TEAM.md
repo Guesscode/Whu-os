@@ -105,7 +105,10 @@ make all               # 双架构（riscv + loongarch，比赛提交用）
 | `make all` | 编译 **riscv + loongarch 两套**（比赛要求） |
 | `make build PROFILE=loongarch-qemu` | 显式编译 loongarch（默认值不影响显式指定） |
 
-- **编译** = 把源码翻译成 `build/<profile>/kernel.elf` 及对应用户程序和镜像。
+- **日常编译** = `make build` 生成 `build/<profile>/kernel.elf` 及对应用户程序和镜像。
+- **平台提交** = `make all` 在 `build/submission/<profile>/` 独立构建，并导出根目录
+  `kernel-rv`、`kernel-la`、`disk.img`、`disk-la.img`；此模式开机自动执行 basic 后关机。
+  磁盘顺序及无人工输入的验收见 [平台提交契约](docs/spec/platform-submission.md)。
 - **运行** = 把内核二进制在 QEMU 里启动执行、跑测试、打印输出。
 
 ## 4. Docker 使用

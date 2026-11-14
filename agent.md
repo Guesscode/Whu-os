@@ -36,7 +36,7 @@
 | --- | --- | --- |
 | 架构、入口、SMP、资源及 VM 边界 | [总览](docs/spec/firmware-dual-entry.md)、[固件与内核契约](docs/spec/boot-firmware-contract.md) | `kernel/arch/`、`kernel/boot/`、`kernel/main.c`、`kernel/vm.c`、`kernel/mm.c` |
 | 指令、CSR、PTE 或 IRQ 接口 | [双架构接口与指令映射](docs/spec/architecture-instruction-map.md) | `kernel/arch.h`、两套 `cpu.h/context.h`、`kernel/irq.h`、`kernel/platform/` |
-| 构建、测试、日志和镜像 | [验收与复现](docs/spec/firmware-dual-entry-validation.md)、[测试清单](docs/spec/test-inventory.md) | `Makefile`、`mk/platform/`、`scripts/boot/`、实际运行脚本 |
+| 构建、测试、日志和镜像 | [验收与复现](docs/spec/firmware-dual-entry-validation.md)、[测试清单](docs/spec/test-inventory.md)、[平台提交](docs/spec/platform-submission.md) | `Makefile`、`mk/platform/`、`scripts/boot/`、实际运行脚本 |
 | Linux ABI、ELF、文件接口及官方 basic | [兼容性与限制](docs/spec/basic-compatibility.md) | `kernel/syscall*`、`kernel/sysproc.c`、`kernel/sysfile.c`、`kernel/exec.c` 及相关后端 |
 | 提交、文档整理或 worktree 迁入 | [TEAM.md](TEAM.md) 第 5.3 节、[contribute.md](contribute.md) | 当前 diff、调用依赖与目标工作区状态 |
 | 面向新手解释代码 | [讲义目录](docs/lecture/README.md)、[boot 目录说明](kernel/boot/README.md) | 先核对解释对象的实际源码，再给例子和图 |
@@ -101,7 +101,9 @@
 
 常用入口（执行前阅读脚本参数与所选测试范围）：
 
-- 容器内构建：`make build PROFILE=riscv-qemu`、`make build PROFILE=loongarch-qemu`；`make all` 构建两套。
+- 容器内交互构建：`make build PROFILE=riscv-qemu`、`make build PROFILE=loongarch-qemu`；
+  `make all` 独立构建并导出两套平台 ELF/辅助盘，启动后自动运行 basic 并关机。
+- 平台交付验收：`bash scripts/boot/docker-submission.sh <RV官方盘> <LA官方盘>`，核对实际分组、磁盘顺序和无输入执行。
 - 指定画像运行：`scripts/boot/docker-smoke.sh`；通过 `--commands`、`--cpus` 和 `--bootargs` 选择相关检查。
 - 入口完整验收：`scripts/firmware-entry-test.sh`；官方 basic：`scripts/boot/docker-basic.sh <profile> <镜像路径>`。
 - 原通过项对照：`scripts/boot/basic-baseline.json` 与 `scripts/boot/basic-compare.py`。
