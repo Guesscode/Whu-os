@@ -36,10 +36,15 @@
 | [12 构建与 Docker](12-build-and-docker.md) | 为什么要分 profile？`.d` 是什么？Docker 到底提供了什么？ |
 | [13 测试、性能与边界](13-validation-and-design-boundaries.md) | 各类测试分别说明什么？哪些复杂性可以去掉？ |
 | [14 逐文件导读](14-file-by-file-guide.md) | 每类修改应从哪一讲和哪个文件开始理解？ |
+| [15 从机器启动到 scheduler](15-from-hardware-to-scheduler.md) | 对照 RV，逐步理解 LA 入口、主次核联动与第一次进程切换 |
 
 第一次阅读建议只顺着 01→04，弄明白“机器怎样走到 `kernel_main()`”；
 第二次读 05→09，理解“内核怎样安全地使用机器”；最后读用户态和测试。
 你正在看的 `sleeplock.c` 可先跳到第 02 讲；`vm.c` 建议按 05→06→07 顺序读。
+
+想先看一条完整启动路线，或已经熟悉 RV、希望重点理解 LA，可以先读第 15 讲。
+该讲以主工作区 `cbfd840` 为基准，连接硬件交接、entry/start、多核启动门、scheduler
+及首次进入 `/init` 的实际代码路径。
 
 查公共接口具体执行哪种机器操作，可直接看 [双架构接口与指令映射表](../spec/architecture-instruction-map.md)。
 
