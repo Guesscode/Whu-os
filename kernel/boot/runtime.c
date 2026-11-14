@@ -86,6 +86,7 @@ static void reserve(uint64 start,uint64 end)
 
 void boot_primary(uint64 hwid,uint64 dtb)
 {
+  // 记录本次主核身份
   boot_hartid=hwid;
   // 两个受支持的 QEMU 固件 ABI 均提供稳定 RAM 内的 FDT。
   if(!dtb || (dtb&7)) boot_panic("unaligned/null DTB");
