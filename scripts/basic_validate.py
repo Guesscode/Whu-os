@@ -18,6 +18,8 @@ CHECKS = {
     'getppid': [r'getppid success\. ppid : [1-9]\d*'],
     'gettimeofday': [r'gettimeofday success\.'],
     'mkdir_': [r'mkdir ret: 0', r'mkdir success\.'],
+    'mmap': [r'file len: 27', r'mmap content:\s+Hello, mmap successfully!'],
+    'munmap': [r'file len: 27', r'munmap return: 0', r'munmap successfully!'],
     'openat': [r'open dir fd: [1-9]\d*', r'openat fd: [1-9]\d*', r'openat success\.'],
     'open': [r'Hi, this is a text file\.', r'syscalls testing success!'],
     'pipe': [r'cpid: 0', r'cpid: [1-9]\d*', r'Write to pipe successfully\.'],

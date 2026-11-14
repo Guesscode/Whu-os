@@ -6,6 +6,9 @@
 #include "memlayout.h"
 #include "spinlock.h"
 #include "proc.h"
+#include "fs.h"
+#include "sleeplock.h"
+#include "file.h"
 #include "vm.h"
 
 uint64
@@ -50,8 +53,8 @@ sys_linux_brk(void)
   return requested;
 }
 
-// Initial mmap implementation: private anonymous mappings, eagerly allocated.
-// Reserve the preceding 32 MiB for brk so the two allocators never overlap.
+// Private anonymous and file-backed mappings. Keep the existing high-water
+// layout so brk cannot grow into a mapping.
 uint64
 sys_linux_mmap(void)
 {
@@ -59,19 +62,77 @@ sys_linux_mmap(void)
   uint64 addr, len, prot, flags, fd, off;
   argaddr(0, &addr); argaddr(1, &len); argaddr(2, &prot);
   argaddr(3, &flags); argaddr(4, &fd); argaddr(5, &off);
+  int anonymous = (flags & 0x20) != 0;
   if (!len || len > LINUX_BRK_LIMIT || (prot & ~7ULL) ||
-      flags != 0x22 || fd != ~0ULL || off || addr)
+      (flags != 0x22 && flags != 0x2 && flags != 0x1) || addr || (off % PGSIZE))
     return -22;
-  if (!(prot & 1) || ((prot & 2) && !(prot & 1)))
-    return -95; // unsupported protection, not a silently widened mapping
+  if (!(prot & 1)) return -95;
+  struct file *f = 0;
+  if (anonymous) {
+    if (fd != ~0ULL) return -22;
+  } else {
+    if (fd >= NOFILE || !(f = p->ofile[fd]) || !f->readable)
+      return -9;
+    if (f->type != FD_EXT4 && f->type != FD_INODE) return -19;
+  }
   uint64 base = PGROUNDUP(p->linux_brk_min + LINUX_BRK_LIMIT);
   if (base < PGROUNDUP(p->sz)) base = PGROUNDUP(p->sz);
   uint64 end = base + PGROUNDUP(len);
   if (end < base || end >= TRAPFRAME) return -12;
-  int perm = ((prot & 2) ? PTE_W : 0) | ((prot & 4) ? PTE_X : 0);
-  if (!uvmalloc(p->pagetable, base, end, perm)) return -12;
+  if (!uvmalloc(p->pagetable, base, end, PTE_W | (prot & 4 ? PTE_X : 0)))
+    return -12;
+  uint64 oldsz = p->sz;
   p->sz = end;
+  if (f) {
+    uint64 saved = f->off;
+    f->off = off;
+    int n = fileread(f, base, len);
+    f->off = saved;
+    if (n < 0) {
+      uvmunmap(p->pagetable, base, (end - base) / PGSIZE, 1);
+      p->sz = oldsz;
+      return -5;
+    }
+  }
   return base;
+}
+
+uint64
+sys_linux_munmap(void)
+{
+  struct proc *p = myproc();
+  uint64 addr, len;
+  argaddr(0, &addr); argaddr(1, &len);
+  if (!len || addr % PGSIZE || addr >= p->sz ||
+      PGROUNDUP(len) > p->sz - addr || addr < p->linux_brk_min + LINUX_BRK_LIMIT)
+    return -22;
+  uvmunmap(p->pagetable, addr, PGROUNDUP(len) / PGSIZE, 1);
+  return 0;
+}
+
+uint64
+sys_linux_mprotect(void)
+{
+  struct proc *p = myproc();
+  uint64 addr, len, prot;
+  argaddr(0, &addr); argaddr(1, &len); argaddr(2, &prot);
+  if (addr % PGSIZE || !len || (prot & ~7ULL) ||
+      addr >= p->sz || PGROUNDUP(len) > p->sz - addr)
+    return -22;
+  uint64 end = addr + PGROUNDUP(len);
+  for (uint64 va = addr; va < end; va += PGSIZE) {
+    pte_t *pte = walk(p->pagetable, va, 0);
+    if (!pte || !(*pte & PTE_V) || !(*pte & PTE_U)) return -12;
+  }
+  uint64 perm = (prot & 1 ? PTE_R : 0) |
+                (prot & 2 ? PTE_R | PTE_W : 0) |
+                (prot & 4 ? PTE_X : 0);
+  for (uint64 va = addr; va < end; va += PGSIZE) {
+    pte_t *pte = walk(p->pagetable, va, 0);
+    *pte = (*pte & ~(PTE_R | PTE_W | PTE_X)) | perm;
+  }
+  tlb_flush_mm_range(&p->mm, addr, end - addr);
+  return 0;
 }
 
 uint64

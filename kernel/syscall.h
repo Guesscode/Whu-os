@@ -27,6 +27,7 @@
 #define LINUX_SYS_getcwd      17
 #define LINUX_SYS_dup         23
 #define LINUX_SYS_dup3        24
+#define LINUX_SYS_fcntl       25
 #define LINUX_SYS_mkdirat     34
 #define LINUX_SYS_unlinkat    35
 #define LINUX_SYS_chdir       49
@@ -37,6 +38,8 @@
 #define LINUX_SYS_read        63
 #define LINUX_SYS_write       64
 #define LINUX_SYS_writev      66
+#define LINUX_SYS_sendfile    71
+#define LINUX_SYS_ppoll       73
 #define LINUX_SYS_fstat       80
 #define LINUX_SYS_exit        93
 #define LINUX_SYS_exit_group  94
@@ -51,7 +54,9 @@
 #define LINUX_SYS_brk         214
 #define LINUX_SYS_clone       220
 #define LINUX_SYS_execve      221
+#define LINUX_SYS_munmap      215
 #define LINUX_SYS_mmap        222
+#define LINUX_SYS_mprotect    226
 #define LINUX_SYS_wait4       260
 
 #define LINUX_SYS_statx 291

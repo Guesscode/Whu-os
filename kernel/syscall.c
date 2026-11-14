@@ -106,11 +106,14 @@ extern uint64 sys_close(void);
 extern uint64 sys_sync(void);
 extern uint64 sys_linux_exit(void);
 extern uint64 sys_linux_writev(void);
+extern uint64 sys_linux_sendfile(void);
+extern uint64 sys_linux_ppoll(void);
 extern uint64 sys_linux_write(void);
 extern uint64 sys_linux_read(void);
 extern uint64 sys_linux_close(void);
 extern uint64 sys_linux_dup(void);
 extern uint64 sys_linux_dup3(void);
+extern uint64 sys_linux_fcntl(void);
 extern uint64 sys_linux_pipe2(void);
 extern uint64 sys_linux_openat(void);
 extern uint64 sys_linux_chdir(void);
@@ -126,6 +129,8 @@ extern uint64 sys_linux_getppid(void);
 extern uint64 sys_linux_sched_yield(void);
 extern uint64 sys_linux_uname(void);
 extern uint64 sys_linux_mmap(void);
+extern uint64 sys_linux_munmap(void);
+extern uint64 sys_linux_mprotect(void);
 extern uint64 sys_linux_clone(void);
 extern uint64 sys_linux_wait4(void);
 extern uint64 sys_linux_gettimeofday(void);
@@ -166,6 +171,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_getcwd] = sys_linux_getcwd,
   [LINUX_SYS_dup] = sys_linux_dup,
   [LINUX_SYS_dup3] = sys_linux_dup3,
+  [LINUX_SYS_fcntl] = sys_linux_fcntl,
   [LINUX_SYS_mkdirat] = sys_linux_mkdirat,
   [LINUX_SYS_unlinkat] = sys_linux_unlinkat,
   [LINUX_SYS_chdir] = sys_linux_chdir,
@@ -176,6 +182,8 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_read] = sys_linux_read,
   [LINUX_SYS_write] = sys_linux_write,
   [LINUX_SYS_writev] = sys_linux_writev,
+  [LINUX_SYS_sendfile] = sys_linux_sendfile,
+  [LINUX_SYS_ppoll] = sys_linux_ppoll,
   [LINUX_SYS_fstat] = sys_linux_fstat,
   [LINUX_SYS_statx] = sys_linux_statx,
   [LINUX_SYS_exit] = sys_linux_exit,
@@ -190,6 +198,8 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_uname] = sys_linux_uname,
   [LINUX_SYS_brk] = sys_linux_brk,
   [LINUX_SYS_mmap] = sys_linux_mmap,
+  [LINUX_SYS_munmap] = sys_linux_munmap,
+  [LINUX_SYS_mprotect] = sys_linux_mprotect,
   [LINUX_SYS_clone] = sys_linux_clone,
   [LINUX_SYS_execve] = sys_linux_execve,
   [LINUX_SYS_wait4] = sys_linux_wait4,

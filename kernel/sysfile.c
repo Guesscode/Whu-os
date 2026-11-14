@@ -14,6 +14,7 @@
 #include "fs.h"
 #include "sleeplock.h"
 #include "file.h"
+#include "ext4_ro.h"
 #include "fcntl.h"
 
 // Fetch the nth word-sized system call argument as a file descriptor
@@ -84,6 +85,29 @@ sys_dup(void)
     return -1;
   filedup(f);
   return fd;
+}
+
+uint64
+sys_linux_fcntl(void)
+{
+  int fd, cmd;
+  uint64 arg;
+  argint(0, &fd); argint(1, &cmd); argaddr(2, &arg);
+  struct proc *p = myproc();
+  if (fd < 0 || fd >= NOFILE || !p->ofile[fd]) return -9;
+  struct file *f = p->ofile[fd];
+  if (cmd == 0 || cmd == 1030) {
+    if (arg >= NOFILE) return -22;
+    for (int i = arg; i < NOFILE; i++) {
+      if (!p->ofile[i]) { p->ofile[i] = filedup(f); return i; }
+    }
+    return -24;
+  }
+  if (cmd == 1) return 0; // F_GETFD
+  if (cmd == 2) return 0; // F_SETFD; close-on-exec tracking is not yet supported
+  if (cmd == 3) return f->readable && f->writable ? 2 : f->writable ? 1 : 0;
+  if (cmd == 4) return 0; // F_SETFL; no mutable status flags yet
+  return -22;
 }
 
 uint64
@@ -264,6 +288,92 @@ sys_linux_write(void)
   if (addr > ~(uint64)0 - count) return -14;
   int n = filewrite(f, addr, (int)count);
   return n < 0 ? -5 : n == 0 ? -14 : n;
+}
+
+// Transfer file data directly into a pipe in bounded kernel buffers.
+uint64
+sys_linux_sendfile(void)
+{
+  int outfd, infd;
+  uint64 offset_ptr, count;
+  argint(0, &outfd); argint(1, &infd);
+  argaddr(2, &offset_ptr); argaddr(3, &count);
+  struct file *out, *in;
+  if (argfd(0, 0, &out) < 0 || argfd(1, 0, &in) < 0 ||
+      !out->writable || !in->readable) return -9;
+  if (out->type != FD_PIPE ||
+      (in->type != FD_EXT4 && in->type != FD_INODE)) return -22;
+  if (count > 0x7ffff000ULL) count = 0x7ffff000ULL;
+  if (!count) return 0;
+  uint64 pos = in->off;
+  if (offset_ptr) {
+    if (copyin(myproc()->pagetable, myproc()->sz,
+               (char *)&pos, offset_ptr, sizeof(pos)) < 0) return -14;
+  }
+  if (pos > 0xffffffffULL) return -22;
+  char *data = kalloc(), *scratch = kalloc();
+  if (!data || !scratch) {
+    if (data) kfree(data);
+    if (scratch) kfree(scratch);
+    return -12;
+  }
+  uint64 done = 0;
+  int error = 0;
+  while (done < count) {
+    uint chunk = count - done < PGSIZE ? count - done : PGSIZE;
+    uint actual = 0;
+    if (in->type == FD_EXT4) {
+      acquiresleep(&in->ext4_lock);
+      error = ext4_ro_pread(&in->ext4_volume, &in->ext4_inode,
+                            pos, data, chunk, scratch, &actual);
+      releasesleep(&in->ext4_lock);
+    } else {
+      ilock(in->ip);
+      int n = readi(in->ip, 0, (uint64)data, pos, chunk);
+      iunlock(in->ip);
+      if (n < 0) error = -1;
+      else actual = n;
+    }
+    if (error || !actual) break;
+    int n = pipewrite_kernel(out->pipe, data, actual);
+    if (n < 0) { error = -1; break; }
+    done += n;
+    pos += n;
+    if ((uint)n < actual || actual < chunk) break;
+  }
+  kfree(data); kfree(scratch);
+  if (offset_ptr) {
+    if (copyout(myproc()->pagetable, myproc()->sz,
+                offset_ptr, (char *)&pos, sizeof(pos)) < 0)
+      return done ? done : -14;
+  } else in->off = pos;
+  return done ? done : error ? -5 : 0;
+}
+
+struct linux_pollfd { int fd; short events, revents; };
+uint64
+sys_linux_ppoll(void)
+{
+  uint64 ptr, nfds, timeout, sigmask;
+  argaddr(0, &ptr); argaddr(1, &nfds);
+  argaddr(2, &timeout); argaddr(3, &sigmask);
+  if (nfds != 1 || timeout || sigmask) return -38;
+  struct proc *p = myproc();
+  struct linux_pollfd poll;
+  if (copyin(p->pagetable, p->sz, (char *)&poll, ptr, sizeof(poll)) < 0)
+    return -14;
+  if (poll.fd < 0 || poll.fd >= NOFILE || !p->ofile[poll.fd]) {
+    poll.revents = 0x20; // POLLNVAL
+  } else {
+    struct file *f = p->ofile[poll.fd];
+    if (f->type != FD_PIPE || !(poll.events & 1)) return -38;
+    int ready = pipepoll_read(f->pipe);
+    if (ready < 0) return -4;
+    poll.revents = ready;
+  }
+  if (copyout(p->pagetable, p->sz, ptr, (char *)&poll, sizeof(poll)) < 0)
+    return -14;
+  return poll.revents ? 1 : 0;
 }
 
 // Linux iovec 是两个 64 位字段；先复制并验证所有描述符再产生输出。
@@ -802,7 +912,7 @@ sys_linux_openat(void)
   int rc = linux_resolve_at(dirfd, input, path);
   if (rc) return rc;
   // O_RDONLY/O_WRONLY/O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_DIRECTORY.
-  if ((flags & ~0x102c3) || (flags & 3) == 3) return -22;
+  if ((flags & ~0x982c3) || (flags & 3) == 3) return -22;
   int mode = flags & 3;
   int create_flag = flags & 0x40;
   int exclusive = flags & 0x80;

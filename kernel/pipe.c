@@ -73,8 +73,8 @@ pipeclose(struct pipe *pi, int writable)
     release(&pi->lock);
 }
 
-int
-pipewrite(struct pipe *pi, uint64 addr, int n)
+static int
+pipewrite_common(struct pipe *pi, uint64 addr, int n, int user)
 {
   int i = 0;
   struct proc *pr = myproc();
@@ -93,7 +93,8 @@ pipewrite(struct pipe *pi, uint64 addr, int n)
       acquire(&pi->lock);
     } else {
       char ch;
-      if (copyin(pr->pagetable, pr->sz, &ch, addr + i, 1) == -1) {
+      if (user ? copyin(pr->pagetable, pr->sz, &ch, addr + i, 1) == -1
+               : (ch = ((char *)addr)[i], 0)) {
         if (i == 0)
           i = -1;
         break;
@@ -106,6 +107,35 @@ pipewrite(struct pipe *pi, uint64 addr, int n)
   release(&pi->lock);
 
   return i;
+}
+
+int
+pipewrite(struct pipe *pi, uint64 addr, int n)
+{
+  return pipewrite_common(pi, addr, n, 1);
+}
+
+int
+pipewrite_kernel(struct pipe *pi, const char *data, int n)
+{
+  return pipewrite_common(pi, (uint64)data, n, 0);
+}
+
+int
+pipepoll_read(struct pipe *pi)
+{
+  acquire(&pi->lock);
+  while (pi->nread == pi->nwrite && pi->writeopen) {
+    if (killed(myproc())) { release(&pi->lock); return -1; }
+    sleep_prepare(&pi->nread);
+    release(&pi->lock);
+    sleep();
+    acquire(&pi->lock);
+  }
+  int result = (pi->nread != pi->nwrite ? 1 : 0) |
+               (!pi->writeopen ? 16 : 0);
+  release(&pi->lock);
+  return result;
 }
 
 int
