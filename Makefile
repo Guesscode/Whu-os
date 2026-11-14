@@ -94,6 +94,9 @@ NAMES := cat echo forktest grep init kill ln ls mkdir rm sh stressfs usertests g
 ifeq ($(SUBMISSION),1)
 NAMES += contest
 endif
+NAMES += linux_names
+NAMES += linux_vmtest linux_vm
+NAMES += linux_run
 UPROGS := $(addprefix $(B)/user/_,$(NAMES))
 ULIB := $(addprefix $(B)/user/,ulib.o usys.o printf.o umalloc.o)
 KERNEL_HEADERS := $(shell find kernel -type f -name '*.h' | sort)
@@ -129,6 +132,12 @@ $(B)/user/_linux_probe: $(B)/user/linux_probe.o $(ULIB) user/user.ld
 	$(LD) $(LDFLAGS) -T user/user.ld -o $@ $< $(ULIB)
 	perl -0777 -pi -e 'substr($$_,7,2)="\xff\x02"' $@
 $(B)/user/_linux_elf: user/linux_elf.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -nostdlib -static -no-pie -Wl,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_names: user/linux_names.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -nostdlib -static -no-pie -Wl,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_vmtest: user/linux_vmtest.c $(B)/user-config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(UFLAGS) -nostdlib -static -no-pie -Wl,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
 $(B)/user/_basic_prep: $(B)/user/basic_prep.o

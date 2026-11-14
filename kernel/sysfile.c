@@ -112,7 +112,11 @@ sys_write(void)
   if (argfd(0, 0, &f) < 0)
     return -1;
 
-  return filewrite(f, p, n);
+  int result = filewrite(f, p, n);
+  // Preserve xv6's inode short-write contract. Linux exposes the successful
+  // prefix through its separate syscall handler; pipe/device results stay raw.
+  if (f->type == FD_INODE && result >= 0 && result < n) return -1;
+  return result;
 }
 
 struct linux_dirent64 {
@@ -848,6 +852,7 @@ sys_linux_openat(void)
     end_op(); return -95;
   }
   if (!ip && inode.size > 0xffffffffULL) { end_op(); return -95; }
+  if (ip && trunc && ip->mmap_refs) { iunlockput(ip); end_op(); return -16; }
   if (!(f = filealloc())) {
     if (ip) iunlockput(ip);
     end_op(); return -23;
@@ -917,6 +922,12 @@ sys_open(void)
   }
 
   if (ip->type == T_DEVICE && (ip->major < 0 || ip->major >= NDEV)) {
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
+
+  if ((omode & O_TRUNC) && ip->mmap_refs) {
     iunlockput(ip);
     end_op();
     return -1;

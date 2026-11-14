@@ -21,7 +21,9 @@ struct superblock {
   uint bmapstart;  // Block number of first free map block
 };
 
-#define FSMAGIC 0x10203040
+// Version 2 uses 64-byte directory entries. Never read a v1 directory as v2.
+#define FSMAGIC_V1 0x10203040
+#define FSMAGIC    0x10203041
 
 #define NDIRECT   12
 #define NINDIRECT (BSIZE / sizeof(uint))
@@ -51,7 +53,7 @@ struct dinode {
 #define BBLOCK(b, sb) ((b) / BPB + sb.bmapstart)
 
 // Directory is a file containing a sequence of dirent structures.
-#define DIRSIZ 14
+#define DIRSIZ 62
 
 // The name field may have DIRSIZ characters and not end in a NUL
 // character.
@@ -59,3 +61,4 @@ struct dirent {
   ushort inum;
   char name[DIRSIZ] __attribute__((nonstring));
 };
+_Static_assert(sizeof(struct dirent) == 64, "native directory entry format");

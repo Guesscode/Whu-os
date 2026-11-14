@@ -2,9 +2,12 @@
 
 [讲义目录](README.md) · [上一篇：逐文件导读](14-file-by-file-guide.md)
 
-本文依据 **当前主工作区 `/home/sevailen/whu-os`、分支 `xv6-test`、提交 `cbfd840`**
-编写，核对日期为 2026-11-13。这里的“当前”不包含其他 worktree 后续增加的 Linux
-兼容性功能。本文描述现有实现，不要求你先了解 LoongArch，也不要求你改代码才能阅读。
+本文最初依据 **主工作区 `/home/sevailen/whu-os`、分支 `xv6-test`、提交 `cbfd840`**
+编写，作为 2026-11-13 的教学基线。2026-11-14 同步至 `whu-os-linux-compat` 时，
+已对照其 `0580677` 核验：本文的入口、启动同步和调度主路线仍适用。后续 Linux
+兼容能力以本 worktree 的[阶段索引](../plans/README.md)及相应 spec 为准。平台修复与
+兼容性成果整合后，本文一并迁入 `whu-os-platform-submit`，保留上述历史教学基线。本文不要求
+你先了解 LoongArch，也不要求你改代码才能阅读。
 
 学习目标是沿着一条完整执行路线回答：
 
@@ -439,7 +442,7 @@ scheduler();
 | `irq_init();` | 登记串口中断处理者，准备平台中断控制器 |
 | `kvminithart(); trapinithart(); platform_irq_init_cpu();` | 准备主核自己的页表寄存器、异常入口、定时器与 IRQ 接收状态 |
 | `boot_realtime_init();` | 用 RTC 校准墙钟基准 |
-| `binit(); iinit(); fileinit();` | 缓冲区、inode 缓存、打开文件表及其锁 |
+| `binit(); iinit(); fileinit();` | 缓冲区、inode 缓存、打开文件表及其锁；当前 `fileinit()` 也通过 `linux_mmap_init()` 初始化共享页索引 |
 | `virtio_disk_init(); virtio_ro_init();` | 原生磁盘与可选只读测试盘的驱动 / 队列准备 |
 | `userinit();` | 建立第一个进程，置为 RUNNABLE，等待调度 |
 | `boot_cpu_online();` | 主核声明自己已经完成准备 |
@@ -696,6 +699,8 @@ release(&p->lock);
 
 当前采用共享进程表扫描，没有为每个 CPU 建立独立运行队列。`aspace_enter()` 还会
 检查同一用户地址空间不能同时在多个 CPU 上活跃；当前不支持 CLONE_VM 共享执行线程。
+这不等于不能共享物理页：当前不同用户地址空间已能通过原生普通文件的 `MAP_SHARED`
+共享页面，具体范围见[Linux 内存映射契约](../spec/linux-memory-mapping.md)。
 
 ### 10.2 为什么 scheduler 不在“某个固定进程”里
 
@@ -904,6 +909,8 @@ IPI 是一个 CPU 通知另一个 CPU 的中断。例如共享内核页表改变
 
 当前没有 CLONE_VM，同一用户地址空间不同时在多个 CPU 上执行。进程迁移使用地址
 空间版本检查及激活时的刷新；共享内核根才向其他 online CPU 发起对应的远端 TLB 同步。
+不同用户地址空间通过 `MAP_SHARED` 引用同一物理页时，各自仍持有独立页表；共享页引用
+与最终释放由文件映射机制管理，不能将它与“多个 CPU 同时使用同一用户页表”混为一谈。
 
 ## 14. 用一次四核启动把所有阶段串起来
 
@@ -989,5 +996,6 @@ allocproc 预设 context.ra / context.sp
 | 更细的栈和发布解释 | [第 03 讲](03-entry-stack-and-bss.md)、[第 04 讲](04-smp-and-publication.md) |
 | 当前支持的硬件 / 固件边界 | [固件与启动契约](../spec/boot-firmware-contract.md) |
 
-这份讲义的验证范围是源码、调用关系、地址 / 寄存器配置、图和链接核对；没有因为新增
-文档重跑 Docker / QEMU。既有运行证据与复现方法见[入口验收记录](../spec/firmware-dual-entry-validation.md)。
+这份讲义及本次同步的验证范围是源码、调用关系、地址 / 寄存器配置、图和链接核对；
+没有因为文档同步重跑 Docker / QEMU。既有运行证据与复现方法见
+[入口验收记录](../spec/firmware-dual-entry-validation.md)，不代表本次同步重新执行了这些测试。

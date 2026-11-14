@@ -196,7 +196,7 @@ git diff -- kernel/sleeplock.c kernel/vm.c
 | [固件与启动契约](../spec/boot-firmware-contract.md) | 分散的入口假设 → 一份当前契约 | 固定参数、资源、CPU、同步、IRQ、ABI 与性能边界 |
 | [指令映射](../spec/architecture-instruction-map.md) | 公共名曾偏向 RV → 公共操作到 RV/LA 指令的对照 | 防止把 LA 操作误解成 RV CSR/PLIC |
 | [验收记录](../spec/firmware-dual-entry-validation.md) | 原无双架构证据 → 固定环境、结果、日志和未测范围 | 区分实际通过、失败和未验证 |
-| [basic 兼容性](../spec/basic-compatibility.md) | 主要描述 RV → 双架构逐项结果 | 说明 54/64 的真实含义与剩余 ABI 缺口 |
+| [basic 兼容性](../spec/basic-compatibility.md) | 主要描述 RV → 双架构逐项结果 | 说明当前 60/64 的真实含义、原通过保护与剩余 ABI 缺口 |
 | [测试资源清单](../spec/test-inventory.md) | 只有部分盘内枚举 → 双架构资源散列和执行入口 | 区分镜像完整性、盘内存在与内核运行 |
 | [本讲义目录](README.md) | 原无新手导读 → 14 讲及 SVG 图 | 用前后对比、例子和源码链接解释最终实现 |
 

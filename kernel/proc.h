@@ -5,6 +5,7 @@
 #endif
 
 #include "mm.h"
+#include "linux_mmap.h"
 
 // Per-CPU state.
 struct cpu {
@@ -42,6 +43,7 @@ struct proc {
   char linux_cwd[MAXPATH];     // Linux virtual filesystem working directory
   uint64 user_ticks, system_ticks, child_user_ticks, child_system_ticks;
   struct aspace mm;
+  struct linux_vma vma[LINUX_VMAS]; // mmap arena; private to this unshared mm
   pagetable_t pagetable;       // User page table
   struct trapframe *trapframe; // data page for trampoline.S
   struct context context;      // swtch() here to run process

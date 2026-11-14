@@ -46,6 +46,9 @@
 该讲以主工作区 `cbfd840` 为基准，连接硬件交接、entry/start、多核启动门、scheduler
 及首次进入 `/init` 的实际代码路径。
 
+本 worktree 已整合 Linux 兼容性阶段成果；第 15 讲同时说明 `MAP_SHARED`
+共享物理页与多个 CPU 共享同一用户页表的区别，最新阶段状态见[计划索引](../plans/README.md)。
+
 查公共接口具体执行哪种机器操作，可直接看 [双架构接口与指令映射表](../spec/architecture-instruction-map.md)。
 
 ## 看代码前，先认识这几个词

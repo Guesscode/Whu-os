@@ -50,8 +50,8 @@ linux_abspath(const char *path, char *out)
   return linux_abspath_from(myproc()->linux_cwd, path, out);
 }
 
-// xv6 silently truncates path components at DIRSIZ. Never use that lookup
-// for longer Linux names, because it could select a different file.
+// Native lookup also rejects long components. Keep this explicit check so
+// Linux callers can distinguish ENAMETOOLONG from a missing overlay entry.
 int
 linux_overlay_compatible(const char *path)
 {

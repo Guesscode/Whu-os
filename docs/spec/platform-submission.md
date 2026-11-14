@@ -116,9 +116,10 @@ RV/LA 二进制散列分别为：
 这验证给定 QEMU 版本和启动命令；平台完整 QEMU 构建参数与实际测试盘散列尚未提供，
 不能声称工具二进制和测试内容与服务器逐字节一致。内核提交本身不依赖该工具卷。
 
-## 验证结果（2026-11-14）
+## 平台修复独立验收（2026-11-14，合并前）
 
-基于主目录 `6861f0b` 修复，未合入 Linux 兼容性 worktree 的阶段 0—4。
+本节为 `7da9ccc` 的历史基线：基于主目录 `6861f0b` 修复，当时未合入
+Linux 兼容性 worktree 的阶段 0—4。合并后的状态和新验收见下节。
 被测源文件散列、实际 QEMU 命令、产物散列和输出分别保存在每轮日志中；
 不以历史测试结果替代本次复现。
 
@@ -157,3 +158,71 @@ logs/run/firmware-validation-Kr5lumKU/firmware-full-p4avyu58/
 这里的 18/18 是入口回归分组数，不是官方全部套件通过率；54/64 是指定官方盘的
 basic 语义验证结果，也不预告 GitLab 的实际分数。GitLab 需拉取包含修复的源码分支，
 重新执行 `make all`，并在运行命令中包含生成的第二块辅助盘后再次评测。
+
+## 兼容性阶段整合验收（2026-11-14）
+
+整合来源为平台分支 `7da9ccc` 与兼容性分支 `0580677`，开发目录固定为
+`/home/sevailen/whu-os-platform-submit`，实际分支 `fix/platform-submission`。
+保留两侧提交历史；原兼容性 worktree、其未提交文档及日志均未删除或覆盖。
+后续阶段与草案状态见[计划索引](../plans/README.md)。
+
+合并同时保留独立 `SUBMISSION` 构建、自动 runner、PID 1 关机，以及长文件名、
+VMA、文件 PRIVATE / SHARED 映射和 munmap。Makefile 同时收录提交运行器与
+兼容性测试程序，并保留 Linux 测试 ELF 的专用构建规则。
+原生文件名上限现为 62 字节，FS magic 为 `0x10203041`；两架构辅助盘均由源码
+重新生成，不沿用原来的 v1 盘。
+
+本轮仍使用上文同一 Docker 基础镜像 ID。所有构建、启动、校验器测试均在隔离
+容器中执行；源码清单随各轮日志保存。测试过的源码散列与整合工作区核对一致。
+
+| 本轮验证 | 配置与结果 |
+| --- | --- |
+| 平台无交互提交，QEMU 9.2.1 | 两架构各 1 核 / 1 GiB；各 60/64，2 非零、2 验证失败；60 项基线全部保留，自动运行 / 关机和镜像散列检查通过 |
+| 平台无交互提交，QEMU 10.0.2 | 两架构各 1 核 / 1 GiB；各 60/64，2 非零、2 验证失败；60 项基线全部保留，自动运行 / 关机和镜像散列检查通过 |
+| 完整入口矩阵，QEMU 10.0.2 | 18/18；包括 RV 1/3/8 核 auto/SBI、LA 1/4/12 核、非零主核覆盖、两架构 usertests、故障 / 电源及性能采样 |
+| 两架构四核专项，QEMU 10.0.2 | services 启动；`linux_names`、`linux_vm`、`abi_test`、`linux_static`、`linux_dyn`、`fp_test` 各 6/6 |
+| basic 输出验证器 | `scripts/test-basic-validate.py`，12/12 |
+| mkfs 与旧格式拒绝 | mkfs 原子性通过；两架构新盘格式核验通过，私有副本改为 v1 后均按预期拒绝，源盘散列不变 |
+
+完整入口矩阵不覆盖 `linux_names` / `linux_vm`，所以另外运行四核专项。
+本轮没有重新运行独立启动的 `docker-basic.sh` 或 BusyBox 探针；提交模式覆盖
+同一次启动中串行运行的全部 64 个 basic 程序，历史探针结果仍按原阶段记录。
+性能采样仅作既有脚本回归，不据此宣称合并提升了运行速度。
+
+可复现入口（官方盘只读；下面的卷设置对应本机现有 Docker Desktop 容器）：
+
+```sh
+export DOCKER_TEST_VOLUMES_FROM=suspicious_elion
+export DOCKER_TEST_IMAGE_DIR=/workspaces/whu-os/images
+SUBMISSION_QEMU_VOLUME=whu-qemu-9-2-1 \
+QEMU_RISCV=/submission-qemu/bin/qemu-system-riscv64 \
+QEMU_LOONGARCH=/submission-qemu/bin/qemu-system-loongarch64 \
+bash scripts/boot/docker-submission.sh \
+  /home/sevailen/whu-os/images/oscomp-preliminary-riscv64.img \
+  /home/sevailen/whu-os/images/oscomp-preliminary-loongarch64.img
+# 去掉三个 QEMU 版本环境变量，同一入口使用镜像内 10.0.2。
+bash scripts/firmware-entry-test.sh
+bash scripts/boot/docker-smoke.sh riscv-qemu --cpus 4 --bootargs boot.selftest=services \
+  --commands linux_names,linux_vm,abi_test,linux_static,linux_dyn,fp_test
+bash scripts/boot/docker-smoke.sh loongarch-qemu --cpus 4 --bootargs boot.selftest=services \
+  --commands linux_names,linux_vm,abi_test,linux_static,linux_dyn,fp_test
+```
+
+本轮日志均在当前整合 worktree 内：
+
+```text
+logs/run/submission-docker-uqGbNt6Y/                     # 9.2.1
+logs/run/submission-docker-HXAIY6Gg/                     # 10.0.2
+logs/run/firmware-validation-4sbMg3l4/firmware-full-idrt6yyx/
+logs/run/smoke-docker-riscv-qemu-3jAWb3as/
+logs/run/smoke-docker-loongarch-qemu-jhC8aytE/
+logs/run/merge-fs-validation-AYVP9kKd/                    # 含 run.sh 和 commands.txt
+```
+
+剩余四项是两套 libc 的 mount 非零退出、umount 因前置挂载失败而验证失败。
+挂载仍按用户决定暂缓。阶段 4 是负载调查完成，阶段 5 草案继续保留为未实施。
+
+本地 **60/64 不等于平台断言分数**。已知 `execve` 正确执行后，内核的未实现
+syscall 诊断插入其输出；官方 `basic/user/src/oscomp/execve_test.py` 要求正文前两行
+精确匹配，因此旧平台日志该项仅得 1/3，而本地验证器按成功内容判为通过。
+这次合并没有修改该诊断或官方评分适配，没有推送远端，也没有取得合并后的新平台分数。

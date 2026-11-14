@@ -12,6 +12,11 @@ struct superblock;
 struct ext4_ro_volume;
 struct ext4_ro_inode;
 
+// linux_mmap.c: readi/writei callers hold the inode sleeplock.
+void            linux_mmap_init(void);
+int             linux_mmap_cached_read(struct inode*, int, uint64, uint, uint);
+void            linux_mmap_cached_write(struct inode*, const char*, uint, uint, uint64);
+
 // bio.c
 void            binit(void);
 struct buf*     bread(uint, uint);

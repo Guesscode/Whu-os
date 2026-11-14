@@ -42,6 +42,8 @@ void
 fsinit(int dev)
 {
   readsb(dev, &sb);
+  if (sb.magic == FSMAGIC_V1)
+    panic("native fs v1: rebuild separate image");
   if (sb.magic != FSMAGIC)
     panic("invalid file system");
   initlog(dev, &sb);
@@ -273,6 +275,7 @@ iget(uint dev, uint inum)
   ip->inum = inum;
   ip->ref = 1;
   ip->valid = 0;
+  ip->mmap_refs = 0;
   release(&itable.lock);
 
   return ip;
@@ -518,6 +521,10 @@ readi(struct inode *ip, int user_dst, uint64 dst, uint off, uint n)
     n = ip->size - off;
 
   for (tot = 0; tot < n; tot += m, off += m, dst += m) {
+    m = min(n - tot, BSIZE - off % BSIZE);
+    int cached = linux_mmap_cached_read(ip, user_dst, dst, off, m);
+    if (cached < 0) { tot = -1; break; }
+    if (cached) continue;
     uint addr = bmap(ip, off / BSIZE);
     if (addr == 0)
       break;
@@ -552,17 +559,21 @@ writei(struct inode *ip, int user_src, uint64 src, uint off, uint n)
     return -1;
 
   for (tot = 0; tot < n; tot += m, off += m, src += m) {
+    m = min(n - tot, BSIZE - off % BSIZE);
+    if (user_src) m = min(m, PGSIZE - src % PGSIZE);
     uint addr = bmap(ip, off / BSIZE);
     if (addr == 0)
       break;
     bp = bread(ip->dev, addr);
-    m = min(n - tot, BSIZE - off % BSIZE);
-    if (either_copyin(bp->data + (off % BSIZE), user_src, src, m) == -1) {
-      // Might have partially updated the block, so we need to log it.
-      log_write(bp);
+    // Each source fragment stays in one user page. copyin validates that page
+    // before copying, so failure has changed neither buffer nor shared cache.
+    // This relies on the current process having no CLONE_VM peer.
+    if (either_copyin(bp->data + off % BSIZE, user_src, src, m) < 0) {
       brelse(bp);
       break;
     }
+    linux_mmap_cached_write(ip, (const char *)bp->data + off % BSIZE,
+                           off, m, user_src ? 0 : src);
     log_write(bp);
     brelse(bp);
   }
@@ -692,6 +703,14 @@ static struct inode *
 namex(char *path, int nameiparent, char *name)
 {
   struct inode *ip, *next;
+
+  // Reject an overlong component before looking up any truncated prefix.
+  // Exact DIRSIZ-byte names remain valid non-NUL-terminated disk fields.
+  int len = 0;
+  for (char *s = path; *s; s++) {
+    if (*s == '/') len = 0;
+    else if (++len > DIRSIZ) return 0;
+  }
 
   if (*path == '/')
     ip = iget(ROOTDEV, ROOTINO);

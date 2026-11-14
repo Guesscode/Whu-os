@@ -3,6 +3,18 @@
 状态：当前合并候选已在固定 Docker 环境中完成入口矩阵、故障回归、原生压力、
 官方 basic 和性能复验。本文只陈述实际运行范围，不把 QEMU 结果外推到实机。
 
+2026-11-14 平台与兼容性 worktree 的整合验收单独记录在
+[平台提交契约](platform-submission.md#兼容性阶段整合验收2026-11-14)，不能沿用旧日志作为新测试。
+
+2026-11-13 的 Linux 兼容性增量在相同镜像上再次完成完整入口矩阵 **18/18**，
+FDT 25/25、故障 / 电源 27/27 和两架构高核数 usertests 均通过。新日志：
+`/home/sevailen/whu-os-linux-compat/logs/run/final/firmware-validation-i1lqO8Qu/firmware-full-f6bwnn6d`。
+新 basic 已为两架构各 60/64，独立 / 连续启动结果一致，详见
+[basic 兼容性](basic-compatibility.md)和[阶段索引](../plans/README.md)。
+下文 2026-11-12 的命令、样本和 54/64 是原入口阶段基线，不替代这次增量记录。
+原入口日志已归档到主工作区 `logs/archive/merge-prep-20261113/logs/run/`，旧
+merge-prep worktree 已移除；下文历史日志名在该归档中查找。
+
 ## 环境
 
 - 日期：2026-11-12（Asia/Shanghai）。
@@ -95,7 +107,7 @@ LoongArch: 1aa79d03cf41e2a80ae4ed43771101c1e67ec8db41c3c20b77792fe6b1b85b50
 
 未验收实机、EFI/U-Boot、稀疏 CPU ID、热插拔、suspend/resume、共享用户 mm、
 向量/LSX/LASX、网络、完整 mount/mmap/VFS 或全部官方套件。官方 basic 的
-54/64 不是“全部官方测试通过”；原生 `usertests -q` 也不能替代官方盘。
+历史 54/64 和阶段增量的 60/64 都不是“全部官方测试通过”；原生 `usertests -q` 也不能替代官方盘。
 
 ## 复现与判定
 
@@ -103,6 +115,6 @@ WSL 可通过 `DOCKER_BIN` 指向 Docker Desktop 客户端。无法 bind WSL 路
 可同时指定 `DOCKER_TEST_VOLUMES_FROM` 和 `DOCKER_TEST_IMAGE_DIR`，脚本仍会
 按 basename 选择只读盘并核对宿主/容器及测试前后的散列。
 
-验收必须同时满足：汇总脚本退出 0、测例断言通过、原 54 个 basic 项按架构/
-libc/名称不回退、磁盘散列不变。只看到 shell、退出 0 或 `PASS` 字符串不足以
+验收必须同时满足：汇总脚本退出 0、测例断言通过、当前基线的 60 个 basic 项按架构/
+libc/名称不回退、磁盘散列不变。54 项为入口阶段的旧基线。只看到 shell、退出 0 或 `PASS` 字符串不足以
 替代对应断言。
