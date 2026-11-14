@@ -1,5 +1,9 @@
 # 初赛 ext4 只读接入契约
 
+本文保留初始只读切片的资源与验证记录。当前双架构设备接入以
+[固件契约](boot-firmware-contract.md)和[平台提交契约](platform-submission.md)为准：
+日常模式官方盘为第二盘，提交模式为第一盘；软件只读不要求设备必须声明 RO feature。
+
 ## 已验证的镜像事实
 
 本地输入为 `/home/beckham/Projects/Kernel_Competition/Whu-os/images/oscomp-preliminary-riscv64.img`，
@@ -38,7 +42,7 @@ cc -std=c11 -Wall -Wextra -Werror -I. scripts/ext4-geometry-test.c kernel/ext4_r
 ## 当前块层边界
 
 `virtio_ro` 是独立于原生盘和 `bread` 的第二设备后端，仅暴露内核只读字节
-接口，检查容量和溢出并通过 MMIO selector 协商 RO 及 VERSION_1 特性；
+接口，检查容量和溢出，按 MMIO 1/2 或 PCI transport 协商实际支持的特性；
 不提供写入口。采用单队列与休眠锁串行请求，关闭队列中断，在进程上下文
 有界轮询并主动让出 CPU；检查完成序号、描述符 ID、状态和设备写入长度
 （512 字节数据加 1 字节状态），错误或超时使设备下线并返回错误。调用失败时

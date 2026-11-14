@@ -9,7 +9,8 @@
 - RV `_entry` 以 S 态接收 a0=hartid、a1=DTB，链接在 `0x80200000`；
   `_secondary_entry` 由 HSM 进入。内核不得包含 M 态 CSR 或 `mret`。
 - LA 内核 VA=`0x9000000000200000`、PA=`0x200000`；入口建立 uncached DMW0
-  与 cached DMW1。当前只接受 QEMU 10 direct-ELF，DTB PA=`0x100000`。
+  与 cached DMW1。使用 QEMU direct-ELF，DTB PA=`0x100000`；已验证 10.0.2 的
+  原有多核矩阵及 9.2.1 的单核平台提交配置。
   a1 是物理命令行地址而不是 argv，地址 0 也可能有效。
 - `entry.S` 在取栈前检查硬件 ID `< NCPU`，按 ID 选择 8 KiB 启动栈；越界走
   无栈串口诊断。`start.c` 安装正式早期向量，只有主核调用 `boot_clear_bss()`。
@@ -91,12 +92,14 @@ trapframe 保存用户 GPR、32 个标量 FP 寄存器和 FCSR，LA 另保存 FC
 ## 7. IRQ、VirtIO 与 DMA
 
 `irq_register()` 在启动阶段登记 owner，每个 source 最多 4 个；控制器只开放
-已有 owner 的源。RV 使用 PLIC 与 modern VirtIO MMIO；LA 使用 ExtIOI/PCH PIC
+已有 owner 的源。RV 使用 PLIC 与 legacy/modern VirtIO MMIO；LA 使用 ExtIOI/PCH PIC
 及 PCI INTx。LA 父中断在 dispatch 前确认，以免完成路径误清新事件。
 
 `kernel/platform/virtio_transport.h` 隔离两种传输；公共块驱动保留异步原生
 队列与独立只读队列。所有 DMA 地址执行 KVA→PA；只读、容量、完成长度、请求 ID、
-status 与超时错误不得被吞掉。官方盘只读打开，所有运行默认 QEMU snapshot。
+status 与超时错误不得被吞掉。官方盘后端只发送读请求，但允许设备未声明 RO；
+可写原生后端仍拒绝 RO 设备。本地测试用只读源卷和 QEMU snapshot 保护官方盘。
+平台提交模式的磁盘顺序及 MMIO 1/2 约定见[平台提交契约](platform-submission.md)。
 
 ## 8. 用户 ABI、ELF 与构建
 
@@ -106,7 +109,9 @@ Linux ELF 获得 argc/argv/envp/auxv、64 KiB 栈和 guard，原生 xv6 仍是�
 元数据并验证 path/fd/flags/error，不代表实现完整 Linux VFS。
 
 `mk/platform/*.mk` 在编译期选择唯一实现。对象、用户程序、kernel.elf、配置戳、
-镜像和 `run.conf` 均位于 `build/<profile>/`；跨画像不共享可写对象。默认镜像名
+镜像和 `run.conf` 在日常模式位于 `build/<profile>/`；跨画像不共享可写对象。
+`make all` 使用隔离的 `build/submission/<profile>/`，导出平台要求的根目录 ELF
+及辅助盘；该模式自动运行 basic 并关机。默认镜像名
 由用户输入、头文件、工具参数和 mkfs 输入散列决定，已存在镜像不被截断；`clean`
 保留镜像和日志。
 
