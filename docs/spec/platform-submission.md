@@ -1,6 +1,8 @@
 # GitLab 平台提交契约
 
 关联：[修复计划](../plans/platform-submission.md)、[ADR 0013](../adr/0013-platform-submission.md)。
+外部依据见[官方平台提交要求原文与来源核对](official-platform-submission-requirements.md)，
+其中区分官方指南、平台截图补充和实际运行参数。
 本次目标是让平台真正加载内核、运行已支持测试和收到结果；不等于完整 Linux 兼容。
 
 ## 构建与交付
