@@ -243,7 +243,14 @@ mount / umount 仍为既有 2 项非零退出、2 项语义失败；不属于本
 原 -g sparse 规则；双架构四核上述九组命令及 shared basic 均通过，原 60 身份保留。
 本地交付 `2b06f2bf515419cf187921e0eb681b8d56f84e5a`，23 个同目的文件不可分割：
 稀疏装载、必要的随机源/初始栈、构建夹具与测试及相应契约。该提交的 189 个源码
-文件逐字匹配已测独立快照，不依赖候选功能。5B 提交及交接提交的编号在收尾时记录。
+文件逐字匹配已测独立快照，不依赖候选功能。
+
+5B 本地交付 `5878cd90282f408d35419cddecaf5c7e5163573e`，21 个同目的文件包含
+分派/映射/架构权限、专项及固定容量构建调整、契约和验收记录。相对于完整源码树
+候选，191 个源码文件只有前轮保留的 `kernel/syscall.c`、`scripts/boot/submission.py`、
+`scripts/test-basic-validate.py` 不同。双架构普通模式的 syscall 预处理输出已逐字核对
+相同，5B 的交互 / 页保护验收不依赖前轮护栏；仅平台整合成绩明确包含前轮修复。
+索引核对和预处理命令保存在 `<测试记录目录>/staging-5b/` 及对应 JSON 中。
 
 保留前轮六文件 execve 输出修复与 `docs/templates/new-conversation.md`，
 不纳入阶段 5 提交；尤其 `kernel/syscall.c` 的 PLATFORM_SUBMISSION 日志护栏单独保留。
