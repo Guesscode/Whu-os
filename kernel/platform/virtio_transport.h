@@ -6,9 +6,18 @@ struct virtio_transport {
   volatile uchar *common,*notify,*isr,*device;
   uint32 notify_multiplier,notify_length;
   uint32 notify_offset;
+  uint32 mmio_version;
+  // Driver access policy, not a requirement that the device advertises RO.
   int readonly;
   uint irq;
 };
+#ifdef PLATFORM_SUBMISSION
+#define VT_NATIVE_DISK 1
+#define VT_TEST_DISK 0
+#else
+#define VT_NATIVE_DISK 0
+#define VT_TEST_DISK 1
+#endif
 int vt_open(struct virtio_transport *,uint,int);
 int vt_queue(struct virtio_transport *,uint64,uint64,uint64,uint16);
 void vt_ready(struct virtio_transport *);

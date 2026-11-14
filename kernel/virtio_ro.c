@@ -11,7 +11,7 @@
 #include "boot/boot.h"
 #include "irq.h"
 
-// 独立于 xv6 原生盘：单队列、单请求，只向已协商 RO 的设备提交读请求。
+// 独立于 xv6 原生盘：单队列、单请求，只提交读请求；不依赖设备宣告 RO。
 #define RO_SECTOR_SIZE           512U
 #define RO_AVAIL_NO_INTERRUPT    1
 
@@ -31,27 +31,32 @@ static struct {
 
 static void ro_irq(void *context) {(void)context;vt_ack(&ro.transport);}
 
+static char ro_queue[2*PGSIZE] __attribute__((aligned(PGSIZE)));
+_Static_assert(NUM && !(NUM&(NUM-1)), "virtqueue size must be a power of two");
+_Static_assert(NUM*sizeof(struct virtq_desc)+sizeof(struct virtq_avail)<=PGSIZE &&
+               sizeof(struct virtq_used)<=PGSIZE, "virtqueue exceeds two pages");
+
 void
 virtio_ro_init(void)
 {
   initsleeplock(&ro.lock,"virtio_ro");
-  if(vt_open(&ro.transport,1,1))return;
-  ro.desc=kalloc();ro.avail=kalloc();ro.used=kalloc();ro.bounce=kalloc();
-  if(!ro.desc||!ro.avail||!ro.used||!ro.bounce)goto fail;
-  memset(ro.desc,0,PGSIZE);memset(ro.avail,0,PGSIZE);memset(ro.used,0,PGSIZE);
+  if(vt_open(&ro.transport,VT_TEST_DISK,1))return;
+  memset(ro_queue,0,sizeof(ro_queue));
+  ro.desc=(void *)ro_queue;
+  ro.avail=(void *)(ro_queue+NUM*sizeof(struct virtq_desc));
+  ro.used=(void *)(ro_queue+PGSIZE);
+  ro.bounce=kalloc();
+  if(!ro.bounce)goto fail;
   ro.avail->flags=RO_AVAIL_NO_INTERRUPT;
   if(vt_queue(&ro.transport,kva_to_pa((uint64)ro.desc),
      kva_to_pa((uint64)ro.avail),kva_to_pa((uint64)ro.used),NUM))goto fail;
   ro.capacity=ro.transport.capacity;vt_ready(&ro.transport);
   if(irq_register(ro.transport.irq,ro_irq,0))goto fail;
   __atomic_store_n(&ro.ready,1,__ATOMIC_RELEASE);
-  printk("virtio-ro: read-only secondary disk ready, capacity %lu bytes\n",ro.capacity);
+  printk("virtio-ro: read-only test disk ready, capacity %lu bytes\n",ro.capacity);
   return;
 fail:
   vt_reset(&ro.transport);
-  if (ro.desc) kfree(ro.desc);
-  if (ro.avail) kfree(ro.avail);
-  if (ro.used) kfree(ro.used);
   if (ro.bounce) kfree(ro.bounce);
   ro.desc=0;ro.avail=0;ro.used=0;ro.bounce=0;
   printk("virtio-ro: initialization failed\n");

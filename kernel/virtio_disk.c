@@ -60,15 +60,23 @@ static struct disk {
 
 static void disk_irq(void *context) {(void)context;virtio_disk_intr();}
 
+// Legacy MMIO derives avail/used from desc: descriptors and avail share the
+// first page, used begins on the second. Modern MMIO/PCI accept this layout too.
+static char disk_queue[2*PGSIZE] __attribute__((aligned(PGSIZE)));
+_Static_assert(NUM && !(NUM&(NUM-1)), "virtqueue size must be a power of two");
+_Static_assert(NUM*sizeof(struct virtq_desc)+sizeof(struct virtq_avail)<=PGSIZE &&
+               sizeof(struct virtq_used)<=PGSIZE, "virtqueue exceeds two pages");
+
 void
 virtio_disk_init(void)
 {
   initlock(&disk.vdisk_lock,"virtio_disk");
-  int error=vt_open(&disk.transport,0,0);
+  int error=vt_open(&disk.transport,VT_NATIVE_DISK,0);
   if(error){printk("virtio primary transport error=%d\n",error);panic("could not negotiate primary virtio disk");}
-  disk.desc=kalloc();disk.avail=kalloc();disk.used=kalloc();
-  if(!disk.desc||!disk.avail||!disk.used)panic("virtio queue allocation");
-  memset(disk.desc,0,PGSIZE);memset(disk.avail,0,PGSIZE);memset(disk.used,0,PGSIZE);
+  memset(disk_queue,0,sizeof(disk_queue));
+  disk.desc=(void *)disk_queue;
+  disk.avail=(void *)(disk_queue+NUM*sizeof(struct virtq_desc));
+  disk.used=(void *)(disk_queue+PGSIZE);
   if(vt_queue(&disk.transport,kva_to_pa((uint64)disk.desc),
      kva_to_pa((uint64)disk.avail),kva_to_pa((uint64)disk.used),NUM))panic("virtio queue setup");
   for(int i=0;i<NUM;i++)disk.free[i]=1;
