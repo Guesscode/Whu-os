@@ -37,6 +37,7 @@
 | 架构、入口、SMP、资源及 VM 边界 | [总览](docs/spec/firmware-dual-entry.md)、[固件与内核契约](docs/spec/boot-firmware-contract.md) | `kernel/arch/`、`kernel/boot/`、`kernel/main.c`、`kernel/vm.c`、`kernel/mm.c` |
 | 指令、CSR、PTE 或 IRQ 接口 | [双架构接口与指令映射](docs/spec/architecture-instruction-map.md) | `kernel/arch.h`、两套 `cpu.h/context.h`、`kernel/irq.h`、`kernel/platform/` |
 | 构建、测试、日志和镜像 | [验收与复现](docs/spec/firmware-dual-entry-validation.md)、[测试清单](docs/spec/test-inventory.md)、[平台提交](docs/spec/platform-submission.md) | `Makefile`、`mk/platform/`、`scripts/boot/`、实际运行脚本 |
+| 平台提交与参赛交付 | [官方要求与来源](docs/spec/official-platform-submission-requirements.md)、[项目提交契约](docs/spec/platform-submission.md)、本文件第 6.1 节 | `Makefile`、`user/init.c`、`user/contest.c`、`scripts/boot/docker-submission.sh` |
 | Linux ABI、ELF、文件接口及官方 basic | [兼容性与限制](docs/spec/basic-compatibility.md) | `kernel/syscall*`、`kernel/sysproc.c`、`kernel/sysfile.c`、`kernel/exec.c` 及相关后端 |
 | 提交、文档整理或 worktree 迁入 | [TEAM.md](TEAM.md) 第 5.3 节、[contribute.md](contribute.md) | 当前 diff、调用依赖与目标工作区状态 |
 | 面向新手解释代码 | [讲义目录](docs/lecture/README.md)、[boot 目录说明](kernel/boot/README.md) | 先核对解释对象的实际源码，再给例子和图 |
@@ -112,6 +113,35 @@
 
 调试先跑窄范围，按风险扩大；已批准的验收范围应执行完整，不另设“全量测试必须再次许可”的规则。
 无新改动、失败或未解决疑点时，不反复重跑相同测试。仅静态检查的明确请求不得擅自扩为运行测试。
+
+### 6.1 平台提交约束
+
+以下约束适用于当前已确认的评测平台。原文、截图补充、实际运行参数及最终交付条款统一查
+[官方要求与来源](docs/spec/official-platform-submission-requirements.md)；项目如何满足它们查
+[提交契约](docs/spec/platform-submission.md)。规则变化时先核对来源与适用阶段，再同步文档和实现。
+不能把官方仓库默认分支的决赛内容自动当作当前初赛盘的要求，也不能把项目选择写成官方强制规定。
+
+- 保持根目录 `Makefile` 的 `make all` 可从源码构建并导出 ELF 格式 `kernel-rv`、`kernel-la`。
+  官方允许辅助盘为可选项；当前 WHU-OS 依赖原生辅助盘，因此还须生成 `disk.img`、`disk-la.img`。
+  `make build` 的交互构建不能替代提交入口，旧同名产物不能替代本次构建结果。
+- 按已记录的平台截图补充要求，构建必须容忍隐藏文件和目录被过滤，不依赖 `.git`、
+  隐藏依赖目录或宿主私有路径；第三方依赖应提供源码并随项目构建，不能提交预编译依赖代替。
+  保持现有提交快照的离线构建能力，不把构建时下载依赖作为绕过源码交付要求的办法。
+- 当前提交配置为无分区表的官方 ext4 盘 x0、原生辅助盘 x1。核对平台实际收集的产物名称、
+  QEMU 版本、CPU/RAM、固件及设备参数；不猜测平台改名流程，不照抄已知有误的 LA PCI/MMIO
+  总线示例，不把日常强制 modern 的 RV 配置当作平台默认配置。软件只读访问不要求设备宣告只读能力。
+- 启动后无需人工输入即可接入官方盘并串行执行本次支持范围内的真实测例；保持脚本规定的组标记、
+  libc 后缀及输出格式，结束后主动关机。官方允许跳过未支持项，但必须如实记录未运行、不计为通过。
+  当前固定 basic 清单只是项目已实现范围，不代表官方仅要求 basic，也不宣称已自动扫描运行全部套件。
+- 提交模式的诊断输出不得破坏测例正文及官方评分器要求的行位置；区分程序退出码、本地语义验证
+  和官方断言得分。保留真实错误返回，不用伪造成功、删除有效断言或放宽验证器掩盖问题。
+- 影响提交链路的变更及阶段最终候选须按已有契约运行 `scripts/boot/docker-submission.sh`，
+  覆盖双架构源码构建、产物导出、平台磁盘顺序、无输入串行执行和自动关机；保护源盘并核对散列。
+  交互式 smoke 或入口矩阵不能替代此验收；仅文档改动仍按前表检查，无需重跑 Docker。
+- 准备最终参赛交付时，按技术方案核对完整工程与源码注释、辅助编译文件、可复现 Docker 配置、
+  真实平台测试记录、设计分析及演示视频链接等材料。AI 使用说明应记录工具名称/版本、用途和环节、
+  主要提示词或交互方式；借鉴代码及第三方组件注明来源并遵循许可。具体交付和公开时点以所引条款为准，
+  不把已有局部测试成绩表述为全部参赛条件已满足。
 
 ## 7. 测试证据与状态表达
 
