@@ -18,6 +18,7 @@ print('日志:',out,flush=True)
 if not run('build', [sys.executable,'scripts/boot/build-check.py']):raise SystemExit(1)
 run('binary-contracts',[sys.executable,'scripts/boot/binary-check.py'])
 run('fdt-sanitizers',[sys.executable,'scripts/boot/fdt-test.py'])
+run('chacha20-vectors',['bash','scripts/boot/chacha20-test.sh'])
 dis=subprocess.check_output(['riscv64-unknown-elf-objdump','-d','build/riscv-qemu/kernel.elf'])
 assert not re.search(rb'\b(mret|mhartid|mstatus|mepc|medeleg|mideleg|menvcfg|pmpcfg0|pmpaddr0|mcounteren)\b',dis)
 for profile,counts in (('riscv-qemu',(1,3,8)),('loongarch-qemu',(1,4,12))):

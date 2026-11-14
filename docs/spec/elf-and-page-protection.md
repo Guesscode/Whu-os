@@ -1,19 +1,20 @@
-# ELF 稀疏装载与 mprotect：拟议契约及验收
+# ELF 稀疏装载与 mprotect：契约及验收
 
-状态：**草案，待审阅，未实施**。日期：2026-11-14；代码基线：`0580677`。
+状态：**5A 稀疏 LOAD 与 AT_RANDOM 已实现，独立双架构回归通过；5B 待实施**。
+日期：2026-11-15；基线 `945cef8`。本次 5A 增量不含页保护实现。
 
-当前 LOAD 仍连续分配，syscall 226 尚未实现。本文件定义下一阶段拟达到的行为，
-不替代现行 [ELF 契约](linux-dynamic-elf.md)和[内存映射契约](linux-memory-mapping.md)。
-关联[阶段计划](../plans/stage-5-elf-and-page-protection.md)及
-[ADR 0012](../adr/0012-sparse-elf-and-page-protection.md)。
+当前标准 Linux LOAD 已稀疏分配，并提供真实 AT_RANDOM；syscall 226 尚未分派。
+以下 5A 是实际行为，5B 是已批准的目标契约。关联[阶段计划](../plans/stage-5-elf-and-page-protection.md)、
+[ADR 0012](../adr/0012-sparse-elf-and-page-protection.md)、[ELF 契约](linux-dynamic-elf.md)。
 
-## 1. 5A 目标：高地址不等于需要大量物理内存
+## 1. 5A 当前行为：高地址不等于需要大量物理内存
 
 - 标准 Linux ELF 的非空 LOAD 仅映射其覆盖的页，段前和段间没有 LOAD 的完整页保持未映射。
   例如 `0x120000000` 起始的段可以映射到低物理 RAM，不为之前的 4.5 GiB 空洞分配数据页。
 - 保留页内偏移同余、升序、不共享页和原有有效 ELF 校验；部分页未被文件内容覆盖的字节
   由清零初始化提供，BSS 为零。空段不产生额外物理页，不放宽越界或非法入口检查。
-- 主程序和解释器都使用同一稀疏原则，保留现有 ET_DYN bias、解释器选择和 auxv 语义。
+- 主程序和解释器都使用同一稀疏原则，保留现有 ET_DYN bias、解释器选择。
+  auxv 补充真实 AT_RANDOM，源及失败语义见 [ELF 契约](linux-dynamic-elf.md)。
 - 栈与用户 guard 仍沿用当前布局；用户 guard 是已分配但无用户权限的页，不与进程
   内核栈的未映射 guard 间隔混淆。
 - `p->sz` 仍是地址上界，不能用 `addr < p->sz` 推断页面存在。Linux 空洞不会自动补页。
@@ -78,9 +79,10 @@ VMA.prot 和 PTE。否则原 `flush_range()` 在看到只读 prot 后会跳过�
 违反页权限目前沿现有用户故障处理终止进程，不把它写成已支持完整 SIGSEGV 信号交付。
 测试应使用子进程的实际退出 / 故障证据；不只检查 mprotect 返回 0。
 
-## 4. 已有运行器与未来执行方式
+## 4. 运行器与验收方式
 
-以下是现有命令入口，**本轮未运行**。新专项程序在实施时加入现有测试框架，暂不编造其命令名。
+以下是总体验收入口，分阶段实际执行结果见阶段计划，不能将命令清单当作通过证据。
+5A 专项已接入 smoke：`--commands linux_sparse`；5B 专项随实现增量加入。
 
 ```sh
 # 双架构分别执行；指定本 worktree 的实际源码。

@@ -1,8 +1,8 @@
 # ADR 0012：按真实负载补齐稀疏 ELF 与页保护
 
-状态：**拟议，待审阅，未实施**。日期：2026-11-14。
+状态：**已批准，含 AT_RANDOM 前置补充；5A 完成，5B 待实施**。日期：2026-11-15。
 
-本轮只同步文档和制定计划。当前行为仍以既有 ELF / 内存映射 spec 及源码为准。
+本轮用户已明确启动阶段 5。实施与验收状态分增量记录，未完成部分仍不作为当前能力。
 
 ## 背景
 
@@ -13,7 +13,7 @@ RISC-V glibc BusyBox 在 RELRO 初始化时需要真实 mprotect，现有 syscal
 已有 `walk_span()`、稀疏 fork / 解除映射和有界 mmap VMA，可用于局部扩展。
 当前没有共享地址空间线程；共享文件页不等于多个 CPU 使用同一用户页表。
 
-## 拟议决策
+## 决策
 
 1. 先按实际 LOAD 范围稀疏分配，再实现有边界的 mprotect。两项分别验证，不新增通用
    地址空间树、页缓存框架、线程机制或硬件优化，也不改动 entry / start。
@@ -38,7 +38,16 @@ RISC-V glibc BusyBox 在 RELRO 初始化时需要真实 mprotect，现有 syscal
 - 当前测试盘仍缺挂载所需 FAT 分区，挂载暂缓的决定不因本 ADR 改变。
 - 解除一个阻塞后可能出现新的实际依赖；需重新定位，不能提前把全部 BusyBox 标记通过。
 
+5A 实测确认：稀疏装载使 LA musl 的四项探针进入并完成运行，两架构 glibc 则暴露
+既有 AT_RANDOM 缺失，沿零指针读取 canary 源而故障。随后 basic 连续回归也全部
+出现相同故障，说明该缺口是保持基线的前提，不能仅作为独立 BusyBox 待办略过。
+保留低地址空洞和真实错误，不恢复页 0 映射或提供伪随机数据；先核实实际随机源，
+本轮用户已批准最小前置：消费现有 QEMU DTB 的 32 字节 rng-seed，以 RFC 8439
+ChaCha20 为每次标准 Linux exec 提供独立 16 字节 AT_RANDOM；缺源拒绝该 exec，
+不增加设备、syscall 或通用熵池。初始化后擦除 DTB 种子，block 计数器到界限即失败，
+不回绕复用；失败 exec 可消耗随机输出，但保留旧镜像。具体边界见 ELF / boot 契约。
+
 实施与验收见[阶段 5 计划](../plans/stage-5-elf-and-page-protection.md)和
-[拟议契约](../spec/elf-and-page-protection.md)。实施后再修订现有
+[契约](../spec/elf-and-page-protection.md)。实现边界同步维护于
 [ELF 契约](../spec/linux-dynamic-elf.md)、[内存映射契约](../spec/linux-memory-mapping.md)
-及 syscall 能力说明，避免把本草案当成已实现接口。
+及 syscall 能力说明，不把未完成验收的项目标为全通过。

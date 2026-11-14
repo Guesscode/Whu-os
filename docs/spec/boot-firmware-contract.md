@@ -37,6 +37,13 @@ CPU/status、timebase、initrd、bootargs、stdout/alias、MMIO 和 PLIC context
 接口。`dtb.relocate`、未知 `sync.backend` 等退出配置明确失败。资源在启动次核前
 通过 release/acquire 的 `core_ready` 发布。
 
+`/chosen/rng-seed` 是固定 QEMU 画像提供的 32 字节二进制种子，仅接收根级 chosen
+的直接属性；错误长度和重复种子拒绝，缺失以零偏移表示。解析器只保留经过边界检查的
+相对偏移；runtime 在 RAM、重叠和保留区检查之后初始化 exec 专用 ChaCha20 状态，
+用 volatile 写擦除原 DTB 中的种子并清零偏移，然后才进入内核主初始化和启动次核。
+不复制 DTB，也不保留额外原始种子。缺失种子允许原生启动，标准 Linux exec 明确
+失败；生成器与初始栈边界见[ELF 契约](linux-dynamic-elf.md)。
+
 ## 3. RAM 与页分配
 
 可分配页是页对齐后的真实 RAM 减去固件低区、内核 LOAD/BSS/全部栈、FDT、

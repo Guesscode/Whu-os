@@ -97,6 +97,7 @@ endif
 NAMES += linux_names
 NAMES += linux_vmtest linux_vm
 NAMES += linux_run
+NAMES += linux_sparse linux_sparsetest
 UPROGS := $(addprefix $(B)/user/_,$(NAMES))
 ULIB := $(addprefix $(B)/user/,ulib.o usys.o printf.o umalloc.o)
 KERNEL_HEADERS := $(shell find kernel -type f -name '*.h' | sort)
@@ -140,6 +141,9 @@ $(B)/user/_linux_names: user/linux_names.c $(B)/user-config.stamp
 $(B)/user/_linux_vmtest: user/linux_vmtest.c $(B)/user-config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(UFLAGS) -nostdlib -static -no-pie -Wl,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_sparsetest: user/linux_sparsetest.c user/linux_sparse.ld $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -nostdlib -static -no-pie -Wl,-T,user/linux_sparse.ld,-z,max-page-size=4096,--build-id=none -o $@ $<
 $(B)/user/_basic_prep: $(B)/user/basic_prep.o
 	$(LD) $(LDFLAGS) -static -e _start -Ttext=0x10000 -o $@ $<
 $(B)/user/_dynmain: $(B)/user/dynmain.o user/dynmain.ld

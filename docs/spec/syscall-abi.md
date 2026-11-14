@@ -64,9 +64,9 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 Linux 文件短写返回实际已写字节数；原生 xv6 inode 写在 syscall 边界保持短写返回
 `-1` 的既有规则。错误用户源地址不能覆盖已有共享映射修改。
 
-Linux 的 `vmfault` 不为地址空洞补页。ELF 装载器本身仍连续分配至段末，段间空白
-可能已有页和宽于 ELF 段的权限；这与“空洞访问不会自动懒分配”不是一回事，不能
-据此声称已有严格稀疏映射或完整隔离。后续映射区间工作应同时维护这些区别。
+Linux 的 `vmfault` 不为地址空洞补页。标准 Linux ELF 按非空 LOAD 的实际页范围
+分配，完整空洞不映射；旧私有 ABI / 原生 xv6 装载路径仍保留连续布局。
+本轮稀疏候选暴露的 AT_RANDOM 缺口已补齐；阶段验证状态另见计划，不沿用旧通过数。
 
 ## ELF 与初始栈
 
@@ -82,9 +82,10 @@ bias=0x200000；解释器置于主程序之后的独立 2 MiB 对齐区域，进
 装载细节与路径别名见[动态 ELF 契约](linux-dynamic-elf.md)。
 
 标准 Linux 使用 64 KiB 用户栈和 guard，初始 sp 16 字节对齐，依次为 argc、argv、
-NULL、envp、NULL、auxv。当前提供 `AT_PHDR/PHENT/PHNUM/PAGESZ/BASE/ENTRY/EXECFN`
-及 `AT_NULL`，未提供 `AT_RANDOM`、完整身份和硬件能力项。现有镜像中的部分 libc
-程序能够运行，不等于所有 libc 启动路径都可使用。
+NULL、envp、NULL、auxv。当前提供 `AT_PHDR/PHENT/PHNUM/PAGESZ/BASE/ENTRY/RANDOM/EXECFN`
+及 `AT_NULL`。AT_RANDOM 指向新栈中 16 字节数据，源自实际 DTB seed 和每 exec 唯一的
+ChaCha20 block；缺失随机源时标准 Linux exec 失败。尚无完整身份和硬件能力项，
+详见[初始栈与随机源契约](linux-dynamic-elf.md)。
 
 fork 继承 ABI；exec 在新镜像成功提交时切换 ABI、页表、入口和 sp，失败保留旧镜像。
 标量浮点状态在 exec 时初始化，具体保存 / 恢复由各架构处理。原生 xv6 用户栈不因

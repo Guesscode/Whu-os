@@ -23,6 +23,7 @@ int main(int argc, char **argv)
       printf("usable=%lx:%d\n",pa,boot_page_usable(&resources,pa));
     }
     printf("reserved=%u\n",resources.reserved_count);
+    printf("rng-seed-offset=%lu\n",resources.rng_seed_offset);
     for (uint i = 0; i < resources.ram_count; i++)
       printf("ram=%lx..%lx\n", resources.ram[i].start, resources.ram[i].end);
   }

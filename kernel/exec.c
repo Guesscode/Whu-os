@@ -94,6 +94,7 @@ kexec(char *path, char **argv, char **envp)
   int i;
   uint64 argc, envc, sz = 0, sp, ustack[MAXARG], envstack[MAXARG];
   uint64 stackbase, off, phdr = 0, bias = 0, interp_base = 0, entry, new_a1 = 0;
+  uint64 load_end = 0;
   uint stack_pages = USERSTACK;
   int linux_stack = 0, entry_ok = 0, has_interp = 0, has_dynamic = 0;
   int in_op = 1;
@@ -142,7 +143,7 @@ kexec(char *path, char **argv, char **envp)
   if (elf.type == 3) {
     if (!linux_stack)
       goto bad;
-    // 过渡固定基址：后续由稀疏地址空间分配器替换。
+    // Keep the existing fixed ET_DYN bias; sparse LOADs retain ELF addresses.
     bias = 0x200000;
   }
   if (elf.entry > TRAPFRAME - bias)
@@ -190,7 +191,7 @@ kexec(char *path, char **argv, char **envp)
       goto bad;
     if (linux_stack) {
       // 支持文件和虚拟地址同页偏移，但仍拒绝共享页和无序段。
-      if (PGROUNDDOWN(ph.vaddr) < PGROUNDUP(sz) ||
+      if (PGROUNDDOWN(ph.vaddr) < PGROUNDUP(load_end) ||
           ph.vaddr % PGSIZE != ph.off % PGSIZE ||
           (ph.align > 1 && ((ph.align & (ph.align - 1)) ||
                            ((ph.vaddr - ph.off) & (ph.align - 1)))))
@@ -202,9 +203,15 @@ kexec(char *path, char **argv, char **envp)
       if ((ph.flags & ELF_PROG_FLAG_EXEC) && entry >= ph.vaddr &&
           entry - ph.vaddr < ph.memsz)
         entry_ok = 1;
+      load_end = ph.vaddr + ph.memsz;
+      // An empty LOAD establishes no mapping or stack/heap high-water mark.
+      if (!ph.memsz)
+        continue;
     }
     uint64 sz1;
-    if ((sz1 = uvmalloc(pagetable, sz, ph.vaddr + ph.memsz,
+    // Only standard Linux ELF uses sparse LOADs; keep the native ABI layout.
+    uint64 first = linux_stack ? PGROUNDDOWN(ph.vaddr) : sz;
+    if ((sz1 = uvmalloc(pagetable, first, ph.vaddr + ph.memsz,
                         flags2perm(ph.flags))) == 0)
       goto bad;
     sz = sz1;
@@ -273,6 +280,17 @@ kexec(char *path, char **argv, char **envp)
     if (sp < stackbase || copyout(pagetable, sz, sp, path, strlen(path) + 1) < 0)
       goto bad;
     uint64 execfn = sp;
+    // The kernel boot seed never enters userspace. Each attempt consumes a
+    // fresh block, even if later stack construction or old-map writeback fails.
+    uchar random[16];
+    sp = (sp - sizeof(random)) & ~15ULL;
+    if (sp < stackbase || exec_random(random) < 0)
+      goto bad;
+    int random_copy = copyout(pagetable, sz, sp, (char *)random, sizeof(random));
+    for (uint j = 0; j < sizeof(random); j++) ((volatile uchar *)random)[j] = 0;
+    if (random_copy < 0)
+      goto bad;
+    uint64 random_addr = sp;
     uint64 words[2 * MAXARG + 32];
     int n = 0;
     words[n++] = argc;
@@ -280,13 +298,14 @@ kexec(char *path, char **argv, char **envp)
     words[n++] = 0;
     for (i = 0; i < envc; i++) words[n++] = envstack[i];
     words[n++] = 0;
-    // 仅提供已有确定值的 auxv；不伪造随机数或硬件能力。
+    // Only values backed by actual mappings and the firmware seed are supplied.
     words[n++] = 3; words[n++] = phdr;             // AT_PHDR
     words[n++] = 4; words[n++] = sizeof(ph);       // AT_PHENT
     words[n++] = 5; words[n++] = elf.phnum;        // AT_PHNUM
     words[n++] = 6; words[n++] = PGSIZE;           // AT_PAGESZ
     words[n++] = 7; words[n++] = interp_base;      // AT_BASE
     words[n++] = 9; words[n++] = program_entry;     // AT_ENTRY
+    words[n++] = 25; words[n++] = random_addr;      // AT_RANDOM (16 bytes)
     words[n++] = 31; words[n++] = execfn;          // AT_EXECFN
     words[n++] = 0; words[n++] = 0;                // AT_NULL
     sp = (sp - n * sizeof(uint64)) & ~15ULL;
@@ -357,6 +376,7 @@ loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
   struct elfhdr elf;
   struct proghdr ph;
   int found = 0, ok = -1;
+  uint64 load_end = *sz;
   if (execopen(&file, path) < 0)
     return -1;
   if (execread(&file, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf) ||
@@ -389,14 +409,18 @@ loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
     if (ph.vaddr > TRAPFRAME - (LINUX_USERSTACK + 1) * PGSIZE ||
         ph.memsz > TRAPFRAME - (LINUX_USERSTACK + 1) * PGSIZE - ph.vaddr ||
         ph.vaddr % PGSIZE != ph.off % PGSIZE ||
-        PGROUNDDOWN(ph.vaddr) < PGROUNDUP(*sz) ||
+        PGROUNDDOWN(ph.vaddr) < PGROUNDUP(load_end) ||
         (ph.align > 1 && ((ph.align & (ph.align - 1)) ||
                           ((ph.vaddr - ph.off) & (ph.align - 1)))))
       goto out;
     if ((ph.flags & ELF_PROG_FLAG_EXEC) && *entry >= ph.vaddr &&
         *entry - ph.vaddr < ph.memsz)
       found = 1;
-    uint64 next = uvmalloc(pt, *sz, ph.vaddr + ph.memsz, flags2perm(ph.flags));
+    load_end = ph.vaddr + ph.memsz;
+    if (!ph.memsz)
+      continue;
+    uint64 next = uvmalloc(pt, PGROUNDDOWN(ph.vaddr), ph.vaddr + ph.memsz,
+                          flags2perm(ph.flags));
     if (!next)
       goto out;
     *sz = next;
