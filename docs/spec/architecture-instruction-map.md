@@ -63,6 +63,11 @@ RV 后端文件仍叫 `kernel/plic.c`，因为该文件操作的硬件确实是 
 内核取 CPU ID 使用 `boot_cpu_id()`：RV 内核上下文读取 `tp`；LA 读取 `CSR_CPUID`。
 LA 用户态的 `tp` 属于 TLS，因此 `r_tp()` 不能被当成通用 CPU ID 接口。
 
+Linux raw clone 的ABI槽位也有实际区别：`LINUX_CLONE_CHILD_TID_ARG` 在RV为4、LA为3；
+RV参数为flags/stack/parent_tid/tls/child_tid，LA为flags/stack/parent_tid/child_tid/tls。
+`sys_linux_clone` 消费各架构cpu.h中的常量，其余独立mm算法共享，不能从同一调用号推断
+参数槽位也完全相同。信号用户帧同样按真实架构GPR/FP布局转换，见[ABI契约](syscall-abi.md)。
+
 ## 3. 虚拟内存与跨 CPU 同步
 
 实现位置：[boot/vm.c](../../kernel/boot/vm.c)、[mm.c](../../kernel/mm.c)。

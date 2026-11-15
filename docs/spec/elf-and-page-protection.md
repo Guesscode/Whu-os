@@ -29,7 +29,7 @@ Linux syscall 226：`mprotect(addr, len, prot)`，仅修改当前进程地址空
 | 输入 / 场景 | 实现结果 |
 | --- | --- |
 | 页对齐地址、非零有效长度、R/RW/RX/RWX | 长度向上按页取整，完整预检后修改对应用户页 |
-| 地址页对齐且低于 TRAPFRAME、保护组合合法，len 为 0 | 无操作成功，不要求该地址已映射，不发生页表修改 |
+| 地址页对齐且低于 SIGTRAMP、保护组合合法，len 为 0 | 无操作成功，不要求该地址已映射，不发生页表修改 |
 | 地址不对齐、长度 / 取整溢出、非法 prot 位、越过允许的用户范围 | EINVAL |
 | 合法范围内包含未映射页、用户 guard 或非用户页 | ENOMEM；范围内所有原权限不变 |
 | PROT_NONE、仅 W、仅 X 等首版未支持组合 | EOPNOTSUPP；不伪装为已支持 |
@@ -38,7 +38,9 @@ Linux syscall 226：`mprotect(addr, len, prot)`，仅修改当前进程地址空
 | 撤销共享写权限前写回失败 | EIO；权限保持原状，已完成的文件写入不保证回滚 |
 
 具体范围包括真实 ELF / RELRO、有效堆 / 栈和已建立的 mmap；不能只允许 mmap arena。
-不得把 guard、TRAPFRAME、TRAMPOLINE 或内核页变为用户可访问页面。错误码是本阶段
+不得把 guard、SIGTRAMP、TRAPFRAME、TRAMPOLINE 或内核页变为用户可访问页面。
+阶段 6 加入信号返回页后，当前检查上界已由 TRAPFRAME 收紧为 SIGTRAMP；该变化可在
+`linux_mprotect()` 与 `memlayout.h` 核对。错误码是本阶段
 明确子集，不声称覆盖全部 Linux 参数优先级和扩展标志。
 
 先完整检查映射、权限来源与拆分容量，再执行可能失败的写回；最后统一提交元数据和
@@ -78,7 +80,9 @@ VMA.prot 和 PTE。否则原 `flush_range()` 在看到只读 prot 后会跳过�
 | 文件 SHARED | RW 写入后降 R、最后解除后重新读取内容；只读文件不能升级 W；fd 关闭后检查仍有效 |
 | 进程 / SMP | fork 保留权限，exec / exit / munmap 正常回收，迁移后的 CPU 不能继续使用旧权限 |
 
-违反页权限目前沿现有用户故障处理终止进程，不把它写成已支持完整 SIGSEGV 信号交付。
+阶段 5 验收时违反页权限沿旧故障路径终止进程。当前阶段 6/7 的 Linux 用户故障已接入
+`linux_signal_force()`，按故障类型交付 SIGSEGV 等普通信号；无 handler 时按默认行为处理，
+原生 xv6 仍沿其终止路径。信号帧与范围见[ABI 契约](syscall-abi.md)，不表示完整 POSIX 信号已实现。
 测试应使用子进程的实际退出 / 故障证据；不只检查 mprotect 返回 0。
 
 ### 固定 QEMU 的 LoongArch 限制
