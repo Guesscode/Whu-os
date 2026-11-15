@@ -157,6 +157,7 @@ extern uint64 sys_linux_mount(void);
 extern uint64 sys_linux_syslog(void);
 extern uint64 sys_linux_sysinfo(void);
 extern uint64 sys_linux_prlimit64(void);
+extern uint64 sys_linux_getrandom(void);
 extern uint64 sys_linux_statfs(void);
 extern uint64 sys_linux_fstatfs(void);
 // An array mapping syscall numbers from syscall.h
@@ -206,6 +207,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_syslog] = sys_linux_syslog,
   [LINUX_SYS_sysinfo] = sys_linux_sysinfo,
   [LINUX_SYS_prlimit64] = sys_linux_prlimit64,
+  [LINUX_SYS_getrandom] = sys_linux_getrandom,
   [LINUX_SYS_statfs] = sys_linux_statfs,
   [LINUX_SYS_fstatfs] = sys_linux_fstatfs,
   [LINUX_SYS_getcwd] = sys_linux_getcwd,

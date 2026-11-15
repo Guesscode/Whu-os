@@ -34,9 +34,10 @@ void            consputc(int);
 // exec.c
 int             kexec(char*, char**, char**);
 
-// exec_random.c: seed once during primary boot; 16 fresh AT_RANDOM bytes.
+// exec_random.c: boot seed; independent AT_RANDOM and public-byte domains.
 void            exec_random_init(const uchar*);
 int             exec_random(uchar[16]);
+int             user_random(uchar*, uint);
 
 // file.c
 struct file*    filealloc(void);

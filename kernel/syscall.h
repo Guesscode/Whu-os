@@ -77,6 +77,7 @@
 #define LINUX_SYS_mprotect    226
 #define LINUX_SYS_wait4       260
 #define LINUX_SYS_prlimit64   261
+#define LINUX_SYS_getrandom   278
 
 #define LINUX_SYS_renameat2 276
 #define LINUX_SYS_statx 291
