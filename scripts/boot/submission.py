@@ -20,6 +20,33 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def execve_output_error(output):
+    # pre-2025 8b58dd16: test_runner.py skips empty lines between START/END;
+    # execve_test.py requires these exact first two lines (including spaces).
+    # Keep this scoring check separate from the basic semantic validator.
+    lines = output.decode('utf-8', errors='replace').replace('\r\n', '\n').replace('\r', '\n')
+    body = []
+    started = False
+    for line in lines.split('\n'):
+        if not line:
+            continue
+        if not started:
+            if '========== START ' in line:
+                name = line.replace('=', '').replace(' ', '').replace('START', '')
+                if name != 'test_execve':
+                    return 'wrong start marker'
+                started = True
+        elif '========== END ' in line:
+            if len(body) < 2:
+                return 'fewer than two output lines'
+            if body[:2] != ['  I am test_echo.', 'execve success.']:
+                return 'first two output lines differ from official assertions'
+            return ''
+        else:
+            body.append(line)
+    return 'missing start or end marker'
+
+
 def run(profile, disk, out, timeout):
     out.mkdir(parents=True, exist_ok=True)
     rv = profile == 'riscv-qemu'
@@ -103,6 +130,10 @@ def run(profile, disk, out, timeout):
         else:
             body, code = match[1], int(match[2])
             (out / f'{libc}-{ordinal}-{name}.log').write_bytes(body)
+            if name == 'execve':
+                output_error = execve_output_error(body)
+                if output_error:
+                    errors.append(f'{path}: official execve output: {output_error}')
             if code == 127:
                 status = 'exec-failed'
             elif code:

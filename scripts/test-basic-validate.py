@@ -7,6 +7,7 @@ from pathlib import Path
 import unittest
 
 from basic_validate import validate
+from boot.submission import execve_output_error
 
 
 SUCCESS = {
@@ -25,6 +26,43 @@ def output(name, body):
 
 
 class EvidenceChecks(unittest.TestCase):
+    def test_submission_execve_exact_output(self):
+        good = output('execve', '  I am test_echo.\nexecve success.\n').replace(
+            b'END test_execve', b'END main')
+        for data in (good, good.replace(b'\n', b'\r\n'),
+                     good.replace(b'\n', b'\n\n'), b'loader diagnostic\n' + good):
+            with self.subTest(data=data):
+                self.assertEqual(execve_output_error(data), '')
+
+    def test_submission_execve_diagnostics_cannot_hide_in_semantic_pass(self):
+        for number in (48, 96, 99):
+            diagnostic = f'linux syscall {number} not implemented\n'
+            for body in (diagnostic + '  I am test_echo.\nexecve success.\n',
+                         '  I am test_echo.\n' + diagnostic + 'execve success.\n'):
+                data = output('execve', body).replace(b'END test_execve', b'END main')
+                with self.subTest(number=number, body=body):
+                    self.assertEqual(validate('execve', data)[0], 'passed')
+                    self.assertNotEqual(execve_output_error(data), '')
+
+    def test_submission_execve_preserves_whitespace_and_order(self):
+        for body in ('I am test_echo.\nexecve success.\n',
+                     '  I am test_echo. \nexecve success.\n',
+                     '  I am test_echo.\nexecve success. \n',
+                     ' \n  I am test_echo.\nexecve success.\n',
+                     'execve success.\n  I am test_echo.\n'):
+            with self.subTest(body=body):
+                self.assertNotEqual(execve_output_error(output('execve', body)), '')
+
+    def test_submission_execve_requires_complete_block(self):
+        body = '  I am test_echo.\nexecve success.\n'
+        good = output('execve', body)
+        for data in (body.encode(), output('wrong', body), output('execve', ''),
+                     output('execve', '  I am test_echo.\n'),
+                     good[:good.index(b'========== END ')],
+                     output('execve', '') + output('later', body)):
+            with self.subTest(data=data):
+                self.assertNotEqual(execve_output_error(data), '')
+
     def test_success_on_both_architectures(self):
         for name, body in SUCCESS.items():
             for machine in ('riscv64', 'loongarch64'):

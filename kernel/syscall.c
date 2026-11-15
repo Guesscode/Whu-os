@@ -214,7 +214,10 @@ syscall(void)
     if (num < NELEM(linux_syscalls) && linux_syscalls[num])
       p->trapframe->a0 = linux_syscalls[num]();
     else {
+#ifndef PLATFORM_SUBMISSION
+      // Keep loader diagnostics out of the submission test's ordered output.
       printk("linux syscall %d not implemented a0=%p a1=%p a2=%p a3=%p a4=%p a5=%p\n", (int)num, (void *)p->trapframe->a0, (void *)p->trapframe->a1, (void *)p->trapframe->a2, (void *)p->trapframe->a3, (void *)p->trapframe->a4, (void *)p->trapframe->a5);
+#endif
       p->trapframe->a0 = -38; // Linux ENOSYS
     }
     return;
