@@ -1,28 +1,71 @@
-# 当前挂载资源与支持边界
+# 原生辅助盘、FAT 与挂载契约
 
-状态：2026-11-13 只读核验；用户已选择保持现有环境，挂载 syscall 尚未实现。
+阶段6F当前源码采用真实MBR辅助盘；运行证据与最终候选状态见
+[阶段6计划](../plans/stage-6-basic-and-busybox.md)。本页替代“只能保留60/64”的旧资源现状，
+不追改阶段3/5历史成绩。决策见[ADR0014](../adr/0014-basic-and-busybox-roadmap.md)。
 
-| 项目 | 已核实内容 |
+## 资源和设备身份
+
+官方盘仍为无分区表的可信只读ext4。日常画像官方为x1、辅助为x0；提交画像官方x0、辅助x1。
+设备角色到transport的映射由现有platform定义，不增加第三设备或修改官方盘。辅助角色在用户态
+登记为逻辑vda，minor0整盘、1原生、2FAT，major4；这不是Linux按物理枚举编号的承诺。
+`/dev/vda*`为实际块inode，路径别名不会改变同一major/minor对应的容量与边界。
+
+| 项目 | 构建选择 |
 | --- | --- |
-| 两架构官方盘 | 大小各 4294967296 字节；无 MBR / GPT 分区表，整盘 ext4 |
-| 头部证据 | 首 512 字节全零；MBR 签名 0000；GPT 签名空；偏移 1080 魔数 53ef |
-| 官方制盘方式 | testsuits-for-oskernel 的 pre-2025 README 声明无分区，Makefile 对整盘执行 mkfs.ext4 |
-| 盘内实际 ELF | 两架构、两套 libc 的 mount/umount 含 `/dev/vda2`、`vfat`、`./mnt` |
-| 盘内运行脚本 | `/{musl,glibc}/basic/run-all.sh` 无参数运行 mount/umount |
-| 挂点 | `/{musl,glibc}/basic/mnt` 存在；不代表目标设备存在 |
-| QEMU 磁盘 | x0 可写 xv6 整盘，x1 只读官方 ext4 整盘；没有额外 FAT 盘 |
-| 内核后端 | 原生文件系统和受限只读 ext4；没有 FAT、通用块设备节点与分区解析 |
+| 整辅助盘 | 512字节sector、MBR、71680 sectors，共35MiB |
+| p1 | type0x7f、start2048、count4000；完整2000×1024字节原生v3 |
+| p2 | type0x0e、start6144、count65536；32MiB FAT16 |
+| FAT参数 | sector512、cluster4 sectors、reserved1、root512 entries、2 FAT、hidden6144 |
+| 确定性 | volume-id57485532、label WHU_FAT16、mkfs.fat --invariant |
 
-官方盘的散列与来源见[测试资源清单](test-inventory.md)。挂载参数不是猜测自参考源码，
-已核对盘内实际 ELF 和脚本；`/dev` 在两盘中不存在，且当前内核没有创建相关块设备命名。
+`mkfs/mkfs.c`先排他生成NATIVE_FS_IMAGE，`scripts/mkaux.py`验证native header几何、用固定
+Docker dosfstools4.2生成p2、fsck后合成，并以同文件系统link排他原子发布FS_IMAGE。
+旧镜像不转换、不覆盖。FS_KEY含源码、程序选择及formatter binary身份；run.conf同时记录两种
+产物。QEMU和提交导出使用完整FS_IMAGE，raw native只作分区构建/独立校验输入。
 
-代码映射：`scripts/boot/smoke.py` 的 `command()` 连接磁盘；
-`kernel/virtio_disk.c` 使用索引 0，`kernel/virtio_ro.c` 使用索引 1；
-RISC-V `kernel/platform/riscv/qemu/virtio.c` 当前仅接受两个设备索引。
-`kernel/linux_fs.c` 直接打开只读 ext4 后端，没有通用挂载路由。
+`disk_partitions_init`在首次fsinit前的进程上下文验证MBR签名、两个primary类型、容量/重叠/
+溢出及p1完整容量；共享唯一native transport/queue/IRQ，不重开根设备。原生buffer IO加p1
+偏移，保留既有致命IO约定；新disk_read/write byte接口检查真实slice边界，返回准确错误，
+跨sector写不承诺整体回滚。read-only策略来自transport。用户raw whole/native写因根已使用返回
+EBUSY；FAT挂载验证/发布及active期间与raw写串行，不能通过旧raw fd改写在用FAT。
 
-不能以“换一个类型字符串”或“返回 0”补齐上述缺口。新增测试资源时须保存实际分区
-布局、格式、QEMU 参数和测试前后散列，并分别报告原官方环境与自有资源结果。
+## FAT16 与生命周期
 
-决策见[ADR 0010](../adr/0010-mount-resource-boundary.md)，后续步骤见
-[阶段 3 计划](../plans/stage-3-mount-prerequisites.md)。
+`fat16.c/.h`支持受校验BPB、真实两FAT、8.3 ASCII casefold、文件/目录创建、遍历、读写、洞补零、
+截断、删除、真实簇分配统计和同步错误。目录项保存DOS日期，提供可表示的UTC时间及有效位；
+不伪造ctime。root目录使用其真实固定区，目录数据簇计入st_blocks。IO故障使后端停止继续使用，
+不把部分数据计作整次成功。没有journal或断电一致性保证。
+
+当前不支持LFN创建/删除、FAT rename/symlink、FAT mmap/exec；长名不截断成别名，未支持操作
+明确返回错误。可读取盘上真实8.3 alias，遇关联LFN删除拒绝，防留下孤儿记录。不是任意vfat实现。
+
+mount(40)接受实际FAT块slice、真实目录、type=vfat、flags0或MS_RDONLY；data非NULL等未支持
+参数拒绝。目标可以来自只读lower，先验证其目录身份再逐层短事务建立native覆盖引用。
+发布后所有Linux逐分量lookup路由到FAT，covered miss不回退原生或ext4。不同后端rename拒绝。
+
+OFD持mount引用，dup/fork共享OFD；cwd另持引用，fork/exit/chdir转移。卸载在namespace和mount锁
+下再次检查refs，打开文件/目录、cwd、进行中的lookup导致EBUSY；所有写同步完成，无后台dirty
+cache，故障状态卸载失败保留route。成功撤销后恢复covered目录。
+当前没有deleted-FAT-inode缓存，打开对象删除EBUSY；cwd以真实目录项身份检查，大小写别名
+不能绕过busy。覆盖已有native fd/cwd的目录也EBUSY，这是现有路径缓存模型的明确限制。
+Native ABI仍只操作原生inode文件系统，遇虚拟proc/FAT覆盖路径拒绝，不能写入隐藏covered目录。
+
+`/proc/mounts`来自真实root/proc/FAT登记，空白/反斜杠按octal转义，不把musl/glibc伪造成独立mount。
+statfs/fstatfs为LP64 120字节：root有限union报告真实upper native可写容量/bitmap/inode余量，
+proc无持久block空间，FAT统计实际data cluster；不把官方ext4容量当可写容量。
+
+## 验证
+
+官方mount/umount仍以盘内默认`/dev/vda2`、`vfat`、`./mnt`执行；lower中的basic/mnt存在，
+单独启动首次mount也必须成功，不能依赖先运行openat后物化目录。官方脚本、设备数量/顺序和源盘
+不改。验证原程序输出/退出与参考评分行序，不用umount程序最后exit0代替前置mount成功。
+
+`linux_mounttest`在独立诊断盘安装，覆盖块边界、RW/readdir/补零/append、fd/cwd/fork refs、
+RO与重挂持久性、covered恢复、准确错误与FAT mmap拒绝；`linux_devtest`验证节点的实际语义。
+用`SMOKE_TEST_PROGRAMS='linux_devtest linux_mounttest' scripts/boot/docker-smoke.sh ...`选择，
+这些新增诊断不与原有writebig共享容量盘；默认所有既有回归仍保留。完整阶段证据另列在plan。
+
+有限union仍保留下层stat的st_dev=2以避免与native inode编号碰撞，而mount表只登记统一root；
+因此BusyBox无参df枚举root正常，显式`df /musl/busybox`等纯lower文件路径尚不能保证按st_dev
+找到挂点。未伪造每libc挂载，也未在本轮扩展完整统一VFS inode身份。

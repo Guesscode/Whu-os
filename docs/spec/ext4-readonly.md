@@ -84,3 +84,17 @@ group 元数据和 extent 树。支持路径查找、目录枚举、普通文件
 3. 运行 xv6 原生单测，不把它当作完整回归；记录日志和测试范围。
 4. 前后对原始评测镜像校验哈希，确认完全不变；后续访问官方测试还需另行
    设计用户态路径与 Linux ABI，不能把这个切片当作官方测试通过。
+
+## 阶段6D链接与路径补充
+
+`ext4_ro_readlink`只读取最终link，不follow、不补NUL；支持无data-block的60字节以内
+fast link和现有extent-backed长link，拒绝EA_INODE/inline/encrypted等未支持格式。
+Linux公共逐分量walker负责相对/绝对target与40次follow限制，read-only reader保持明确错误。
+缺少可选官方盘是namespace miss；transport曾存在后初始化/读取失败仍为EIO，不把下层故障
+当成可创建同名上层的依据。现有trusted-image及未完整checksum边界不变。
+
+阶段6为已实测的重复目录读取添加最多64页（256KiB）read-through LRU，唯一ro owner锁
+串行访问，只有整页有效字节完全读取成功才发布；末尾短页遵守capacity，I/O失败清所有valid
+并保持设备下线状态，ENOMEM回退未缓存读取。实际分配并保留的数据页可由cache_pages查询，
+不把请求次数或命中当作文件访问语义。缓存只适用于本契约的永久只读源，不对可写镜像复用。
+同源RV/musl单find对照及整体验收分别见阶段6计划，未据此承诺所有架构/负载加速。

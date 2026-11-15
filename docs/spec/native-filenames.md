@@ -1,13 +1,13 @@
 # 原生文件系统名称与目录项契约
 
-状态：阶段 1 实现与 Docker 验收完成。设计见 [ADR 0007](../adr/0007-native-long-filenames.md)，
+状态：阶段 1 名称支持已验收；阶段 6D 元数据格式 v3 已接入，当前验收见阶段6计划。设计见 [ADR 0007](../adr/0007-native-long-filenames.md)，
 范围及验收见[阶段计划](../plans/stage-1-long-filenames.md)。
 
 ## 格式与边界
 
-| 项目 | 原状态 | 阶段 1 目标 |
+| 项目 | 阶段1之前 | 当前（阶段6D） |
 | --- | --- | --- |
-| 文件系统 magic | `0x10203040` | `0x10203041`，拒绝旧布局 |
+| 文件系统 magic | `0x10203040` | `0x10203042`，拒绝 v1 / v2 旧布局 |
 | 单个名称分量 | 最多 14 字节 | 最多 62 字节 |
 | 磁盘目录项 | 2 字节 inode + 14 字节名称，共 16 字节 | 2 + 62，共 64 字节 |
 | 每个 1024 字节块的目录项 | 64 | 16 |
@@ -22,6 +22,20 @@
 `mkfs` 与内核共用 [fs.h](../../kernel/fs.h)，所有目录遍历按 `sizeof(struct dirent)`
 步进。[fs.c](../../kernel/fs.c) 在日志恢复和目录访问之前检查 magic。现有构建根据
 头文件、工具和用户程序内容生成新的 `fs-<hash>.img`；旧文件不会原地转换。
+
+## 阶段6D持久属性格式
+
+目录项仍64字节；dinode从v2的64字节升级为128字节。mode/time_valid在8/10偏移，size在12，
+atime/mtime/ctime秒在16/24/32、纳秒在40/44/48，13个block指针从52开始；布局由fs.h静态断言固定。
+FSMAGIC_V1=0x10203040、V2=0x10203041在日志恢复前拒绝，禁止按v3解释或原地转换。
+mkfs采用确定性的mode0777、有效Epoch0，不借用宿主mtime；运行创建按Linux mode/umask022，
+写入/截断更新真实mtime/ctime，显式utimens持久更新，读取noatime。RTC缺失不伪造时间。
+
+FSSIZE仍2000个1024字节块、inode数200，inode区增加13块。专项`linux_filetest`验证OFD、
+向量I/O、并发管道/创建、持久属性和namespace；显式`--persist-prepare`/`--persist-check`
+必须在同一私有可写副本上跨两次启动运行，不能用关闭后重开代替重启持久证据。
+旧格式脚本现分别测试V1/V2，源盘前后散列不变。当前源码证据见
+[阶段6](../plans/stage-6-basic-and-busybox.md)，以下阶段1表格为历史快照，不代表v3验收。
 
 ## 回归与验收状态
 
