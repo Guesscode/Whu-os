@@ -82,7 +82,7 @@ void __attribute__((noreturn)) entry_check(word first,word second,word initial_s
   long pid=call(kind==1?11:172,0,0,0);
   CHECK(pid>0 && marker==73);
   marker=91;
-  CHECK(call(kind==1?24:221,(word)bad,(word)argv,(word)empty)==(kind==1?-1:-2));
+  CHECK(call(kind==1?24:221,(word)bad,(word)argv,(word)empty)==(kind==1?-1:-8));
   CHECK(call(kind==1?11:172,0,0,0)==pid && marker==91);
   CHECK((kind?first:initial[0])==argc && argv[argc]==0 && equal(argv[3],"stamp"));
   if(!kind) {

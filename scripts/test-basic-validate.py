@@ -8,7 +8,8 @@ import re
 import unittest
 
 from basic_validate import validate
-from boot.submission import busybox_scope_errors, execve_output_error
+from boot.submission import (busybox_scope_errors, contest_contract_errors,
+                             execve_output_error, parse_suite_body, suite_scope_errors)
 
 
 SUCCESS = {
@@ -47,7 +48,219 @@ def busybox_scope_fixture(before=b'', between=b'', after=b'', newline=b'\n'):
     return data, spans
 
 
+def platform_fixture():
+    """Synthetic complete platform output; no archived guest results required."""
+    scripts = ('date.lua', 'file_io.lua', 'max_min.lua', 'random.lua', 'remove.lua',
+               'round_num.lua', 'sin30.lua', 'sort.lua', 'strings.lua')
+    manifests = {
+        'busybox': dict(files={'busybox_cmd.txt': {'sha256': '0' * 64}}, commands=[
+            dict(ordinal=1, raw_command='clear', expected_echo='clear'),
+            dict(ordinal=2, raw_command='false', expected_echo='false')]),
+        'lua': dict(files={'lua_testcode.sh': {'sha256': '0' * 64}}, commands=[
+            dict(ordinal=i, script=name, raw_command='./test.sh ' + name,
+                 script_sha256='0' * 64) for i, name in enumerate(scripts, 1)]),
+    }
+    lines, paths = [], []
+    for libc in ('musl', 'glibc'):
+        lines.append(f'#### OS COMP TEST GROUP START basic-{libc} ####')
+        for number in range(32):
+            path = f'/{libc}/basic/case{number}'
+            paths.append(path)
+            lines.extend((f'contest: start {path}', f'contest: end {path} exit=0'))
+        lines.append(f'#### OS COMP TEST GROUP END basic-{libc} ####')
+    for suite in ('busybox', 'lua'):
+        for libc in ('musl', 'glibc'):
+            path = f'/{libc}/{suite}_testcode.sh'
+            lines.extend((f'contest: start {path}',
+                          f'#### OS COMP TEST GROUP START {suite}-{libc} ####'))
+            if suite == 'busybox':
+                lines.extend(('\x1b[H\x1b[Jtestcase busybox clear success',
+                              'testcase busybox false success'))
+            else:
+                lines.extend(f'testcase lua {script} success' for script in scripts)
+            lines.append(f'#### OS COMP TEST GROUP END {suite}-{libc} ####')
+            if suite == 'busybox':
+                lines.extend((f'linux-suite: {libc} semantics false=1 append=pass background=pass reap=pass',
+                              f'linux-suite: {libc} exit=0'))
+            else:
+                lines.extend((f'linux-lua: {libc} semantics PASS date file maxmin random round sin sort strings exit',
+                              f'linux-lua: {libc} exit=0'))
+            lines.append(f'contest: end {path} exit=0')
+    lines.append('contest: complete basic=64 busybox-groups=2 lua-groups=2 nonzero=0')
+    return ('\n'.join(lines) + '\n').encode(), paths, manifests
+
+
+def platform_check(data, paths, manifests):
+    data = data.replace(b'\r\n', b'\n')  # Same normalization as submission.run.
+    errors = contest_contract_errors(data, paths)
+    results, spans = {}, []
+    for suite in ('busybox', 'lua'):
+        for libc in ('musl', 'glibc'):
+            result, _, bodies = parse_suite_body(data, 'riscv-qemu', suite, libc, manifests[suite])
+            results[suite, libc] = result
+            spans.extend(bodies)
+            errors.extend(result['errors'])
+    errors.extend(suite_scope_errors(data, spans))
+    return errors, results, spans
+
+
 class EvidenceChecks(unittest.TestCase):
+    def test_submission_mixed_platform_complete(self):
+        data, paths, manifests = platform_fixture()
+        for transcript in (data, data.replace(b'\n', b'\r\n')):
+            with self.subTest(crlf=b'\r' in transcript):
+                errors, results, spans = platform_check(transcript, paths, manifests)
+                self.assertEqual(errors, [])
+                self.assertEqual(len(spans), 4)
+                for (suite, _), result in results.items():
+                    self.assertEqual(result['status'], 'wrapper-passed')
+                    self.assertEqual(result['supplemental_semantics'], 'passed')
+                    self.assertEqual(result['launcher_exit'], 0)
+                    self.assertEqual(result['shell_exit'], 0)
+                    self.assertEqual(result['reference_scoring'], 'not-run')
+                    self.assertEqual(len(result['observed_records']), 9 if suite == 'lua' else 2)
+                    self.assertTrue(all(row['raw_exit'] is None for row in result['commands']))
+
+    def test_submission_mixed_tokens_outside_bodies(self):
+        data, paths, manifests = platform_fixture()
+        positions = (0, data.index(b'contest: start /musl/lua_testcode.sh'), len(data))
+        for position in positions:
+            for token in (b'testcase busybox clear success\n', b'testcase lua date.lua success\n',
+                          b'prefix-no-LFtestcase malformed\n', b'linux-suite: musl exit=0\n',
+                          b'prefixlinux-lua: glibc exit=0\n'):
+                with self.subTest(position=position, token=token):
+                    bad = data[:position] + token + data[position:]
+                    errors, _, _ = platform_check(bad, paths, manifests)
+                    self.assertTrue(any('suite scope:' in error and '0 bodies' in error
+                                        for error in errors))
+
+    def test_submission_mixed_cross_suite_tokens(self):
+        data, paths, manifests = platform_fixture()
+        for suite, token in (('busybox', b'testcase lua date.lua success\n'),
+                             ('busybox', b'linux-lua: musl exit=0\n'),
+                             ('lua', b'testcase busybox clear success\n'),
+                             ('lua', b'linux-suite: musl exit=0\n'),
+                             ('busybox', b'linux-suite: glibc exit=0\n'),
+                             ('lua', b'linux-lua: glibc exit=0\n')):
+            with self.subTest(suite=suite, token=token):
+                marker = f'#### OS COMP TEST GROUP START {suite}-musl ####\n'.encode()
+                errors, _, _ = platform_check(data.replace(marker, marker + token), paths, manifests)
+                self.assertTrue(any('wrong suite/libc' in error for error in errors))
+
+    def test_submission_mixed_unknown_tokens_and_body_types(self):
+        data, paths, manifests = platform_fixture()
+        marker = b'#### OS COMP TEST GROUP START busybox-musl ####\n'
+        for token in (b'testcase unknown command success\n', b'linux-lua: other exit=0\n',
+                      b'linux-suite: other exit=0\n'):
+            with self.subTest(token=token):
+                errors, _, _ = platform_check(data.replace(marker, marker + token), paths, manifests)
+                self.assertTrue(any('unknown record type' in error for error in errors))
+        _, _, spans = platform_check(data, paths, manifests)
+        bad = [('unknown', *spans[0][1:]), *spans[1:]]
+        self.assertTrue(any('unknown body type' in error for error in suite_scope_errors(data, bad)))
+
+    def test_submission_mixed_overlapping_invalid_and_partial_spans(self):
+        data, paths, manifests = platform_fixture()
+        _, _, spans = platform_check(data, paths, manifests)
+        errors = suite_scope_errors(data, spans + [spans[0]])
+        self.assertTrue(any('overlapping bodies' in error for error in errors))
+        self.assertTrue(any('2 bodies' in error for error in errors))
+        self.assertTrue(suite_scope_errors(data, [('lua', 'musl', -1, len(data))]))
+        token = data.index(b'testcase ')
+        partial = [(*spans[0][:3], token + len(b'testcase ') - 1), *spans[1:]]
+        self.assertTrue(any('0 bodies' in error for error in suite_scope_errors(data, partial)))
+
+    def test_submission_lua_duplicate_records_trailers_and_bodies(self):
+        data, paths, manifests = platform_fixture()
+        _, _, spans = platform_check(data, paths, manifests)
+        start = data.index(b'contest: start /musl/lua_testcode.sh\n')
+        finish = data.index(b'\n', spans[2][3]) + 1
+        for token in (b'testcase lua date.lua success\n', b'linux-lua: musl exit=0\n',
+                      data[start:finish]):
+            with self.subTest(token=token):
+                bad = data.replace(token, token + token, 1)
+                errors, results, _ = platform_check(bad, paths, manifests)
+                self.assertTrue(errors)
+                self.assertEqual(results['lua', 'musl']['status'], 'failed')
+
+    def test_submission_lua_requires_trailer_and_semantics(self):
+        data, paths, manifests = platform_fixture()
+        for line in (b'linux-lua: musl exit=0\n',
+                     b'linux-lua: musl semantics PASS date file maxmin random round sin sort strings exit\n'):
+            with self.subTest(line=line):
+                errors, results, _ = platform_check(data.replace(line, b''), paths, manifests)
+                self.assertTrue(errors)
+                self.assertEqual(results['lua', 'musl']['status'], 'failed')
+
+    def test_submission_lua_actual_launcher_exit_is_separate(self):
+        data, paths, manifests = platform_fixture()
+        for code in (1, 127, -1):
+            with self.subTest(code=code):
+                bad = data.replace(b'contest: end /musl/lua_testcode.sh exit=0',
+                                   f'contest: end /musl/lua_testcode.sh exit={code}'.encode())
+                errors, results, _ = platform_check(bad, paths, manifests)
+                result = results['lua', 'musl']
+                self.assertTrue(errors)
+                self.assertEqual(result['status'], 'failed')
+                self.assertEqual(result['shell_exit'], 0)
+                self.assertEqual(result['launcher_exit'], code)
+                self.assertEqual(result['supplemental_semantics'], 'passed')
+
+    def test_submission_lua_launcher_setup_failure_is_not_semantic_pass(self):
+        data, paths, manifests = platform_fixture()
+        _, _, spans = platform_check(data, paths, manifests)
+        start, end = spans[2][2:]
+        bad = (data[:start] + b'linux-lua: musl launcher FAIL stage=alias-conflict\n'
+               b'linux-lua: musl exit=255\n' + data[end:])
+        bad = bad.replace(b'contest: end /musl/lua_testcode.sh exit=0',
+                          b'contest: end /musl/lua_testcode.sh exit=1')
+        errors, results, _ = platform_check(bad, paths, manifests)
+        self.assertTrue(errors)
+        self.assertEqual(results['lua', 'musl']['status'], 'failed')
+        self.assertEqual(results['lua', 'musl']['supplemental_semantics'], 'not-run')
+
+    def test_submission_mixed_exact_completion_summary(self):
+        data, paths, _ = platform_fixture()
+        line = b'contest: complete basic=64 busybox-groups=2 lua-groups=2 nonzero=0\n'
+        for replacement in (b'', b'contest: complete\n', line + line,
+                            line.replace(b'nonzero=0', b'nonzero=1'),
+                            line.replace(b'lua-groups=2', b'lua-groups=1'),
+                            b'prefix' + line, line.rstrip(b'\n')):
+            with self.subTest(replacement=replacement):
+                self.assertTrue(contest_contract_errors(data.replace(line, replacement), paths))
+        self.assertTrue(contest_contract_errors(line + data.replace(line, b''), paths))
+
+    def test_submission_mixed_requires_group_and_case_order(self):
+        data, paths, _ = platform_fixture()
+        first = b'#### OS COMP TEST GROUP START busybox-musl ####'
+        second = b'#### OS COMP TEST GROUP START lua-musl ####'
+        bad = data.replace(first, b'PLACEHOLDER').replace(second, first).replace(b'PLACEHOLDER', second)
+        self.assertTrue(contest_contract_errors(bad, paths))
+        bad = data.replace(b'contest: end /musl/basic/case0 exit=0\n', b'')
+        bad = bad.replace(b'contest: start /musl/basic/case1\n',
+                          b'contest: start /musl/basic/case1\ncontest: end /musl/basic/case0 exit=0\n')
+        self.assertTrue(contest_contract_errors(bad, paths))
+
+    def test_submission_mixed_malformed_platform_markers_cannot_disappear(self):
+        data, paths, manifests = platform_fixture()
+        complete = b'contest: complete basic=64 busybox-groups=2 lua-groups=2 nonzero=0\n'
+        for marker in (b'prefix#### OS COMP TEST GROUP START lua-musl ####\n',
+                       b'prefix\r#### OS COMP TEST GROUP START lua-musl ####\n',
+                       b'prefix\rcontest: end /musl/lua_testcode.sh exit=1\n',
+                       b'contest: end /musl/lua_testcode.sh exit=1 \n',
+                       b'contest: end /glibc/busybox_testcode.sh exit=127garbage\n',
+                       b'prefixcontest: start /musl/lua_testcode.sh\n',
+                       b'contest: start /musl/lua_testcode.sh extra\n',
+                       b'contest: end /musl/lua_testcode.sh\n',
+                       b'#### OS COMP TEST GROUP START unknown-musl ####\n',
+                       b'#### OS COMP TEST GROUP START lua-musl ####',
+                       b'contest: end /musl/lua_testcode.sh exit=0'):
+            with self.subTest(marker=marker):
+                bad = data.replace(complete, marker + complete)
+                errors, _, _ = platform_check(bad, paths, manifests)
+                self.assertTrue(any('malformed or prefixed platform marker' in error
+                                    for error in errors))
+
     def test_submission_busybox_scope_complete_bodies(self):
         for newline in (b'\n', b'\r\n'):
             data, spans = busybox_scope_fixture(before=b'basic diagnostics\n', newline=newline)

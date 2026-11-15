@@ -15,6 +15,7 @@ cleanup() { "$docker" rm -f "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 status=0
 tar -C "$root" --exclude='*.o' --exclude='*.d' --exclude='*.asm' \
+  --exclude='*.pyc' --exclude='__pycache__' \
   --exclude='*.sym' --exclude='kernel/kernel' --exclude='mkfs/mkfs' \
   --exclude='user/_*' --exclude='user/usys.S' \
   -cf - Makefile README kernel user mkfs scripts mk | \
@@ -25,8 +26,8 @@ tar -C "$root" --exclude='*.o' --exclude='*.d' --exclude='*.asm' \
       tar -C /tmp/work -xf -
       cd /tmp/work
       mkdir -p logs/run/smoke
-      printf 'TEST_PROGRAMS=%s\n' "$TEST_PROGRAMS" > logs/run/smoke/test-programs.txt
-      find kernel user mk scripts -type f -print0 | sort -z | xargs -0 sha256sum > logs/run/smoke/source.sha256
+      printf "TEST_PROGRAMS=%s\n" "$TEST_PROGRAMS" > logs/run/smoke/test-programs.txt
+      find kernel user mk scripts mkfs -type f -print0 | sort -z | xargs -0 sha256sum > logs/run/smoke/source.sha256
       sha256sum Makefile README >> logs/run/smoke/source.sha256
       make -j4 build PROFILE="$profile" > logs/run/smoke/build.log 2>&1
       python3 -m venv --without-pip /tmp/smoke-venv

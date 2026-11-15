@@ -1786,27 +1786,52 @@ native_chdir_impl(void)
   return 0;
 }
 
+// Fast normal copy, then distinguish a missing mapping from a fully readable
+// string which exceeds this exec interface's capacity. Never read beyond a
+// NUL merely to validate the rest of its page.
+static int
+exec_copystr(uint64 address, char *out, uint capacity, int too_long)
+{
+  struct proc *p = myproc();
+  if (copyinstr(p->pagetable, p->sz, out, address, capacity) == 0) return 0;
+  uint used = 0;
+  while (used < capacity) {
+    if (address > ~(uint64)0 - used) return -14;
+    uint64 at = address + used;
+    uint n = PGSIZE - (at & (PGSIZE - 1));
+    if (n > capacity - used) n = capacity - used;
+    if (copyin(p->pagetable, p->sz, out + used, at, n) < 0) return -14;
+    for (uint i = 0; i < n; i++) if (!out[used + i]) return 0;
+    used += n;
+  }
+  return too_long;
+}
+
 static uint64
 exec_common(int with_env)
 {
   char path[MAXPATH], *argv[MAXARG], *envp[MAXARG];
   int i;
   uint64 uargv, uenvp = 0, uarg;
+  uint64 upath;
+  int error;
 
+  memset(argv, 0, sizeof(argv));
+  memset(envp, 0, sizeof(envp));
+  argaddr(0, &upath);
   argaddr(1, &uargv);
   if (with_env)
     argaddr(2, &uenvp);
-  if (argstr(0, path, MAXPATH) < 0) {
-    return -1;
-  }
-  memset(argv, 0, sizeof(argv));
-  memset(envp, 0, sizeof(envp));
+  error = exec_copystr(upath, path, sizeof(path), -36);
+  if (error) goto bad;
   for (i = 0;; i++) {
     if (i >= NELEM(argv)) {
+      error = -7;
       goto bad;
     }
     if (uargv > ~(uint64)0 - sizeof(uint64) * i ||
         fetchaddr(uargv + sizeof(uint64) * i, (uint64 *)&uarg) < 0) {
+      error = -14;
       goto bad;
     }
     if (uarg == 0) {
@@ -1814,34 +1839,38 @@ exec_common(int with_env)
       break;
     }
     argv[i] = kalloc();
-    if (argv[i] == 0)
-      goto bad;
-    if (fetchstr(uarg, argv[i], PGSIZE) < 0)
-      goto bad;
+    if (argv[i] == 0) { error = -12; goto bad; }
+    error = exec_copystr(uarg, argv[i], PGSIZE, -7);
+    if (error) goto bad;
   }
 
   if (uenvp) {
     for (i = 0;; i++) {
-      if (i >= NELEM(envp) || uenvp > ~(uint64)0 - sizeof(uint64) * i ||
-          fetchaddr(uenvp + sizeof(uint64) * i, &uarg) < 0)
+      if (i >= NELEM(envp)) { error = -7; goto bad; }
+      if (uenvp > ~(uint64)0 - sizeof(uint64) * i ||
+          fetchaddr(uenvp + sizeof(uint64) * i, &uarg) < 0) {
+        error = -14;
         goto bad;
+      }
       if (uarg == 0)
         break;
       envp[i] = kalloc();
-      if (envp[i] == 0 || fetchstr(uarg, envp[i], PGSIZE) < 0)
-        goto bad;
+      if (envp[i] == 0) { error = -12; goto bad; }
+      error = exec_copystr(uarg, envp[i], PGSIZE, -7);
+      if (error) goto bad;
     }
   }
   char absolute[MAXPATH];
   char *exec_path = path;
+  if (myproc()->syscall_abi == ABI_XV6 && path[0] != '/' && native_path_hidden(path)) {
+    error = -13;
+    goto bad;
+  }
   if (myproc()->syscall_abi == ABI_LINUX || path[0] == '/') {
-    if (linux_abspath(path, absolute) < 0) goto bad;
+    error = linux_abspath(path, absolute);
+    if (error) goto bad;
     exec_path = absolute;
   }
-  if(!strncmp(exec_path,"/proc",5)&&(!exec_path[5]||exec_path[5]=='/'))goto bad;
-  struct linux_mount *mount;struct fat16_node node;
-  int fat=linux_fat_lookup(exec_path,&mount,&node);
-  if(fat!=1){if(!fat)linux_mount_put(mount);goto bad;}
   int ret = kexec(exec_path, argv, envp);
   for (i = 0; i < NELEM(argv) && argv[i]; i++)
     kfree(argv[i]);
@@ -1854,26 +1883,27 @@ bad:
     kfree(argv[i]);
   for (i = 0; i < NELEM(envp) && envp[i]; i++)
     kfree(envp[i]);
-  return -1;
+  return error;
 }
 
 uint64
 sys_exec(void)
 {
-  return exec_common(0);
+  long rc = exec_common(0);
+  return rc < 0 ? -1 : rc;
 }
 
 uint64
 sys_execve(void)
 {
-  return exec_common(1);
+  long rc = exec_common(1);
+  return rc < 0 ? -1 : rc;
 }
 
 uint64
 sys_linux_execve(void)
 {
-  long rc = exec_common(1);
-  return rc < 0 ? -2 : rc;
+  return exec_common(1);
 }
 
 static int

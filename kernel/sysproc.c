@@ -132,7 +132,7 @@ sys_linux_gettimeofday(void)
 static int
 linux_clock_read(int clock, struct linux_time *ts)
 {
-  if (clock == 0) {
+  if (clock == 0 || clock == 5) {
     uint64 ns;
     int error = boot_realtime_ns(&ns);
     if (error) return error;

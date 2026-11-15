@@ -109,7 +109,20 @@ main(void)
     }
     busybox_groups++;failed+=result;
   }
-  printf("contest: complete basic=%d busybox-groups=%d nonzero=%d\n",
-         executed,busybox_groups,failed);
+  int lua_groups=0;
+  for(uint libc=0;libc<sizeof(libcs)/sizeof(libcs[0]);libc++) {
+    char path[128];
+    strcpy(path,"/");strcpy(path+strlen(path),libcs[libc]);
+    strcpy(path+strlen(path),"/lua_testcode.sh");
+    // The independent Lua runner passed both libc groups within its existing
+    // 180-second limit. Keep that bound and abort on residual descendants.
+    int result=run_case(path,"linux_lua",libcs[libc],1800);
+    if(result==2) {
+      printf("submission: aborted; remaining tests not run\n");exit(2);
+    }
+    lua_groups++;failed+=result;
+  }
+  printf("contest: complete basic=%d busybox-groups=%d lua-groups=%d nonzero=%d\n",
+         executed,busybox_groups,lua_groups,failed);
   exit(failed != 0);
 }

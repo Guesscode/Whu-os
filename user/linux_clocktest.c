@@ -88,7 +88,12 @@ static long sleep_call(int kind, int flags, const struct timespec64 *req,
 
 static void errors(void)
 {
+  struct timespec64 before = now(0), coarse = now(5), after = now(0);
+  CHECK(reached(coarse, before) && reached(after, coarse));
+  CHECK(call(113, 5, ~0UL, 0, 0, 0, 0) == -14);
   const struct timespec64 zero = {0, 0};
+  CHECK(sleep_call(5, 0, &zero, 0) == -22);
+  CHECK(sleep_call(5, 1, &zero, 0) == -22);
   const struct timespec64 bad[] = {{-1, 0}, {0, -1}, {0, 1000000000L}};
   for (int kind = -1; kind <= 1; kind++) {
     CHECK(sleep_call(kind, 0, (void *)~0UL, 0) == -14);
