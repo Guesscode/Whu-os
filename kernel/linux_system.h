@@ -25,6 +25,7 @@ int linux_proc_getdents(struct file*, uint64, uint64);
 int linux_proc_stat(struct file*, uint64*, uint*, uint64*);
 uint64 sys_linux_sysinfo(void);
 uint64 sys_linux_syslog(void);
+uint64 sys_linux_prlimit64(void);
 int kernel_log_read(uint64, int);
 int kernel_log_size(void);
 int linux_mounts_text(char *, uint);

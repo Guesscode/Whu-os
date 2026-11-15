@@ -69,7 +69,7 @@ status=0
       riscv-qemu) qemu-system-riscv64 --version ;;
       loongarch-qemu) qemu-system-loongarch64 --version ;;
     esac > logs/run/libctest/qemu-version.txt
-    make -j4 build PROFILE="$TEST_PROFILE" > logs/run/libctest/build.log 2>&1
+    make -j4 build PROFILE="$TEST_PROFILE" TEST_PROGRAMS=linux_libctest > logs/run/libctest/build.log 2>&1
     python3 -m venv --without-pip /tmp/libctest-venv
     . /tmp/libctest-venv/bin/activate
     python scripts/boot/libctest.py --profile "$TEST_PROFILE" \

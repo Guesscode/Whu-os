@@ -236,6 +236,171 @@ class RunnerProtocol(unittest.TestCase):
         self.assertIsNone(row['runner_exit'])
 
 
+class LauncherProtocol(unittest.TestCase):
+    def transcript(self, profile='riscv-qemu', libc='musl', mode='static', case='argv',
+                   body='Pass!\n', borrowed=False):
+        identity = f'{libc} {mode} {case}'
+        alias = libctest.ALIASES[profile] if (libc, mode) == ('musl', 'dynamic') else 'none'
+        if alias == 'none':
+            objects = ('dir=none dir_dev=0 dir_ino=0 dir_type=0 '
+                       'link=none link_dev=0 link_ino=0 link_type=0 target=none')
+        else:
+            owner = 'borrowed' if borrowed else 'new'
+            objects = (f'dir={owner} dir_dev=1 dir_ino=7 dir_type=16384 '
+                       f'link={owner} link_dev=1 link_ino=8 link_type=40960 target=/musl/lib/libc.so')
+        return (f'linux_run /linux_libctest {identity}\n'
+                f'linux-libctest: begin {identity} env={libctest.launch_environment(libc, mode)} alias={alias}\n'
+                f'linux-libctest: prepare {identity} status=ok {objects} tmp=new tmp_dev=1 tmp_ino=9 tmp_type=16384\n'
+                f'linux-libctest: lifetime {identity} writer=4 cloexec=0\n'
+                f'========== START entry-{mode}.exe {case} ==========\n{body}'
+                f'========== END entry-{mode}.exe {case} ==========\n'
+                f'linux-libctest: runner {identity} raw=256 exit=1\n'
+                f'linux-libctest: cleanup {identity} status=ok children=closed\n'
+                f'linux-libctest: end {identity} status=0\n'
+                'linux-run: /linux_libctest exit=0\n$ ').encode()
+
+    def parse(self, data, profile='riscv-qemu', libc='musl', mode='static', case='argv'):
+        row = dict(ordinal=1, case=case, raw_command=f'./runtest.exe -w entry-{mode}.exe {case}',
+                   entry=f'entry-{mode}.exe')
+        return libctest.parse_transcript(data, profile, libc, mode, row, launcher=True)
+
+    def rejects(self, data, **identity):
+        result = self.parse(data, **identity)
+        self.assertNotEqual(result['status'], 'passed')
+        return result
+
+    def test_all_selected_identities_and_environments(self):
+        for profile in libctest.ALIASES:
+            for libc in libctest.LIBCS:
+                for mode in libctest.MODES:
+                    for case in libctest.CASES:
+                        identity = dict(profile=profile, libc=libc, mode=mode, case=case)
+                        with self.subTest(**identity):
+                            result = self.parse(self.transcript(**identity), **identity)
+                            self.assertEqual(result['status'], 'passed')
+                            self.assertEqual(result['runner_exit'], 1)
+                            self.assertEqual(result['runner_raw_status'], 256)
+                            self.assertEqual(result['launcher_exit'], 0)
+                            self.assertIsNone(result['body_raw_exit'])
+
+    def test_borrowed_alias_is_valid(self):
+        result = self.parse(self.transcript(mode='dynamic', borrowed=True), mode='dynamic')
+        self.assertEqual(result['status'], 'passed')
+
+    def test_original_body_failure_stays_failed_with_successful_cleanup(self):
+        result = self.parse(self.transcript(body='FAIL argv [status 1]\n'))
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(result['body_status'], 'failed')
+        self.assertEqual(result['runner_exit'], 1)
+        self.assertEqual(result['launcher_exit'], 0)
+
+    def test_setup_failure_never_becomes_pass(self):
+        result = self.parse(self.transcript(body='getrlimit 3: Function not implemented\nPass!\n'))
+        self.assertEqual(result['status'], 'setup-blocked')
+
+    def test_each_lifecycle_record_must_be_unique_and_complete(self):
+        valid = self.transcript()
+        for line in valid.splitlines(keepends=True):
+            if line.startswith(b'linux-libctest: '):
+                with self.subTest(line=line):
+                    self.rejects(valid.replace(line, b''))
+                    self.rejects(valid.replace(line, line * 2))
+                    self.rejects(valid.replace(line, b'prefix' + line))
+                    self.rejects(valid.replace(line, line.rstrip(b'\n') + b' extra\n'))
+
+    def test_wrong_identity_or_foreign_records_are_rejected(self):
+        valid = self.transcript()
+        for replacement in (b'glibc static argv', b'musl dynamic argv', b'musl static env'):
+            self.rejects(valid.replace(b'begin musl static argv', b'begin ' + replacement))
+        self.rejects(valid + b'linux-libctest: end musl static env status=0\n')
+
+    def test_glibc_dynamic_library_environment_is_required(self):
+        valid = self.transcript(libc='glibc', mode='dynamic')
+        for value in (b'empty', b'LD_LIBRARY_PATH=/musl/lib', b'LD_LIBRARY_PATH=/glibc/lib:'):
+            self.rejects(valid.replace(b'LD_LIBRARY_PATH=/glibc/lib', value), libc='glibc', mode='dynamic')
+
+    def test_musl_interpreter_path_is_architecture_specific(self):
+        for profile in libctest.ALIASES:
+            valid = self.transcript(profile=profile, mode='dynamic')
+            for value in (b'none', b'/lib/ld-musl-riscv64.so.1', b'/lib64/not-this-interpreter'):
+                self.rejects(valid.replace(libctest.ALIASES[profile].encode(), value),
+                             profile=profile, mode='dynamic')
+
+    def test_invalid_ownership_identity_type_or_target(self):
+        valid = self.transcript(mode='dynamic')
+        for before, after in ((b'dir=new', b'dir=none'), (b'link=new', b'link=none'),
+                              (b'link=new', b'link=borrowed'), (b'dir_ino=7', b'dir_ino=0'),
+                              (b'link_ino=8', b'link_ino=0'), (b'dir_type=16384', b'dir_type=40960'),
+                              (b'link_type=40960', b'link_type=32768'),
+                              (b'target=/musl/lib/libc.so', b'target=/glibc/lib/libc.so')):
+            with self.subTest(before=before, after=after):
+                self.rejects(valid.replace(before, after), mode='dynamic')
+
+    def test_alias_free_launch_cannot_claim_created_objects(self):
+        valid = self.transcript()
+        for before, after in ((b'dir=none', b'dir=new'), (b'link=none', b'link=borrowed'),
+                              (b'dir_ino=0', b'dir_ino=7'), (b'target=none', b'target=/musl/lib/libc.so')):
+            self.rejects(valid.replace(before, after))
+
+    def test_temporary_directory_is_real_and_identity_bound(self):
+        valid = self.transcript()
+        self.assertEqual(self.parse(valid.replace(b'tmp=new', b'tmp=borrowed'))['status'], 'passed')
+        for before, after in ((b'tmp=new', b'tmp=none'), (b'tmp_ino=9', b'tmp_ino=0'),
+                              (b'tmp_type=16384', b'tmp_type=40960'), (b'tmp_type=16384', b'tmp_type=32768')):
+            self.rejects(valid.replace(before, after))
+
+    def test_real_non_cloexec_inherited_writer_is_required(self):
+        valid = self.transcript()
+        for before, after in ((b'writer=4', b'writer=-1'), (b'writer=4', b'writer=0'),
+                              (b'writer=4', b'writer=2'), (b'writer=4', b'writer=2147483648'),
+                              (b'cloexec=0', b'cloexec=1'), (b'cloexec=0', b'cloexec=-1')):
+            self.rejects(valid.replace(before, after))
+
+    def test_raw_and_decoded_status_must_both_match_original_runner(self):
+        valid = self.transcript()
+        for value in (b'raw=0 exit=0', b'raw=512 exit=2', b'raw=11 exit=139',
+                      b'raw=256 exit=0', b'raw=-1 exit=255', b'raw=65792 exit=1'):
+            self.rejects(valid.replace(b'raw=256 exit=1', value))
+
+    def test_cleanup_and_pipe_eof_cannot_be_skipped(self):
+        valid = self.transcript()
+        for value in (b'status=deferred children=deferred', b'status=failed children=closed',
+                      b'status=ok children=not-started', b'status=ok children=deferred'):
+            self.rejects(valid.replace(b'status=ok children=closed', value))
+
+    def test_end_and_native_parent_status_must_be_zero(self):
+        self.rejects(self.transcript().replace(b'argv status=0', b'argv status=1'))
+        self.rejects(self.transcript().replace(b'/linux_libctest exit=0', b'/linux_libctest exit=1'))
+
+    def test_record_order_is_bound_to_original_start_end(self):
+        valid = self.transcript()
+        lines = valid.splitlines(keepends=True)
+        for left, right in ((1, 2), (2, 3), (3, 4), (6, 7), (7, 8), (8, 9), (9, 10)):
+            changed = list(lines)
+            changed[left], changed[right] = changed[right], changed[left]
+            self.rejects(b''.join(changed))
+
+    def test_launcher_error_with_pass_is_still_failure(self):
+        valid = self.transcript()
+        error = b'linux-libctest: error musl static argv stage=cleanup-identity rc=-17\n'
+        result = self.rejects(valid.replace(b'linux-libctest: cleanup', error + b'linux-libctest: cleanup'))
+        self.assertTrue(result['setup_diagnostics'])
+
+    def test_launcher_fragments_and_control_characters_are_rejected(self):
+        valid = self.transcript()
+        for suffix in (b'linux-libctest\n', b'linux-libctest: end\n', b'linux-libctest: end\r', b'\r'):
+            self.rejects(valid + suffix)
+        line = b'linux-libctest: cleanup musl static argv status=ok children=closed'
+        for offset in range(1, len(line)):
+            interrupted = line[:offset] + b'linux syscall 99 not implemented\n' + line[offset:]
+            self.rejects(valid.replace(line, interrupted))
+
+    def test_baseline_rejects_optional_launcher_protocol(self):
+        data = self.transcript()
+        result = RunnerProtocol().parse(data)
+        self.assertNotEqual(result['status'], 'passed')
+
+
 class OriginalManifest(unittest.TestCase):
     def manifest(self, mode='static'):
         return ''.join(f'./runtest.exe -w entry-{mode}.exe {name}\n' for name in libctest.CASES).encode()

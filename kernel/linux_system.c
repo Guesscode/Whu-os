@@ -364,3 +364,32 @@ sys_linux_syslog(void)
   if (address > ~(uint64)0 - (uint)length) return -14;
   return kernel_log_read(address, length);
 }
+
+struct linux_rlimit64 { uint64 current, maximum; };
+_Static_assert(sizeof(struct linux_rlimit64) == 16 &&
+               __builtin_offsetof(struct linux_rlimit64, maximum) == 8,
+               "Linux rlimit64 ABI");
+_Static_assert(USERSTACK <= LINUX_USERSTACK, "private stack within Linux cap");
+
+uint64
+sys_linux_prlimit64(void)
+{
+  int pid, raw_resource;
+  uint64 newaddr, oldaddr;
+  argint(0, &pid); argint(1, &raw_resource);
+  argaddr(2, &newaddr); argaddr(3, &oldaddr);
+  uint resource = (uint)raw_resource;
+  if (resource >= 16 || pid < 0) return -22;
+  struct proc *p = myproc();
+  // Read-only subset: reject settings/other tasks/resources without touching
+  // either pointer. This is not Linux's full new-copy/permission ordering.
+  if (resource != 3 || (pid && pid != p->pid) || newaddr) return -95;
+  // The standard Linux exec stack is fixed at this cap with a guard and no
+  // automatic growth. Legacy private ELF stacks can be smaller. This query
+  // reports the policy, not allocated bytes or arbitrary mmap-backed stacks.
+  uint64 cap = (uint64)LINUX_USERSTACK * PGSIZE;
+  struct linux_rlimit64 limit = {cap, cap};
+  if (oldaddr && copyout(p->pagetable, p->sz, oldaddr,
+                         (char *)&limit, sizeof(limit)) < 0) return -14;
+  return 0;
+}

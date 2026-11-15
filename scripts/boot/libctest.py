@@ -3,7 +3,9 @@
 
 The fixed runner returns 1 even after Pass!. Keep that protocol, setup errors,
 body judgement and host transport status separate. This is not a full suite or
-an official scorer. A common runner blocker leaves the other cases not-run.
+an official scorer. The default optional launcher prepares dynamic resources;
+--baseline retains basic_prep's original empty environment. A common runner
+blocker leaves the other cases not-run.
 """
 import argparse
 import hashlib
@@ -28,6 +30,90 @@ SOURCE_HINT = re.compile(r'src(?:/|$)|(?:common|functional|regression)/|'
 SETUP_DIAGNOSTIC = re.compile(r'\b(?:getrlimit|setrlimit)\b|'
                               r'\b(?:exec|fork|waitpid|kill|sigtimedwait)\s+failed\b|'
                               r'error while loading shared libraries:')
+ALIASES = {'riscv-qemu': '/lib/ld-musl-riscv64-sf.so.1',
+           'loongarch-qemu': '/lib64/ld-musl-loongarch-lp64d.so.1'}
+
+
+def launch_environment(libc, mode):
+    return 'LD_LIBRARY_PATH=/glibc/lib' if (libc, mode) == ('glibc', 'dynamic') else 'empty'
+
+
+def launcher_protocol(records, profile, libc, mode, case, starts, ends, parents):
+    """Validate the complete identity-bound launcher lifecycle, without editing raw output."""
+    identity = re.escape(f'{libc} {mode} {case}')
+    prefix = r'linux-libctest: '
+    patterns = {
+        'begin': re.compile(prefix + 'begin ' + identity + r' env=(\S+) alias=(\S+)'),
+        'prepare': re.compile(prefix + 'prepare ' + identity +
+            r' status=(ok|failed) dir=(new|borrowed|none) dir_dev=(\d+) dir_ino=(\d+) dir_type=(\d+)'
+            r' link=(new|borrowed|none) link_dev=(\d+) link_ino=(\d+) link_type=(\d+) target=(\S+)'
+            r' tmp=(new|borrowed|none) tmp_dev=(\d+) tmp_ino=(\d+) tmp_type=(\d+)'),
+        'lifetime': re.compile(prefix + 'lifetime ' + identity + r' writer=(-?\d+) cloexec=(-?\d+)'),
+        'runner': re.compile(prefix + 'runner ' + identity + r' raw=(-?\d+) exit=(\d+)'),
+        'cleanup': re.compile(prefix + 'cleanup ' + identity + r' status=(ok|failed|deferred)'
+                              r' children=(closed|not-started|deferred)'),
+        'end': re.compile(prefix + 'end ' + identity + r' status=([01])'),
+        'error': re.compile(prefix + 'error ' + identity + r' stage=([a-z-]+) rc=(-?\d+)'),
+    }
+    stages, protocol, setup = {}, [], []
+    for record in records:
+        for stage, pattern in patterns.items():
+            match = pattern.fullmatch(record['text'])
+            if match:
+                stages.setdefault(stage, []).append((record['line'], match.groups()))
+                if not record['complete']:
+                    protocol.append(f'line {record["line"]}: incomplete launcher record')
+                if stage == 'error':
+                    setup.append(record)
+                    protocol.append(f'line {record["line"]}: launcher error reported')
+                break
+        else:
+            protocol.append(f'line {record["line"]}: foreign or malformed launcher record')
+    required = ('begin', 'prepare', 'lifetime', 'runner', 'cleanup', 'end')
+    for stage in required:
+        if len(stages.get(stage, [])) != 1:
+            protocol.append(f'expected one launcher {stage}, got {len(stages.get(stage, []))}')
+    single = {name: rows[0] for name, rows in stages.items() if len(rows) == 1}
+    alias = ALIASES[profile] if (libc, mode) == ('musl', 'dynamic') else 'none'
+    if 'begin' in single and single['begin'][1] != (launch_environment(libc, mode), alias):
+        protocol.append('launcher environment or interpreter alias differs from selected contract')
+    if 'prepare' in single:
+        values = single['prepare'][1]
+        status, directory, dev, ino, kind, link, ldev, lino, lkind, target, temporary, tdev, tino, tkind = values
+        if status != 'ok':
+            protocol.append('launcher preparation failed')
+        if alias == 'none':
+            if values[:10] != ('ok', 'none', '0', '0', '0', 'none', '0', '0', '0', 'none'):
+                protocol.append('unexpected objects in alias-free launch')
+        elif (directory not in ('new', 'borrowed') or link not in ('new', 'borrowed') or
+              int(ino) <= 0 or int(lino) <= 0 or kind != '16384' or lkind != '40960' or
+              target != '/musl/lib/libc.so' or (directory == 'new' and link == 'borrowed')):
+            protocol.append('invalid launcher object ownership, identity, type or target')
+        if temporary not in ('new', 'borrowed') or int(tino) <= 0 or tkind != '16384':
+            protocol.append('temporary directory ownership, identity or type invalid')
+    if 'lifetime' in single:
+        writer, cloexec = map(int, single['lifetime'][1])
+        if not 3 <= writer <= 0x7fffffff or cloexec != 0:
+            protocol.append('inherited lifetime writer fd or non-CLOEXEC state invalid')
+    runner_exit = raw_status = None
+    if 'runner' in single:
+        raw_status, runner_exit = map(int, single['runner'][1])
+        decoded = (255 if raw_status < 0 else 128 + (raw_status & 127) if raw_status & 127
+                   else (raw_status >> 8) & 255)
+        if raw_status < -1 or raw_status > 65535 or runner_exit != decoded:
+            protocol.append('launcher runner raw status and decoded exit contradict')
+        if (raw_status, runner_exit) != (256, 1):
+            protocol.append('fixed original runner must have raw=256 exit=1')
+    if 'cleanup' in single and single['cleanup'][1] != ('ok', 'closed'):
+        protocol.append('launcher cleanup or inherited lifetime-pipe EOF not established')
+    if 'end' in single and single['end'][1] != ('0',):
+        protocol.append('launcher reported failure')
+    if all(name in single for name in required) and len(starts) == len(ends) == len(parents) == 1:
+        order = [single['begin'][0], single['prepare'][0], single['lifetime'][0], starts[0], ends[0],
+                 single['runner'][0], single['cleanup'][0], single['end'][0], parents[0]['line']]
+        if order != sorted(set(order)):
+            protocol.append('launcher/original runner/native parent records are out of order')
+    return dict(protocol=protocol, setup=setup, runner_exit=runner_exit, raw_status=raw_status)
 
 
 def digest(path):
@@ -92,7 +178,7 @@ def extract_inputs(profile, disk, out, libcs):
     return inputs
 
 
-def parse_transcript(data, profile, libc, mode, row):
+def parse_transcript(data, profile, libc, mode, row, *, launcher=False):
     """Require a unique complete original START/END and native exit record.
 
     Do not strip arbitrary prefixes, whitespace, isolated CR, foreign records or
@@ -101,11 +187,12 @@ def parse_transcript(data, profile, libc, mode, row):
     case, entry = row['case'], f'entry-{mode}.exe'
     start = f'========== START {entry} {case} =========='
     end = f'========== END {entry} {case} =========='
-    parent_pattern = re.compile(r'linux-run: /basic_prep exit=(-?\d+)')
+    parent_path = '/linux_libctest' if launcher else '/basic_prep'
+    parent_pattern = re.compile(r'linux-run: ' + re.escape(parent_path) + r' exit=(-?\d+)')
     failure_pattern = re.compile(r'FAIL ' + re.escape(case) + r' \[(.+)\]')
     state, starts, ends = 'before', [], []
     passes, failures, parents, protocol, setup, body_errors, faults, calls = [], [], [], [], [], [], [], []
-    fragments = []
+    fragments, launch_records = [], []
     lines = data.decode('utf-8', errors='replace').split('\n')
     for number, raw in enumerate(lines, 1):
         complete = number < len(lines)
@@ -141,6 +228,10 @@ def parse_transcript(data, profile, libc, mode, row):
                 protocol.append(f'line {number}: misplaced or incomplete native exit')
         elif 'linux-run:' in line:
             protocol.append(f'line {number}: unexpected native launcher record')
+        if 'linux-libctest' in line:
+            launch_records.append(dict(line=number, text=line, rawline=raw, complete=complete))
+            if not launcher:
+                protocol.append(f'line {number}: unexpected optional launcher record in baseline')
         source_error = SOURCE_ERROR.search(line)
         kernel_tokens = list(re.finditer(r'linux syscall ', line))
         fragment = None
@@ -171,7 +262,16 @@ def parse_transcript(data, profile, libc, mode, row):
         protocol.append(f'expected unique START/END, got {len(starts)}/{len(ends)}')
     if len(parents) != 1:
         protocol.append(f'expected one native exit, got {len(parents)}')
-    elif parents[0]['code'] != 1:
+    elif parents[0]['code'] != (0 if launcher else 1):
+        protocol.append(f'native parent expected exit={0 if launcher else 1}, got {parents[0]["code"]}')
+    runner_exit = parents[0]['code'] if len(parents) == 1 and not launcher else None
+    raw_status = None
+    if launcher:
+        launch = launcher_protocol(launch_records, profile, libc, mode, case, starts, ends, parents)
+        protocol.extend(launch['protocol'])
+        setup.extend(launch['setup'])
+        runner_exit, raw_status = launch['runner_exit'], launch['raw_status']
+    elif len(parents) == 1 and parents[0]['code'] != 1:
         protocol.append(f'fixed original runner must return 1, got {parents[0]["code"]}')
     if len(passes) > 1 or (passes and failures):
         protocol.append('duplicate Pass! or contradictory Pass!/FAIL')
@@ -205,7 +305,9 @@ def parse_transcript(data, profile, libc, mode, row):
                 setup_diagnostics=setup, body_diagnostics=body_errors, protocol_errors=protocol,
                 diagnostic_fragments=fragments,
                 pass_records=passes, failure_records=failures, guest_faults=faults,
-                runner_exit=parents[0]['code'] if len(parents) == 1 else None,
+                runner_exit=runner_exit, runner_raw_status=raw_status,
+                launcher_exit=parents[0]['code'] if launcher and len(parents) == 1 else None,
+                launch_mode='launcher' if launcher else 'baseline', launcher_records=launch_records,
                 body_raw_exit=None, body_raw_exit_status='not-directly-collected',
                 unimplemented_syscalls=sorted(set(calls)), common_blocker=blocker,
                 reference_scoring='not-run')
@@ -213,11 +315,11 @@ def parse_transcript(data, profile, libc, mode, row):
 
 def not_run(profile, libc, mode, row, reason):
     return dict(profile=profile, libc=libc, mode=mode, **row, status='not-run',
-                body_status='not-run', setup_status='not-run', runner_exit=None,
+                body_status='not-run', setup_status='not-run', runner_exit=None, launcher_exit=None,
                 body_raw_exit=None, reason=reason)
 
 
-def run_group(profile, disk, out, libc, mode, manifest, timeout):
+def run_group(profile, disk, out, libc, mode, manifest, timeout, *, baseline=False):
     out.mkdir(parents=True, exist_ok=True)
     qemu = command(profile, 1, disk=str(disk))
     config = dict(line.split('=', 1) for line in
@@ -225,7 +327,11 @@ def run_group(profile, disk, out, libc, mode, manifest, timeout):
     native = ROOT / config['FS_IMAGE']
     before = digest(native)
     write_json(out / 'command.json', dict(qemu=qemu, cwd=f'/{libc}',
-               environment='basic_prep passes envp=NULL; unchanged baseline invocation',
+               launch_mode='baseline' if baseline else 'launcher',
+               environment='empty' if baseline else launch_environment(libc, mode),
+               interpreter_alias=ALIASES[profile] if not baseline and (libc, mode) == ('musl', 'dynamic') else None,
+               inherited_lifetime_writer=not baseline,
+               temporary_directory=None if baseline else '/tmp (identity/ownership checked)',
                io='QEMU console combines guest stdout/stderr; raw bytes preserved'))
     rows, guest, problem, blocker = [], None, None, None
     selected = manifest['commands'][mode]
@@ -236,18 +342,20 @@ def run_group(profile, disk, out, libc, mode, manifest, timeout):
             if blocker:
                 rows.append(not_run(profile, libc, mode, row, blocker))
                 continue
-            invocation = f'linux_run /basic_prep /{libc}/runtest.exe -w {row["entry"]} {row["case"]}'
+            invocation = (f'linux_run /basic_prep /{libc}/runtest.exe -w {row["entry"]} {row["case"]}'
+                          if baseline else f'linux_run /linux_libctest {libc} {mode} {row["case"]}')
             offset, started, error = len(guest.data), time.monotonic(), None
             try:
                 guest.send(invocation)
-                guest.expect(b'linux-run: /basic_prep exit=', timeout)
+                guest.expect(b'linux-run: /basic_prep exit=' if baseline else
+                             b'linux-run: /linux_libctest exit=', timeout)
                 guest.expect(b'\n', 5)
                 guest.expect(b'$ ', 10)
             except Exception as failure:
                 error = str(failure)[-2000:]
             raw = bytes(guest.data[offset:])
             (out / (row['case'] + '.log')).write_bytes(raw)
-            result = parse_transcript(raw, profile, libc, mode, row)
+            result = parse_transcript(raw, profile, libc, mode, row, launcher=not baseline)
             result.update(command=invocation, elapsed_seconds=time.monotonic() - started,
                           log=row['case'] + '.log', log_sha256=hashlib.sha256(raw).hexdigest(),
                           input_sha256={name: info['sha256'] for name, info in manifest['files'].items()})
@@ -258,7 +366,7 @@ def run_group(profile, disk, out, libc, mode, manifest, timeout):
             blocker = result['common_blocker']
             print(f'{profile} {libc} {mode} {row["case"]}: {result["status"]}; '
                   f'body={result["body_status"]}; setup={result["setup_status"]}; '
-                  f'runner={result["runner_exit"]}', flush=True)
+                  f'runner={result["runner_exit"]}; launcher={result["launcher_exit"]}', flush=True)
     except Exception as failure:
         problem = str(failure)[-2000:]
     finally:
@@ -287,6 +395,8 @@ def main():
     parser.add_argument('--mode', default='both', choices=('both',) + MODES)
     parser.add_argument('--timeout', default=35, type=float)
     parser.add_argument('--extract-only', action='store_true')
+    parser.add_argument('--baseline', action='store_true',
+                        help='use original basic_prep empty-env invocation; default uses linux_libctest')
     args = parser.parse_args()
     if not 5 < args.timeout <= 300:
         parser.error('host timeout must be >5 and <=300 seconds; original runner timeout remains 5')
@@ -309,7 +419,7 @@ def main():
     for mode in modes:
         for libc in libcs:
             groups.append(run_group(args.profile, args.disk, args.logs / libc / mode,
-                                    libc, mode, inputs[libc], args.timeout))
+                                    libc, mode, inputs[libc], args.timeout, baseline=args.baseline))
             write_json(args.logs / 'results.json', groups)
     rows = [row for group in groups for row in group['rows']]
     passed = all(group['status'] == 'passed' for group in groups)
@@ -319,6 +429,7 @@ def main():
                body_passed=sum(row['body_status'] == 'passed' for row in rows),
                not_run=sum(row['status'] == 'not-run' for row in rows), cpus=1, jobs=1,
                modes=list(modes), libcs=list(libcs), reference_scoring='not-run',
+               launch_mode='baseline' if args.baseline else 'launcher',
                scope='five original invocations per combination; not full static107/dynamic110'))
     return int(not passed)
 
