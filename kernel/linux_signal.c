@@ -6,6 +6,7 @@
 #include "proc.h"
 #include "defs.h"
 #include "linux_signal.h"
+#include "boot/boot.h"
 
 #define SIGNAL_BIT(sig) (1UL << ((sig) - 1))
 #define UNBLOCKABLE (SIGNAL_BIT(LINUX_SIGKILL) | SIGNAL_BIT(LINUX_SIGSTOP))
@@ -488,6 +489,88 @@ save_info(struct signal_info *info, int sig, struct linux_signal_info *pending)
       info->data.child.utime = pending->utime;
       info->data.child.stime = pending->stime;
     }
+  }
+}
+
+struct signal_wait_time { long sec, nsec; };
+_Static_assert(sizeof(struct signal_wait_time) == 16, "sigtimedwait timespec64");
+
+static int
+signal_wait_expired(uint64 start, const struct signal_wait_time *requested)
+{
+  uint64 elapsed = r_time() - start, hz = clock_frequency();
+  uint64 sec = elapsed / hz, nsec = clock_ticks_to_ns(elapsed % hz);
+  return sec > (uint64)requested->sec ||
+         (sec == (uint64)requested->sec && nsec >= (uint64)requested->nsec);
+}
+
+uint64
+sys_linux_rt_sigtimedwait(void)
+{
+  uint64 setaddr, infoaddr, timeaddr, size, wanted;
+  argaddr(0, &setaddr); argaddr(1, &infoaddr);
+  argaddr(2, &timeaddr); argaddr(3, &size);
+  if (size != sizeof(wanted)) return -22;
+  struct proc *p = myproc();
+  if (read_user(p, &wanted, setaddr, sizeof(wanted)) < 0) return -14;
+  struct signal_wait_time requested = {0};
+  if (timeaddr) {
+    if (read_user(p, &requested, timeaddr, sizeof(requested)) < 0) return -14;
+    if (requested.sec < 0 || requested.nsec < 0 || requested.nsec >= 1000000000L)
+      return -22;
+  }
+  // A bit per ordinary signal cannot represent realtime queued instances.
+  if (wanted >> LAST_ORDINARY_SIGNAL) return -95;
+  wanted = clean_mask(wanted);
+  uint64 start = r_time();
+  for (;;) {
+    // The clock wakes &ticks under tickslock, then p.lock. Signal enqueue
+    // already clears chan under p.lock even for blocked wanted signals.
+    if (timeaddr) acquire(&tickslock);
+    acquire(&p->lock);
+    uint64 ready = p->signals.pending & wanted;
+    // Linux next_signal prioritizes its synchronous ordinary-signal set.
+    uint64 synchronous = ready & (SIGNAL_BIT(4) | SIGNAL_BIT(5) | SIGNAL_BIT(7) |
+                                  SIGNAL_BIT(8) | SIGNAL_BIT(11) | SIGNAL_BIT(31));
+    if (synchronous) ready = synchronous;
+    int sig = 0;
+    for (int n = 1; n <= LAST_ORDINARY_SIGNAL; n++)
+      if (ready & SIGNAL_BIT(n)) { sig = n; break; }
+    if (sig) {
+      struct linux_signal_info pending = p->signals.info[sig - 1];
+      p->signals.pending &= ~SIGNAL_BIT(sig);
+      memset(&p->signals.info[sig - 1], 0, sizeof(pending));
+      p->chan = 0;
+      release(&p->lock);
+      if (timeaddr) release(&tickslock);
+      // Like Linux, output EFAULT occurs after consumption. Do not discard
+      // wait4's independent child-state event when consuming SIGCHLD here.
+      if (infoaddr) {
+        struct signal_info info = {0};
+        save_info(&info, sig, &pending);
+        if (write_user(p, infoaddr, &info, sizeof(info)) < 0) return -14;
+      }
+      return sig;
+    }
+    int error = 0;
+    // A zero timeout is a poll, not an interruptible sleep: Linux returns
+    // EAGAIN when no wanted signal is ready, even if another is deliverable.
+    if (timeaddr && !requested.sec && !requested.nsec) error = -11;
+    else if (p->killed || pending_locked(p)) error = -4;
+    else if (timeaddr && signal_wait_expired(start, &requested)) error = -11;
+    if (error) {
+      p->chan = 0;
+      release(&p->lock);
+      if (timeaddr) release(&tickslock);
+      return error;
+    }
+    // Check wanted pending and register the wait in one p.lock interval.
+    // Reusing sleep_prepare_interruptible would miss a blocked SIGCHLD in
+    // the gap and could overwrite a wakeup. sleep checks the registered chan.
+    p->chan = timeaddr ? (void *)&ticks : (void *)&p->signals;
+    release(&p->lock);
+    if (timeaddr) release(&tickslock);
+    sleep();
   }
 }
 

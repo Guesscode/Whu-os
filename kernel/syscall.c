@@ -237,6 +237,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_rt_sigaction] = sys_linux_rt_sigaction,
   [LINUX_SYS_rt_sigprocmask] = sys_linux_rt_sigprocmask,
   [LINUX_SYS_rt_sigpending] = sys_linux_rt_sigpending,
+  [LINUX_SYS_rt_sigtimedwait] = sys_linux_rt_sigtimedwait,
   [LINUX_SYS_rt_sigreturn] = sys_linux_rt_sigreturn,
   [LINUX_SYS_gettimeofday] = sys_linux_gettimeofday,
   [LINUX_SYS_times] = sys_linux_times,

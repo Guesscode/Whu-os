@@ -61,6 +61,7 @@
 #define LINUX_SYS_rt_sigaction 134
 #define LINUX_SYS_rt_sigprocmask 135
 #define LINUX_SYS_rt_sigpending 136
+#define LINUX_SYS_rt_sigtimedwait 137
 #define LINUX_SYS_rt_sigreturn 139
 #define LINUX_SYS_times       153
 #define LINUX_SYS_uname       160

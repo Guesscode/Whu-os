@@ -80,6 +80,7 @@ uint64 sys_linux_rt_sigaction(void);
 uint64 sys_linux_rt_sigprocmask(void);
 uint64 sys_linux_rt_sigpending(void);
 uint64 sys_linux_rt_sigsuspend(void);
+uint64 sys_linux_rt_sigtimedwait(void);
 uint64 sys_linux_rt_sigreturn(void);
 uint64 sys_linux_kill(void);
 
