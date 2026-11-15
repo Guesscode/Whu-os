@@ -66,6 +66,13 @@ int ext4_ro_pread(const struct ext4_ro_volume *volume,
                   const struct ext4_ro_inode *inode, unsigned long long offset,
                   void *data, unsigned int length, void *scratch,
                   unsigned int *actual);
+// open returns the final inode without following symlinks. readlink copies
+// at most length raw target bytes, sets actual, and never appends a NUL.
+// Supports bounded fast links and the existing extent format; pread remains
+// restricted to regular files. The same scratch/non-overlap contract applies.
+int ext4_ro_readlink(const struct ext4_ro_volume *volume,
+                     const struct ext4_ro_inode *inode, void *data,
+                     unsigned int length, void *scratch, unsigned int *actual);
 
 struct ext4_ro_dirent {
   unsigned int inode;

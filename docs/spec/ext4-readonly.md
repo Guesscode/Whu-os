@@ -1,82 +1,77 @@
-# 初赛 ext4 只读接入契约
+# 官方测试盘的 ext4 只读契约
 
-## 已验证的镜像事实
+实现为 `kernel/ext4_ro.c`、`ext4_read.c` 和 `virtio_ro.c`。Linux 文件访问、exec 和
+ext4 PRIVATE 映射已经消费该读取器；这不是完整 VFS、可写 ext4 或不可信镜像执行门禁。
+实际资源路径/来源/SHA 以[资源清单](test-inventory.md)为准，实测结果见[状态表](official-test-status.md)。
 
-本地输入为 `/home/beckham/Projects/Kernel_Competition/Whu-os/images/oscomp-preliminary-riscv64.img`，
-直接是 ext4 文件系统而非分区表；实际接入仍须验证 superblock，不凭路径猜格式。
-通过宿主机只读工具检查，当前镜像 block size 4096、inode size 256、group
-描述符 64 字节；特性包含 `extent`、`64bit`、`flex_bg`、`dir_index`、
-`filetype`、`metadata_csum` 和 `has_journal`，状态 clean。根目录包含
-`musl`、`glibc`，例如 `/musl/date.lua` 为常规文件。
+## 资源与特性
 
-## 当前可用入口
+官方盘为无分区表的裸 ext4。已核验输入使用 4 KiB block、256 字节 inode、64 字节
+group descriptor，包含 extent、64bit、flex_bg、dir_index、filetype、metadata_csum
+和 has_journal，状态 clean；根目录有 musl/glibc。实际打开仍检查 superblock，
+不能仅凭文件名推断格式或用另一个年份/架构的盘替代。
 
-```sh
-XV6_EXT4_IMAGE=/home/beckham/Projects/Kernel_Competition/Whu-os/images/oscomp-preliminary-riscv64.img \
-  ./scripts/xv6-baseline.sh
-```
+几何解析器接受只读回调和设备容量，检查长度、范围、块数与特性位；仅接收受支持的
+4 KiB extent 格式，要求 metadata_csum、已知 checksum 算法和 clean 状态，拒绝未知
+incompat、待 journal recovery 等不支持输入。只读访问不重放日志，也不写回官方盘。
 
-运行器将输入文件只读绑定到容器 `/oscomp/disk.img`，QEMU 把它以
-`readonly=on` 连接到 `virtio-mmio-bus.1`；`bus.0` 仍为临时 xv6 盘。
-不传 `XV6_EXT4_IMAGE` 时不附加第二盘。基线只验证 xv6 原生 `opentest`。
-内核在首进程上下文从第二盘读取 superblock、根目录中的 `musl` 与 `glibc`，
-并读取 `/musl/date.lua`。日志中的 `ext4-ro: geometry` 只验证几何；必须另外
-检查目录和文件结果。
+## 块层与缓存
 
-`kernel/ext4_ro.c` 的 superblock 几何解析器不依赖块驱动，接受只读回调和
-设备容量；当前只接受 4 KiB、extent 及受支持 incompat 位，拒绝脏状态或
-待 journal recovery。几何解析校验 superblock checksum，但不校验其他
-元数据，不得将其成功当成完整挂载验证。宿主机测试使用 `O_RDONLY`：
+日常画像官方盘为 x1、自有辅助盘为 x0；提交画像官方盘为 x0、辅助盘为 x1。
+设备角色由[平台契约](platform-submission.md)确定，不以固定物理编号推断 Linux 设备名。
+RV 适配真实 MMIO version 1/2，LA 走 PCI transport；软件只读不要求设备宣告 RO feature。
 
-```sh
-mkdir -p logs/tmp
-exe=$(mktemp "$PWD/logs/tmp/ext4-geometry.XXXXXX")
-cc -std=c11 -Wall -Wextra -Werror -I. scripts/ext4-geometry-test.c kernel/ext4_ro.c -o "$exe"
-"$exe" /home/beckham/Projects/Kernel_Competition/Whu-os/images/oscomp-preliminary-riscv64.img
-```
+`virtio_ro` 与原生盘队列分离，只提供有容量/溢出检查的只读字节接口。单个 sleeplock
+串行请求，关闭该队列中断，在进程上下文轮询、主动 yield，并按真实 `clock_frequency()`
+限制单请求等待。检查完成序号、描述符 ID、设备状态和 512 字节数据加 1 字节状态的
+完成长度；错误或超时使设备下线，清缓存 valid 并返回错误，不继续复用失败结果。
+调用失败时缓冲可能含前缀，调用者必须检查返回码。
 
-## 当前块层边界
+最多 64 个 4 KiB read-through LRU 数据页由同一只读 owner 锁保护。分配、完整填充、
+发布顺序不能颠倒；设备末页按真实容量处理，ENOMEM 回退真实逐扇区读取。
+保留的数据页计入 Buffers，缓存只适用于固定、永久只读源，不承担可写 FAT 的一致性。
+只读挂载不能阻止宿主其他进程修改底层文件；运行验收须保护原盘并核对前后散列。
+未来允许设备更换时，卷、inode 和缓存必须绑定快照/设备代际，不能沿用旧校验结果。
 
-`virtio_ro` 是独立于原生盘和 `bread` 的第二设备后端，仅暴露内核只读字节
-接口，检查容量和溢出并通过 MMIO selector 协商 RO 及 VERSION_1 特性；
-不提供写入口。采用单队列与休眠锁串行请求，关闭队列中断，在进程上下文
-有界轮询并主动让出 CPU；检查完成序号、描述符 ID、状态和设备写入长度
-（512 字节数据加 1 字节状态），错误或超时使设备下线并返回错误。调用失败时
-接收缓冲区可能含部分数据，调用方必须丢弃。
-当前超时依赖 QEMU virt 的 10 MHz timebase，尚未适配其他机器。
+## 文件、路径与生命周期
 
-缺盘不影响 xv6；真实初赛盘、坏 superblock 和缺盘已进行启动单测。通过
-`XV6_EXT4_IMAGE=<镜像路径> ./scripts/xv6-ro-fault-test.sh` 在容器临时副本
-注入短完成、错误 ID 和错误状态，验证错误传播、设备下线和拒绝重试；故障
-注入不能复用普通构建产物。仍需测试设备超时、并发读取和原生盘同时访问；
-今后若使用中断方式，
-须正确映射 PLIC IRQ，不能混淆设备号和 IRQ。
+读取器按真实几何处理 group、inode、extent 树、目录项和磁盘范围，支持路径查找、
+目录枚举、普通文件、EOF、稀疏/未写 extent 的零读取。拒绝不支持的 inline、加密、压缩等
+格式；不通过截断或忽略未知结构生成成功对象。尾随斜杠与中间分量必须是目录。
 
-## 当前 ext4 边界
+`ext4_ro_readlink` 只读最终链接，不 follow、不补 NUL；支持无外部 xattr/data-block
+解释歧义的 fast link 和现有 extent-backed 长链接。公共 namespace walker 负责
+相对/绝对目标与最多 40 次 follow；FAT/proc/upper/lower 的路由不是读取器内部的 VFS。
+缺少可选官方盘可作为 namespace miss；设备曾存在后发生初始化或读取失败仍为 EIO，
+不能据此创建 upper 同名对象来掩盖下层故障。
 
-只读解析器不调用 xv6 的 `namei` 或 `bwrite`，按 superblock 几何处理 64 位
-group 元数据和 extent 树。支持路径查找、目录枚举、普通文件读取、EOF，
-空洞及未写 extent 按零读取；对 inline data、加密以及未知 ro-compat 特性
-明确拒绝。目录项长度、对齐、inode、名字长度、extent 节点和磁盘块范围会
-做部分校验。Linux 文件访问和 exec 已接入该读取器，但不是完整 VFS。尾随
-斜杠和中间路径分量在读取器中要求目录；Linux 路径规范化尚有语义限制。
-调用失败时输出可能包含已读取的前缀，调用者须检查返回码。
+exec 与文件映射必须持有真实文件身份并传播读取失败；映射不通过路径字符串重新打开文件，
+不修改共享 fd 偏移，也不向官方盘写回。ext4 仅支持 PRIVATE 映射，详见
+[ELF](linux-dynamic-elf.md)与[映射](linux-memory-mapping.md)。
 
-本镜像带 metadata checksum：superblock 和组描述符已校验，但 inode、目录
-及 extent 元数据校验尚未完整实现。当前 exec 使用这些未完整校验的元数据，
-**只适用于可信测试镜像，不适用于不可信或损坏镜像**；这尚未满足
-`docs/spec/ext4-metadata-checksum.md` 所述的安全门禁。只读不等于可以忽略待恢复日志：遇到
-需要 journal recovery 的镜像应拒绝，不进行重放。块缓存引用和锁不能跨
-回调/错误路径泄漏。
+## 元数据校验的真实边界
 
-## 后续验收
+当前 CRC32C 已验证 superblock 和所访问的完整 group descriptor，使用其真实 UUID、
+group 编号、覆盖长度和校验字段规则。inode、目录块及外部 extent 节点的 checksum
+仍未完整验证。结构/范围检查、文件内容与宿主相同或整盘散列匹配，都不等于完整元数据校验。
+**当前 exec 仍消费这些未完整校验的元数据，只适用于可信测试镜像，不支持不可信或损坏镜像。**
 
-1. 显示第二块盘及容量，读 superblock，确认没有提交写请求；测试缺盘、
-   块边界、I/O 错误及两个盘同时工作。
-2. 已从内核查找根目录的 `musl`、`glibc` 并读取 `/musl/date.lua`，执行
-   `XV6_EXT4_IMAGE=<镜像路径> ./scripts/xv6-ext4-file-test.sh` 与 `debugfs`
-   逐字节比较并检查镜像哈希。宿主接口测试覆盖 EOF、目录和 extent 损坏及
-   I/O 错误；仍需覆盖跨块文件、所有目录项及更多损坏元数据。
-3. 运行 xv6 原生单测，不把它当作完整回归；记录日志和测试范围。
-4. 前后对原始评测镜像校验哈希，确认完全不变；后续访问官方测试还需另行
-   设计用户态路径与 Linux ABI，不能把这个切片当作官方测试通过。
+后续扩大到不可信输入前，需要单独批准并完成以下门禁；本次文档归并未实现它：
+
+1. 按真实 ext4 特性补齐 inode、目录块和外部 extent checksum，在消费结构前完成校验；
+   明确支持或拒绝 metadata_csum_seed、inode/descriptor 大小及算法，不用普通 CRC32 替代 CRC32C。
+2. 将校验状态绑定卷/对象/稳定设备，执行加载器只接收全部所需元数据校验成功的对象；
+   缺失校验、校验失败、I/O、设备变化或未知格式均拒绝，不回退未校验执行。
+   若普通枚举/读取另允许未校验数据，接口必须明确区分，不能包装成已验证执行对象。
+3. 使用独立镜像副本做 superblock、group、inode、目录、外部 extent 和 checksum 字段
+   单点损坏及截断、I/O/脏日志/缓存失效/并发验证，保留独立向量和正反例；源盘前后 SHA 不变。
+
+checksum 用于发现损坏，不是数字签名、来源认证或文件内容的防篡改保证。
+攻击者能同时修改元数据和校验值时，仍可制造一致文件系统。
+
+## 验证入口
+
+资源校验、当前 Docker/官方盘运行方式见[资源清单](test-inventory.md)。现有
+`scripts/ext4-geometry-test.c`、`ext4-reader-test.c`、`ext4-sparse-test.c` 可检查解析与错误边界，
+`scripts/xv6-ro-fault-test.sh` 在私有构建中注入短完成、错误 ID/状态；不能据这些脚本存在
+宣称缺失校验或所有故障已覆盖。每次实际命令、源/工具/盘散列和结果须独立记录。

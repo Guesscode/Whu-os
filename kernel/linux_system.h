@@ -1,0 +1,38 @@
+#ifndef WHU_LINUX_SYSTEM_H
+#define WHU_LINUX_SYSTEM_H
+
+#include "types.h"
+struct file;
+
+struct linux_process_info {
+  int pid, ppid;
+  char state, name[16];
+  uint64 user_ticks, system_ticks, child_user_ticks, child_system_ticks;
+  uint64 start_clock, vm_bytes, resident_pages;
+};
+int linux_process_info(int, struct linux_process_info *);
+int linux_process_next(int);
+void linux_load_tick(uint);
+uint linux_system_processes(uint64 loads[3]);
+uint linux_cached_pages(void);
+
+enum { PROC_ROOT=1, PROC_PID, PROC_STAT, PROC_MEMINFO, PROC_MOUNTS,
+       PROC_SELF, PROC_EXE };
+// Proc file contents are bounded per-open snapshots. SELF is a dynamic link;
+// EXE follows the current task's pinned object, never its displayed pathname.
+int linux_proc_lookup(const char*, int*, int*);
+int linux_proc_exe_get(int, struct file**);
+int linux_proc_exe_copy(struct file*, int);
+int linux_proc_readlink(int, int, char*, uint);
+int linux_proc_open(struct file*, int, int);
+int linux_proc_read(struct file*, uint64, int);
+int linux_proc_getdents(struct file*, uint64, uint64);
+int linux_proc_stat(struct file*, uint64*, uint*, uint64*);
+uint64 sys_linux_sysinfo(void);
+uint64 sys_linux_syslog(void);
+uint64 sys_linux_prlimit64(void);
+uint64 sys_linux_getrandom(void);
+int kernel_log_read(uint64, int);
+int kernel_log_size(void);
+int linux_mounts_text(char *, uint);
+#endif

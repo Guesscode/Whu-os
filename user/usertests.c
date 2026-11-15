@@ -1812,50 +1812,57 @@ bigfile(char *s)
 }
 
 void
-fourteen(char *s)
+dirnames(char *s)
 {
-  int fd;
-
-  // DIRSIZ is 14.
-
-  if (mkdir("12345678901234") != 0) {
-    printf("%s: mkdir 12345678901234 failed\n", s);
-    exit(1);
-  }
-  if (mkdir("12345678901234/123456789012345") != 0) {
-    printf("%s: mkdir 12345678901234/123456789012345 failed\n", s);
-    exit(1);
-  }
-  fd = open("123456789012345/123456789012345/123456789012345", O_CREATE);
-  if (fd < 0) {
-    printf(
-      "%s: create 123456789012345/123456789012345/123456789012345 failed\n", s);
-    exit(1);
-  }
+  char name[DIRSIZ + 2], other[DIRSIZ + 1], path[MAXPATH], c;
+  for (int i = 0; i < DIRSIZ; i++) name[i] = other[i] = 'n';
+  name[DIRSIZ] = other[DIRSIZ] = 0;
+  other[DIRSIZ - 1] = 'b';
+  if (mkdir(name) < 0) goto bad;
+  strcpy(path, name);
+  strcpy(path + DIRSIZ, "/x");
+  int fd = open(path, O_CREATE | O_RDWR);
+  if (fd < 0 || write(fd, "A", 1) != 1) goto bad;
   close(fd);
-  fd = open("12345678901234/12345678901234/12345678901234", 0);
-  if (fd < 0) {
-    printf("%s: open 12345678901234/12345678901234/12345678901234 failed\n", s);
-    exit(1);
-  }
+  fd = open(other, O_CREATE | O_RDWR);
+  if (fd < 0 || write(fd, "B", 1) != 1) goto bad;
   close(fd);
 
-  if (mkdir("12345678901234/12345678901234") == 0) {
-    printf("%s: mkdir 12345678901234/12345678901234 succeeded!\n", s);
-    exit(1);
-  }
-  if (mkdir("123456789012345/12345678901234") == 0) {
-    printf("%s: mkdir 12345678901234/123456789012345 succeeded!\n", s);
-    exit(1);
-  }
+  // A component longer than the limit must not alias its valid prefix.
+  name[DIRSIZ] = 'x'; name[DIRSIZ + 1] = 0;
+  if (mkdir(name) == 0 || open(name, O_CREATE) >= 0) goto bad;
+  strcpy(path, name);
+  strcpy(path + DIRSIZ + 1, "/x");
+  if (open(path, O_RDONLY) >= 0 || unlink(path) == 0) goto bad;
+  name[DIRSIZ] = 0;
+  strcpy(path, name); strcpy(path + DIRSIZ, "/x");
+  fd = open(path, O_RDONLY);
+  if (fd < 0 || read(fd, &c, 1) != 1 || c != 'A') goto bad;
+  close(fd);
+  fd = open(other, O_RDONLY);
+  if (fd < 0 || read(fd, &c, 1) != 1 || c != 'B') goto bad;
+  close(fd);
 
-  // clean up
-  unlink("123456789012345/12345678901234");
-  unlink("12345678901234/12345678901234");
-  unlink("12345678901234/12345678901234/12345678901234");
-  unlink("123456789012345/123456789012345/123456789012345");
-  unlink("12345678901234/123456789012345");
-  unlink("12345678901234");
+  // Directory records are fixed-size fields, including non-NUL names.
+  fd = open(".", O_RDONLY);
+  if (fd < 0) goto bad;
+  struct dirent de;
+  int found = 0;
+  while (read(fd, &de, sizeof(de)) == sizeof(de)) {
+    if (!de.inum) continue;
+    int equal = 1;
+    for (int i = 0; i < DIRSIZ; i++)
+      if (de.name[i] != other[i]) equal = 0;
+    found += equal;
+  }
+  close(fd);
+  if (found != 1 || unlink(path) < 0 || unlink(name) < 0 || unlink(other) < 0)
+    goto bad;
+  return;
+
+bad:
+  printf("%s: filename boundary or non-aliasing failed\n", s);
+  exit(1);
 }
 
 void
@@ -3004,7 +3011,7 @@ struct test {
   {subdir, "subdir"},
   {bigwrite, "bigwrite"},
   {bigfile, "bigfile"},
-  {fourteen, "fourteen"},
+  {dirnames, "dirnames"},
   {rmdot, "rmdot"},
   {dirfile, "dirfile"},
   {iref, "iref"},

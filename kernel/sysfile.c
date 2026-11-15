@@ -15,6 +15,11 @@
 #include "sleeplock.h"
 #include "file.h"
 #include "fcntl.h"
+#include "boot/boot.h"
+#include "linux_device.h"
+#include "linux_system.h"
+#include "linux_mount.h"
+#include "disk.h"
 
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
@@ -34,42 +39,28 @@ argfd(int n, int *pfd, struct file **pf)
   return 0;
 }
 
-static int
-linux_resolve_at(int dirfd, const char *input, char *path)
-{
-  if (input[0] == '/' || dirfd == -100)
-    return linux_abspath(input, path);
-  struct proc *p = myproc();
-  if (dirfd < 0 || dirfd >= NOFILE || !p->ofile[dirfd]) return -9;
-  struct file *f = p->ofile[dirfd];
-  if (!f->linux_path[0]) return -20;
-  int isdir = 0;
-  if (f->type == FD_INODE) {
-    ilock(f->ip);
-    isdir = f->ip->type == T_DIR;
-    iunlock(f->ip);
-  } else if (f->type == FD_EXT4) {
-    isdir = (f->ext4_inode.mode & 0xf000U) == 0x4000U;
-  }
-  if (!isdir) return -20;
-  return linux_abspath_from(f->linux_path, input, path);
-}
-
 // Allocate a file descriptor for the given file.
 // Takes over file reference from caller on success.
 static int
-fdalloc(struct file *f)
+fdalloc_from(struct file *f, int first)
 {
   int fd;
   struct proc *p = myproc();
 
-  for (fd = 0; fd < NOFILE; fd++) {
+  for (fd = first; fd < p->nofile_cur; fd++) {
     if (p->ofile[fd] == 0) {
       p->ofile[fd] = f;
+      p->cloexec[fd] = 0;
       return fd;
     }
   }
   return -1;
+}
+
+static int
+fdalloc(struct file *f)
+{
+  return fdalloc_from(f, 0);
 }
 
 uint64
@@ -112,7 +103,11 @@ sys_write(void)
   if (argfd(0, 0, &f) < 0)
     return -1;
 
-  return filewrite(f, p, n);
+  int result = filewrite(f, p, n);
+  // Preserve xv6's inode short-write contract. Linux exposes the successful
+  // prefix through its separate syscall handler; pipe/device results stay raw.
+  if (f->type == FD_INODE && result >= 0 && result < n) return -1;
+  return result;
 }
 
 struct linux_dirent64 {
@@ -130,6 +125,33 @@ sys_linux_getdents64(void)
   uint64 addr, count;
   argaddr(1, &addr); argaddr(2, &count);
   if (argfd(0, 0, &f) < 0) return -9;
+  if(f->type==FD_FAT) {
+    if(!(f->fat_node.attr&FAT16_ATTR_DIRECTORY))return -20;
+    if(count>0x7ffff000ULL)count=0x7ffff000ULL;
+    if(addr>~0UL-count)return -14;
+    int done=0,error=0;acquiresleep(&f->ext4_lock);linux_mount_lock(f->mount);
+    while((uint64)done<count) {
+      uint64 cookie=f->off;struct fat16_dirent de;
+      int rc=fat16_readdir(linux_mount_volume(f->mount),&f->fat_node,&cookie,&de);
+      if(rc==1)break;
+      if(rc){error=rc;break;}
+      struct linux_dirent64 out;memset(&out,0,sizeof(out));
+      uint len=strlen(de.name);out.reclen=(19+len+1+7)&~7;
+      out.ino=de.node.entry_offset==FAT16_ROOT_ENTRY?1:de.node.entry_offset/32+2;
+      out.off=cookie;out.type=(de.node.attr&FAT16_ATTR_DIRECTORY)?4:8;
+      safestrcpy(out.name,de.name,sizeof(out.name));
+      if(out.reclen>count-done){if(!done)error=-22;break;}
+      if(copyout(myproc()->pagetable,myproc()->sz,addr+done,(char *)&out,out.reclen)<0){error=-14;break;}
+      f->off=cookie;done+=out.reclen;
+    }
+    linux_mount_unlock(f->mount);releasesleep(&f->ext4_lock);return done?done:error;
+  }
+  if (f->type == FD_PROC) {
+    acquiresleep(&f->ext4_lock);
+    int rc = linux_proc_getdents(f,addr,count);
+    releasesleep(&f->ext4_lock);
+    return rc;
+  }
   if (f->type != FD_INODE) return -20;
   ilock(f->ip);
   int isdir = f->ip->type == T_DIR;
@@ -143,7 +165,10 @@ sys_linux_getdents64(void)
   acquiresleep(&f->ext4_lock);
   while ((uint64)written < count) {
     struct linux_dirent64 entry;
-    uint next = f->off;
+    // This merged-directory cookie has an explicit 32-bit format. Large seeks
+    // must fail rather than silently narrowing to an earlier directory entry.
+    if (f->off > 0xffffffffUL) { error = -22; break; }
+    uint next = (uint)f->off;
     int namelen = 0;
     memset(&entry, 0, sizeof(entry));
     if (!(next & 0x80000000U)) {
@@ -210,7 +235,20 @@ sys_linux_read(void)
   if (!count) return 0;
   if (addr > ~(uint64)0 - count) return -14;
   int n = fileread(f, addr, (int)count);
-  return n < 0 ? -5 : n;
+  return n == -1 ? -5 : n;
+}
+
+uint64
+sys_linux_pread64(void)
+{
+  struct file *f;
+  uint64 address, count, position;
+  argaddr(1, &address); argaddr(2, &count); argaddr(3, &position);
+  if (argfd(0, 0, &f) < 0 || !f->readable) return -9;
+  if (position > 0x7fffffffffffffffUL) return -22;
+  if (count > 0x7ffff000UL) count = 0x7ffff000UL;
+  if (address > ~0UL - count) return -14;
+  return filepread(f, address, (int)count, position);
 }
 
 uint64
@@ -220,6 +258,7 @@ sys_linux_close(void)
   struct file *f;
   if (argfd(0, &fd, &f) < 0) return -9;
   myproc()->ofile[fd] = 0;
+  myproc()->cloexec[fd] = 0;
   fileclose(f);
   return 0;
 }
@@ -240,15 +279,43 @@ sys_linux_dup3(void)
 {
   int oldfd, newfd, flags;
   struct file *f;
-  argint(1, &newfd); argint(2, &flags);
+  argint(0, &oldfd); argint(1, &newfd); argint(2, &flags);
+  if (oldfd == newfd || (flags & ~LINUX_O_CLOEXEC)) return -22;
   if (argfd(0, &oldfd, &f) < 0) return -9;
-  if (newfd < 0 || newfd >= NOFILE) return -9;
-  if (oldfd == newfd || flags != 0) return -22;
+  if (newfd < 0 || (uint)newfd >= myproc()->nofile_cur) return -9;
   struct proc *p = myproc();
   struct file *old = p->ofile[newfd];
   p->ofile[newfd] = filedup(f);
+  p->cloexec[newfd] = !!(flags & LINUX_O_CLOEXEC);
   if (old) fileclose(old);
   return newfd;
+}
+
+uint64
+sys_linux_fcntl(void)
+{
+  int fd, cmd;
+  uint64 arg;
+  struct file *f;
+  if (argfd(0, &fd, &f) < 0) return -9;
+  argint(1, &cmd); argaddr(2, &arg);
+  struct proc *p = myproc();
+  if (cmd == 1) return p->cloexec[fd]; // F_GETFD
+  if (cmd == 2) {                     // F_SETFD ignores undefined flag bits
+    p->cloexec[fd] = arg & 1;
+    return 0;
+  }
+  if (cmd == 3) return filegetflags(f); // F_GETFL: open-file-description state
+  if (cmd == 4) return filesetflags(f, arg); // F_SETFL
+  if (cmd == 0 || cmd == 1030) {      // F_DUPFD / F_DUPFD_CLOEXEC
+    if (arg >= myproc()->nofile_cur) return -22; // includes negative/wide arguments
+    int copy = fdalloc_from(f, (int)arg);
+    if (copy < 0) return -24;
+    filedup(f);
+    p->cloexec[copy] = cmd == 1030;
+    return copy;
+  }
+  return -22;
 }
 
 uint64
@@ -263,46 +330,39 @@ sys_linux_write(void)
   if (!count) return 0;
   if (addr > ~(uint64)0 - count) return -14;
   int n = filewrite(f, addr, (int)count);
-  return n < 0 ? -5 : n == 0 ? -14 : n;
+  return n == -1 ? -5 : n;
 }
 
-// Linux iovec 是两个 64 位字段；先复制并验证所有描述符再产生输出。
-struct linux_iovec {
-  uint64 base;
-  uint64 len;
-};
-
-uint64
-sys_linux_writev(void)
+// Copy every iovec descriptor before any I/O. Data pages are checked as they
+// are consumed, so a later data fault returns the actual transferred prefix.
+static long
+linux_vector_io(int writing)
 {
   struct proc *p = myproc();
   struct file *f;
-  struct linux_iovec *pages[4] = {0};
-  uint64 addr, sum = 0, done = 0;
+  struct file_iovec *pages[FILE_IOV_MAX / FILE_IOV_PER_PAGE] = {0};
+  uint64 addr, count_arg, sum = 0;
   int count, allocated = 0;
   long result = 0;
   argaddr(1, &addr);
-  argint(2, &count);
-  if (argfd(0, 0, &f) < 0 || !f->writable)
+  argaddr(2, &count_arg);
+  if (argfd(0, 0, &f) < 0 || (writing ? !f->writable : !f->readable))
     return -9; // EBADF
-  if (count < 0 || count > 1024)
+  if (count_arg > FILE_IOV_MAX)
     return -22; // EINVAL
+  count = count_arg;
   if (count == 0)
     return 0;
-  // 文件和管道的错误与部分写语义尚未统一，不能假装完整支持。
-  if (f->type != FD_DEVICE || f->major != CONSOLE)
-    return -38; // ENOSYS
-  if (addr > ~(uint64)0 - (uint64)count * sizeof(struct linux_iovec))
+  if (addr > ~(uint64)0 - (uint64)count * sizeof(struct file_iovec))
     return -14; // EFAULT
   for (int i = 0; i < count; i++) {
-    int page = i / (PGSIZE / sizeof(struct linux_iovec));
-    int slot = i % (PGSIZE / sizeof(struct linux_iovec));
+    int page = i / FILE_IOV_PER_PAGE;
     if (!pages[page]) {
-      pages[page] = (struct linux_iovec *)kalloc();
+      pages[page] = (struct file_iovec *)kalloc();
       if (!pages[page]) { result = -12; goto out; } // ENOMEM
       allocated++;
     }
-    struct linux_iovec *v = &pages[page][slot];
+    struct file_iovec *v = file_iov_at(pages, i);
     if (copyin(p->pagetable, p->sz, (char *)v,
                addr + (uint64)i * sizeof(*v), sizeof(*v)) < 0) {
       result = -14; goto out;
@@ -312,32 +372,39 @@ sys_linux_writev(void)
     }
     sum += v->len;
   }
-  // Linux 将单次读写限制在 MAX_RW_COUNT，超过时返回实际写入量。
+  // Linux caps a single transfer at MAX_RW_COUNT, including vector calls.
   if (sum > 0x7ffff000ULL)
     sum = 0x7ffff000ULL;
-  for (int i = 0; i < count && done < sum; i++) {
-    struct linux_iovec *v = &pages[i / (PGSIZE / sizeof(*v))]
-                                  [i % (PGSIZE / sizeof(*v))];
-    uint64 len = v->len < sum - done ? v->len : sum - done;
-    if (!len)
-      continue;
-    if (v->base > ~(uint64)0 - len) {
-      result = done ? (long)done : -14; goto out;
-    }
-    int n = filewrite(f, v->base, (int)len);
-    if (n <= 0) {
-      result = done ? (long)done : (n == 0 ? -14 : -5); // EFAULT/EIO
-      goto out;
-    }
-    done += n;
-    if ((uint64)n != len)
-      break;
-  }
-  result = done;
+  result = filevector(f, pages, count, (int)sum, writing);
+  if (result == -1) result = -5;
 out:
   for (int i = 0; i < allocated; i++)
     kfree(pages[i]);
   return result;
+}
+
+uint64
+sys_linux_readv(void)
+{
+  return linux_vector_io(0);
+}
+
+uint64
+sys_linux_writev(void)
+{
+  return linux_vector_io(1);
+}
+
+uint64
+sys_linux_lseek(void)
+{
+  struct file *f;
+  uint64 delta;
+  int whence;
+  if (argfd(0, 0, &f) < 0) return -9;
+  argaddr(1, &delta);
+  argint(2, &whence);
+  return fileseek(f, (long)delta, whence);
 }
 
 uint64
@@ -349,6 +416,7 @@ sys_close(void)
   if (argfd(0, &fd, &f) < 0)
     return -1;
   myproc()->ofile[fd] = 0;
+  myproc()->cloexec[fd] = 0;
   fileclose(f);
   return 0;
 }
@@ -362,23 +430,146 @@ struct linux_stat {
   long blocks, atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns;
   uint unused[2];
 };
+_Static_assert(sizeof(struct linux_stat) == 128, "Linux generic stat size");
+_Static_assert(__builtin_offsetof(struct linux_stat, mode) == 16, "stat mode offset");
+_Static_assert(__builtin_offsetof(struct linux_stat, size) == 48, "stat size offset");
+_Static_assert(__builtin_offsetof(struct linux_stat, blocks) == 64, "stat blocks offset");
+_Static_assert(__builtin_offsetof(struct linux_stat, atime) == 72, "stat time offset");
 
-static int linux_file_stat(struct file *f,struct linux_stat *st)
+#define LINUX_AT_FDCWD (-100)
+#define LINUX_AT_SYMLINK_NOFOLLOW 0x100
+#define LINUX_AT_EMPTY_PATH 0x1000
+#define LINUX_UTIME_NOW 1073741823L
+#define LINUX_UTIME_OMIT 1073741822L
+
+static int
+linux_metadata_error(int error)
+{
+  if (error == EXT4_RO_NOT_FOUND) return -2;
+  if (error == EXT4_RO_NOT_DIR) return -20;
+  if (error == EXT4_RO_UNSUPPORTED) return -95;
+  return -5;
+}
+
+// Metadata handles own an inode reference, but never own a file-table slot.
+// Resolve before begin_op: the shared resolver manages its own transactions.
+static int
+linux_metadata_at(int dirfd, const char *input, int flags, struct file *metadata)
+{
+  memset(metadata, 0, sizeof(*metadata));
+  if (!input[0]) {
+    if (!(flags & LINUX_AT_EMPTY_PATH)) return -2;
+    if (dirfd != LINUX_AT_FDCWD) {
+      struct proc *p = myproc();
+      if (dirfd < 0 || dirfd >= NOFILE || !p->ofile[dirfd]) return -9;
+      struct file *f = p->ofile[dirfd];
+      metadata->type = f->type;
+      if (f->type == FD_INODE || f->type == FD_DEVICE) metadata->ip = idup(f->ip);
+      else if (f->type == FD_EXT4) {
+        metadata->ext4_volume = f->ext4_volume;
+        metadata->ext4_inode = f->ext4_inode;
+      } else if(f->type==FD_FAT) {
+        metadata->mount=f->mount;linux_mount_get(f->mount);metadata->fat_node=f->fat_node;
+      } else if (f->type == FD_PROC) {
+        metadata->special_kind=f->special_kind;metadata->special_pid=f->special_pid;
+        metadata->special_size=f->special_size;
+      } else if (f->type != FD_PIPE) return -9;
+      return 0;
+    }
+    input = ".";
+  }
+  char path[MAXPATH];
+  int rc = linux_resolve_at_flags(dirfd, input, path,
+                                  !(flags & LINUX_AT_SYMLINK_NOFOLLOW));
+  if (rc) return rc;
+  if (!strncmp(path,"/proc",5) && (!path[5] || path[5]=='/')) {
+    int kind, pid;
+    int e = linux_proc_lookup(path,&kind,&pid);
+    if (e) return e;
+    if (kind == PROC_EXE && !(flags & LINUX_AT_SYMLINK_NOFOLLOW))
+      return linux_proc_exe_copy(metadata, pid);
+    metadata->type = FD_PROC;metadata->special_kind=kind;metadata->special_pid=pid;
+    return 0;
+  }
+  struct linux_mount *mount;struct fat16_node node;
+  int fat=linux_fat_lookup(path,&mount,&node);
+  if(fat!=1) {
+    if(fat)return fat;
+    metadata->type=FD_FAT;metadata->mount=mount;metadata->fat_node=node;
+    return 0;
+  }
+  begin_op();
+  struct inode *ip = linux_overlay_compatible(path) ? namei(path) : 0;
+  end_op();
+  if (ip) {
+    metadata->type = FD_INODE;
+    metadata->ip = ip;
+    return 0;
+  }
+  rc = linux_ext4_open(path, &metadata->ext4_volume, &metadata->ext4_inode);
+  if (rc) return linux_metadata_error(rc);
+  metadata->type = FD_EXT4;
+  return 0;
+}
+
+static void
+linux_metadata_put(struct file *metadata)
+{
+  if(metadata->type==FD_FAT)linux_mount_put(metadata->mount);
+  if (metadata->type == FD_INODE || metadata->type == FD_DEVICE) {
+    begin_op();
+    iput(metadata->ip);
+    end_op();
+  }
+}
+
+static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid)
 {
   memset(st,0,sizeof(*st));
-  if (f->type == FD_EXT4) {
+  if (time_valid) *time_valid = 0;
+  if(f->type==FD_FAT) {
+    linux_mount_lock(f->mount);
+    int e=fat16_refresh(linux_mount_volume(f->mount),&f->fat_node);
+    if(!e) {
+      st->dev=4;st->ino=f->fat_node.entry_offset==FAT16_ROOT_ENTRY?1:f->fat_node.entry_offset/32+2;
+      st->mode=(f->fat_node.attr&FAT16_ATTR_DIRECTORY)?0040755:0100644;
+      if(f->fat_node.attr&FAT16_ATTR_READONLY)st->mode&=~0222;
+      st->nlink=1;st->size=f->fat_node.size;st->blksize=linux_mount_volume(f->mount)->cluster_bytes;
+      uint clusters=0;
+      e=fat16_allocated_clusters(linux_mount_volume(f->mount),&f->fat_node,&clusters);
+      st->blocks=(uint64)clusters*(st->blksize/512);
+      if(f->fat_node.entry_offset==FAT16_ROOT_ENTRY)st->blocks=linux_mount_volume(f->mount)->root_bytes/512;
+      st->atime=f->fat_node.atime;st->mtime=f->fat_node.mtime;
+      if(time_valid)*time_valid=f->fat_node.time_valid&(INODE_TIME_ATIME|INODE_TIME_MTIME);
+    }
+    linux_mount_unlock(f->mount);if(e)return e;
+  } else if (f->type == FD_PROC) {
+    int e = linux_proc_stat(f,&st->ino,&st->mode,(uint64 *)&st->size);
+    if (e) return e;
+    st->dev=3;st->nlink=1;st->blksize=PGSIZE;
+  } else if (f->type == FD_EXT4) {
     struct ext4_ro_inode *in = &f->ext4_inode;
     st->dev = 2; st->ino = in->number; st->mode = in->mode; st->nlink = in->links;
     st->uid = in->uid; st->gid = in->gid; st->size = in->size;
-    st->blksize = 4096; st->blocks = in->blocks;
+    st->blksize = f->ext4_volume.geometry.block_size; st->blocks = in->blocks;
     st->atime = in->atime; st->mtime = in->mtime; st->ctime = in->ctime;
+    if (time_valid) *time_valid = INODE_TIME_ATIME | INODE_TIME_MTIME | INODE_TIME_CTIME;
   } else if (f->type == FD_INODE || f->type == FD_DEVICE) {
     ilock(f->ip);
     st->dev = f->ip->dev; st->ino = f->ip->inum; st->nlink = f->ip->nlink;
     st->mode = (f->ip->type == T_DIR ? 0040000 :
-               f->ip->type == T_DEVICE ? 0020000 : 0100000) | 0777;
+               f->ip->type == T_DEVICE ? 0020000 :
+               f->ip->type == T_BLOCK ? 0060000 : f->ip->type == T_SYMLINK ? 0120000 : 0100000) | f->ip->mode;
     st->size = f->ip->size; st->blksize = BSIZE;
-    st->blocks = (f->ip->size + 511) / 512;
+    st->blocks = iblocks(f->ip);
+    if ((f->ip->type == T_DEVICE || f->ip->type == T_BLOCK)) {
+      uint maj = (ushort)f->ip->major, min = (ushort)f->ip->minor;
+      st->rdev = (min & 255) | ((uint64)maj << 8) | ((uint64)(min & ~255U) << 12);
+    }
+    st->atime = f->ip->atime; st->atime_ns = f->ip->atime_ns;
+    st->mtime = f->ip->mtime; st->mtime_ns = f->ip->mtime_ns;
+    st->ctime = f->ip->ctime; st->ctime_ns = f->ip->ctime_ns;
+    if (time_valid) *time_valid = f->ip->time_valid;
     iunlock(f->ip);
   } else if (f->type == FD_PIPE) {
     st->mode = 0010000 | 0600; st->nlink = 1; st->blksize = PGSIZE;
@@ -389,9 +580,30 @@ uint64 sys_linux_fstat(void)
 {
   struct file *f;uint64 addr;argaddr(1,&addr);
   if(argfd(0,0,&f)<0)return -9;
-  struct linux_stat st;int rc=linux_file_stat(f,&st);if(rc)return rc;
+  struct linux_stat st;int rc=linux_file_stat(f,&st,0);if(rc)return rc;
   struct proc *p=myproc();
   return copyout(p->pagetable,p->sz,addr,(char *)&st,sizeof(st))<0?-14:0;
+}
+
+uint64
+sys_linux_newfstatat(void)
+{
+  int dirfd, flags;
+  uint64 address;
+  char input[MAXPATH];
+  argint(0, &dirfd); argaddr(2, &address); argint(3, &flags);
+  // AT_NO_AUTOMOUNT is accepted: this namespace has no automount triggers.
+  if (flags & ~(LINUX_AT_SYMLINK_NOFOLLOW | LINUX_AT_EMPTY_PATH | 0x800)) return -22;
+  if (argstr(1, input, sizeof(input)) < 0) return -14;
+  struct file metadata;
+  int rc = linux_metadata_at(dirfd, input, flags, &metadata);
+  if (rc) return rc;
+  struct linux_stat st;
+  rc = linux_file_stat(&metadata, &st, 0);
+  linux_metadata_put(&metadata);
+  if (rc) return rc;
+  struct proc *p = myproc();
+  return copyout(p->pagetable, p->sz, address, (char *)&st, sizeof(st)) < 0 ? -14 : 0;
 }
 
 // LoongArch glibc 使用 statx 实现 fstat；复用相同的真实文件元数据。
@@ -408,42 +620,118 @@ _Static_assert(sizeof(struct linux_statx)==256,"Linux statx ABI size");
 _Static_assert(__builtin_offsetof(struct linux_statx,atime)==64,"Linux statx time ABI");
 uint64 sys_linux_statx(void)
 {
-  int dirfd,flags,mask;uint64 address;char input[MAXPATH],path[MAXPATH];
+  int dirfd,flags,mask;uint64 address;char input[MAXPATH];
   argint(0,&dirfd);argint(2,&flags);argint(3,&mask);argaddr(4,&address);
   if(flags&~(0x100|0x800|0x1000|0x6000) || (flags&0x6000)==0x6000 || (uint)mask&0x80000000U)return -22;
-  if(flags&(0x100|0x2000))return -95;
   if(argstr(1,input,sizeof(input))<0)return -14;
-  struct linux_stat st;int rc,external=0;
-  if(!input[0]) {
-    struct proc *p=myproc();
-    if(!(flags&0x1000))return -2;
-    if(dirfd<0 || dirfd>=NOFILE || !p->ofile[dirfd])return -9;
-    struct file *f=p->ofile[dirfd];external=f->type==FD_EXT4;
-    rc=linux_file_stat(f,&st);
-  } else {
-    rc=linux_resolve_at(dirfd,input,path);if(rc)return rc;
-    struct file metadata;memset(&metadata,0,sizeof(metadata));
-    begin_op();
-    struct inode *ip=linux_overlay_compatible(path)?namei(path):0;
-    if(ip){metadata.type=FD_INODE;metadata.ip=ip;}
-    else {
-      metadata.type=FD_EXT4;external=1;
-      rc=linux_ext4_open(path,&metadata.ext4_volume,&metadata.ext4_inode);
-      if(rc){end_op();return -2;}
-    }
-    rc=linux_file_stat(&metadata,&st);
-    if(ip)iput(ip);
-    end_op();
-  }
+  struct file metadata;
+  int rc=linux_metadata_at(dirfd,input,flags,&metadata);
+  if(rc)return rc;
+  struct linux_stat st;uint valid;
+  rc=linux_file_stat(&metadata,&st,&valid);
+  linux_metadata_put(&metadata);
   if(rc)return rc;
   struct linux_statx sx;memset(&sx,0,sizeof(sx));
-  sx.mask=external?0x7ff:0x71f;sx.blksize=st.blksize;
+  sx.mask=0x71f | ((valid&INODE_TIME_ATIME)?0x20:0) |
+          ((valid&INODE_TIME_MTIME)?0x40:0) | ((valid&INODE_TIME_CTIME)?0x80:0);
+  sx.blksize=st.blksize;
   sx.nlink=st.nlink;sx.uid=st.uid;sx.gid=st.gid;sx.mode=st.mode;
   sx.ino=st.ino;sx.size=st.size;sx.blocks=st.blocks;
   sx.atime.sec=st.atime;sx.mtime.sec=st.mtime;sx.ctime.sec=st.ctime;
-  sx.dev_minor=st.dev;
+  sx.atime.nsec=st.atime_ns;sx.mtime.nsec=st.mtime_ns;sx.ctime.nsec=st.ctime_ns;
+  sx.dev_major=(st.dev>>8)&0xfff;sx.dev_minor=(st.dev&255)|((st.dev>>12)&0xffffff00);
+  sx.rdev_major=(st.rdev>>8)&0xfff;sx.rdev_minor=(st.rdev&255)|((st.rdev>>12)&0xffffff00);
   struct proc *p=myproc();
   return copyout(p->pagetable,p->sz,address,(char *)&sx,sizeof(sx))<0?-14:0;
+}
+
+uint64
+sys_linux_faccessat(void)
+{
+  // The old raw syscall has three arguments. Its unused a3 is not flags.
+  int dirfd, mode;
+  char input[MAXPATH];
+  argint(0, &dirfd); argint(2, &mode);
+  if (mode & ~7) return -22;
+  if (argstr(1, input, sizeof(input)) < 0) return -14;
+  struct file metadata;
+  int rc = linux_metadata_at(dirfd, input, 0, &metadata);
+  if (rc) return rc;
+  struct linux_stat st;
+  rc = linux_file_stat(&metadata, &st, 0);
+  int readonly = metadata.type == FD_EXT4 || metadata.type==FD_PROC;
+  if(metadata.type==FD_FAT){linux_mount_lock(metadata.mount);readonly=!linux_mount_volume(metadata.mount)->io.write;linux_mount_unlock(metadata.mount);}
+  linux_metadata_put(&metadata);
+  if (rc) return rc;
+  // All tasks have root credentials. DAC_OVERRIDE bypasses read/write and
+  // directory search, but non-directory execution still needs one x bit.
+  if ((mode & 1) && (st.mode & 0170000) != 0040000 && !(st.mode & 0111)) return -13;
+  if ((mode & 2) && readonly) return -30;
+  return 0;
+}
+
+struct linux_file_time { long sec, nsec; };
+_Static_assert(sizeof(struct linux_file_time) == 16, "Linux timespec64 size");
+
+uint64
+sys_linux_utimensat(void)
+{
+  int dirfd, flags;
+  uint64 pathname, times;
+  argint(0, &dirfd); argaddr(1, &pathname); argaddr(2, &times); argint(3, &flags);
+  struct linux_file_time requested[2] = {{0, LINUX_UTIME_NOW}, {0, LINUX_UTIME_NOW}};
+  struct proc *p = myproc();
+  if (times) {
+    if (copyin(p->pagetable, p->sz, (char *)requested, times, sizeof(requested)) < 0) return -14;
+    // Linux v6.6 short-circuits before checking path, descriptor or flags.
+    if (requested[0].nsec == LINUX_UTIME_OMIT &&
+        requested[1].nsec == LINUX_UTIME_OMIT) return 0;
+  }
+  if (flags & ~(LINUX_AT_SYMLINK_NOFOLLOW | LINUX_AT_EMPTY_PATH)) return -22;
+  char input[MAXPATH];
+  if (!pathname && dirfd != LINUX_AT_FDCWD) {
+    if (flags) return -22;
+    input[0] = 0;
+    flags = LINUX_AT_EMPTY_PATH;
+  } else if (argstr(1, input, sizeof(input)) < 0) return -14;
+  struct file metadata;
+  int rc = linux_metadata_at(dirfd, input, flags, &metadata);
+  if (rc) return rc;
+  for (int i = 0; i < 2; i++) {
+    long nsec = requested[i].nsec;
+    if (nsec != LINUX_UTIME_NOW && nsec != LINUX_UTIME_OMIT &&
+        (nsec < 0 || nsec >= 1000000000L)) { rc = -22; goto out; }
+  }
+  if (metadata.type == FD_EXT4) { rc = -30; goto out; }
+  if (metadata.type != FD_INODE && metadata.type != FD_DEVICE) { rc = -95; goto out; }
+  uint64 now;
+  rc = boot_realtime_ns(&now);
+  if (rc) goto out;
+  for (int i = 0; i < 2; i++) {
+    if (requested[i].nsec == LINUX_UTIME_NOW) {
+      requested[i].sec = now / 1000000000UL;
+      requested[i].nsec = now % 1000000000UL;
+    }
+  }
+  begin_op();
+  struct inode *ip = metadata.ip;
+  ilock(ip);
+  if (requested[0].nsec != LINUX_UTIME_OMIT) {
+    ip->atime = requested[0].sec; ip->atime_ns = requested[0].nsec;
+    ip->time_valid |= INODE_TIME_ATIME;
+  }
+  if (requested[1].nsec != LINUX_UTIME_OMIT) {
+    ip->mtime = requested[1].sec; ip->mtime_ns = requested[1].nsec;
+    ip->time_valid |= INODE_TIME_MTIME;
+  }
+  ip->ctime = now / 1000000000UL; ip->ctime_ns = now % 1000000000UL;
+  ip->time_valid |= INODE_TIME_CTIME;
+  iupdate(ip);
+  iunlock(ip);
+  end_op();
+out:
+  linux_metadata_put(&metadata);
+  return rc;
 }
 
 uint64
@@ -458,9 +746,23 @@ sys_fstat(void)
   return filestat(f, st);
 }
 
+// Native ABI remains an inode filesystem. Refuse virtual covered paths rather
+// than using a stale native cwd or creating invisible files behind a mount.
+static int native_path_hidden(const char *input)
+{
+  if(myproc()->linux_cwd_backend && input[0]!='/')return 1;
+  char path[MAXPATH];
+  if(linux_abspath(input,path)<0)return 0; // native lookup checks its own errors
+  if(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/'))return 1;
+  struct linux_mount *m;struct fat16_node node;
+  int rc=linux_fat_lookup(path,&m,&node);
+  if(!rc)linux_mount_put(m);
+  return rc!=1;
+}
+
 // Create the path new as a link to the same inode as old.
-uint64
-sys_link(void)
+static uint64
+native_link_impl(void)
 {
   char name[DIRSIZ], new[MAXPATH], old[MAXPATH];
   struct inode *dp, *ip;
@@ -468,6 +770,7 @@ sys_link(void)
   if (argstr(0, old, MAXPATH) < 0 || argstr(1, new, MAXPATH) < 0)
     return -1;
 
+  if(native_path_hidden(old)||native_path_hidden(new))return -1;
   begin_op();
   if ((ip = namei(old)) == 0) {
     end_op();
@@ -572,6 +875,11 @@ unlink_path(char *path, int linux_flags)
     panic("unlink: nlink < 1");
   if (ip->type == T_DIR && !isdirempty(ip)) {
     iunlockput(ip);
+    if (linux_flags >= 0) {
+      iunlockput(dp);
+      end_op();
+      return -39;
+    }
     goto bad;
   }
 
@@ -598,38 +906,63 @@ bad:
   return -1;
 }
 
-uint64
-sys_unlink(void)
+static uint64
+native_unlink_impl(void)
 {
   char path[MAXPATH];
   if (argstr(0, path, sizeof(path)) < 0) return -1;
+  if(native_path_hidden(path))return -1;
+  char absolute[MAXPATH];
+  if(linux_abspath(path,absolute)==0 && linux_mount_protected(absolute))return -1;
   return unlink_path(path, -1);
 }
 
-uint64
-sys_linux_unlinkat(void)
+static int
+linux_final_dot(const char *path)
+{
+  int end = strlen(path), start;
+  while (end && path[end-1] == '/') end--;
+  start = end;
+  while (start && path[start-1] != '/') start--;
+  if (end-start == 1 && path[start] == '.') return 1;
+  if (end-start == 2 && path[start] == '.' && path[start+1] == '.') return 2;
+  return 0;
+}
+
+static uint64
+linux_unlinkat_impl(void)
 {
   char input[MAXPATH], path[MAXPATH];
   int dirfd, flags;
   argint(0, &dirfd); argint(2, &flags);
   if (flags & ~0x200) return -22;
   if (argstr(1, input, sizeof(input)) < 0) return -14;
-  int rc = linux_resolve_at(dirfd, input, path);
+  int rc = linux_resolve_at_flags(dirfd, input, path, -1);
   if (rc) return rc;
+  int dot = linux_final_dot(input);
+  if (dot) return !(flags & 0x200) ? -21 : dot == 1 ? -22 : -39;
+  if (!strncmp(path, "/", 2)) return -16;
+  if(linux_mount_protected(path))return -16;
+  if(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/'))return -30;
+  int fat=linux_fat_unlink(path,!!(flags&0x200));if(fat!=1)return fat;
   struct ext4_ro_volume volume;
   struct ext4_ro_inode inode;
-  if (linux_ext4_open(path, &volume, &inode) == 0) return -30;
+  int e = linux_ext4_open(path, &volume, &inode);
+  if (!e) return -30; // no whiteout: deleting an upper shadow would reveal lower
+  if (e != EXT4_RO_NOT_FOUND && e != EXT4_RO_NOT_DIR) return linux_metadata_error(e);
   if (!linux_overlay_compatible(path)) return -36;
   rc = unlink_path(path, flags);
   return rc == -1 ? -2 : rc;
 }
 
 static struct inode *
-create(char *path, short type, short major, short minor)
+create_mode(char *path, short type, short major, short minor,
+            uint mode, int exclusive, int *error)
 {
   struct inode *ip, *dp;
   char name[DIRSIZ];
 
+  *error = -2;
   if ((dp = nameiparent(path, name)) == 0)
     return 0;
 
@@ -649,12 +982,15 @@ create(char *path, short type, short major, short minor)
   if ((ip = dirlookup(dp, name, 0)) != 0) {
     iunlockput(dp);
     ilock(ip);
-    if (type == T_FILE && (ip->type == T_FILE || ip->type == T_DEVICE))
+    *error = -17;
+    if (!exclusive && type == T_FILE &&
+        (ip->type == T_FILE || (ip->type == T_DEVICE || ip->type == T_BLOCK)))
       return ip;
     iunlockput(ip);
     return 0;
   }
 
+  *error = -28;
   if ((ip = ialloc(dp->dev, type)) == 0) {
     iunlockput(dp);
     return 0;
@@ -664,6 +1000,7 @@ create(char *path, short type, short major, short minor)
   ip->major = major;
   ip->minor = minor;
   ip->nlink = 1;
+  ip->mode = mode & 0777;
   iupdate(ip);
 
   if (type == T_DIR) { // Create . and .. entries.
@@ -694,9 +1031,27 @@ fail:
   return 0;
 }
 
+static struct inode *
+create(char *path, short type, short major, short minor)
+{
+  int error;
+  return create_mode(path, type, major, minor, 0777, 0, &error);
+}
+
+static struct inode *
+create_linux(char *path, short type, uint mode, int exclusive, int *error)
+{
+  if (type != T_DIR && path[strlen(path)-1] == '/') {
+    *error = -2;
+    return 0;
+  }
+  return create_mode(path, type, 0, 0,
+                     type == T_SYMLINK ? 0777 : mode & ~022U, exclusive, error);
+}
+
 // Materialise directory ancestors in the writable xv6 overlay, after the
 // corresponding directory was validated in the read-only image.
-static int
+int
 linux_overlay_dirs(char *path)
 {
   char work[MAXPATH];
@@ -705,26 +1060,43 @@ linux_overlay_dirs(char *path)
     if (*s != '/' && *s != 0) continue;
     char saved = *s;
     *s = 0;
+    begin_op();
     struct inode *ip = namei(work);
     if (!ip) {
       ip = create(work, T_DIR, 0, 0);
-      if (!ip) return -1;
+      if (!ip) { end_op(); return -1; }
     } else {
       ilock(ip);
       if (ip->type != T_DIR) {
         iunlockput(ip);
+        end_op();
         return -1;
       }
     }
     iunlockput(ip);
+    end_op();
     *s = saved;
     if (!saved) break;
   }
   return 0;
 }
 
-uint64
-sys_linux_chdir(void)
+// The parent has already been validated component by component by the resolver.
+// Only materialise existing lower directories, never invent missing ancestors.
+static int
+linux_overlay_parent(char *path)
+{
+  char parent[MAXPATH];
+  safestrcpy(parent, path, sizeof(parent));
+  int n = strlen(parent);
+  while (n > 1 && parent[n-1] == '/') parent[--n] = 0;
+  while (n > 1 && parent[n-1] != '/') parent[--n] = 0;
+  if (n > 1) parent[n-1] = 0;
+  return linux_overlay_dirs(parent);
+}
+
+static uint64
+linux_chdir_impl(void)
 {
   char input[MAXPATH], path[MAXPATH];
   struct ext4_ro_volume volume;
@@ -732,45 +1104,79 @@ sys_linux_chdir(void)
   if (argstr(0, input, sizeof(input)) < 0) return -14;
   int rc = linux_abspath(input, path);
   if (rc) return rc;
+  struct linux_mount *mount=0;struct fat16_node node;
+  int fat=linux_fat_lookup(path,&mount,&node),backend=0;
+  if(fat!=1) {
+    if(fat)return fat;
+    if(!(node.attr&FAT16_ATTR_DIRECTORY)){linux_mount_put(mount);return -20;}
+    backend=2;
+  } else if(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/')) {
+    int kind,pid;rc=linux_proc_lookup(path,&kind,&pid);if(rc)return rc;
+    if(kind!=1&&kind!=2)return -20;
+    backend=1;
+  }
+  if(backend) {
+    struct proc *p=myproc();acquire(&p->lock);
+    struct linux_mount *old=p->cwd_mount;p->cwd_mount=mount;
+    p->cwd_fat_entry=backend==2?node.entry_offset:0;
+    p->linux_cwd_backend=backend;p->linux_cwd_valid=1;
+    safestrcpy(p->linux_cwd,path,MAXPATH);release(&p->lock);
+    linux_mount_put(old);return 0;
+  }
   if (!linux_overlay_compatible(path)) return -36;
   begin_op();
   struct inode *ip = namei(path);
-  if (ip) {
-    ilock(ip);
-    int isdir = ip->type == T_DIR;
-    iunlockput(ip);
-    if (!isdir) { end_op(); return -20; }
-  } else {
+  if (!ip) {
+    end_op();
     rc = linux_ext4_open(path, &volume, &inode);
-    if (rc || (inode.mode & 0xf000U) != 0x4000U) {
-      end_op();
-      return rc ? -2 : -20;
+    if (rc || (inode.mode & 0170000) != 0040000) {
+      return rc ? linux_metadata_error(rc) : -20;
     }
-    if (linux_overlay_dirs(path) < 0) { end_op(); return -5; }
+    if (linux_overlay_dirs(path) < 0) return -28;
+    begin_op();
+    if (!(ip = namei(path))) { end_op(); return -2; }
   }
+  ilock(ip);
+  if (ip->type != T_DIR) { iunlockput(ip); end_op(); return -20; }
+  iunlock(ip);
+  struct proc *p = myproc();
+  iput(p->cwd);
+  p->cwd = ip;
+  acquire(&p->lock);
+  struct linux_mount *old_mount=p->cwd_mount;
+  p->cwd_mount=0;p->linux_cwd_backend=0;p->cwd_fat_entry=0;
+  safestrcpy(p->linux_cwd, path, MAXPATH);
+  p->linux_cwd_valid = 1;
+  release(&p->lock);
+  linux_mount_put(old_mount);
   end_op();
-  safestrcpy(myproc()->linux_cwd, path, MAXPATH);
   return 0;
 }
 
-uint64
-sys_linux_mkdirat(void)
+static uint64
+linux_mkdirat_impl(void)
 {
   char input[MAXPATH], path[MAXPATH];
-  int dirfd;
+  int dirfd, mode, error;
   struct ext4_ro_volume volume;
   struct ext4_ro_inode inode;
-  argint(0, &dirfd);
+  argint(0, &dirfd); argint(2, &mode);
   if (argstr(1, input, sizeof(input)) < 0) return -14;
-  int rc = linux_resolve_at(dirfd, input, path);
+  int rc = linux_resolve_at_flags(dirfd, input, path, 0);
   if (rc) return rc;
+  struct linux_mount *mount;struct fat16_node node;
+  int fat=linux_fat_create(path,1,1,&mount,&node);
+  if(fat!=1){if(!fat)linux_mount_put(mount);return fat;}
   if (!linux_overlay_compatible(path)) return -36;
+  if(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/'))return -30;
+  int lower = linux_ext4_open(path, &volume, &inode);
+  if (!lower) return -17;
+  if (lower != EXT4_RO_NOT_FOUND && lower != EXT4_RO_NOT_DIR)
+    return linux_metadata_error(lower);
+  if (linux_overlay_parent(path) < 0) return -28;
   begin_op();
-  struct inode *ip = namei(path);
-  if (ip) { iput(ip); end_op(); return -17; }
-  if (linux_ext4_open(path, &volume, &inode) == 0) { end_op(); return -17; }
-  ip = create(path, T_DIR, 0, 0);
-  if (!ip) { end_op(); return -2; }
+  struct inode *ip = create_linux(path, T_DIR, mode, 1, &error);
+  if (!ip) { end_op(); return error; }
   iunlockput(ip);
   end_op();
   return 0;
@@ -782,72 +1188,160 @@ sys_linux_getcwd(void)
   uint64 addr, size;
   argaddr(0, &addr); argaddr(1, &size);
   struct proc *p = myproc();
-  uint len = strlen(p->linux_cwd) + 1;
+  char path[MAXPATH];
+  linux_namespace_lock();
+  int removed=0;
+  if(!p->linux_cwd_backend){ilock(p->cwd);removed=!p->cwd->nlink;iunlock(p->cwd);}
+  acquire(&p->lock);
+  safestrcpy(path, p->linux_cwd, sizeof(path));
+  int representable = p->linux_cwd_valid;
+  release(&p->lock);
+  linux_namespace_unlock();
+  if (removed) return -2;
+  if (!representable) return -36;
+  uint len = strlen(path) + 1;
   if (size < len) return -34;
-  if (copyout(p->pagetable, p->sz, addr, p->linux_cwd, len) < 0) return -14;
+  if (copyout(p->pagetable, p->sz, addr, path, len) < 0) return -14;
   return len;
 }
 
-uint64
-sys_linux_openat(void)
+// Returns NOFILE only when outside the mounted FAT namespace.
+static long linux_fat_open_path(char *path,int flags)
+{
+  struct linux_mount *mount=0;struct fat16_node node;
+  int rc=linux_fat_lookup(path,&mount,&node);
+  int mode=flags&3,create=flags&0x40,exclusive=create&&(flags&0x80);
+  if(rc==-2 && create) {
+    if(path[strlen(path)-1]=='/')return -2;
+    rc=linux_fat_create(path,0,exclusive,&mount,&node);
+  } else if(!rc && exclusive) {linux_mount_put(mount);return -17;}
+  if(rc)return rc==1?NOFILE:rc;
+  if(node.attr&FAT16_ATTR_DIRECTORY) {
+    if(mode||create){linux_mount_put(mount);return -21;}
+  } else if(flags&0x10000){linux_mount_put(mount);return -20;}
+  linux_mount_lock(mount);
+  if(mode && !linux_mount_volume(mount)->io.write)rc=-30;
+  if(!rc && (flags&0x200))rc=fat16_truncate(linux_mount_volume(mount),&node,0);
+  linux_mount_unlock(mount);
+  if(rc){linux_mount_put(mount);return rc;}
+  struct file *f=filealloc();if(!f){linux_mount_put(mount);return -23;}
+  f->mount=mount;f->fat_node=node;f->type=FD_FAT;
+  f->readable=mode!=1;f->writable=mode!=0;
+  f->status_flags=mode|(flags&(LINUX_O_APPEND|LINUX_O_NONBLOCK|LINUX_O_LARGEFILE|0x10000));
+  safestrcpy(f->linux_path,path,MAXPATH);
+  int fd=fdalloc(f);if(fd<0){fileclose(f);return -24;}
+  myproc()->cloexec[fd]=!!(flags&LINUX_O_CLOEXEC);
+  return fd;
+}
+
+static uint64
+linux_openat_impl(void)
 {
   char input[MAXPATH], path[MAXPATH];
-  int dirfd, flags;
+  int dirfd, flags, permissions;
   struct file *f;
   struct inode *ip;
   struct ext4_ro_volume volume;
   struct ext4_ro_inode inode;
-  argint(0, &dirfd); argint(2, &flags);
+  argint(0, &dirfd); argint(2, &flags); argint(3, &permissions);
   if (argstr(1, input, sizeof(input)) < 0) return -14;
-  int rc = linux_resolve_at(dirfd, input, path);
-  if (rc) return rc;
-  // O_RDONLY/O_WRONLY/O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_DIRECTORY.
-  if ((flags & ~0x102c3) || (flags & 3) == 3) return -22;
-  int mode = flags & 3;
-  int create_flag = flags & 0x40;
-  int exclusive = flags & 0x80;
-  int trunc = flags & 0x200;
+  if ((flags & ~(0x302c3 | LINUX_O_LARGEFILE | LINUX_O_CLOEXEC |
+                 LINUX_O_APPEND | LINUX_O_NONBLOCK)) ||
+      (flags & 3) == 3) return -22;
+  int mode = flags & 3, create_flag = flags & 0x40;
+  int exclusive = create_flag && (flags & 0x80), trunc = flags & 0x200;
   if (trunc && !mode) return -22;
+  int rc = linux_resolve_at_flags(dirfd, input, path,
+                                    !(exclusive || (flags & 0x20000)));
+  if (rc) return rc;
+  if (!strncmp(path,"/proc",5) && (!path[5] || path[5]=='/')) {
+    int kind,pid;
+    rc = linux_proc_lookup(path,&kind,&pid);
+    if (rc) return rc;
+    if (exclusive) return -17;
+    if (kind == PROC_EXE || kind == PROC_SELF) {
+      if (flags & 0x20000) return -40; // O_NOFOLLOW rejects the link itself.
+      if (kind != PROC_EXE) return -20; // SELF normally resolved to its PID dir.
+      if (flags & 0x10000) return -20;
+      if (mode || trunc) return -26; // Executed object is read-only text.
+      f=filealloc();if(!f)return -23;
+      rc=linux_proc_exe_copy(f,pid);
+      if(rc){fileclose(f);return rc;}
+      f->status_flags=flags&(LINUX_O_NONBLOCK|LINUX_O_LARGEFILE);
+      int fd=fdalloc(f);
+      if(fd<0){fileclose(f);return -24;}
+      myproc()->cloexec[fd]=!!(flags&LINUX_O_CLOEXEC);
+      return fd;
+    }
+    if (mode || trunc) return -30;
+    if ((flags&0x10000) && kind!=1 && kind!=2) return -20;
+    f=filealloc();if(!f)return -23;
+    rc=linux_proc_open(f,kind,pid);
+    if(rc){fileclose(f);return rc;}
+    int fd=fdalloc(f);
+    if(fd<0){fileclose(f);return -24;}
+    f->readable=1;f->writable=0;f->status_flags=flags&(LINUX_O_NONBLOCK|LINUX_O_LARGEFILE|0x10000);
+    safestrcpy(f->linux_path,path,MAXPATH);
+    myproc()->cloexec[fd]=!!(flags&LINUX_O_CLOEXEC);
+    return fd;
+  }
+  long fat=linux_fat_open_path(path,flags);
+  if(fat!=NOFILE)return fat;
   int overlay_ok = linux_overlay_compatible(path);
   begin_op();
   ip = overlay_ok ? namei(path) : 0;
   int ext_rc = ip ? EXT4_RO_NOT_FOUND : linux_ext4_open(path, &volume, &inode);
-  if (create_flag && exclusive && (ip || !ext_rc)) {
+  if (!ip && ext_rc && ext_rc != EXT4_RO_NOT_FOUND && ext_rc != EXT4_RO_NOT_DIR) {
+    end_op(); return linux_metadata_error(ext_rc);
+  }
+  if (exclusive && (ip || !ext_rc)) {
     if (ip) iput(ip);
     end_op(); return -17;
   }
-  if (!ip && !ext_rc && (inode.mode & 0xf000U) == 0x4000U && !mode && overlay_ok) {
-    if (linux_overlay_dirs(path) < 0 || !(ip = namei(path))) {
-      end_op(); return -5;
-    }
+  if (!ip && !ext_rc && (inode.mode & 0170000) == 0040000 && !mode && overlay_ok) {
+    end_op();
+    if (linux_overlay_dirs(path) < 0) return -28;
+    begin_op();
+    if (!(ip = namei(path))) { end_op(); return -2; }
   }
-  if (!ip && !ext_rc && mode && !trunc) {
-    end_op(); return -30; // copy-up is not yet supported
-  }
+  if (!ip && !ext_rc && mode && !trunc) { end_op(); return -30; }
   if (!ip && (ext_rc || (mode && trunc))) {
-    if (!create_flag && ext_rc) { end_op(); return -2; }
+    if (!create_flag && ext_rc) { end_op(); return linux_metadata_error(ext_rc); }
     if (!overlay_ok) { end_op(); return -36; }
-    ip = create(path, T_FILE, 0, 0);
-    if (!ip) { end_op(); return -2; }
-  } else if (ip) {
-    ilock(ip);
+    end_op();
+    if (linux_overlay_parent(path) < 0) return -28;
+    begin_op();
+    int error;
+    ip = create_linux(path, T_FILE, permissions, exclusive, &error);
+    if (!ip) { end_op(); return error; }
+  } else if (ip) ilock(ip);
+  if ((ip && ip->type == T_SYMLINK) ||
+      (!ip && (inode.mode & 0170000) == 0120000)) {
+    if (ip) iunlockput(ip);
+    end_op(); return -40;
   }
   if (ip && ip->type == T_DIR && mode) {
     iunlockput(ip); end_op(); return -21;
   }
   if (ip && ip->type == T_DIR && ext_rc != 0)
     ext_rc = linux_ext4_open(path, &volume, &inode);
-  if (ip && (flags & 0x10000) && ip->type != T_DIR) {
-    iunlockput(ip); end_op(); return -20;
-  }
-  if (!ip && (flags & 0x10000) && (inode.mode & 0xf000U) != 0x4000U) {
+  if ((ip && (flags & 0x10000) && ip->type != T_DIR) ||
+      (!ip && (flags & 0x10000) && (inode.mode & 0170000) != 0040000)) {
+    if (ip) iunlockput(ip);
     end_op(); return -20;
   }
-  if (!ip && (inode.mode & 0xf000U) != 0x8000U &&
-      (inode.mode & 0xf000U) != 0x4000U) {
-    end_op(); return -95;
-  }
+  if (!ip && (inode.mode & 0170000) != 0100000 &&
+      (inode.mode & 0170000) != 0040000) { end_op(); return -95; }
   if (!ip && inode.size > 0xffffffffULL) { end_op(); return -95; }
+  if (ip && (ip->type == T_DEVICE || ip->type == T_BLOCK) &&
+      (ip->major < 0 || ip->major >= NDEV)) {
+    iunlockput(ip); end_op(); return -19;
+  }
+  if (ip && (ip->type == T_DEVICE || ip->type == T_BLOCK)) {
+    int error = ip->type==T_BLOCK ? linux_block_check(ip->minor,mode) : linux_device_check(ip->major,ip->minor,mode,flags);
+    if (error) { iunlockput(ip); end_op(); return error; }
+  }
+  if (ip && trunc && ip->mmap_refs) { iunlockput(ip); end_op(); return -16; }
   if (!(f = filealloc())) {
     if (ip) iunlockput(ip);
     end_op(); return -23;
@@ -858,18 +1352,21 @@ sys_linux_openat(void)
     if (ip) iunlockput(ip);
     end_op(); return -24;
   }
+  myproc()->cloexec[fd] = !!(flags & LINUX_O_CLOEXEC);
   f->off = 0;
   safestrcpy(f->linux_path, path, sizeof(f->linux_path));
   f->readable = mode != 1;
   f->writable = mode != 0;
-  if (ip && ip->type == T_DIR && !ext_rc && (inode.mode & 0xf000U) == 0x4000U) {
+  f->status_flags = mode | (flags & (LINUX_O_APPEND | LINUX_O_NONBLOCK |
+                                    LINUX_O_LARGEFILE | 0x10000));
+  if (ip && ip->type == T_DIR && !ext_rc && (inode.mode & 0170000) == 0040000) {
     f->ext4_dir_valid = 1;
     f->ext4_volume = volume;
     f->ext4_inode = inode;
   }
   if (ip) {
     f->ip = ip;
-    if (ip->type == T_DEVICE) { f->type = FD_DEVICE; f->major = ip->major; }
+    if ((ip->type == T_DEVICE || ip->type == T_BLOCK)) { f->type = FD_DEVICE; f->major = ip->major; }
     else f->type = FD_INODE;
     if (trunc && ip->type == T_FILE) itrunc(ip);
     iunlock(ip);
@@ -882,8 +1379,268 @@ sys_linux_openat(void)
   return fd;
 }
 
-uint64
-sys_open(void)
+uint64 sys_linux_chdir(void) {
+  linux_namespace_lock(); uint64 rc = linux_chdir_impl(); linux_namespace_unlock(); return rc;
+}
+uint64 sys_linux_mkdirat(void) {
+  linux_namespace_lock(); uint64 rc = linux_mkdirat_impl(); linux_namespace_unlock(); return rc;
+}
+uint64 sys_linux_openat(void) {
+  linux_namespace_lock(); uint64 rc = linux_openat_impl(); linux_namespace_unlock(); return rc;
+}
+
+static uint64
+linux_symlinkat_impl(void)
+{
+  char target[MAXPATH], input[MAXPATH], path[MAXPATH];
+  int dirfd, error;
+  argint(1, &dirfd);
+  if (argstr(0, target, sizeof(target)) < 0 ||
+      argstr(2, input, sizeof(input)) < 0) return -14;
+  if (!target[0]) return -2;
+  int rc = linux_resolve_at_flags(dirfd, input, path, 0);
+  if (rc) return rc;
+  struct linux_mount *m;struct fat16_node node;
+  int fat=linux_fat_lookup(path,&m,&node);
+  if(fat!=1){if(!fat)linux_mount_put(m);return fat==-2?-95:!fat?-17:fat;}
+  if(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/'))return -30;
+  if (!linux_overlay_compatible(path)) return -36;
+  struct ext4_ro_volume volume;
+  struct ext4_ro_inode inode;
+  int lower = linux_ext4_open(path, &volume, &inode);
+  if (!lower) return -17;
+  if (lower != EXT4_RO_NOT_FOUND && lower != EXT4_RO_NOT_DIR)
+    return linux_metadata_error(lower);
+  if (linux_overlay_parent(path) < 0) return -28;
+  begin_op();
+  struct inode *ip = create_linux(path, T_SYMLINK, 0777 | 022, 1, &error);
+  if (!ip) { end_op(); return error; }
+  uint length = strlen(target);
+  if (writei(ip, 0, (uint64)target, 0, length) != length) {
+    // Remove the just-published entry; namespace lock excludes other creators.
+    iunlockput(ip);
+    end_op();
+    unlink_path(path, 0);
+    return -28;
+  }
+  iunlockput(ip);
+  end_op();
+  return 0;
+}
+
+static uint64
+linux_readlinkat_impl(void)
+{
+  char input[MAXPATH];
+  int dirfd;
+  uint64 address, length;
+  argint(0, &dirfd); argaddr(2, &address); argaddr(3, &length);
+  if (!length || (long)length < 0) return -22;
+  if (argstr(1, input, sizeof(input)) < 0) return -14;
+  struct file metadata;
+  // Empty pathname addresses the fd itself (including an unlinked link).
+  int rc = linux_metadata_at(dirfd, input,
+                              LINUX_AT_SYMLINK_NOFOLLOW | LINUX_AT_EMPTY_PATH,
+                              &metadata);
+  if (rc) return rc;
+  void *buffer = kalloc();
+  if (!buffer) { linux_metadata_put(&metadata); return -12; }
+  int actual = 0;
+  if (metadata.type == FD_INODE) {
+    ilock(metadata.ip);
+    if (metadata.ip->type != T_SYMLINK) rc = -22;
+    else {
+      uint n = metadata.ip->size;
+      if (n > PGSIZE) n = PGSIZE;
+      if ((uint64)n > length) n = length;
+      actual = readi(metadata.ip, 0, (uint64)buffer, 0, n);
+      if (actual != n) rc = -5;
+    }
+    iunlock(metadata.ip);
+  } else if (metadata.type == FD_EXT4) {
+    if ((metadata.ext4_inode.mode & 0170000) != 0120000) rc = -22;
+    else {
+      uint n = length > PGSIZE ? PGSIZE : length, got = 0;
+      void *scratch = kalloc();
+      if (!scratch) rc = -12;
+      else {
+        int e = ext4_ro_readlink(&metadata.ext4_volume, &metadata.ext4_inode,
+                                 buffer, n, scratch, &got);
+        rc = e ? linux_metadata_error(e) : 0;
+        actual = got;
+        kfree(scratch);
+      }
+    }
+  } else if (metadata.type == FD_PROC) {
+    uint n = length > PGSIZE ? PGSIZE : length;
+    actual = linux_proc_readlink(metadata.special_kind, metadata.special_pid, buffer, n);
+    if (actual < 0) rc = actual;
+  } else rc = -22;
+  if (!rc && copyout(myproc()->pagetable, myproc()->sz, address, buffer, actual) < 0)
+    rc = -14;
+  kfree(buffer);
+  linux_metadata_put(&metadata);
+  return rc ? rc : actual;
+}
+
+static int
+path_is_below(const char *path, const char *directory)
+{
+  int n = strlen(directory);
+  return !strncmp(path, directory, n) && (!path[n] || path[n] == '/');
+}
+
+static int
+rename_path(char *old, char *new, int flags)
+{
+  if (!strncmp(old, "/", 2) || !strncmp(new, "/", 2)) return -16;
+  if(linux_mount_protected(old)||linux_mount_protected(new))return -16;
+  struct linux_mount *om=0,*nm=0;struct fat16_node node;
+  int a=linux_fat_lookup(old,&om,&node),b=linux_fat_lookup(new,&nm,&node);
+  if(!a)linux_mount_put(om);
+  if(!b)linux_mount_put(nm);
+  if(a!=1||b!=1)return (a==1||b==1)?-18:-95;
+  if((!strncmp(old,"/proc",5)&&(!old[5]||old[5]=='/'))||
+     (!strncmp(new,"/proc",5)&&(!new[5]||new[5]=='/')))return -30;
+  if (!linux_overlay_compatible(old) || !linux_overlay_compatible(new)) return -36;
+  struct ext4_ro_volume volume;
+  struct ext4_ro_inode lower;
+  begin_op();
+  struct inode *ip = namei(old);
+  end_op();
+  if (!ip) {
+    int e = linux_ext4_open(old, &volume, &lower);
+    return !e ? -18 : linux_metadata_error(e);
+  }
+  begin_op(); iput(ip); end_op();
+  // Moving a merged lower directory would lose its lower children. Neither
+  // copy-up nor whiteouts are part of this writable overlay contract.
+  int e = linux_ext4_open(old, &volume, &lower);
+  if (!e) return -30;
+  if (e != EXT4_RO_NOT_FOUND && e != EXT4_RO_NOT_DIR) return linux_metadata_error(e);
+  e = linux_ext4_open(new, &volume, &lower);
+  if (!e) return -18;
+  if (e != EXT4_RO_NOT_FOUND && e != EXT4_RO_NOT_DIR) return linux_metadata_error(e);
+  if (!strncmp(old, new, MAXPATH)) return flags ? -17 : 0;
+  int rc = 0;
+  char oname[DIRSIZ], nname[DIRSIZ];
+  struct inode *op = 0, *np = 0, *src = 0, *dst = 0;
+  uint oldoff = 0, newoff = 0;
+  if (linux_overlay_parent(new) < 0) return -28;
+  begin_op();
+  op = nameiparent(old, oname);
+  np = nameiparent(new, nname);
+  if (!op || !np) { rc = -2; goto done; }
+  // Mutators are namespace-serialised. Readers acquire one inode at a time.
+  ilock(op);
+  if (np != op) ilock(np);
+  if (!op->nlink || !np->nlink) { rc = -2; goto parents; }
+  src = dirlookup(op, oname, &oldoff);
+  dst = dirlookup(np, nname, &newoff);
+  if (!src) { rc = -2; goto parents; }
+  if (flags && dst) { rc = -17; goto parents; }
+  if (src == dst) goto parents;
+  if (src == op || src == np || dst == op || dst == np) { rc = -22; goto parents; }
+  ilock(src);
+  if (new[strlen(new)-1] == '/' && src->type != T_DIR) { rc = -20; goto source; }
+  if (src->type == T_DIR && path_is_below(new, old)) { rc = -22; goto source; }
+  if (dst) {
+    ilock(dst);
+    if (src->type == T_DIR && dst->type != T_DIR) rc = -20;
+    else if (src->type != T_DIR && dst->type == T_DIR) rc = -21;
+    else if (dst->type == T_DIR && !isdirempty(dst)) rc = -39;
+    if (rc) goto target;
+  }
+  if (src->type == T_DIR && op != np && !dst && np->nlink >= NLINK_MAX) {
+    rc = -31; goto target;
+  }
+  rc = filerebasepaths(old, new, 0);
+  if (!rc) rc = linux_cwd_rebase(old, new, 0);
+  if (rc) goto target;
+  struct dirent entry;
+  if (!dst) {
+    // This is the only potentially allocating write. If it fails, the source
+    // and target names and link counts remain unchanged.
+    if (dirlink(np, nname, src->inum) < 0) { rc = -28; goto target; }
+  } else {
+    memset(&entry, 0, sizeof(entry));
+    entry.inum = src->inum;
+    strncpy(entry.name, nname, DIRSIZ);
+    if (writei(np, 0, (uint64)&entry, newoff, sizeof(entry)) != sizeof(entry))
+      panic("rename target"); // existing, aligned directory block
+  }
+  memset(&entry, 0, sizeof(entry));
+  if (writei(op, 0, (uint64)&entry, oldoff, sizeof(entry)) != sizeof(entry))
+    panic("rename source");
+  if (src->type == T_DIR && op != np) {
+    struct inode *parent = dirlookup(src, "..", &oldoff);
+    if (!parent || parent != op) panic("rename parent");
+    iput(parent);
+    memset(&entry, 0, sizeof(entry));
+    entry.inum = np->inum;
+    strncpy(entry.name, "..", DIRSIZ);
+    if (writei(src, 0, (uint64)&entry, oldoff, sizeof(entry)) != sizeof(entry))
+      panic("rename dotdot");
+    op->nlink--;
+    np->nlink++;
+    iupdate(op);
+    iupdate(np);
+  }
+  if (dst) {
+    if (dst->type == T_DIR) { np->nlink--; iupdate(np); }
+    dst->nlink--;
+    iupdate(dst);
+  }
+  iupdate(src);
+  filerebasepaths(old, new, 1);
+  linux_cwd_rebase(old, new, 1);
+ target:
+  if (dst) iunlock(dst);
+ source:
+  iunlock(src);
+ parents:
+  if (np != op) iunlock(np);
+  iunlock(op);
+ done:
+  if (dst) iput(dst);
+  if (src) iput(src);
+  if (np) iput(np);
+  if (op) iput(op);
+  end_op();
+  return rc;
+}
+
+static uint64
+linux_renameat_impl(int with_flags)
+{
+  int oldfd, newfd, flags = 0;
+  char oldinput[MAXPATH], newinput[MAXPATH], old[MAXPATH], new[MAXPATH];
+  argint(0, &oldfd); argint(2, &newfd);
+  if (with_flags) argint(4, &flags);
+  if (flags & ~1) return -22;
+  if (argstr(1, oldinput, sizeof(oldinput)) < 0 ||
+      argstr(3, newinput, sizeof(newinput)) < 0) return -14;
+  int rc = linux_resolve_at_flags(oldfd, oldinput, old, -1);
+  if (!rc) rc = linux_resolve_at_flags(newfd, newinput, new, -1);
+  if (!rc && (linux_final_dot(oldinput) || linux_final_dot(newinput))) return -16;
+  return rc ? rc : rename_path(old, new, flags);
+}
+
+uint64 sys_linux_symlinkat(void) {
+  linux_namespace_lock(); uint64 rc = linux_symlinkat_impl(); linux_namespace_unlock(); return rc;
+}
+uint64 sys_linux_readlinkat(void) {
+  linux_namespace_lock(); uint64 rc = linux_readlinkat_impl(); linux_namespace_unlock(); return rc;
+}
+uint64 sys_linux_renameat(void) {
+  linux_namespace_lock(); uint64 rc = linux_renameat_impl(0); linux_namespace_unlock(); return rc;
+}
+uint64 sys_linux_renameat2(void) {
+  linux_namespace_lock(); uint64 rc = linux_renameat_impl(1); linux_namespace_unlock(); return rc;
+}
+
+static uint64
+native_open_impl(void)
 {
   char path[MAXPATH];
   int fd, omode;
@@ -895,6 +1652,8 @@ sys_open(void)
   if ((n = argstr(0, path, MAXPATH)) < 0)
     return -1;
 
+  if(native_path_hidden(path))return -1;
+  char absolute[MAXPATH];int cached_path=linux_abspath(path,absolute)==0;
   begin_op();
 
   if (omode & O_CREATE) {
@@ -916,7 +1675,14 @@ sys_open(void)
     }
   }
 
-  if (ip->type == T_DEVICE && (ip->major < 0 || ip->major >= NDEV)) {
+  if ((ip->type == T_DEVICE || ip->type == T_BLOCK) &&
+      (ip->type==T_BLOCK ? linux_block_check(ip->minor,omode&3) : linux_device_check(ip->major,ip->minor,omode&3,0))) {
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
+
+  if ((omode & O_TRUNC) && ip->mmap_refs) {
     iunlockput(ip);
     end_op();
     return -1;
@@ -930,16 +1696,18 @@ sys_open(void)
     return -1;
   }
 
-  if (ip->type == T_DEVICE) {
+  if ((ip->type == T_DEVICE || ip->type == T_BLOCK)) {
     f->type = FD_DEVICE;
     f->major = ip->major;
   } else {
     f->type = FD_INODE;
     f->off = 0;
   }
+  if(cached_path)safestrcpy(f->linux_path,absolute,MAXPATH);
   f->ip = ip;
   f->readable = !(omode & O_WRONLY);
   f->writable = (omode & O_WRONLY) || (omode & O_RDWR);
+  f->status_flags = omode & 3; // native O_TRUNC is not Linux O_APPEND
 
   if ((omode & O_TRUNC) && ip->type == T_FILE) {
     itrunc(ip);
@@ -951,14 +1719,15 @@ sys_open(void)
   return fd;
 }
 
-uint64
-sys_mkdir(void)
+static uint64
+native_mkdir_impl(void)
 {
   char path[MAXPATH];
   struct inode *ip;
 
+  if(argstr(0,path,MAXPATH)<0 || native_path_hidden(path))return -1;
   begin_op();
-  if (argstr(0, path, MAXPATH) < 0 || (ip = create(path, T_DIR, 0, 0)) == 0) {
+  if ((ip = create(path, T_DIR, 0, 0)) == 0) {
     end_op();
     return -1;
   }
@@ -967,18 +1736,18 @@ sys_mkdir(void)
   return 0;
 }
 
-uint64
-sys_mknod(void)
+static uint64
+native_mknod_impl(void)
 {
   struct inode *ip;
   char path[MAXPATH];
   int major, minor;
 
+  if(argstr(0,path,MAXPATH)<0 || native_path_hidden(path))return -1;
   begin_op();
   argint(1, &major);
   argint(2, &minor);
-  if ((argstr(0, path, MAXPATH)) < 0 ||
-      (ip = create(path, T_DEVICE, major, minor)) == 0) {
+  if ((ip = create(path, major==LINUX_BLOCK_MAJOR?T_BLOCK:T_DEVICE, major, minor)) == 0) {
     end_op();
     return -1;
   }
@@ -987,29 +1756,91 @@ sys_mknod(void)
   return 0;
 }
 
-uint64
-sys_chdir(void)
+// Reconstruct only for the Linux cache; the native inode cwd remains valid
+// even when its total absolute path exceeds MAXPATH (e.g. the existing iref).
+// Caller owns a transaction and namespace lock. No directory lock is nested.
+static int
+native_cwd_path(struct inode *start, char *out)
 {
-  char path[MAXPATH];
+  out[0] = 0;
+  struct inode *ip = idup(start);
+  for (int depth = 0; depth < 200; depth++) {
+    if (ip->dev == ROOTDEV && ip->inum == ROOTINO) {
+      iput(ip);
+      if (!out[0]) safestrcpy(out, "/", MAXPATH);
+      return 0;
+    }
+    ilock(ip);
+    struct inode *parent = dirlookup(ip, "..", 0);
+    iunlock(ip);
+    if (!parent || parent == ip) {
+      if (parent) iput(parent);
+      iput(ip); return -2;
+    }
+    char name[DIRSIZ+1]; name[0] = 0;
+    ilock(parent);
+    struct dirent entry;
+    for (uint off = 2*sizeof(entry); off < parent->size; off += sizeof(entry)) {
+      if (readi(parent,0,(uint64)&entry,off,sizeof(entry)) != sizeof(entry)) break;
+      if (entry.inum == ip->inum) {
+        memmove(name,entry.name,DIRSIZ);name[DIRSIZ]=0;break;
+      }
+    }
+    iunlock(parent);
+    iput(ip); ip = parent;
+    if (!name[0]) { iput(ip); return -2; }
+    uint n = strlen(name), tail = strlen(out);
+    if (n+1+tail >= MAXPATH) { iput(ip); return -36; }
+    memmove(out+n+1,out,tail+1);out[0]='/';memmove(out+1,name,n);
+  }
+  iput(ip);return -40;
+}
+
+static uint64
+native_chdir_impl(void)
+{
+  char input[MAXPATH], path[MAXPATH];
   struct inode *ip;
   struct proc *p = myproc();
-
+  if (argstr(0, input, sizeof(input)) < 0 || native_path_hidden(input)) return -1;
   begin_op();
-  if (argstr(0, path, MAXPATH) < 0 || (ip = namei(path)) == 0) {
-    end_op();
-    return -1;
-  }
+  if ((ip = namei(input)) == 0) { end_op(); return -1; }
   ilock(ip);
-  if (ip->type != T_DIR) {
-    iunlockput(ip);
-    end_op();
-    return -1;
-  }
+  if (ip->type != T_DIR) { iunlockput(ip); end_op(); return -1; }
   iunlock(ip);
+  int cached = native_cwd_path(ip, path) == 0;
   iput(p->cwd);
-  end_op();
   p->cwd = ip;
+  acquire(&p->lock);
+  struct linux_mount *old_mount=p->cwd_mount;
+  p->cwd_mount=0;p->linux_cwd_backend=0;p->cwd_fat_entry=0;
+  p->linux_cwd_valid = cached;
+  if (cached) safestrcpy(p->linux_cwd, path, MAXPATH);
+  release(&p->lock);
+  linux_mount_put(old_mount);
+  end_op();
   return 0;
+}
+
+// Fast normal copy, then distinguish a missing mapping from a fully readable
+// string which exceeds this exec interface's capacity. Never read beyond a
+// NUL merely to validate the rest of its page.
+static int
+exec_copystr(uint64 address, char *out, uint capacity, int too_long)
+{
+  struct proc *p = myproc();
+  if (copyinstr(p->pagetable, p->sz, out, address, capacity) == 0) return 0;
+  uint used = 0;
+  while (used < capacity) {
+    if (address > ~(uint64)0 - used) return -14;
+    uint64 at = address + used;
+    uint n = PGSIZE - (at & (PGSIZE - 1));
+    if (n > capacity - used) n = capacity - used;
+    if (copyin(p->pagetable, p->sz, out + used, at, n) < 0) return -14;
+    for (uint i = 0; i < n; i++) if (!out[used + i]) return 0;
+    used += n;
+  }
+  return too_long;
 }
 
 static uint64
@@ -1018,21 +1849,25 @@ exec_common(int with_env)
   char path[MAXPATH], *argv[MAXARG], *envp[MAXARG];
   int i;
   uint64 uargv, uenvp = 0, uarg;
+  uint64 upath;
+  int error;
 
+  memset(argv, 0, sizeof(argv));
+  memset(envp, 0, sizeof(envp));
+  argaddr(0, &upath);
   argaddr(1, &uargv);
   if (with_env)
     argaddr(2, &uenvp);
-  if (argstr(0, path, MAXPATH) < 0) {
-    return -1;
-  }
-  memset(argv, 0, sizeof(argv));
-  memset(envp, 0, sizeof(envp));
+  error = exec_copystr(upath, path, sizeof(path), -36);
+  if (error) goto bad;
   for (i = 0;; i++) {
     if (i >= NELEM(argv)) {
+      error = -7;
       goto bad;
     }
     if (uargv > ~(uint64)0 - sizeof(uint64) * i ||
         fetchaddr(uargv + sizeof(uint64) * i, (uint64 *)&uarg) < 0) {
+      error = -14;
       goto bad;
     }
     if (uarg == 0) {
@@ -1040,31 +1875,48 @@ exec_common(int with_env)
       break;
     }
     argv[i] = kalloc();
-    if (argv[i] == 0)
-      goto bad;
-    if (fetchstr(uarg, argv[i], PGSIZE) < 0)
-      goto bad;
+    if (argv[i] == 0) { error = -12; goto bad; }
+    error = exec_copystr(uarg, argv[i], PGSIZE, -7);
+    if (error) goto bad;
   }
 
   if (uenvp) {
     for (i = 0;; i++) {
-      if (i >= NELEM(envp) || uenvp > ~(uint64)0 - sizeof(uint64) * i ||
-          fetchaddr(uenvp + sizeof(uint64) * i, &uarg) < 0)
+      if (i >= NELEM(envp)) { error = -7; goto bad; }
+      if (uenvp > ~(uint64)0 - sizeof(uint64) * i ||
+          fetchaddr(uenvp + sizeof(uint64) * i, &uarg) < 0) {
+        error = -14;
         goto bad;
+      }
       if (uarg == 0)
         break;
       envp[i] = kalloc();
-      if (envp[i] == 0 || fetchstr(uarg, envp[i], PGSIZE) < 0)
-        goto bad;
+      if (envp[i] == 0) { error = -12; goto bad; }
+      error = exec_copystr(uarg, envp[i], PGSIZE, -7);
+      if (error) goto bad;
     }
   }
   char absolute[MAXPATH];
   char *exec_path = path;
-  if (myproc()->syscall_abi == ABI_LINUX) {
-    if (linux_abspath(path, absolute) < 0) goto bad;
+  if (myproc()->syscall_abi == ABI_XV6 && path[0] != '/' && native_path_hidden(path)) {
+    error = -13;
+    goto bad;
+  }
+  if (myproc()->syscall_abi == ABI_LINUX || path[0] == '/') {
+    error = linux_abspath(path, absolute);
+    if (error) goto bad;
     exec_path = absolute;
   }
-  int ret = kexec(exec_path, argv, envp);
+  // Keep the existing normalized operand contract for ordinary paths and
+  // scripts. A proc executable magic link alone retains its pre-expansion
+  // operand rather than exposing resolver-generated /proc/PID/exe in auxv.
+  char *execfn = exec_path;
+  if (!strncmp(exec_path, "/proc/", 6)) {
+    int kind, pid;
+    if (!linux_proc_lookup(exec_path, &kind, &pid) && kind == PROC_EXE)
+      execfn = path;
+  }
+  int ret = kexec(exec_path, argv, envp, execfn);
   for (i = 0; i < NELEM(argv) && argv[i]; i++)
     kfree(argv[i]);
   for (i = 0; i < NELEM(envp) && envp[i]; i++)
@@ -1076,30 +1928,31 @@ bad:
     kfree(argv[i]);
   for (i = 0; i < NELEM(envp) && envp[i]; i++)
     kfree(envp[i]);
-  return -1;
+  return error;
 }
 
 uint64
 sys_exec(void)
 {
-  return exec_common(0);
+  long rc = exec_common(0);
+  return rc < 0 ? -1 : rc;
 }
 
 uint64
 sys_execve(void)
 {
-  return exec_common(1);
+  long rc = exec_common(1);
+  return rc < 0 ? -1 : rc;
 }
 
 uint64
 sys_linux_execve(void)
 {
-  long rc = exec_common(1);
-  return rc < 0 ? -2 : rc;
+  return exec_common(1);
 }
 
-uint64
-sys_pipe(void)
+static int
+pipe_common(int cloexec)
 {
   uint64 fdarray; // user pointer to array of two integers
   struct file *rf, *wf;
@@ -1107,26 +1960,37 @@ sys_pipe(void)
   struct proc *p = myproc();
 
   argaddr(0, &fdarray);
-  if (pipealloc(&rf, &wf) < 0)
-    return -1;
+  int error = pipealloc(&rf, &wf);
+  if (error < 0)
+    return error;
   fd0 = -1;
   if ((fd0 = fdalloc(rf)) < 0 || (fd1 = fdalloc(wf)) < 0) {
-    if (fd0 >= 0)
+    if (fd0 >= 0) {
       p->ofile[fd0] = 0;
+      p->cloexec[fd0] = 0;
+    }
     fileclose(rf);
     fileclose(wf);
-    return -1;
+    return -24;
   }
+  p->cloexec[fd0] = p->cloexec[fd1] = cloexec;
   if (copyout(p->pagetable, p->sz, fdarray, (char *)&fd0, sizeof(fd0)) < 0 ||
       copyout(p->pagetable, p->sz, fdarray + sizeof(fd0), (char *)&fd1,
               sizeof(fd1)) < 0) {
     p->ofile[fd0] = 0;
     p->ofile[fd1] = 0;
+    p->cloexec[fd0] = p->cloexec[fd1] = 0;
     fileclose(rf);
     fileclose(wf);
-    return -1;
+    return -14;
   }
   return 0;
+}
+
+uint64
+sys_pipe(void)
+{
+  return pipe_common(0) < 0 ? -1 : 0;
 }
 
 uint64
@@ -1134,6 +1998,96 @@ sys_linux_pipe2(void)
 {
   int flags;
   argint(1, &flags);
-  if (flags) return -22;
-  return (long)sys_pipe() < 0 ? -24 : 0;
+  if (flags & ~LINUX_O_CLOEXEC) return -22;
+  return pipe_common(!!(flags & LINUX_O_CLOEXEC));
+}
+
+uint64 sys_link(void) {
+  linux_namespace_lock(); uint64 rc = native_link_impl(); linux_namespace_unlock(); return rc;
+}
+
+uint64 sys_unlink(void) {
+  linux_namespace_lock(); uint64 rc = native_unlink_impl(); linux_namespace_unlock(); return rc;
+}
+
+uint64 sys_open(void) {
+  linux_namespace_lock(); uint64 rc = native_open_impl(); linux_namespace_unlock(); return rc;
+}
+
+uint64 sys_mkdir(void) {
+  linux_namespace_lock(); uint64 rc = native_mkdir_impl(); linux_namespace_unlock(); return rc;
+}
+
+uint64 sys_mknod(void) {
+  linux_namespace_lock(); uint64 rc = native_mknod_impl(); linux_namespace_unlock(); return rc;
+}
+
+uint64 sys_chdir(void) {
+  linux_namespace_lock(); uint64 rc = native_chdir_impl(); linux_namespace_unlock(); return rc;
+}
+
+uint64 sys_linux_unlinkat(void) {
+  linux_namespace_lock(); uint64 rc = linux_unlinkat_impl(); linux_namespace_unlock(); return rc;
+}
+
+uint64 sys_linux_ioctl(void)
+{
+  struct file *f;
+  int request;
+  uint64 address;
+  argint(1,&request);argaddr(2,&address);
+  if (argfd(0,0,&f) < 0) return -9;
+  if (f->type != FD_DEVICE) return -25;
+  return linux_device_ioctl(f->major,f->ip->minor,(uint)request,address);
+}
+
+struct linux_statfs {
+  long type,bsize;
+  uint64 blocks,bfree,bavail,files,ffree;
+  int fsid[2];
+  long namelen,frsize,flags,spare[4];
+};
+_Static_assert(sizeof(struct linux_statfs)==120,"Linux LP64 statfs ABI");
+
+static int linux_file_statfs(struct file *f,struct linux_statfs *out)
+{
+  memset(out,0,sizeof(*out));out->flags=32;
+  if(f->type==FD_PROC) {
+    out->type=0x9fa0;out->bsize=out->frsize=PGSIZE;out->namelen=255;out->flags|=1;
+    out->fsid[0]=3;return 0;
+  }
+  if(f->type==FD_FAT) {
+    linux_mount_lock(f->mount);struct fat16_space space;
+    int rc=fat16_statfs(linux_mount_volume(f->mount),&space);
+    if(!rc) {
+      out->type=0x4d44;out->bsize=out->frsize=space.cluster_bytes;
+      out->blocks=space.total_clusters;out->bfree=out->bavail=space.free_clusters;
+      out->namelen=12;out->fsid[0]=4;
+      if(!linux_mount_volume(f->mount)->io.write)out->flags|=1;
+    }
+    linux_mount_unlock(f->mount);return rc;
+  }
+  if(f->type!=FD_INODE&&f->type!=FD_EXT4&&f->type!=FD_DEVICE)return -95;
+  // The finite native/lower union is a single root namespace. Space available
+  // for creating files comes from its real writable native filesystem.
+  struct native_space space;int rc=native_statfs(&space);if(rc)return rc;
+  out->type=FSMAGIC;out->bsize=out->frsize=BSIZE;out->namelen=DIRSIZ;
+  out->blocks=space.blocks;out->bfree=out->bavail=space.free_blocks;
+  out->files=space.inodes;out->ffree=space.free_inodes;out->fsid[0]=ROOTDEV;
+  return 0;
+}
+uint64 sys_linux_statfs(void)
+{
+  char path[MAXPATH];uint64 address;argaddr(1,&address);
+  if(argstr(0,path,sizeof(path))<0)return -14;
+  struct file metadata;int rc=linux_metadata_at(-100,path,0,&metadata);if(rc)return rc;
+  struct linux_statfs out;rc=linux_file_statfs(&metadata,&out);linux_metadata_put(&metadata);
+  if(rc)return rc;
+  return copyout(myproc()->pagetable,myproc()->sz,address,(char *)&out,sizeof(out))<0?-14:0;
+}
+uint64 sys_linux_fstatfs(void)
+{
+  struct file *f;uint64 address;argaddr(1,&address);if(argfd(0,0,&f)<0)return -9;
+  struct linux_statfs out;int rc=linux_file_statfs(f,&out);if(rc)return rc;
+  return copyout(myproc()->pagetable,myproc()->sz,address,(char *)&out,sizeof(out))<0?-14:0;
 }

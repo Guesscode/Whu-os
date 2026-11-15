@@ -6,6 +6,7 @@
 #include "irq.h"
 #include "boot/boot.h"
 #include "virtio_ro.h"
+#include "linux_device.h"
 
 // 公共启动顺序只有一份；架构 start 只完成固件/CPU 本地入口契约。
 void kernel_main(void)
@@ -18,7 +19,7 @@ void kernel_main(void)
       clock_frequency(),boot_info.resources.dtb_size);
     kinit();kvminit();procinit();trapinit();irq_init();
     kvminithart();trapinithart();platform_irq_init_cpu();boot_realtime_init();
-    binit();iinit();fileinit();virtio_disk_init();virtio_ro_init();userinit();
+    binit();iinit();fileinit();linux_device_init();virtio_disk_init();virtio_ro_init();userinit();
     boot_cpu_online();
     printk("cpu %d hwid=%lu online timer=%s\n",cpuid(),boot_hartid,
       boot_cpus[cpuid()].timer_backend==2?"sstc":boot_cpus[cpuid()].timer_backend==1?"sbi":"native");

@@ -21,6 +21,7 @@
 #include "arch.h"
 #include "defs.h"
 #include "proc.h"
+#include "linux_poll.h"
 
 #define BACKSPACE 0x100       // erase the last output character
 #define C(x)      ((x) - '@') // Control-x
@@ -58,6 +59,16 @@ struct {
 // Serialise whole write calls even while UART transmission sleeps.
 static struct sleeplock console_write_lock;
 
+int
+consolepoll(void)
+{
+  acquire(&cons.lock);
+  int ready = cons.r != cons.w ? LINUX_POLLIN | LINUX_POLLRDNORM : 0;
+  release(&cons.lock);
+  if (uartwrite_ready()) ready |= LINUX_POLLOUT | LINUX_POLLWRNORM;
+  return ready;
+}
+
 //
 // user write() system calls to the console go here.
 // uses sleep() and UART interrupts.
@@ -68,15 +79,27 @@ consolewrite(int user_src, uint64 src, int n)
   char buf[32]; // move batches from user space to uart.
   int i = 0;
 
-  acquiresleep(&console_write_lock);
+  if (acquiresleep_interruptible(&console_write_lock) < 0)
+    return myproc()->syscall_abi == ABI_LINUX ? -LINUX_ERESTARTSYS : -1;
   while (i < n) {
+    if (myproc()->syscall_abi == ABI_LINUX && linux_signal_pending(myproc())) {
+      if (!i) i = -LINUX_ERESTARTSYS;
+      break;
+    }
     int nn = sizeof(buf);
     if (nn > n - i)
       nn = n - i;
-    if (either_copyin(buf, user_src, src + i, nn) == -1)
+    if (either_copyin(buf, user_src, src + i, nn) == -1) {
+      if (!i && myproc()->syscall_abi == ABI_LINUX) i = -14;
       break;
-    uartwrite(buf, nn);
-    i += nn;
+    }
+    int sent = uartwrite(buf, nn);
+    if (sent < 0) {
+      if (!i) i = myproc()->syscall_abi == ABI_LINUX ? sent : -1;
+      break;
+    }
+    i += sent;
+    if (sent != nn) break;
   }
   releasesleep(&console_write_lock);
 
@@ -106,7 +129,11 @@ consoleread(int user_dst, uint64 dst, int n)
         release(&cons.lock);
         return -1;
       }
-      sleep_prepare(&cons.r);
+      if (sleep_prepare_interruptible(&cons.r) < 0) {
+        release(&cons.lock);
+        return target != n ? (int)(target - n) :
+               (myproc()->syscall_abi == ABI_LINUX ? -LINUX_ERESTARTSYS : -1);
+      }
       release(&cons.lock);
       sleep();
       acquire(&cons.lock);
@@ -125,8 +152,14 @@ consoleread(int user_dst, uint64 dst, int n)
 
     // copy the input byte to the user-space buffer.
     cbuf = c;
-    if (either_copyout(user_dst, dst, &cbuf, 1) == -1)
+    if (either_copyout(user_dst, dst, &cbuf, 1) == -1) {
+      if (myproc()->syscall_abi == ABI_LINUX) {
+        cons.r--;
+        release(&cons.lock);
+        return target != n ? (int)(target - n) : -14;
+      }
       break;
+    }
 
     dst++;
     --n;

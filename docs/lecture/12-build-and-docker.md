@@ -149,6 +149,7 @@ Docker 客户端可通过 `DOCKER_BIN` 指定 WSL 的 Windows `docker.exe`。
 # 在已具备镜像工具链的容器内：
 make build PROFILE=riscv-qemu
 make build PROFILE=loongarch-qemu
+# 平台交付：独立构建并导出 kernel-rv/kernel-la 与各自辅助盘。
 make all
 
 # 在宿主 worktree，用统一镜像执行入口回归：
@@ -161,6 +162,10 @@ bash scripts/boot/docker-smoke.sh riscv-qemu --commands abi_test,linux_static,li
 WSL 如果默认 `docker` 不可用，要先按本机情况设置 `DOCKER_BIN`；
 官方 basic 还需要对应架构的测试盘，详细命令见下一讲。
 每个测试的结果应绑定实际源码和镜像 ID，不能凭“用了同一个 tag”认定版本没变。
+
+上述目录说明对应日常 `make build`。平台 `make all` 另用
+`build/submission/<profile>/`，其中init会自动运行basic→BusyBox→Lua→完整libctest后关机，不能混用
+日常磁盘顺序；具体要求见[平台提交契约](../spec/platform-submission.md)。
 
 ## 9. 脚本变化也要看语义
 

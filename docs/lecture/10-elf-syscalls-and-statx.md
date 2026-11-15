@@ -2,6 +2,10 @@
 
 [课程目录](README.md) · [上一讲](09-virtio-and-dma.md) · [下一讲](11-floating-point-context.md)
 
+版本提示：本讲保留双架构入口阶段的讲解。末节关于长名、文件映射和挂载尚未实现的描述
+属于当时基线；后续阶段 0—7 已扩展这些能力，请从[第 16 讲](16-linux-compatibility-roadmap.md)
+继续阅读，实际最新结果查[状态表](../spec/official-test-status.md)。
+
 ## 1. 用“在 LA 上执行 ls”看完整路径
 
 机器已经启动到 shell 后，执行 `ls` 仍需要：能读取文件、识别可执行格式、

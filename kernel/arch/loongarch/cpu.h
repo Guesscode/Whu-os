@@ -9,6 +9,7 @@
 #define PTE_MAT (1UL << 4)
 #define PTE_P (1UL << 7)
 #define PTE_W (1UL << 8)
+#define PTE_NONE (1UL << 9) // software: resident PROT_NONE, distinct from a guard
 #define PTE_R (1UL << 10)
 #define PTE_X (1UL << 11)
 #define PTE_FLAGS(p) ((p) & 0xfffUL)
@@ -55,9 +56,21 @@ static inline uint64 pte_leaf(uint64 pa, uint64 perm) {
     ((perm & PTE_W) ? PTE_D : 0) |
     ((perm & PTE_R) ? 0 : (1UL << 61)) | ((perm & PTE_X) ? 0 : (1UL << 62));
 }
+// Preserve PA, PLV and MAT; D/NR/NX must follow the new software R/W/X bits.
+static inline uint64 pte_reprotect(uint64 pte, uint64 rwx) {
+  rwx &= PTE_R | PTE_W | PTE_X;
+  if (!rwx)
+    return (pte & ~(PTE_R | PTE_W | PTE_X | PTE_D | PTE_U | (1UL << 61))) |
+      PTE_R | PTE_NONE | (1UL << 62);
+  return (pte & ~(PTE_R | PTE_W | PTE_X | PTE_D | PTE_NONE | (1UL << 61) | (1UL << 62))) |
+    rwx | ((rwx & PTE_W) ? PTE_D : 0) |
+    ((rwx & PTE_R) ? 0 : (1UL << 61)) | ((rwx & PTE_X) ? 0 : (1UL << 62)) |
+    ((pte & PTE_NONE) ? PTE_U : 0);
+}
 static inline int pte_is_leaf(uint64 p) { return !!(p & PTE_P); }
 static inline int pte_is_user(uint64 p) { return (p & PTE_U) == PTE_U; }
 #define ELF_MACHINE 258
+#define LINUX_CLONE_CHILD_TID_ARG 3
 #define ARCH_NAME "loongarch64"
 #define LINUX_INTERP "/lib64/ld-linux-loongarch-lp64d.so.1"
 #define LINUX_INTERP_IMAGE "/glibc/lib/ld-linux-loongarch-lp64d.so.1"

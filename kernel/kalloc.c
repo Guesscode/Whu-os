@@ -25,7 +25,7 @@ static void add_usable(uint64 first,uint64 end)
   kmem.usable[kmem.usable_count++]=(struct boot_range){first,end};
   for(uint64 pa=first;pa<end;pa+=PGSIZE) {
     struct run *r=(void *)pa_to_kva(pa);
-    r->next=kmem.free;kmem.free=r;kmem.stats.free_pages++;
+    r->next=kmem.free;kmem.free=r;kmem.stats.free_pages++;kmem.stats.managed_pages++;
   }
 }
 void kinit(void)

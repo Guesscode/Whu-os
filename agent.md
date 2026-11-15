@@ -24,8 +24,8 @@
   入口及 DMW。不能将 S 态、SBI、PLIC 或 RV 页表格式直接套用于 LoongArch。
 - 当前目标是已确认的 Docker / QEMU 测试环境。支持的画像由 [mk/platform](mk/platform/) 定义；
   镜像只提供工具，固件、CPU/RAM、QEMU 参数、测试盘及测例共同决定验收范围。
-- 当前使用可写 xv6 文件系统与受限只读 ext4 读取，Linux ABI 仍为子集。
-  不能假定完整 mount、共享地址空间线程、futex、信号或 LTP 支持已存在；具体能力查源码和验收记录。
+- 当前使用可写xv6、受限只读ext4及真实FAT16挂载，Linux ABI仍为子集。
+  不能假定完整VFS、共享地址空间线程、futex、实时信号或LTP支持已存在；具体能力查源码和验收记录。
   `TEAM.md` 的工具链和命令描述须与当前 Makefile 核对，Git 格式规范继续适用。
 - 默认不扩大到实机、其他固件、稀疏 CPU ID、多个 CPU 同时进入冷入口、EFI/U-Boot、热插拔或休眠恢复。
   后续确有需求时再明确修改支持契约并验证，不预先添加空后端和未使用生命周期。
@@ -36,7 +36,8 @@
 | --- | --- | --- |
 | 架构、入口、SMP、资源及 VM 边界 | [总览](docs/spec/firmware-dual-entry.md)、[固件与内核契约](docs/spec/boot-firmware-contract.md) | `kernel/arch/`、`kernel/boot/`、`kernel/main.c`、`kernel/vm.c`、`kernel/mm.c` |
 | 指令、CSR、PTE 或 IRQ 接口 | [双架构接口与指令映射](docs/spec/architecture-instruction-map.md) | `kernel/arch.h`、两套 `cpu.h/context.h`、`kernel/irq.h`、`kernel/platform/` |
-| 构建、测试、日志和镜像 | [验收与复现](docs/spec/firmware-dual-entry-validation.md)、[测试清单](docs/spec/test-inventory.md) | `Makefile`、`mk/platform/`、`scripts/boot/`、实际运行脚本 |
+| 构建、测试、日志和镜像 | [验收与复现](docs/spec/firmware-dual-entry-validation.md)、[测试清单](docs/spec/test-inventory.md)、[平台提交](docs/spec/platform-submission.md) | `Makefile`、`mk/platform/`、`scripts/boot/`、实际运行脚本 |
+| 平台提交与参赛交付 | [官方要求与来源](docs/spec/official-platform-submission-requirements.md)、[项目提交契约](docs/spec/platform-submission.md)、本文件第 6.1 节 | `Makefile`、`user/init.c`、`user/contest.c`、`scripts/boot/docker-submission.sh` |
 | Linux ABI、ELF、文件接口及官方 basic | [兼容性与限制](docs/spec/basic-compatibility.md) | `kernel/syscall*`、`kernel/sysproc.c`、`kernel/sysfile.c`、`kernel/exec.c` 及相关后端 |
 | 提交、文档整理或 worktree 迁入 | [TEAM.md](TEAM.md) 第 5.3 节、[contribute.md](contribute.md) | 当前 diff、调用依赖与目标工作区状态 |
 | 面向新手解释代码 | [讲义目录](docs/lecture/README.md)、[boot 目录说明](kernel/boot/README.md) | 先核对解释对象的实际源码，再给例子和图 |
@@ -68,6 +69,8 @@
 
 ## 5. 工作区与 Git
 
+- 持续开发的 worktree 放在主仓库同级等持久目录，不放在 `/tmp`，确保重启后仍可继续开发。
+  `/tmp` 仅用于可重建的测试快照；有保留价值的结果及时归档到持久 worktree。
 - 保留用户和其他开发者的未提交修改、未跟踪文件、镜像及日志。任务指定 worktree 时只在该 worktree 操作；
   不自动合并到主工作区。合并前重新核对目标 HEAD、局部修改及备份。
 - 不执行未经授权的覆盖、清空、历史重写或推送；禁止用 `reset --hard`、整目录覆盖等方式解决不明确的冲突。
@@ -101,7 +104,9 @@
 
 常用入口（执行前阅读脚本参数与所选测试范围）：
 
-- 容器内构建：`make build PROFILE=riscv-qemu`、`make build PROFILE=loongarch-qemu`；`make all` 构建两套。
+- 容器内交互构建：`make build PROFILE=riscv-qemu`、`make build PROFILE=loongarch-qemu`；
+  `make all`独立构建并导出两套平台ELF/辅助盘，启动后串行运行basic、BusyBox、Lua与完整libctest清单并关机；接入不等于全部通过，实际验收查阶段计划。
+- 平台交付验收：`bash scripts/boot/docker-submission.sh <RV官方盘> <LA官方盘>`，核对实际分组、磁盘顺序和无输入执行。
 - 指定画像运行：`scripts/boot/docker-smoke.sh`；通过 `--commands`、`--cpus` 和 `--bootargs` 选择相关检查。
 - 入口完整验收：`scripts/firmware-entry-test.sh`；官方 basic：`scripts/boot/docker-basic.sh <profile> <镜像路径>`。
 - 原通过项对照：`scripts/boot/basic-baseline.json` 与 `scripts/boot/basic-compare.py`。
@@ -109,8 +114,39 @@
 调试先跑窄范围，按风险扩大；已批准的验收范围应执行完整，不另设“全量测试必须再次许可”的规则。
 无新改动、失败或未解决疑点时，不反复重跑相同测试。仅静态检查的明确请求不得擅自扩为运行测试。
 
+### 6.1 平台提交约束
+
+以下约束适用于当前已确认的评测平台。原文、截图补充、实际运行参数及最终交付条款统一查
+[官方要求与来源](docs/spec/official-platform-submission-requirements.md)；项目如何满足它们查
+[提交契约](docs/spec/platform-submission.md)。规则变化时先核对来源与适用阶段，再同步文档和实现。
+不能把官方仓库默认分支的决赛内容自动当作当前初赛盘的要求，也不能把项目选择写成官方强制规定。
+
+- 保持根目录 `Makefile` 的 `make all` 可从源码构建并导出 ELF 格式 `kernel-rv`、`kernel-la`。
+  官方允许辅助盘为可选项；当前 WHU-OS 依赖原生辅助盘，因此还须生成 `disk.img`、`disk-la.img`。
+  `make build` 的交互构建不能替代提交入口，旧同名产物不能替代本次构建结果。
+- 按已记录的平台截图补充要求，构建必须容忍隐藏文件和目录被过滤，不依赖 `.git`、
+  隐藏依赖目录或宿主私有路径；第三方依赖应提供源码并随项目构建，不能提交预编译依赖代替。
+  保持现有提交快照的离线构建能力，不把构建时下载依赖作为绕过源码交付要求的办法。
+- 当前提交配置为无分区表的官方ext4盘x0、自有MBR原生/FAT辅助盘x1。核对平台实际收集的产物名称、
+  QEMU 版本、CPU/RAM、固件及设备参数；不猜测平台改名流程，不照抄已知有误的 LA PCI/MMIO
+  总线示例，不把日常强制 modern 的 RV 配置当作平台默认配置。软件只读访问不要求设备宣告只读能力。
+- 启动后无需人工输入即可接入官方盘并串行执行本次支持范围内的真实测例；保持脚本规定的组标记、
+  libc 后缀及输出格式，结束后主动关机。官方允许跳过未支持项，但必须如实记录未运行、不计为通过。
+  当前basic、BusyBox、Lua和libctest清单仅表示本项目接入范围，不代表官方仅要求这四组，也不宣称扫描运行全部套件。
+- 提交模式的诊断输出不得破坏测例正文及官方评分器要求的行位置；区分程序退出码、本地语义验证
+  和官方断言得分。保留真实错误返回，不用伪造成功、删除有效断言或放宽验证器掩盖问题。
+- 影响提交链路的变更及阶段最终候选须按已有契约运行 `scripts/boot/docker-submission.sh`，
+  覆盖双架构源码构建、产物导出、平台磁盘顺序、无输入串行执行和自动关机；保护源盘并核对散列。
+  交互式 smoke 或入口矩阵不能替代此验收；仅文档改动仍按前表检查，无需重跑 Docker。
+- 准备最终参赛交付时，按技术方案核对完整工程与源码注释、辅助编译文件、可复现 Docker 配置、
+  真实平台测试记录、设计分析及演示视频链接等材料。AI 使用说明应记录工具名称/版本、用途和环节、
+  主要提示词或交互方式；借鉴代码及第三方组件注明来源并遵循许可。具体交付和公开时点以所引条款为准，
+  不把已有局部测试成绩表述为全部参赛条件已满足。
+
 ## 7. 测试证据与状态表达
 
+- 官方测试的最新通过情况统一维护在[状态表](docs/spec/official-test-status.md)。正式测试或阶段验收
+  后同步对应架构/libc、日期、源码快照及证据；未运行、失败、超时和历史待回归状态分别记录。
 - 将长 QEMU 输出保存到 `logs/run/`。记录实际命令、profile、CPU/RAM、镜像 ID、源版本 / 快照、
   日志路径与退出状态；工作区有未提交修改时仅记录 HEAD 不足以标识被测内容。
 - 区分通过、失败、超时、未运行、未支持和无法验证。进 shell、退出 0、打印 PASS 或构建成功，

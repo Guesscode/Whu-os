@@ -33,7 +33,7 @@ def main():
       '-fsanitize=address,undefined','-fno-pie','-no-pie','-I.','scripts/boot/fdt-probe.c',
       'kernel/boot/fdt.c','-o',str(out/'probe')],check=True)
     tests=[]
-    def add(name,b,error=0,contains=None): tests.append((name,b,error,contains))
+    def add(name,b,error=0,contains=None,seed=None): tests.append((name,b,error,contains,seed))
     valid=fixture(root());add('sparse-hardware-ids',valid,contains='cpu=7')
     add('two-ram-regions',fixture(root(memory=Q(0x80000000,0x1000000,0x90000000,0x2000000))),contains='ram=90000000..92000000')
     add('reserved-map',fixture(root(),[(0x80100000,8192)]),contains='usable=80100000:0')
@@ -63,11 +63,36 @@ def main():
     for i in range(33):deep=node('n'+str(i),children=[deep])
     add('depth-limit',fixture(root(extra=[deep])),2)
     add('node-name-limit',fixture(root(extra=[node('x'*256)])),2)
+    seed=bytes(range(32))
+    seeded=fixture(root(extra=[node('chosen',[('rng-seed',seed)])]))
+    add('rng-seed-missing',valid,seed=b'')
+    add('rng-seed-chosen-empty',fixture(root(extra=[node('chosen')])),seed=b'')
+    add('rng-seed-valid',seeded,seed=seed)
+    add('rng-seed-zero-bytes',fixture(root(extra=[node('chosen',[('rng-seed',bytes(32))])])),seed=bytes(32))
+    for size in (0,31,33):
+        add('rng-seed-length-'+str(size),fixture(root(extra=[node('chosen',[('rng-seed',bytes(size))])])),3)
+    b=bytearray(seeded);prop=b.index(I(3,32));b[prop+4:prop+8]=I(len(b))
+    add('rng-seed-outside-structure',bytes(b),3)
+    add('rng-seed-duplicate-property',fixture(root(extra=[node('chosen',[('rng-seed',seed),('rng-seed',seed)])])),3)
+    add('rng-seed-duplicate-chosen',fixture(root(extra=[node('chosen',[('rng-seed',seed)]),node('chosen',[('rng-seed',seed)])])),3)
+    ignored=[node('chosen',children=[node('nested',[('rng-seed',b'x'),('rng-seed',b'y')])]),
+             node('other',[('rng-seed',b'x'),('rng-seed',b'y')],
+                  [node('chosen',[('rng-seed',seed)])])]
+    add('rng-seed-nested-and-other-ignored',fixture(root(extra=ignored)),seed=b'')
+    add('rng-seed-chosen-after-ignored',fixture(root(extra=ignored+[node('chosen',[('rng-seed',bytes(reversed(seed)))])])),seed=bytes(reversed(seed)))
     result=[]
-    for name,b,error,contains in tests:
+    for name,b,error,contains,seed in tests:
         path=out/(name+'.dtb');path.write_bytes(b)
         r=subprocess.run([str(out/'probe'),str(path),'0x80100000','0x80000001','0x90000000'],capture_output=True,text=True)
         ok=f'result={error} ' in r.stdout and r.returncode==bool(error) and (not contains or contains in r.stdout)
+        if seed is not None:
+            offsets=[line.removeprefix('rng-seed-offset=') for line in r.stdout.splitlines()
+                     if line.startswith('rng-seed-offset=')]
+            offset=int(offsets[0]) if len(offsets)==1 and offsets[0].isdigit() else -1
+            if seed:
+                so,ss=struct.unpack_from('>II',b,8)
+                ok=ok and so<=offset and offset+len(seed)<=ss and b[offset:offset+len(seed)]==seed
+            else:ok=ok and offset==0
         result.append(dict(test=name,status='passed' if ok else 'failed',output=r.stdout,stderr=r.stderr))
         print(name+': '+result[-1]['status'],flush=True)
     (out/'results.json').write_text(json.dumps(result,indent=2)+'\n')

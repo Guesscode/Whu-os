@@ -1,0 +1,528 @@
+#include "types.h"
+#include "arch.h"
+#include "defs.h"
+#include "param.h"
+#include "spinlock.h"
+#include "sleeplock.h"
+#include "fs.h"
+#include "file.h"
+#include "proc.h"
+#include "page.h"
+#include "boot/boot.h"
+#include "linux_system.h"
+#include "virtio_ro.h"
+
+struct text_buffer {
+  char *data;
+  uint used;
+  int error;
+};
+
+static void
+text_char(struct text_buffer *b, char c)
+{
+  if (b->used + 1 >= PGSIZE) { b->error = -75; return; }
+  b->data[b->used++] = c;
+  b->data[b->used] = 0;
+}
+
+static void
+text_string(struct text_buffer *b, const char *s)
+{
+  while (*s && !b->error) text_char(b, *s++);
+}
+
+static void
+text_number(struct text_buffer *b, uint64 value)
+{
+  char reverse[20];
+  int n = 0;
+  do { reverse[n++] = '0' + value % 10; value /= 10; } while (value);
+  while (n && !b->error) text_char(b, reverse[--n]);
+}
+
+static uint64
+proc_ino(int kind, int pid)
+{
+  if (kind == PROC_PID || kind == PROC_STAT || kind == PROC_EXE)
+    return ((uint64)(uint)pid << 8) | (kind == PROC_PID ? 16 : kind == PROC_STAT ? 17 : 18);
+  if (kind == PROC_SELF) return 4;
+  return kind == PROC_ROOT ? 1 : kind == PROC_MEMINFO ? 2 : 3;
+}
+
+static int
+component(const char *start, int n, const char *word)
+{
+  return strlen(word) == n && !strncmp(start, word, n);
+}
+
+int
+linux_proc_lookup(const char *path, int *kind, int *pid)
+{
+  if (!path || !kind || !pid) return -22;
+  if (strncmp(path, "/proc", 5) || (path[5] && path[5] != '/')) return -2;
+  const char *p = path + 5;
+  while (*p == '/') p++;
+  if (!*p) { *kind = PROC_ROOT; *pid = 0; return 0; }
+  const char *name = p;
+  while (*p && *p != '/') p++;
+  int n = p - name;
+  int special = component(name, n, "meminfo") ? PROC_MEMINFO :
+                component(name, n, "mounts") ? PROC_MOUNTS : 0;
+  if (special) {
+    if (*p) return -20;
+    *kind = special; *pid = 0;
+    return 0;
+  }
+  int self = component(name, n, "self");
+  uint number = self ? myproc()->pid : 0;
+  if (!self) {
+    if (!n || name[0] == '0') return -2;
+    for (int i = 0; i < n; i++) {
+      if (name[i] < '0' || name[i] > '9' ||
+          number > (0x7fffffffU - (name[i] - '0')) / 10) return -2;
+      number = number * 10 + name[i] - '0';
+    }
+  }
+  struct linux_process_info info;
+  if (linux_process_info(number, &info) < 0) return -2;
+  while (*p == '/') p++;
+  if (!*p) { *kind = self ? PROC_SELF : PROC_PID; *pid = number; return 0; }
+  name = p;
+  while (*p && *p != '/') p++;
+  int executable = component(name, p - name, "exe");
+  if (!executable && !component(name, p - name, "stat")) return -2;
+  if (*p) return -20;
+  if (executable && number != myproc()->pid) return -95;
+  if (executable && !myproc()->exe_file) return -2;
+  *kind = executable ? PROC_EXE : PROC_STAT; *pid = number;
+  return 0;
+}
+
+// Only the current task is supported. Its independent-mm exec/exit cannot
+// race this syscall, so no proc spinlock is held over a final fileclose.
+int
+linux_proc_exe_get(int pid, struct file **out)
+{
+  struct proc *p = myproc();
+  if (pid != p->pid) return -95;
+  if (!p->exe_file) return -2;
+  *out = filedup(p->exe_file);
+  return 0;
+}
+
+// Fill either an allocated open-file description or a metadata-only handle.
+// A real open has its own offset; dup of the executable pin would share it.
+int
+linux_proc_exe_copy(struct file *out, int pid)
+{
+  struct file *source;
+  int rc = linux_proc_exe_get(pid, &source);
+  if (rc) return rc;
+  out->type = source->type;
+  if (source->type == FD_INODE) out->ip = idup(source->ip);
+  else if (source->type == FD_EXT4) {
+    out->ext4_volume = source->ext4_volume;
+    out->ext4_inode = source->ext4_inode;
+  } else { fileclose(source); return -95; }
+  out->readable = 1; out->writable = 0; out->off = 0;
+  if (filegetpath(source, out->linux_path)) out->linux_path[0] = 0;
+  fileclose(source);
+  return 0;
+}
+
+// Namespace-serialized caller. The string describes the pinned object; it is
+// never reopened to follow the magic link. Missing/replaced native names get
+// Linux's deleted suffix even if another hard link still names the inode.
+int
+linux_proc_readlink(int kind, int pid, char *out, uint capacity)
+{
+  char target[MAXPATH + 11];
+  uint length = 0;
+  if (kind == PROC_SELF) {
+    char reverse[12]; int n = 0; uint value = myproc()->pid;
+    do { reverse[n++] = '0' + value % 10; value /= 10; } while (value);
+    while (n) target[length++] = reverse[--n];
+  } else if (kind == PROC_EXE) {
+    struct file *source;
+    int rc = linux_proc_exe_get(pid, &source);
+    if (rc) return rc;
+    if (filegetpath(source, target)) { fileclose(source); return -95; }
+    length = strlen(target);
+    if (source->type == FD_INODE) {
+      begin_op();
+      struct inode *named = namei(target);
+      int deleted = named != source->ip;
+      if (named) iput(named);
+      end_op();
+      if (deleted) {
+        memmove(target + length, " (deleted)", 10);
+        length += 10;
+      }
+    }
+    fileclose(source);
+  } else return -22;
+  if (length > capacity) length = capacity;
+  memmove(out, target, length);
+  return length;
+}
+
+struct proc_dirent {
+  uint64 ino;
+  long off;
+  ushort reclen;
+  uchar type;
+  char name[16];
+};
+_Static_assert(__builtin_offsetof(struct proc_dirent, name) == 19,
+               "Linux dirent64 name offset");
+
+static int
+dirent_add(char *data, uint *used, uint64 ino, uchar type, const char *name)
+{
+  struct proc_dirent entry;
+  uint n = strlen(name);
+  if (n >= sizeof(entry.name)) return -36;
+  memset(&entry, 0, sizeof(entry));
+  entry.ino = ino;
+  entry.reclen = (19 + n + 1 + 7) & ~7U;
+  if (entry.reclen > PGSIZE - *used) return -75;
+  entry.off = *used + entry.reclen;
+  entry.type = type;
+  memmove(entry.name, name, n);
+  memmove(data + *used, &entry, entry.reclen);
+  *used += entry.reclen;
+  return 0;
+}
+
+static int
+proc_directory(char *data, int kind, int pid)
+{
+  uint used = 0;
+  int rc = dirent_add(data, &used, proc_ino(kind, pid), 4, ".");
+  if (!rc) rc = dirent_add(data, &used, 1, 4, "..");
+  if (rc) return rc;
+  if (kind == PROC_PID) {
+    rc = dirent_add(data, &used, proc_ino(PROC_STAT, pid), 8, "stat");
+    if (!rc && pid == myproc()->pid && myproc()->exe_file)
+      rc = dirent_add(data, &used, proc_ino(PROC_EXE, pid), 10, "exe");
+  } else {
+    rc = dirent_add(data, &used, proc_ino(PROC_MEMINFO, 0), 8, "meminfo");
+    if (!rc) rc = dirent_add(data, &used, proc_ino(PROC_MOUNTS, 0), 8, "mounts");
+    if (!rc) rc = dirent_add(data, &used, proc_ino(PROC_SELF, 0), 10, "self");
+    // Each observation is stable; a process may exit after enumeration. Bound
+    // the snapshot even if processes are continuously created during a scan.
+    int after = 0;
+    for (int i = 0; !rc && i < NPROC; i++) {
+      int next = linux_process_next(after);
+      if (!next) break;
+      if (next <= after) return -5;
+      char name[12], reverse[10];
+      uint number = next;
+      int digits = 0;
+      do { reverse[digits++] = '0' + number % 10; number /= 10; } while (number);
+      for (int j = 0; j < digits; j++) name[j] = reverse[digits-j-1];
+      name[digits] = 0;
+      rc = dirent_add(data, &used, proc_ino(PROC_PID, next), 4, name);
+      after = next;
+    }
+  }
+  return rc ? rc : (int)used;
+}
+
+static int
+proc_stat_text(char *data, const struct linux_process_info *p)
+{
+  struct text_buffer b = {data, 0, 0};
+  text_number(&b, p->pid);
+  text_string(&b, " (");
+  text_string(&b, p->name);
+  text_string(&b, ") ");
+  text_char(&b, p->state);
+  // The supported stat record ends at field 24 (RSS). There is no process
+  // group/session/controlling-tty or fault-accounting model; those fields are
+  // zero. A task has one thread and fixed default scheduling priority/nice.
+  uint64 fields[21] = {0}; // fields 4 through 24
+  fields[0] = p->ppid;
+  fields[10] = p->user_ticks * 10; // native 10 Hz ticks -> Linux USER_HZ 100
+  fields[11] = p->system_ticks * 10;
+  fields[12] = p->child_user_ticks * 10;
+  fields[13] = p->child_system_ticks * 10;
+  fields[14] = 20; // default normal-task priority
+  fields[16] = 1;  // num_threads
+  uint64 hz = clock_frequency();
+  if (!hz) return -5;
+  uint64 fraction = clock_ticks_to_ns(p->start_clock % hz) / 10000000;
+  if (p->start_clock / hz > (~(uint64)0 - fraction) / 100 ||
+      p->user_ticks > ~(uint64)0 / 10 || p->system_ticks > ~(uint64)0 / 10 ||
+      p->child_user_ticks > ~(uint64)0 / 10 ||
+      p->child_system_ticks > ~(uint64)0 / 10) return -75;
+  fields[18] = p->start_clock / hz * 100 + fraction;
+  fields[19] = p->vm_bytes;
+  fields[20] = p->resident_pages;
+  for (int i = 0; i < 21; i++) {
+    text_char(&b, ' ');
+    if (i == 4) text_string(&b, "-1"); // tpgid: no controlling terminal
+    else text_number(&b, fields[i]);
+  }
+  text_char(&b, '\n');
+  return b.error ? b.error : (int)b.used;
+}
+
+static void
+meminfo_line(struct text_buffer *b, const char *name, uint64 pages)
+{
+  text_string(b, name);
+  text_string(b, ": ");
+  text_number(b, pages * (PGSIZE / 1024));
+  text_string(b, " kB\n");
+}
+
+static int
+proc_meminfo(char *data)
+{
+  struct page_stats memory;
+  page_get_stats(&memory);
+  struct text_buffer b = {data, 0, 0};
+  meminfo_line(&b, "MemTotal", memory.managed_pages);
+  meminfo_line(&b, "MemFree", memory.free_pages);
+  // The shared file pages currently have live references, not a reclaim list.
+  meminfo_line(&b, "MemAvailable", memory.free_pages);
+  meminfo_line(&b, "Buffers", virtio_ro_cache_pages());
+  meminfo_line(&b, "Cached", linux_cached_pages());
+  meminfo_line(&b, "SwapCached", 0);
+  meminfo_line(&b, "SwapTotal", 0);
+  meminfo_line(&b, "SwapFree", 0);
+  meminfo_line(&b, "Shmem", 0);
+  meminfo_line(&b, "SReclaimable", 0);
+  return b.error ? b.error : (int)b.used;
+}
+
+int
+linux_proc_open(struct file *f, int kind, int pid)
+{
+  if (!f || f->special_data || kind < PROC_ROOT || kind > PROC_MOUNTS) return -22;
+  struct linux_process_info info;
+  if ((kind == PROC_PID || kind == PROC_STAT) &&
+      linux_process_info(pid, &info) < 0) return -2;
+  char *data = kalloc();
+  if (!data) return -12;
+  memset(data, 0, PGSIZE);
+  int n;
+  if (kind == PROC_ROOT || kind == PROC_PID) n = proc_directory(data, kind, pid);
+  else if (kind == PROC_STAT) n = proc_stat_text(data, &info);
+  else if (kind == PROC_MEMINFO) n = proc_meminfo(data);
+  else n = linux_mounts_text(data, PGSIZE);
+  if (n < 0 || n > PGSIZE) { kfree(data); return n < 0 ? n : -75; }
+  f->type = FD_PROC;
+  f->readable = 1;
+  f->writable = 0;
+  f->off = 0;
+  f->special_kind = kind;
+  f->special_pid = pid;
+  f->special_data = data;
+  f->special_size = n;
+  return 0;
+}
+
+// The file layer owns the shared offset lock. Copy at user-page boundaries so
+// a later unmapped page cannot erase the successfully transferred prefix.
+int
+linux_proc_read(struct file *f, uint64 address, int count)
+{
+  if (f->special_kind == PROC_ROOT || f->special_kind == PROC_PID) return -21;
+  if (count < 0) return -22;
+  if (!count || f->off >= f->special_size) return 0;
+  if (address > ~(uint64)0 - (uint)count) return -14;
+  if ((uint)count > f->special_size - f->off) count = f->special_size - f->off;
+  int done = 0;
+  while (done < count) {
+    int n = PGSIZE - (address + done) % PGSIZE;
+    if (n > count - done) n = count - done;
+    if (copyout(myproc()->pagetable, myproc()->sz, address + done,
+                 f->special_data + f->off, n) < 0) return done ? done : -14;
+    f->off += n;
+    done += n;
+  }
+  return done;
+}
+
+int
+linux_proc_getdents(struct file *f, uint64 address, uint64 count)
+{
+  if (f->special_kind != PROC_ROOT && f->special_kind != PROC_PID) return -20;
+  if (count > 0x7ffff000UL) count = 0x7ffff000UL;
+  if (address > ~(uint64)0 - count) return -14;
+  if (f->off >= f->special_size) return 0;
+  uint scan = 0;
+  while (scan < f->off) {
+    ushort size;
+    memmove(&size, f->special_data + scan + 16, sizeof(size));
+    if (size < 24 || size > f->special_size - scan) return -5;
+    scan += size;
+  }
+  if (scan != f->off) return -22;
+  uint done = 0;
+  while (f->off < f->special_size) {
+    ushort size;
+    memmove(&size, f->special_data + f->off + 16, sizeof(size));
+    if (size < 24 || size > f->special_size - f->off) return done ? done : -5;
+    if (size > count - done) return done ? done : -22;
+    if (copyout(myproc()->pagetable, myproc()->sz, address + done,
+                 f->special_data + f->off, size) < 0) return done ? done : -14;
+    f->off += size;
+    done += size;
+  }
+  return done;
+}
+
+int
+linux_proc_stat(struct file *f, uint64 *ino, uint *mode, uint64 *size)
+{
+  if (!f || !ino || !mode || !size ||
+      f->special_kind < PROC_ROOT || f->special_kind > PROC_EXE) return -22;
+  if (f->special_kind == PROC_SELF || f->special_kind == PROC_EXE) {
+    char target[MAXPATH + 11];
+    int n = linux_proc_readlink(f->special_kind, f->special_pid, target, sizeof(target));
+    if (n < 0) return n;
+    *ino = proc_ino(f->special_kind, f->special_pid);
+    *mode = 0120777; *size = n;
+    return 0;
+  }
+  int directory = f->special_kind == PROC_ROOT || f->special_kind == PROC_PID;
+  *ino = proc_ino(f->special_kind, f->special_pid);
+  *mode = directory ? 0040555 : 0100444;
+  *size = directory ? 0 : f->special_size;
+  return 0;
+}
+
+struct linux_sysinfo {
+  long uptime;
+  uint64 loads[3];
+  uint64 totalram, freeram, sharedram, bufferram, totalswap, freeswap;
+  ushort procs, pad;
+  uint pad2;
+  uint64 totalhigh, freehigh;
+  uint mem_unit, tail_pad;
+};
+_Static_assert(sizeof(struct linux_sysinfo) == 112 &&
+               __builtin_offsetof(struct linux_sysinfo, procs) == 80 &&
+               __builtin_offsetof(struct linux_sysinfo, mem_unit) == 104,
+               "Linux LP64 sysinfo ABI");
+
+uint64
+sys_linux_sysinfo(void)
+{
+  uint64 address;
+  argaddr(0, &address);
+  struct linux_sysinfo info;
+  memset(&info, 0, sizeof(info));
+  uint64 now = r_time(), hz = clock_frequency();
+  if (!hz) return -5;
+  uint64 seconds = now / hz + (now % hz != 0); // Linux rounds uptime upward
+  if (seconds > 0x7fffffffffffffffUL) return -75;
+  info.uptime = seconds;
+  struct page_stats memory;
+  page_get_stats(&memory);
+  info.totalram = memory.managed_pages;
+  info.freeram = memory.free_pages;
+  info.bufferram = virtio_ro_cache_pages();
+  info.mem_unit = PGSIZE;
+  uint processes = linux_system_processes(info.loads);
+  if (processes > 0xffff) return -75;
+  info.procs = processes;
+  if (copyout(myproc()->pagetable, myproc()->sz, address,
+                (char *)&info, sizeof(info)) < 0) return -14;
+  return 0;
+}
+
+uint64
+sys_linux_syslog(void)
+{
+  int action, length;
+  uint64 address;
+  argint(0, &action); argaddr(1, &address); argint(2, &length);
+  if (action == 10) return kernel_log_size();
+  if (action != 3) return -95;
+  if (length < 0) return -22;
+  if (address > ~(uint64)0 - (uint)length) return -14;
+  return kernel_log_read(address, length);
+}
+
+struct linux_rlimit64 { uint64 current, maximum; };
+_Static_assert(sizeof(struct linux_rlimit64) == 16 &&
+               __builtin_offsetof(struct linux_rlimit64, maximum) == 8,
+               "Linux rlimit64 ABI");
+_Static_assert(USERSTACK <= LINUX_USERSTACK, "private stack within Linux cap");
+
+uint64
+sys_linux_prlimit64(void)
+{
+  int pid, raw_resource;
+  uint64 newaddr, oldaddr;
+  argint(0, &pid); argint(1, &raw_resource);
+  argaddr(2, &newaddr); argaddr(3, &oldaddr);
+  uint resource = (uint)raw_resource;
+  if (resource >= 16 || pid < 0) return -22;
+  struct proc *p = myproc();
+  // Self-only: no cross-task credential/capability model. STACK remains the
+  // read-only fixed exec policy; NOFILE is enforced at descriptor allocation.
+  if ((pid && pid != p->pid) || (resource != 3 && resource != 7) ||
+      (resource == 3 && newaddr)) return -95;
+  // The standard Linux exec stack is fixed at this cap with a guard and no
+  // automatic growth. Legacy private ELF stacks can be smaller. This query
+  // reports the policy, not allocated bytes or arbitrary mmap-backed stacks.
+  uint64 cap = (uint64)LINUX_USERSTACK * PGSIZE;
+  struct linux_rlimit64 limit = resource == 3 ?
+    (struct linux_rlimit64){cap, cap} :
+    (struct linux_rlimit64){p->nofile_cur, p->nofile_max};
+  struct linux_rlimit64 requested;
+  if (newaddr) {
+    // Snapshot before output, including aliased input/output buffers. Validate
+    // and copy the old value before committing; EFAULT never changes limits.
+    if (copyin(p->pagetable, p->sz, (char *)&requested, newaddr,
+               sizeof(requested)) < 0) return -14;
+    if (requested.current > requested.maximum) return -22;
+    // No CAP_SYS_RESOURCE support: a lowered hard limit cannot be raised.
+    if (requested.maximum > NOFILE || requested.maximum > p->nofile_max) return -1;
+  }
+  if (oldaddr && copyout(p->pagetable, p->sz, oldaddr,
+                         (char *)&limit, sizeof(limit)) < 0) return -14;
+  if (newaddr) {
+    p->nofile_cur = requested.current;
+    p->nofile_max = requested.maximum;
+  }
+  return 0;
+}
+
+uint64
+sys_linux_getrandom(void)
+{
+  uint64 address, length;
+  int raw_flags;
+  argaddr(0, &address); argaddr(1, &length); argint(2, &raw_flags);
+  uint flags = (uint)raw_flags;
+  if (flags & ~7U) return -22;
+  // GRND_RANDOM and GRND_INSECURE require policies this boot-seeded subset
+  // does not provide. Zero length still validates flags before returning.
+  if (flags & 6U) return -95;
+  if (!length) return 0;
+  uint n = length > 256 ? 256 : (uint)length;
+  uchar bytes[256];
+  int rc = user_random(bytes, n);
+  struct proc *p = myproc();
+  uint done = 0;
+  while (!rc && done < n) {
+    uint count = PGSIZE - (address + done) % PGSIZE;
+    if (count > n - done) count = n - done;
+    if (address + done < address ||
+        copyout(p->pagetable, p->sz, address + done,
+                  (char *)bytes + done, count) < 0) break;
+    done += count;
+  }
+  // Allocated blocks are consumed even when the user pointer fails. Wipe all
+  // temporary output before returning, and report only the copied prefix.
+  for (uint i = 0; i < sizeof(bytes); i++) ((volatile uchar *)bytes)[i] = 0;
+  if (rc) return rc == -11 && !(flags & 1U) ? -5 : rc;
+  return done ? (uint64)done : (uint64)-14;
+}

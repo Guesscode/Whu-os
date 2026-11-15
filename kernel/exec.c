@@ -8,9 +8,12 @@
 #include "elf.h"
 #include "sleeplock.h"
 #include "fs.h"
+#include "stat.h"
 #include "file.h"
 #include "ext4_ro.h"
 #include "virtio_ro.h"
+#include "linux_mount.h"
+#include "linux_system.h"
 
 // Each read-only ext4 executable handle owns a scratch page.
 struct execfile {
@@ -19,35 +22,118 @@ struct execfile {
   struct ext4_ro_inode inode;
   void *scratch;
   uint64 size;
+  char path[MAXPATH]; // Display name only; native/EXT4 identity is held above.
 };
+
+// Canonical Linux paths only. Check virtual backends before reserving native
+// log space: FAT unmount may acquire that space while holding its I/O lock.
+static int
+exec_backend_check(char *path)
+{
+  if (!strncmp(path, "/proc", 5) && (!path[5] || path[5] == '/')) {
+    int kind, pid, rc = linux_proc_lookup(path, &kind, &pid);
+    return rc ? rc : kind == PROC_EXE ? 0 : -13;
+  }
+  struct linux_mount *mount;
+  struct fat16_node node;
+  int fat = linux_fat_lookup(path, &mount, &node);
+  if (fat != 1) {
+    if (!fat) linux_mount_put(mount);
+    return fat ? fat : -13;
+  }
+  return 0;
+}
 
 static int
 execopen(struct execfile *f, char *path)
 {
   memset(f, 0, sizeof(*f));
+  if (!strncmp(path, "/proc", 5) && (!path[5] || path[5] == '/')) {
+    int kind, pid, rc = linux_proc_lookup(path, &kind, &pid);
+    if (rc || kind != PROC_EXE) return rc ? rc : -13;
+    struct file *source;
+    rc = linux_proc_exe_get(pid, &source);
+    if (rc) return rc;
+    filegetpath(source, f->path);
+    if (source->type == FD_INODE) f->ip = idup(source->ip);
+    else if (source->type == FD_EXT4) {
+      f->volume = source->ext4_volume;
+      f->inode = source->ext4_inode;
+    } else { fileclose(source); return -95; }
+    fileclose(source);
+    if (f->ip) {
+      ilock(f->ip);
+      if (f->ip->type != T_FILE || !(f->ip->mode & 0111)) {
+        iunlockput(f->ip); f->ip = 0; return -13;
+      }
+      f->size = f->ip->size;
+      return 0;
+    }
+    if (!(f->scratch = kalloc())) return -12;
+    if ((f->inode.mode & 0170000) != 0100000 || !(f->inode.mode & 0111)) {
+      kfree(f->scratch); f->scratch = 0; return -13;
+    }
+    f->size = f->inode.size;
+    return 0;
+  }
+  if (path[0] == '/') safestrcpy(f->path, path, sizeof(f->path));
   int linux_path = myproc()->syscall_abi == ABI_LINUX ||
                    strncmp(path, "/musl/", 6) == 0 ||
                    strncmp(path, "/glibc/", 7) == 0;
   if ((!linux_path || linux_overlay_compatible(path)) &&
       (f->ip = namei(path)) != 0) {
     ilock(f->ip);
+    if (f->ip->type != T_FILE || !(f->ip->mode & 0111)) {
+      iunlockput(f->ip);
+      f->ip = 0;
+      return -13;
+    }
     f->size = f->ip->size;
     return 0;
   }
-  if (path[0] != '/' || !virtio_ro_available() || !(f->scratch = kalloc()))
-    return -1;
+  if (path[0] != '/') return -2;
+  if (!virtio_ro_available()) return virtio_ro_present() ? -5 : -2;
+  if (!(f->scratch = kalloc())) return -12;
   f->volume.read = virtio_ro_read;
   f->volume.capacity = virtio_ro_capacity();
-  if (ext4_ro_geometry_read_scratch(virtio_ro_read, 0, f->volume.capacity,
-                                    &f->volume.geometry, f->scratch) ||
-      ext4_ro_open(&f->volume, path, f->scratch, &f->inode) ||
-      (f->inode.mode & 0xf000U) != 0x8000U || f->inode.size > 0xffffffffULL) {
+  int rc = ext4_ro_geometry_read_scratch(virtio_ro_read, 0, f->volume.capacity,
+                                       &f->volume.geometry, f->scratch);
+  if (!rc) rc = ext4_ro_open(&f->volume, path, f->scratch, &f->inode);
+  int error = 0;
+  if (rc) {
+    error = rc == EXT4_RO_NOT_FOUND ? -2 : rc == EXT4_RO_NOT_DIR ? -20 :
+            rc == EXT4_RO_UNSUPPORTED ? -95 : -5;
+  } else if ((f->inode.mode & 0xf000U) != 0x8000U || !(f->inode.mode & 0111)) {
+    error = -13;
+  } else if (f->inode.size > 0xffffffffULL) {
+    error = -27;
+  }
+  if (error) {
     kfree(f->scratch);
     f->scratch = 0;
-    return -1;
+    return error;
   }
   f->size = f->inode.size;
   return 0;
+}
+
+// The candidate is allocated before any old-image mutation. A file reference
+// pins native inode storage across unlink/rename; immutable ext4 keeps its real
+// volume/inode. This consumes the existing NFILE budget, never an unbounded pool.
+static struct file *
+execpin(struct execfile *source)
+{
+  struct file *pin = filealloc();
+  if (!pin) return 0;
+  if (source->ip) { pin->type = FD_INODE; pin->ip = idup(source->ip); }
+  else {
+    pin->type = FD_EXT4;
+    pin->ext4_volume = source->volume;
+    pin->ext4_inode = source->inode;
+  }
+  pin->readable = 1;
+  safestrcpy(pin->linux_path, source->path, sizeof(pin->linux_path));
+  return pin;
 }
 
 static void
@@ -72,6 +158,68 @@ execread(struct execfile *f, uint64 dst, uint off, uint len)
 static int loadseg(pde_t *, uint64, struct execfile *, uint, uint);
 static int loadinterp(pagetable_t, char *, uint64 *, uint64 *, uint64 *);
 
+#define EXEC_SCRIPT_LEVELS 4
+#define EXEC_SCRIPT_HEADER 256
+struct exec_script {
+  char script[MAXPATH];
+  char interpreter[MAXPATH];
+  char resolved[MAXPATH];
+  char line[EXEC_SCRIPT_HEADER];
+};
+struct exec_scripts {
+  char *argv[MAXARG];
+  uint depth;
+  struct exec_script entry[EXEC_SCRIPT_LEVELS];
+};
+_Static_assert(sizeof(struct exec_scripts) <= PGSIZE, "bounded script argv storage");
+
+// Retain each script's strings until the final image has copied argv. The
+// optional remainder is one argument, including any internal spaces/tabs.
+static int
+script_args(struct exec_scripts *scripts, struct execfile *file,
+            char *operand, char **argv)
+{
+  if (scripts->depth == EXEC_SCRIPT_LEVELS) return -40;
+  struct exec_script *s = &scripts->entry[scripts->depth];
+  uint size = file->size < EXEC_SCRIPT_HEADER ? file->size : EXEC_SCRIPT_HEADER;
+  if (execread(file, (uint64)s->line, 0, size) != size) return -5;
+  uint end = 0;
+  while (end < size && s->line[end] != '\n') {
+    if (!s->line[end]) return -8;
+    end++;
+  }
+  // Do not execute a truncated interpreter or optional argument.
+  if (end == size && size == EXEC_SCRIPT_HEADER) return -8;
+  s->line[end] = 0;
+  while (end && (s->line[end - 1] == ' ' || s->line[end - 1] == '\t'))
+    s->line[--end] = 0;
+  uint start = 2;
+  while (start < end && (s->line[start] == ' ' || s->line[start] == '\t')) start++;
+  uint stop = start;
+  while (stop < end && s->line[stop] != ' ' && s->line[stop] != '\t') stop++;
+  if (stop == start) return -8;
+  if (stop - start >= MAXPATH || strlen(operand) >= MAXPATH) return -36;
+  memmove(s->interpreter, s->line + start, stop - start);
+  s->interpreter[stop - start] = 0;
+  safestrcpy(s->script, operand, sizeof(s->script));
+  while (stop < end && (s->line[stop] == ' ' || s->line[stop] == '\t')) stop++;
+  char *optional = stop < end ? s->line + stop : 0;
+  uint argc = 0;
+  while (argc < MAXARG && argv[argc]) argc++;
+  if (argc == MAXARG) return -7;
+  uint tail = argc ? argc - 1 : 0, prefix = optional ? 3 : 2;
+  if (prefix + tail >= MAXARG) return -7;
+  if (!scripts->depth)
+    for (uint i = 0; i <= argc; i++) scripts->argv[i] = argv[i];
+  for (uint i = tail; i; i--) scripts->argv[prefix + i - 1] = scripts->argv[i];
+  scripts->argv[0] = s->interpreter;
+  if (optional) scripts->argv[1] = optional;
+  scripts->argv[prefix - 1] = s->script;
+  scripts->argv[prefix + tail] = 0;
+  scripts->depth++;
+  return 0;
+}
+
 // map ELF permissions to PTE permission bits.
 int
 flags2perm(int flags)
@@ -88,14 +236,16 @@ flags2perm(int flags)
 // the implementation of the exec() system call
 //
 int
-kexec(char *path, char **argv, char **envp)
+kexec(char *path, char **argv, char **envp, char *execfn)
 {
   char *s, *last;
   int i;
   uint64 argc, envc, sz = 0, sp, ustack[MAXARG], envstack[MAXARG];
-  uint64 stackbase, off, phdr = 0, bias = 0, interp_base = 0, entry;
+  uint64 stackbase, off, phdr = 0, bias = 0, interp_base = 0, entry, new_a1 = 0;
+  uint64 load_end = 0;
   uint stack_pages = USERSTACK;
   int linux_stack = 0, entry_ok = 0, has_interp = 0, has_dynamic = 0;
+  int error = -8;
   int in_op = 1;
   char interp[MAXPATH];
   struct elfhdr elf;
@@ -104,18 +254,61 @@ kexec(char *path, char **argv, char **envp)
   struct proghdr ph;
   pagetable_t pagetable = 0, oldpagetable;
   struct proc *p = myproc();
+  struct exec_scripts *scripts = 0;
+  struct file *new_exe = 0;
+  char *operand = execfn;
+  char canonical[MAXPATH];
 
+  linux_namespace_lock();
+  // Preserve AT_EXECFN's original operand. A native path whose cwd cannot be
+  // represented still executes normally; only its readlink display is limited.
+  char *opened_path = path;
+  if (path[0] != '/' && linux_abspath(path, canonical) == 0)
+    opened_path = canonical;
+  int checked = exec_backend_check(opened_path);
+  if (checked) { linux_namespace_unlock(); return checked; }
   begin_op();
 
   // Open the executable file.
-  if (execopen(&file, path) < 0) {
+  int opened = execopen(&file, opened_path);
+  linux_namespace_unlock();
+  if (opened < 0) {
     end_op();
-    return -1;
+    return opened;
   }
 
-  // Read the ELF header.
-  if (execread(&file, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf))
-    goto bad;
+  for (;;) {
+    uint size = file.size < sizeof(elf) ? file.size : sizeof(elf);
+    if (size && execread(&file, (uint64)&elf, 0, size) != size) {
+      error = -5;
+      goto bad;
+    }
+    if (size < 2 || ((char *)&elf)[0] != '#' || ((char *)&elf)[1] != '!') break;
+    if (!scripts) {
+      scripts = kalloc();
+      if (!scripts) { error = -12; goto bad; }
+      memset(scripts, 0, sizeof(*scripts));
+    }
+    int rc = script_args(scripts, &file, operand, argv);
+    if (rc) { error = rc; goto bad; }
+    struct exec_script *next = &scripts->entry[scripts->depth - 1];
+    execclose(&file);
+    end_op();
+    in_op = 0;
+    linux_namespace_lock();
+    rc = linux_abspath(next->interpreter, next->resolved);
+    if (!rc) rc = exec_backend_check(next->resolved);
+    if (rc) { linux_namespace_unlock(); error = rc; goto bad; }
+    begin_op();
+    in_op = 1;
+    rc = execopen(&file, next->resolved);
+    linux_namespace_unlock();
+    if (rc) { error = rc; goto bad; }
+    path = next->resolved;
+    operand = next->interpreter;
+    argv = scripts->argv;
+  }
+  if (file.size < sizeof(elf)) goto bad;
 
   // Is this really an ELF file?
   if (elf.magic != ELF_MAGIC || elf.elf[0] != 2 || elf.elf[1] != 1 ||
@@ -142,27 +335,40 @@ kexec(char *path, char **argv, char **envp)
   if (elf.type == 3) {
     if (!linux_stack)
       goto bad;
-    // 过渡固定基址：后续由稀疏地址空间分配器替换。
+    // Keep the existing fixed ET_DYN bias; sparse LOADs retain ELF addresses.
     bias = 0x200000;
   }
-  if (elf.entry > TRAPFRAME - bias)
+  uint64 user_top=new_abi==ABI_LINUX?SIGTRAMP:TRAPFRAME;
+  if (elf.entry > user_top - bias)
     goto bad;
   entry = elf.entry + bias;
 
   stack_pages=linux_stack?LINUX_USERSTACK:USERSTACK;
-  if ((pagetable = proc_pagetable(p)) == 0)
+  if ((pagetable = proc_pagetable(p)) == 0) {
+    error = -12;
     goto bad;
+  }
+  if(new_abi==ABI_LINUX &&
+     mappages(pagetable,SIGTRAMP,PGSIZE,linux_signal_page(),PTE_R|PTE_X|PTE_U)<0) {
+    error = -12;
+    goto bad;
+  }
 
   // Load program into memory.
   for (i = 0, off = elf.phoff; i < elf.phnum; i++, off += sizeof(ph)) {
-    if (execread(&file, (uint64)&ph, (uint)off, sizeof(ph)) != sizeof(ph))
+    if (execread(&file, (uint64)&ph, (uint)off, sizeof(ph)) != sizeof(ph)) {
+      error = -5;
       goto bad;
+    }
     if (ph.type == ELF_PROG_INTERP) {
       if (!linux_stack || has_interp || ph.filesz < 2 ||
           ph.filesz > sizeof(interp) || ph.off > file.size ||
-          ph.filesz > file.size - ph.off ||
-          execread(&file, (uint64)interp, (uint)ph.off, (uint)ph.filesz) != ph.filesz)
+          ph.filesz > file.size - ph.off)
         goto bad;
+      if (execread(&file, (uint64)interp, (uint)ph.off, (uint)ph.filesz) != ph.filesz) {
+        error = -5;
+        goto bad;
+      }
       if (interp[0] != '/' || interp[ph.filesz - 1] != 0 ||
           strlen(interp) != ph.filesz - 1)
         goto bad;
@@ -179,18 +385,18 @@ kexec(char *path, char **argv, char **envp)
     if (ph.off > file.size || ph.filesz > file.size - ph.off ||
         ph.memsz < ph.filesz)
       goto bad;
-    if (ph.vaddr > TRAPFRAME - bias)
+    if (ph.vaddr > user_top - bias)
       goto bad;
     ph.vaddr += bias;
     // 为保护页与用户栈保留空间，避免加法溢出或越过用户空间。
-    if (ph.vaddr > TRAPFRAME - (stack_pages + 1) * PGSIZE ||
-        ph.memsz > TRAPFRAME - (stack_pages + 1) * PGSIZE - ph.vaddr)
+    if (ph.vaddr > user_top - (stack_pages + 1) * PGSIZE ||
+        ph.memsz > user_top - (stack_pages + 1) * PGSIZE - ph.vaddr)
       goto bad;
     if (!linux_stack && ph.vaddr % PGSIZE != 0)
       goto bad;
     if (linux_stack) {
       // 支持文件和虚拟地址同页偏移，但仍拒绝共享页和无序段。
-      if (PGROUNDDOWN(ph.vaddr) < PGROUNDUP(sz) ||
+      if (PGROUNDDOWN(ph.vaddr) < PGROUNDUP(load_end) ||
           ph.vaddr % PGSIZE != ph.off % PGSIZE ||
           (ph.align > 1 && ((ph.align & (ph.align - 1)) ||
                            ((ph.vaddr - ph.off) & (ph.align - 1)))))
@@ -202,18 +408,30 @@ kexec(char *path, char **argv, char **envp)
       if ((ph.flags & ELF_PROG_FLAG_EXEC) && entry >= ph.vaddr &&
           entry - ph.vaddr < ph.memsz)
         entry_ok = 1;
+      load_end = ph.vaddr + ph.memsz;
+      // An empty LOAD establishes no mapping or stack/heap high-water mark.
+      if (!ph.memsz)
+        continue;
     }
     uint64 sz1;
-    if ((sz1 = uvmalloc(pagetable, sz, ph.vaddr + ph.memsz,
-                        flags2perm(ph.flags))) == 0)
+    // Only standard Linux ELF uses sparse LOADs; keep the native ABI layout.
+    uint64 first = linux_stack ? PGROUNDDOWN(ph.vaddr) : sz;
+    if ((sz1 = uvmalloc(pagetable, first, ph.vaddr + ph.memsz,
+                        flags2perm(ph.flags))) == 0) {
+      error = -12;
       goto bad;
+    }
     sz = sz1;
-    if (loadseg(pagetable, ph.vaddr, &file, (uint)ph.off, (uint)ph.filesz) < 0)
+    if (loadseg(pagetable, ph.vaddr, &file, (uint)ph.off, (uint)ph.filesz) < 0) {
+      error = -5;
       goto bad;
+    }
   }
   if ((linux_stack && (!phdr || !entry_ok)) ||
       (has_dynamic && !has_interp) || (elf.type == 3 && !has_interp))
     goto bad;
+  new_exe = execpin(&file);
+  if (!new_exe) { error = -23; goto bad; }
   execclose(&file);
   uint64 program_entry = entry;
   if (has_interp) {
@@ -221,11 +439,26 @@ kexec(char *path, char **argv, char **envp)
     // at root. This explicit image layout alias applies only to its test trees;
     // all other executable and interpreter paths retain exact lookup semantics.
     char *interp_path = interp;
-    if ((strncmp(path, "/musl/", 6) == 0 || strncmp(path, "/glibc/", 7) == 0) &&
+    if ((strncmp(file.path, "/musl/", 6) == 0 ||
+         strncmp(file.path, "/glibc/", 7) == 0) &&
         strncmp(interp, LINUX_INTERP, sizeof(LINUX_INTERP)) == 0)
       interp_path = LINUX_INTERP_IMAGE;
-    if (loadinterp(pagetable, interp_path, &sz, &interp_base, &entry) < 0)
+    // No inode or log reservation may span namespace/FAT path resolution.
+    // resolve_from first copies its input, so interp may also be the output.
+    end_op();
+    in_op = 0;
+    linux_namespace_lock();
+    int rc = linux_abspath(interp_path, interp);
+    if (!rc) rc = exec_backend_check(interp);
+    if (rc) { linux_namespace_unlock(); error = rc; goto bad; }
+    begin_op();
+    in_op = 1;
+    rc = loadinterp(pagetable, interp, &sz, &interp_base, &entry);
+    linux_namespace_unlock();
+    if (rc < 0) {
+      error = rc;
       goto bad;
+    }
   }
   end_op();
   in_op = 0;
@@ -239,8 +472,10 @@ kexec(char *path, char **argv, char **envp)
   sz = PGROUNDUP(sz);
   uint64 sz1;
   if ((sz1 = uvmalloc(pagetable, sz, sz + (stack_pages + 1) * PGSIZE, PTE_W)) ==
-      0)
+      0) {
+    error = -12;
     goto bad;
+  }
   sz = sz1;
   uvmclear(pagetable, sz - (stack_pages + 1) * PGSIZE);
   sp = sz;
@@ -248,7 +483,9 @@ kexec(char *path, char **argv, char **envp)
 
   // Copy argument strings into new stack, remember their
   // addresses in ustack[].
+  error = -7;
   for (argc = 0; argv[argc]; argc++) {
+    if (argc >= MAXARG - 1) goto bad;
     sp -= strlen(argv[argc]) + 1;
     sp -= sp % 16; // riscv sp must be 16-byte aligned
     if (sp < stackbase)
@@ -269,10 +506,21 @@ kexec(char *path, char **argv, char **envp)
         goto bad;
       envstack[envc] = sp;
     }
-    sp -= strlen(path) + 1;
-    if (sp < stackbase || copyout(pagetable, sz, sp, path, strlen(path) + 1) < 0)
+    sp -= strlen(execfn) + 1;
+    if (sp < stackbase || copyout(pagetable, sz, sp, execfn, strlen(execfn) + 1) < 0)
       goto bad;
     uint64 execfn = sp;
+    // The kernel boot seed never enters userspace. Each attempt consumes a
+    // fresh block, even if later stack construction or old-map writeback fails.
+    uchar random[16];
+    sp = (sp - sizeof(random)) & ~15ULL;
+    if (sp < stackbase) goto bad;
+    if (exec_random(random) < 0) { error = -5; goto bad; }
+    int random_copy = copyout(pagetable, sz, sp, (char *)random, sizeof(random));
+    for (uint j = 0; j < sizeof(random); j++) ((volatile uchar *)random)[j] = 0;
+    if (random_copy < 0)
+      goto bad;
+    uint64 random_addr = sp;
     uint64 words[2 * MAXARG + 32];
     int n = 0;
     words[n++] = argc;
@@ -280,20 +528,21 @@ kexec(char *path, char **argv, char **envp)
     words[n++] = 0;
     for (i = 0; i < envc; i++) words[n++] = envstack[i];
     words[n++] = 0;
-    // 仅提供已有确定值的 auxv；不伪造随机数或硬件能力。
+    // Only values backed by actual mappings and the firmware seed are supplied.
     words[n++] = 3; words[n++] = phdr;             // AT_PHDR
     words[n++] = 4; words[n++] = sizeof(ph);       // AT_PHENT
     words[n++] = 5; words[n++] = elf.phnum;        // AT_PHNUM
     words[n++] = 6; words[n++] = PGSIZE;           // AT_PAGESZ
     words[n++] = 7; words[n++] = interp_base;      // AT_BASE
     words[n++] = 9; words[n++] = program_entry;     // AT_ENTRY
+    words[n++] = 25; words[n++] = random_addr;      // AT_RANDOM (16 bytes)
     words[n++] = 31; words[n++] = execfn;          // AT_EXECFN
     words[n++] = 0; words[n++] = 0;                // AT_NULL
     sp = (sp - n * sizeof(uint64)) & ~15ULL;
     if (sp < stackbase || copyout(pagetable, sz, sp, (char *)words,
                                   n * sizeof(uint64)) < 0)
       goto bad;
-    p->trapframe->a1 = 0;
+    new_a1 = 0;
   } else {
     // xv6 和旧私有探针沿用 a0/a1 入口约定。
     sp -= (argc + 1) * sizeof(uint64);
@@ -301,16 +550,37 @@ kexec(char *path, char **argv, char **envp)
     if (sp < stackbase ||
         copyout(pagetable, sz, sp, (char *)ustack, (argc + 1) * sizeof(uint64)) < 0)
       goto bad;
-    p->trapframe->a1 = sp;
+    new_a1 = sp;
+  }
+
+  // All fallible image construction is complete. A failed mapping writeback
+  // leaves the old address space intact, and the new image is discarded.
+  if (linux_mmap_clear(p, 1) < 0) { error = -5; goto bad; }
+
+  p->set_child_tid = p->clear_child_tid = 0;
+  linux_signal_exec(p, new_abi == ABI_LINUX);
+
+  // No fallible image work remains. Failed exec must preserve these fds;
+  // successful exec closes them for native, private and standard ELF alike.
+  for (i = 0; i < NOFILE; i++) {
+    if (p->ofile[i] && p->cloexec[i]) {
+      struct file *f = p->ofile[i];
+      p->ofile[i] = 0;
+      p->cloexec[i] = 0;
+      fileclose(f);
+    }
   }
 
   // Save program name for debugging.
-  for (last = s = path; *s; s++)
+  for (last = s = execfn; *s; s++)
     if (*s == '/')
       last = s + 1;
+  acquire(&p->lock);
   safestrcpy(p->name, last, sizeof(p->name));
+  release(&p->lock);
 
   // Commit to the user image.
+  p->trapframe->a1 = new_a1;
   arch_icache_sync();
   memset(p->trapframe->fregs, 0, sizeof(p->trapframe->fregs));
   p->trapframe->fcsr = 0;
@@ -332,8 +602,17 @@ kexec(char *path, char **argv, char **envp)
   p->trapframe->epc = entry;     // 动态程序先进入解释器
   p->trapframe->sp = sp;         // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);
+  struct file *old_exe = p->exe_file;
+  p->exe_file = new_exe;
+  new_exe = 0;
+  if (old_exe) fileclose(old_exe);
 
-  return argc; // this ends up in a0, the first argument to main(argc, argv)
+  // syscall() writes this into the new image's a0. Standard ELF takes argc
+  // from its stack; a0 is the optional rtld finalizer and must start null.
+  // Native xv6 and old private Linux probes still pass argc/argv in a0/a1.
+  proc_publish_vm(p);
+  if (scripts) kfree(scripts);
+  return linux_stack ? 0 : argc;
 
 bad:
   if (pagetable)
@@ -341,7 +620,9 @@ bad:
   execclose(&file);
   if (in_op)
     end_op();
-  return -1;
+  if (new_exe) fileclose(new_exe);
+  if (scripts) kfree(scripts);
+  return error;
 }
 
 // 在主程序之后加载独立解释器；调用者持有文件系统事务。
@@ -351,11 +632,16 @@ loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
   struct execfile file = {0};
   struct elfhdr elf;
   struct proghdr ph;
-  int found = 0, ok = -1;
-  if (execopen(&file, path) < 0)
-    return -1;
-  if (execread(&file, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf) ||
-      elf.magic != ELF_MAGIC || elf.elf[0] != 2 || elf.elf[1] != 1 ||
+  int found = 0, ok = -8;
+  uint64 load_end = *sz;
+  int rc = execopen(&file, path);
+  if (rc < 0) return rc;
+  if (file.size < sizeof(elf)) goto out;
+  if (execread(&file, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf)) {
+    ok = -5;
+    goto out;
+  }
+  if (elf.magic != ELF_MAGIC || elf.elf[0] != 2 || elf.elf[1] != 1 ||
       elf.elf[2] != 1 || (elf.elf[3] != 0 && elf.elf[3] != 3) ||
       elf.elf[4] != 0 || elf.type != 3 || elf.machine != ELF_MACHINE ||
       elf.version != 1 || elf.ehsize != sizeof(elf) ||
@@ -363,40 +649,50 @@ loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
       elf.phoff > file.size ||
       elf.phnum > (file.size - elf.phoff) / sizeof(ph))
     goto out;
-  if (*sz > TRAPFRAME - 0x400000)
+  if (*sz > SIGTRAMP - 0x400000)
     goto out;
   *base = ((*sz + 0x1fffff) & ~0x1fffffULL) + 0x200000;
-  if (elf.entry > TRAPFRAME - *base)
+  if (elf.entry > SIGTRAMP - *base)
     goto out;
   *entry = *base + elf.entry;
   for (int i = 0; i < elf.phnum; i++) {
     uint64 off = elf.phoff + (uint64)i * sizeof(ph);
-    if (execread(&file, (uint64)&ph, (uint)off, sizeof(ph)) != sizeof(ph))
+    if (execread(&file, (uint64)&ph, (uint)off, sizeof(ph)) != sizeof(ph)) {
+      ok = -5;
       goto out;
+    }
     if (ph.type == ELF_PROG_INTERP)
       goto out;
     if (ph.type != ELF_PROG_LOAD)
       continue;
     if (ph.off > file.size || ph.filesz > file.size - ph.off ||
-        ph.memsz < ph.filesz || ph.vaddr > TRAPFRAME - *base)
+        ph.memsz < ph.filesz || ph.vaddr > SIGTRAMP - *base)
       goto out;
     ph.vaddr += *base;
-    if (ph.vaddr > TRAPFRAME - (LINUX_USERSTACK + 1) * PGSIZE ||
-        ph.memsz > TRAPFRAME - (LINUX_USERSTACK + 1) * PGSIZE - ph.vaddr ||
+    if (ph.vaddr > SIGTRAMP - (LINUX_USERSTACK + 1) * PGSIZE ||
+        ph.memsz > SIGTRAMP - (LINUX_USERSTACK + 1) * PGSIZE - ph.vaddr ||
         ph.vaddr % PGSIZE != ph.off % PGSIZE ||
-        PGROUNDDOWN(ph.vaddr) < PGROUNDUP(*sz) ||
+        PGROUNDDOWN(ph.vaddr) < PGROUNDUP(load_end) ||
         (ph.align > 1 && ((ph.align & (ph.align - 1)) ||
                           ((ph.vaddr - ph.off) & (ph.align - 1)))))
       goto out;
     if ((ph.flags & ELF_PROG_FLAG_EXEC) && *entry >= ph.vaddr &&
         *entry - ph.vaddr < ph.memsz)
       found = 1;
-    uint64 next = uvmalloc(pt, *sz, ph.vaddr + ph.memsz, flags2perm(ph.flags));
-    if (!next)
+    load_end = ph.vaddr + ph.memsz;
+    if (!ph.memsz)
+      continue;
+    uint64 next = uvmalloc(pt, PGROUNDDOWN(ph.vaddr), ph.vaddr + ph.memsz,
+                          flags2perm(ph.flags));
+    if (!next) {
+      ok = -12;
       goto out;
+    }
     *sz = next;
-    if (loadseg(pt, ph.vaddr, &file, (uint)ph.off, (uint)ph.filesz) < 0)
+    if (loadseg(pt, ph.vaddr, &file, (uint)ph.off, (uint)ph.filesz) < 0) {
+      ok = -5;
       goto out;
+    }
   }
   if (found)
     ok = 0;

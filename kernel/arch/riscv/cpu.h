@@ -9,6 +9,7 @@
 #define PTE_U (1UL << 4)
 #define PTE_A (1UL << 6)
 #define PTE_D (1UL << 7)
+#define PTE_NONE (1UL << 8) // software: resident PROT_NONE, distinct from a guard
 #define PTE_FLAGS(p) ((p) & 0x3ffUL)
 #define PA2PTE(p) (((uint64)(p) >> 12) << 10)
 #define PTE2PA(p) (((p) >> 10) << 12)
@@ -51,9 +52,20 @@ static inline void icache_fence(void) { asm volatile("fence.i" ::: "memory"); }
 static inline uint64 kva_to_pa(uint64 v) { return v; }
 static inline uint64 pa_to_kva(uint64 v) { return v; }
 static inline uint64 pte_leaf(uint64 pa, uint64 perm) { return PA2PTE(pa) | perm | PTE_V | PTE_A | ((perm & PTE_W) ? PTE_D : 0); }
+// Change a leaf's access permissions without changing its address or other flags.
+static inline uint64 pte_reprotect(uint64 pte, uint64 rwx) {
+  rwx &= PTE_R | PTE_W | PTE_X;
+  // R keeps a valid Sv39 leaf. Clearing U denies every user access, while
+  // NONE lets mprotect restore this mapping without unlocking stack guards.
+  if (!rwx)
+    return (pte & ~(PTE_R | PTE_W | PTE_X | PTE_D | PTE_U)) | PTE_R | PTE_NONE;
+  return (pte & ~(PTE_R | PTE_W | PTE_X | PTE_D | PTE_NONE)) | rwx |
+    ((rwx & PTE_W) ? PTE_D : 0) | ((pte & PTE_NONE) ? PTE_U : 0);
+}
 static inline int pte_is_leaf(uint64 p) { return !!(p & (PTE_R | PTE_W | PTE_X)); }
 static inline int pte_is_user(uint64 p) { return !!(p & PTE_U); }
 #define ELF_MACHINE 243
+#define LINUX_CLONE_CHILD_TID_ARG 4
 #define ARCH_NAME "riscv64"
 #define LINUX_INTERP "/lib/ld-linux-riscv64-lp64d.so.1"
 #define LINUX_INTERP_IMAGE "/glibc/lib/ld-linux-riscv64-lp64d.so.1"

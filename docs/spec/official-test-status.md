@@ -1,0 +1,127 @@
+# 官方测试集最新通过情况
+
+维护日期：2026-11-16（Asia/Shanghai）；最近内核实测：2026-11-15。
+用户确认服务器与本地使用相同测试集；环境、源码绑定和原评分器仍需分别核对。
+**当前完整libctest未全通过，线上最新回执仍为587分。** 本轮文档整理/发布不算新实测。
+
+## 最新本地结果
+
+RV=RISC-V，LA=LoongArch。每个组合为一架构×一libc，各套件单位不同。
+
+| 测试集 / 单位 | RV musl | RV glibc | LA musl | LA glibc | 证据 |
+| --- | --- | --- | --- | --- | --- |
+| basic / 32程序、102原断言 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | 两版平台，E56 |
+| BusyBox / 55条原记录 | 完整55条+语义通过 | 同左 | 同左 | 同左 | E56；参考评分各54/55，见下文 |
+| Lua / 9脚本 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | E56 |
+| libctest独立 / static107+dynamic110 | 96+96=192/217 | 77+77=154/217 | 96+96=192/217 | 77+76=153/217 | E55；691通过/177失败/0未运行 |
+| libctest平台10.0.2 / 同上 | 192/217 | 154/217 | 192/217 | 154/217 | E56；692通过/176失败/0未运行 |
+| libctest平台9.2.1 / 同上 | 192/217 | 153/217 | 192/217 | 154/217 | E56；691通过/177失败/0未运行 |
+| libcbench / 1次多项基准 | 未运行 | 未运行 | 未运行 | 未运行 | — |
+| iozone / 8次工具调用 | 未运行 | 未运行 | 未运行 | 未运行 | — |
+| lmbench / 24次顶层调用 | 未运行 | 未运行 | 未运行 | 未运行 | — |
+| UnixBench / 27次调用 | 未运行 | 未运行 | 未运行 | 未运行 | — |
+| iperf / 6个网络场景 | 未运行 | 未运行 | 未运行 | 未运行 | — |
+| netperf / 5个网络场景 | 未运行 | 未运行 | 未运行 | 未运行 | — |
+| cyclictest / 4场景+hackbench | 未运行 | 未运行 | 未运行 | 未运行 | — |
+| LTP / musl2820、glibc2840候选普通文件 | 未运行 | 未运行 | 未运行 | 未运行 | 候选含辅助程序，非有效用例分母 |
+
+独立full为QEMU10.0.2、1CPU、RV128MiB/LA256MiB；两版平台均1CPU/1GiB，
+官方盘x0/原生辅助盘x1、无输入执行后关机。不同轮不拼成最好成绩。
+原shell/launcher0及harness通过不等于功能通过；独立两driver、两版平台严格CLI均保留1。
+
+### 剩余失败与评分差异
+
+musl每组合25失败=23线程/futex+2socket；glibc通常63失败=25线程/futex、4额外futex
+消费者、2socket、24libc契约差异、6locale资源/libc、2会话模型。用户将线程/futex/robust/
+取消与socket留到下一阶段；仍执行原清单并计真实失败，未跳过。
+
+独立LA glibc dynamic printf_fmt_g_zeros、平台9.2.1 RV glibc dynamic setvbuf_unget
+各有一次原5秒timeout。LA两RAM冷暖窄复核4次Pass（E64）仍不改原整轮；RV串行8次
+7Pass/1次9.2.1 dynamic暖启动5.165秒timeout（E63），根因未证明。原setvbuf反复ungetc
+到EOF、无循环次数上限；未profile前不能定性并发、QEMU或某个分配路径。
+窄复核的私有launcher/生命周期与full环境差异保留；启动观察预算不是case5秒预算。
+
+pread/seek/zero修复使fflush_exit、lseek_large、syscall_sign_extend共24个旧FAIL转Pass。
+34次原glibc ELF的Linux参考诊断支持库/locale分类；不计WHU通过，不借宿主库。盘无locale/
+gconv数据与真实futex98缺口分开；daemon_failure同时涉及setsid157和musl特定不fork假设。
+
+参考libctest每组合220身份，盘仅217，缺static crypt/pleval、dynamic crypt；不补造。
+BusyBox55记录含提示及重复命令，原wrapper未记录的逐命令exit仍未知；参考评分期待盘中
+没有的busybox kill 10，故各54/55。补充false/追加/后台/回收语义另计。
+本地原参考重放：10.0.2总1352、9.2.1总1351，分别为basic408+BusyBox216+Lua36+
+libctest692/691。它们不是新线上得分。
+
+## 最新线上回执
+
+2026-11-15用户回执587及下载原输出归档于E47，原参考评分器离线重放一致。
+
+| 评分单位 | RV musl | RV glibc | LA musl | LA glibc |
+| --- | --- | --- | --- | --- |
+| basic原断言 | 102/102 | 102/102 | 102/102 | 102/102 |
+| BusyBox参考分 | 53/55；组240秒超时、缺最后find | 未运行 | 54/55 | 54/55 |
+| Lua | 未运行 | 未运行 | 9/9 | 9/9 |
+| libctest | 当时未接入 | 当时未接入 | 当时未接入 | 当时未接入 |
+| 合分 | 155 | 102 | 165 | 165 |
+
+RV最后完成rm后组超时，后续组没有START；不能把零分记成已运行失败或断言find死锁。
+LA与当时本地一致。服务器未提供源码/产物/盘SHA及完整QEMU构建信息，不能独立证明
+线上二进制与某一本地冻结逐字节相同。阶段9锁优化和阶段10接入的线上结果仍待用户复测。
+
+## 源码与环境绑定
+
+阶段10实测产品共240项，B archive SHA为
+`83716eebf7467188852c6c222d0b41c930769b5d88c2a32be1933c111428f922`；
+A archive SHA为`333e4dd5d4557e174ac19e21c416c931f278083fd8fea20842f5469b5bc83324`。
+归档位于E62同总目录candidate-final-a/b，均含逐文件manifest。
+2026-11-16发布C240仅去除linux_exetest.c、linux_preadtest.c各一行EOF空白，语句/断言不变。
+C archive SHA为806c0e7d5cf1adb20c026b7797325e7be4f233b2a21c9851ea4b7c0d909bbd3a，
+清单与双架构实际产物绑定见logs/run/publish-main-20261116/release-source/和release-build/；
+双内核、各55用户ELF和双原生盘共114产物实际构建与B逐字节相同。产品提交为1dd86a7。
+根README、Makefile与其余238项B输入不改；提交时按C索引逐项核对。无新guest实跑，
+不将旧B/A的成绩改写成C重新运行。两EOF专项本来不在提交NAMES，提交路径仍采用既有B绑定。
+
+完整full/平台为A实跑；B唯一源码差异为未被原脚本调用的user/linux_filetest.c项目断言：
+改验真实64位seek、EOF不回绕、INT64_MAX+1溢出且位置不变。B专项/入口另实跑。
+独立full的B build只对实际采集的RV内核/launcher与LA内核/init/sh/linux_run/launcher
+逐字节比较，辅助盘hash不同，不宣称全盘或未采集ELF相同；E55同目录supplement保存
+后续证据，原A收据不改。平台全部执行输入及布局另由E56独立重建绑定。
+**A实跑+B产物绑定不等于B重新运行完整清单或平台。**
+
+Docker：zhouzhouyi/os-contest:20260510，ID
+`sha256:85dec949df7cef41fd03d30c6ad69f952204540e18d2c62bced9d2e262fef12d`。
+官方盘只读、原生盘独立snapshot；路径/完整盘SHA见[清单](test-inventory.md)。
+旧worktree的HEAD dbf2172不包含当时未提交阶段9/10，归档manifest才是历史实测依据。
+本次发布提交见Git与交付回执；整合到主目录后不把同一证据冒充主目录新实测。
+
+## 项目回归与证据入口
+
+B240入口19/19、FDT37/37、负向27/27，RV8CPU/LA12CPU默认usertests -q及writebig
+通过。双架构4CPU各12项专项通过；RV完整linux_protect含NX/icache通过，空闲页31714
+前后一致，normal仅用native盘，ext4由mapping专项覆盖。LA完整NX固定环境限制仍未记通过。
+FIXED三类故障注入共30/30，host解析器67+5+17+26共115通过；它们不加入官方分母。
+实际guest pread锁等待EINTR未单独测到，yield不证明跨CPU迁移，host模型不代替客体证据。
+
+以下相对仓库根；长日志不进Git。本机主目录保留必要证据副本，复制清单和来源记录于
+logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重复维护所有旧通过数。
+
+| 编号 | 证据路径 |
+| --- | --- |
+| E39 | logs/run/stage8-getrandom-host-review-tekATO8h/verification.json：未变随机源的算法/边界历史host证据 |
+| E47 | logs/run/stage8-server-comparison-p6mgcbue/verification.json：线上587原字节、评分重放与差异 |
+| E48 | logs/run/stage9-traversal-profile-27de6eqd/verification.json：匹配插桩、候选否决及du/find收益 |
+| E49 | logs/run/sleeplock-host-0gev1t6z/verification.json：真实c/h竞争host模型 |
+| E55 | logs/run/stage10-libctest-execution-2y2qu5za/full-final-a/verification.json；同目录supplement-verification.json及b-build-binding/verification.json |
+| E56 | logs/run/stage10-platform-5ojzndt6/verification.json及A-runtime-B-build-equivalence.json：两版平台、原评分、CLI1 |
+| E57 | logs/run/stage10-final-b-entry-native-sWmW3yKr/verification.json：B入口/默认多核；原缺一条收尾收据及同源补跑分别保留 |
+| E58 | logs/run/stage10-libctest-execution-2y2qu5za/final-b-probes/verification.json及rv-full-protect/riscv-qemu/result.json |
+| E59 | logs/run/stage10-mmap-faults-ohRKUM3y/verification.json：读EIO/旧SHARED写回EIO/目标PT预分配ENOMEM，各架构各5轮，私有499不属ABI |
+| E60 | logs/run/stage10-glibc-audit-ZLs0dvHn/verification.json：资源/原断言及34次Linux参考诊断 |
+| E61 | logs/run/stage10-default-fs-capacity-9wHWUz54/verification.json：仅vmtest去DWARF，全部ALLOC/PHT/entry不变 |
+| E62 | logs/run/stage10-libctest-execution-2y2qu5za/verification.json：阶段10整体交付与保留缺口 |
+| E63 | logs/run/stage10-platform-5ojzndt6/serial-setvbuf-verification.json：8有效身份7Pass/1timeout，误构建4static另存不计 |
+| E64 | logs/run/stage10-libctest-execution-2y2qu5za/printf-g-zeros-recheck/verification.json：4窄复核Pass，原full timeout不改 |
+| E65 | logs/run/stage10-libctest-execution-2y2qu5za/host-parser/verification.json：115host原stdout/真实退出/SHA |
+
+后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
+纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。
+下一步范围见[计划](../plans/next-stage-linux-compatibility.md)，阶段总结见[入口](../plans/README.md)。

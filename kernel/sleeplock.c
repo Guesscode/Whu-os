@@ -15,6 +15,7 @@ initsleeplock(struct sleeplock *lk, char *name)
   initlock(&lk->lk, "sleep lock");
   lk->name = name;
   lk->locked = 0;
+  lk->waiters = 0;
   lk->pid = 0;
 }
 
@@ -24,13 +25,38 @@ acquiresleep(struct sleeplock *lk)
   acquire(&lk->lk);
   while (lk->locked) {
     sleep_prepare(lk);
+    lk->waiters++;
     release(&lk->lk);
     sleep();
     acquire(&lk->lk);
+    lk->waiters--;
   }
   lk->locked = 1;
   lk->pid = myproc()->pid;
   release(&lk->lk);
+}
+
+// Only user-facing waits opt in. Filesystem/log/device internal locks keep
+// using acquiresleep(), so signals cannot interrupt kernel invariants.
+int
+acquiresleep_interruptible(struct sleeplock *lk)
+{
+  acquire(&lk->lk);
+  while (lk->locked) {
+    if (sleep_prepare_interruptible(lk) < 0) {
+      release(&lk->lk);
+      return -1;
+    }
+    lk->waiters++;
+    release(&lk->lk);
+    sleep();
+    acquire(&lk->lk);
+    lk->waiters--;
+  }
+  lk->locked = 1;
+  lk->pid = myproc()->pid;
+  release(&lk->lk);
+  return 0;
 }
 
 void
@@ -39,7 +65,11 @@ releasesleep(struct sleeplock *lk)
   acquire(&lk->lk);
   lk->locked = 0;
   lk->pid = 0;
-  wakeup(lk);
+  // Registration and this test use the same guard. A prepared waiter counts
+  // until it returns from sleep and reacquires the guard, even if a wakeup or
+  // signal made it runnable before sleep(). No waiter can register after the
+  // zero test and then sleep on a lock it observed still held.
+  if (lk->waiters) wakeup(lk);
   release(&lk->lk);
 }
 

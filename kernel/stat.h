@@ -1,6 +1,8 @@
 #define T_DIR    1 // Directory
 #define T_FILE   2 // File
 #define T_DEVICE 3 // Device
+#define T_SYMLINK 4 // Linux namespace symbolic link stored on the native disk
+#define T_BLOCK 5 // Real block-device node (major/minor selects a disk slice)
 
 struct stat {
   int dev;     // File system's disk device

@@ -2,7 +2,7 @@
 #define WHU_PAGE_H
 #define PAGE_ZERO 1U
 #define PAGE_DMA32 2U
-struct page_stats { uint64 free_pages, allocations, global_locks, cache_hits; };
+struct page_stats { uint64 free_pages, allocations, global_locks, cache_hits, managed_pages; };
 int page_alloc(uint, uint, void **);
 int page_free(void *, uint);
 uint page_batch_alloc(void **, uint, uint);

@@ -81,6 +81,9 @@ make qemu PROFILE=riscv-qemu BOOT_ARGS='boot.selftest=services'
 make qemu PROFILE=loongarch-qemu BOOT_ARGS='boot.selftest=services'
 ```
 
+`make build/qemu` 是交互开发模式；`make all` 为平台生成两套根目录 ELF 与辅助盘，
+默认自动执行basic→BusyBox→Lua→完整libctest后关机，详见[平台提交契约](platform-submission.md)。
+
 Docker 回归入口为 `scripts/firmware-entry-test.sh`，单画像冒烟为
 `scripts/boot/docker-smoke.sh`，官方盘逐项验证为
 `scripts/boot/docker-basic.sh`。环境、已通过范围和日志见

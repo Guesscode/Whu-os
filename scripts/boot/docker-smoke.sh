@@ -6,23 +6,29 @@ profile=$1; shift
 case "$profile" in riscv-qemu|loongarch-qemu) ;; *) echo '未知画像' >&2; exit 2;; esac
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 docker=${DOCKER_BIN:-docker}
+image=${F7LY_DEV_IMAGE:-zhouzhouyi/os-contest:20260510}
 mkdir -p "$root/logs/run"
 out=$(mktemp -d "$root/logs/run/smoke-docker-${profile}-XXXXXXXX")
+"$docker" image inspect "$image" --format '{{.Id}}' > "$out/docker-image-id.txt"
 name="whu-smoke-$(basename "$out")-$$"
 cleanup() { "$docker" rm -f "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 status=0
 tar -C "$root" --exclude='*.o' --exclude='*.d' --exclude='*.asm' \
+  --exclude='*.pyc' --exclude='__pycache__' \
   --exclude='*.sym' --exclude='kernel/kernel' --exclude='mkfs/mkfs' \
   --exclude='user/_*' --exclude='user/usys.S' \
   -cf - Makefile README kernel user mkfs scripts mk | \
   "$docker" run --name "$name" --network none -i \
-    "${F7LY_DEV_IMAGE:-zhouzhouyi/os-contest:20260510}" sh -eu -c '
+    -e TEST_PROGRAMS="${SMOKE_TEST_PROGRAMS:-}" "$image" sh -eu -c '
       profile=$1; shift
       mkdir /tmp/work
       tar -C /tmp/work -xf -
       cd /tmp/work
       mkdir -p logs/run/smoke
+      printf "TEST_PROGRAMS=%s\n" "$TEST_PROGRAMS" > logs/run/smoke/test-programs.txt
+      find kernel user mk scripts mkfs -type f -print0 | sort -z | xargs -0 sha256sum > logs/run/smoke/source.sha256
+      sha256sum Makefile README >> logs/run/smoke/source.sha256
       make -j4 build PROFILE="$profile" > logs/run/smoke/build.log 2>&1
       python3 -m venv --without-pip /tmp/smoke-venv
       . /tmp/smoke-venv/bin/activate

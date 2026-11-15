@@ -128,7 +128,7 @@ main(int argc, char *argv[])
   nmeta = 2 + nlog + ninodeblocks + nbitmap;
   nblocks = FSSIZE - nmeta;
 
-  sb.magic = FSMAGIC;
+  sb.magic = xint(FSMAGIC);
   sb.size = xint(FSSIZE);
   sb.nblocks = xint(nblocks);
   sb.ninodes = xint(NINODES);
@@ -271,6 +271,9 @@ ialloc(ushort type)
   bzero(&din, sizeof(din));
   din.type = xshort(type);
   din.nlink = xshort(1);
+  // Reproducible source images use Epoch 0, independent of host file mtimes.
+  din.mode = xshort(0777);
+  din.time_valid = xshort(INODE_TIME_ATIME | INODE_TIME_MTIME | INODE_TIME_CTIME);
   din.size = xint(0);
   winode(inum, &din);
   return inum;

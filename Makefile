@@ -9,7 +9,13 @@ CC := $(TOOLPREFIX)gcc
 LD := $(TOOLPREFIX)ld
 DYN_LD ?= $(LD)
 OBJDUMP := $(TOOLPREFIX)objdump
-B := build/$(PROFILE)
+SUBMISSION ?= 0
+ifneq ($(SUBMISSION),0)
+ifneq ($(SUBMISSION),1)
+$(error SUBMISSION 必须为 0 或 1)
+endif
+endif
+B := build/$(if $(filter 1,$(SUBMISSION)),submission/)$(PROFILE)
 KERNEL := $(B)/kernel.elf
 LINKER := kernel/arch/$(ARCH)/kernel.ld
 COMMON_C := $(filter-out kernel/trap.c kernel/plic.c,$(wildcard kernel/*.c))
@@ -24,6 +30,10 @@ BASE_FLAGS := -O2 -g -std=gnu11 -Wall -Werror -Wno-unknown-attributes -Wno-main 
 CFLAGS := $(BASE_FLAGS) $(KERNEL_ARCH_FLAGS) -DNCPU=$(MAX_CPUS)
 ASFLAGS := -MMD -MP -g -I. -Ikernel -DNCPU=$(MAX_CPUS) $(ASM_ARCH_FLAGS)
 UFLAGS := $(BASE_FLAGS) $(USER_ARCH_FLAGS)
+ifeq ($(SUBMISSION),1)
+CFLAGS += -DPLATFORM_SUBMISSION
+UFLAGS += -DPLATFORM_SUBMISSION
+endif
 LDFLAGS := -z max-page-size=4096
 ifeq ($(PERF_DIAG),1)
 CFLAGS += -DPERF_DIAG
@@ -43,11 +53,23 @@ $(error 无效 XV6_RO_FAULT=$(XV6_RO_FAULT))
 endif
 endif
 
-.PHONY: build all run qemu config-force print-config check-qemu-version
+.PHONY: build all submission submission-riscv submission-loongarch run qemu config-force print-config check-qemu-version
 build: $(KERNEL) $(FS_IMAGE)
-all:
-	$(MAKE) build PROFILE=riscv-qemu
-	$(MAKE) build PROFILE=loongarch-qemu
+all: submission-riscv submission-loongarch
+submission-riscv:
+	$(MAKE) submission PROFILE=riscv-qemu SUBMISSION=1
+submission-loongarch:
+	$(MAKE) submission PROFILE=loongarch-qemu SUBMISSION=1
+
+# 平台只收集根目录中的 ELF 和辅助盘；每次由本轮构建产物原子替换。
+SUBMIT_KERNEL := kernel-$(if $(filter riscv,$(ARCH)),rv,la)
+SUBMIT_DISK := $(if $(filter riscv,$(ARCH)),disk.img,disk-la.img)
+submission: build
+	@test '$(SUBMISSION)' = 1 || { echo '请使用 make all，或 make submission SUBMISSION=1 PROFILE=...'; exit 1; }
+	cp $(KERNEL) $(SUBMIT_KERNEL).tmp
+	mv $(SUBMIT_KERNEL).tmp $(SUBMIT_KERNEL)
+	cp $(FS_IMAGE) $(SUBMIT_DISK).tmp
+	mv $(SUBMIT_DISK).tmp $(SUBMIT_DISK)
 
 # 分离内核/用户配置，诊断开关不改写已有用户镜像。
 $(B)/kernel-config.stamp $(B)/user-config.stamp: config-force
@@ -69,15 +91,36 @@ $(KERNEL): $(OBJECTS) $(LINKER)
 	$(OBJDUMP) -t $@ > $(B)/kernel.sym
 
 NAMES := cat echo forktest grep init kill ln ls mkdir rm sh stressfs usertests grind wc zombie logstress basic_run basic_prep linux_p0 linux_elf linux_static linux_dyn dynmain dyninterp linux_probe abi_test forphan dorphan sync fp_test bench
+ifeq ($(SUBMISSION),1)
+NAMES += contest linux_lua linux_libctest
+endif
+NAMES += linux_names
+NAMES += linux_vmtest linux_vm
+NAMES += linux_run
+NAMES += linux_sparse linux_sparsetest
+NAMES += linux_protect linux_protecttest
+NAMES += linux_suite
+NAMES += linux_entry linux_entrytest entryinterp
+NAMES += linux_fd
+NAMES += linux_task
+NAMES += linux_signaltest linux_filetest linux_clocktest
+# New device/mount/system diagnostics use separate private test disks. The
+# default native image retains all existing regressions and writebig capacity.
+TEST_PROGRAMS ?=
+ifneq ($(filter-out linux_devtest linux_mounttest linux_systemtest linux_sigwaittest linux_timedwaittest linux_rlimittest linux_randomtest linux_libctest linux_lua linux_execerrtest linux_exe linux_exetest linux_pread linux_preadtest,$(TEST_PROGRAMS)),)
+$(error TEST_PROGRAMS 仅接受 linux_devtest linux_mounttest linux_systemtest linux_sigwaittest linux_timedwaittest linux_rlimittest linux_randomtest linux_libctest linux_lua linux_execerrtest linux_exe linux_exetest linux_pread linux_preadtest)
+endif
+NAMES += $(filter-out $(NAMES),$(TEST_PROGRAMS))
 UPROGS := $(addprefix $(B)/user/_,$(NAMES))
 ULIB := $(addprefix $(B)/user/,ulib.o usys.o printf.o umalloc.o)
 KERNEL_HEADERS := $(shell find kernel -type f -name '*.h' | sort)
 USER_INPUTS := $(filter-out user/usys.S,$(wildcard user/*.c user/*.h user/*.S user/*.pl user/*.ld))
-FS_KEY := $(shell { printf '%s\n' '$(CC)' '$(DYN_LD)' '$(UFLAGS)' '$(LDFLAGS)'; $(CC) -dumpfullversion; sha256sum $(USER_INPUTS) $(KERNEL_HEADERS) Makefile README mkfs/mkfs.c mk/platform/$(PROFILE).mk; } | sha256sum | cut -c1-12)
+FS_KEY := $(shell { printf '%s\n' '$(CC)' '$(DYN_LD)' '$(UFLAGS)' '$(LDFLAGS)' '$(NAMES)'; $(CC) -dumpfullversion; python3 scripts/mkaux.py --tool-id; sha256sum $(USER_INPUTS) $(KERNEL_HEADERS) Makefile README mkfs/mkfs.c scripts/mkaux.py mk/platform/$(PROFILE).mk; } | sha256sum | cut -c1-12)
+NATIVE_FS_IMAGE := $(B)/native-fs-$(FS_KEY).img
 FS_IMAGE ?= $(B)/fs-$(FS_KEY).img
 # FS_IMAGE 在目标声明前展开；build 依赖在此补入。
 build: $(FS_IMAGE)
-	@printf 'PROFILE=%s\nARCH=%s\nKERNEL=%s\nFS_IMAGE=%s\n' '$(PROFILE)' '$(ARCH)' '$(KERNEL)' '$(FS_IMAGE)' > $(B)/run.conf.tmp
+	@printf 'PROFILE=%s\nARCH=%s\nKERNEL=%s\nFS_IMAGE=%s\nNATIVE_FS_IMAGE=%s\nNATIVE_START_LBA=2048\nFAT_START_LBA=6144\n' '$(PROFILE)' '$(ARCH)' '$(KERNEL)' '$(FS_IMAGE)' '$(NATIVE_FS_IMAGE)' > $(B)/run.conf.tmp
 	@cmp -s $(B)/run.conf $(B)/run.conf.tmp || mv $(B)/run.conf.tmp $(B)/run.conf
 	@rm -f $(B)/run.conf.tmp
 $(B)/user/%.o: user/%.c $(B)/user-config.stamp
@@ -106,6 +149,56 @@ $(B)/user/_linux_probe: $(B)/user/linux_probe.o $(ULIB) user/user.ld
 $(B)/user/_linux_elf: user/linux_elf.c $(B)/user-config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(UFLAGS) -nostdlib -static -no-pie -Wl,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_names: user/linux_names.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -nostdlib -static -no-pie -Wl,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_vmtest: user/linux_vmtest.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+# vm/sparse/protect 三个专项 ELF 不携带 DWARF，为原生盘 writebig 保留完整文件空间。
+$(B)/user/_linux_sparsetest: user/linux_sparsetest.c user/linux_sparse.ld $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,-T,user/linux_sparse.ld,-z,max-page-size=4096,--build-id=none -o $@ $<
+$(B)/user/_linux_protecttest: user/linux_protecttest.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_suite: user/linux_suite.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_fd: user/linux_fd.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_task: user/linux_task.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_signaltest: user/linux_signaltest.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_filetest: user/linux_filetest.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_clocktest: user/linux_clocktest.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_devtest $(B)/user/_linux_mounttest $(B)/user/_linux_systemtest $(B)/user/_linux_sigwaittest $(B)/user/_linux_timedwaittest $(B)/user/_linux_rlimittest $(B)/user/_linux_randomtest $(B)/user/_linux_libctest $(B)/user/_linux_lua $(B)/user/_linux_execerrtest $(B)/user/_linux_exetest $(B)/user/_linux_preadtest: $(B)/user/_%: user/%.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+# Preserve native ABI and LOAD bytes; omit unneeded symbol/debug sections in this
+# new wrapper to retain space for the existing writebig regression.
+$(B)/user/_linux_entry: $(B)/user/linux_entry.o $(ULIB) user/user.ld
+	$(LD) $(LDFLAGS) --strip-all -T user/user.ld -o $@ $(B)/user/linux_entry.o $(ULIB)
+	perl -0777 -pi -e 'substr($$_,7,2)="\xff\x01"' $@
+$(B)/user/linux_entry.o: user/linux_entry.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -c -o $@ $<
+$(B)/user/_linux_entrytest: user/linux_entrytest.c user/linux_entrytest.ld $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-T,user/linux_entrytest.ld,-z,max-page-size=4096,--build-id=none -o $@ $<
+$(B)/user/entryinterp.o: user/entryinterp.S $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -c -o $@ $<
+$(B)/user/_entryinterp: $(B)/user/entryinterp.o user/dyninterp.ld
+	$(DYN_LD) $(LDFLAGS) --strip-all -pie --no-dynamic-linker -T user/dyninterp.ld -o $@ $<
 $(B)/user/_basic_prep: $(B)/user/basic_prep.o
 	$(LD) $(LDFLAGS) -static -e _start -Ttext=0x10000 -o $@ $<
 $(B)/user/_dynmain: $(B)/user/dynmain.o user/dynmain.ld
@@ -115,12 +208,15 @@ $(B)/user/_dyninterp: $(B)/user/dyninterp.o user/dyninterp.ld
 $(B)/host/mkfs: mkfs/mkfs.c kernel/fs.h kernel/param.h
 	@mkdir -p $(@D)
 	gcc -Wno-unknown-attributes -I. -o $@ $<
-$(FS_IMAGE): $(B)/host/mkfs README $(UPROGS)
+$(NATIVE_FS_IMAGE): $(B)/host/mkfs README $(UPROGS)
+	@mkdir -p $(@D)
+	@test -e $@ || $(B)/host/mkfs $@ README $(UPROGS)
+$(FS_IMAGE): $(NATIVE_FS_IMAGE) scripts/mkaux.py
 	@mkdir -p $(@D)
 ifeq ($(origin FS_IMAGE),file)
-	@test -e $@ || $(B)/host/mkfs $@ README $(UPROGS)
+	@test -e $@ || python3 scripts/mkaux.py --native $(NATIVE_FS_IMAGE) --output $@
 else
-	$(B)/host/mkfs $@ README $(UPROGS)
+	python3 scripts/mkaux.py --native $(NATIVE_FS_IMAGE) --output $@
 endif
 
 ifeq ($(ARCH),riscv)
@@ -139,8 +235,10 @@ ifneq ($(BOOT_ARGS),)
 QEMUOPTS += -append "$(BOOT_ARGS)"
 endif
 run qemu: build
+	@test '$(SUBMISSION)' = 0 || { echo '提交模式请按 docs/spec/platform-submission.md 的磁盘顺序运行'; exit 1; }
 	$(QEMU) $(QEMUOPTS)
 qemu-gdb: build
+	@test '$(SUBMISSION)' = 0 || { echo '提交模式请按 docs/spec/platform-submission.md 的磁盘顺序运行'; exit 1; }
 	$(QEMU) $(QEMUOPTS) -S -gdb tcp::1234
 check-qemu-version:
 	@$(QEMU) --version
@@ -155,4 +253,4 @@ clean:
 
 .PHONY: print-targets
 print-targets:
-	@printf '%s\n' $(KERNEL) $(UPROGS) $(B)/host/mkfs $(FS_IMAGE)
+	@printf '%s\n' $(KERNEL) $(UPROGS) $(B)/host/mkfs $(NATIVE_FS_IMAGE) $(FS_IMAGE)

@@ -14,6 +14,7 @@
 #include "arch.h"
 #include "defs.h"
 #include "proc.h"
+#include "linux_system.h"
 
 volatile int panicking = 0; // printing a panic message
 volatile int panicked = 0;  // spinning forever at end of a panic
@@ -22,6 +23,37 @@ volatile int panicked = 0;  // spinning forever at end of a panic
 static struct {
   struct spinlock lock;
 } pr;
+
+#define KERNEL_LOG_BYTES 4096
+static char kernel_log[KERNEL_LOG_BYTES];
+static uint64 kernel_log_head;
+
+static void kputc(int c)
+{
+  // Normal printk owns pr.lock. Panic has the same best-effort semantics as
+  // the existing panic console path; no user stdout is captured here.
+  kernel_log[kernel_log_head % KERNEL_LOG_BYTES] = c;
+  kernel_log_head++;
+  consputc(c);
+}
+
+int kernel_log_size(void) { return KERNEL_LOG_BYTES; }
+int kernel_log_read(uint64 address, int length)
+{
+  if (length < 0) return -22;
+  if (!length) return 0;
+  char *snapshot = kalloc();
+  if (!snapshot) return -12;
+  acquire(&pr.lock);
+  uint n = kernel_log_head < KERNEL_LOG_BYTES ? kernel_log_head : KERNEL_LOG_BYTES;
+  if (n > (uint)length) n = length;
+  uint64 start = kernel_log_head - n;
+  for (uint i = 0; i < n; i++) snapshot[i] = kernel_log[(start+i)%KERNEL_LOG_BYTES];
+  release(&pr.lock);
+  int rc = copyout(myproc()->pagetable,myproc()->sz,address,snapshot,n) < 0 ? -14 : n;
+  kfree(snapshot);
+  return rc;
+}
 
 static char digits[] = "0123456789abcdef";
 
@@ -46,17 +78,17 @@ printint(long long xx, int base, int sign)
     buf[i++] = '-';
 
   while (--i >= 0)
-    consputc(buf[i]);
+    kputc(buf[i]);
 }
 
 static void
 printptr(uint64 x)
 {
   int i;
-  consputc('0');
-  consputc('x');
+  kputc('0');
+  kputc('x');
   for (i = 0; i < (sizeof(uint64) * 2); i++, x <<= 4)
-    consputc(digits[x >> (sizeof(uint64) * 8 - 4)]);
+    kputc(digits[x >> (sizeof(uint64) * 8 - 4)]);
 }
 
 // Print to the console.
@@ -73,7 +105,7 @@ printk(char *fmt, ...)
   va_start(ap, fmt);
   for (i = 0; (cx = fmt[i] & 0xff) != 0; i++) {
     if (cx != '%') {
-      consputc(cx);
+      kputc(cx);
       continue;
     }
     i++;
@@ -110,20 +142,20 @@ printk(char *fmt, ...)
     } else if (c0 == 'p') {
       printptr(va_arg(ap, uint64));
     } else if (c0 == 'c') {
-      consputc(va_arg(ap, uint));
+      kputc(va_arg(ap, uint));
     } else if (c0 == 's') {
       if ((s = va_arg(ap, char *)) == 0)
         s = "(null)";
       for (; *s; s++)
-        consputc(*s);
+        kputc(*s);
     } else if (c0 == '%') {
-      consputc('%');
+      kputc('%');
     } else if (c0 == 0) {
       break;
     } else {
       // Print unknown % sequence to draw attention.
-      consputc('%');
-      consputc(c0);
+      kputc('%');
+      kputc(c0);
     }
   }
   va_end(ap);

@@ -8,6 +8,15 @@
 #include "proc.h"
 #include "vm.h"
 
+// Native init's completion path; this is not a Linux reboot implementation.
+uint64
+sys_poweroff(void)
+{
+  if (myproc()->pid != 1)
+    return -1;
+  platform_shutdown(0);
+}
+
 uint64
 sys_exit(void)
 {
@@ -29,14 +38,13 @@ sys_linux_exit(void)
 
 // Linux brk 的失败结果是原 break，不是 -errno。
 // 临时布局将堆放在解释器及栈之后；限制堆大小以防耗尽整个内核。
-#define LINUX_BRK_LIMIT (32ULL * 1024 * 1024)
 uint64
 sys_linux_brk(void)
 {
   struct proc *p = myproc();
   uint64 requested, old = p->linux_brk;
   argaddr(0, &requested);
-  if (!requested || requested < p->linux_brk_min || requested >= TRAPFRAME ||
+  if (!requested || requested < p->linux_brk_min || requested >= SIGTRAMP ||
       requested - p->linux_brk_min > LINUX_BRK_LIMIT)
     return old;
   if (requested > old) {
@@ -50,8 +58,6 @@ sys_linux_brk(void)
   return requested;
 }
 
-// Initial mmap implementation: private anonymous mappings, eagerly allocated.
-// Reserve the preceding 32 MiB for brk so the two allocators never overlap.
 uint64
 sys_linux_mmap(void)
 {
@@ -59,19 +65,23 @@ sys_linux_mmap(void)
   uint64 addr, len, prot, flags, fd, off;
   argaddr(0, &addr); argaddr(1, &len); argaddr(2, &prot);
   argaddr(3, &flags); argaddr(4, &fd); argaddr(5, &off);
-  if (!len || len > LINUX_BRK_LIMIT || (prot & ~7ULL) ||
-      flags != 0x22 || fd != ~0ULL || off || addr)
-    return -22;
-  if (!(prot & 1) || ((prot & 2) && !(prot & 1)))
-    return -95; // unsupported protection, not a silently widened mapping
-  uint64 base = PGROUNDUP(p->linux_brk_min + LINUX_BRK_LIMIT);
-  if (base < PGROUNDUP(p->sz)) base = PGROUNDUP(p->sz);
-  uint64 end = base + PGROUNDUP(len);
-  if (end < base || end >= TRAPFRAME) return -12;
-  int perm = ((prot & 2) ? PTE_W : 0) | ((prot & 4) ? PTE_X : 0);
-  if (!uvmalloc(p->pagetable, base, end, perm)) return -12;
-  p->sz = end;
-  return base;
+  return linux_mmap(p, addr, len, prot, flags, fd, off);
+}
+
+uint64
+sys_linux_munmap(void)
+{
+  uint64 addr, len;
+  argaddr(0, &addr); argaddr(1, &len);
+  return linux_munmap(myproc(), addr, len);
+}
+
+uint64
+sys_linux_mprotect(void)
+{
+  uint64 addr, len, prot;
+  argaddr(0, &addr); argaddr(1, &len); argaddr(2, &prot);
+  return linux_mprotect(myproc(), addr, len, prot);
 }
 
 uint64
@@ -98,6 +108,7 @@ sys_linux_getppid(void)
 // Linux ABI personality information; release denotes the compatibility ABI,
 // not a claim that this kernel is built from Linux sources.
 struct linux_time { long sec; long subsec; };
+_Static_assert(sizeof(struct linux_time) == 16, "Linux timespec64/timeval size");
 
 uint64
 sys_linux_gettimeofday(void)
@@ -118,51 +129,97 @@ sys_linux_gettimeofday(void)
   return 0;
 }
 
+static int
+linux_clock_read(int clock, struct linux_time *ts)
+{
+  if (clock == 0 || clock == 5) {
+    uint64 ns;
+    int error = boot_realtime_ns(&ns);
+    if (error) return error;
+    ts->sec = ns / 1000000000UL;
+    ts->subsec = ns % 1000000000UL;
+  } else if (clock == 1) {
+    // Split before converting: the hardware counter can represent more
+    // uptime than a single 64-bit count of nanoseconds can hold.
+    uint64 ticks_now = r_time(), hz = clock_frequency();
+    uint64 seconds = ticks_now / hz;
+    if (seconds > 0x7fffffffffffffffUL) return -75;
+    ts->sec = seconds;
+    ts->subsec = clock_ticks_to_ns(ticks_now % hz);
+  }
+  else return -22;
+  return 0;
+}
+
 uint64
 sys_linux_clock_gettime(void)
 {
   int clock;
-  uint64 addr, ns;
+  uint64 addr;
   argint(0, &clock); argaddr(1, &addr);
-  if (clock == 0) {int error=boot_realtime_ns(&ns);if(error)return error;}
-  else if (clock == 1) ns = clock_ticks_to_ns(r_time());
-  else return -22;
-  struct linux_time ts = { ns / 1000000000ULL, ns % 1000000000ULL };
+  struct linux_time ts;
+  int error = linux_clock_read(clock, &ts);
+  if (error) return error;
   struct proc *p = myproc();
   return copyout(p->pagetable, p->sz, addr, (char *)&ts, sizeof(ts)) < 0 ? -14 : 0;
+}
+
+static int
+linux_clock_sleep(int clock, int absolute, uint64 addr, uint64 rem)
+{
+  struct linux_time ts;
+  struct proc *p = myproc();
+  if (copyin(p->pagetable, p->sz, (char *)&ts, addr, sizeof(ts)) < 0) return -14;
+  if (ts.sec < 0 || ts.subsec < 0 || ts.subsec >= 1000000000L) return -22;
+  uint64 start = r_time(), hz = clock_frequency();
+  for (;;) {
+    uint64 sec, ns;
+    if (absolute) {
+      struct linux_time now;
+      int error = linux_clock_read(clock, &now);
+      if (error) return error;
+      sec = now.sec; ns = now.subsec;
+    } else {
+      // POSIX relative CLOCK_REALTIME sleeps measure elapsed time, just as
+      // MONOTONIC does; they do not depend on RTC availability or wall jumps.
+      uint64 elapsed = r_time() - start;
+      sec = elapsed / hz; ns = clock_ticks_to_ns(elapsed % hz);
+    }
+    if (sec > (uint64)ts.sec ||
+        (sec == (uint64)ts.sec && ns >= (uint64)ts.subsec)) return 0;
+    if (linux_signal_pending(p)) {
+      if (!absolute && rem) {
+        struct linux_time rest = {ts.sec - sec, ts.subsec - (long)ns};
+        if (rest.subsec < 0) { rest.sec--; rest.subsec += 1000000000L; }
+        if (copyout(p->pagetable, p->sz, rem, (char *)&rest, sizeof(rest)) < 0)
+          return -14;
+      }
+      return -4; // Neither syscall is restarted by a handler's SA_RESTART.
+    }
+    acquire(&tickslock);
+    int error = sleep_prepare_interruptible(&ticks);
+    release(&tickslock);
+    if (!error) sleep();
+  }
 }
 
 uint64
 sys_linux_nanosleep(void)
 {
   uint64 addr, rem;
-  struct linux_time ts;
-  struct proc *p = myproc();
   argaddr(0, &addr); argaddr(1, &rem);
-  if (copyin(p->pagetable, p->sz, (char *)&ts, addr, sizeof(ts)) < 0) return -14;
-  if (ts.sec < 0 || ts.subsec < 0 || ts.subsec >= 1000000000L ||
-      ts.sec > 0x7fffffffL / 10) return -22;
-  uint duration = ts.sec * 10 + (ts.subsec + 99999999) / 100000000;
-  acquire(&tickslock);
-  uint start = ticks;
-  while (ticks - start < duration) {
-    if (killed(p)) {
-      uint left = duration - (ticks - start);
-      release(&tickslock);
-      if (rem) {
-        struct linux_time rest = { left / 10, (left % 10) * 100000000L };
-        if (copyout(p->pagetable, p->sz, rem, (char *)&rest, sizeof(rest)) < 0)
-          return -14;
-      }
-      return -4;
-    }
-    sleep_prepare(&ticks);
-    release(&tickslock);
-    sleep();
-    acquire(&tickslock);
-  }
-  release(&tickslock);
-  return 0;
+  return linux_clock_sleep(1, 0, addr, rem);
+}
+
+uint64
+sys_linux_clock_nanosleep(void)
+{
+  int clock, flags;
+  uint64 addr, rem;
+  argint(0, &clock); argint(1, &flags); argaddr(2, &addr); argaddr(3, &rem);
+  // Supported clock/flag subset: no CPU timers, alarms or time namespaces.
+  if ((clock != 0 && clock != 1) || (flags & ~1)) return -22;
+  return linux_clock_sleep(clock, flags & 1, addr, rem);
 }
 
 uint64
@@ -207,14 +264,35 @@ sys_linux_sched_yield(void)
 uint64
 sys_linux_clone(void)
 {
-  uint64 flags, stack;
+  uint64 flags, stack, child_tid;
   argaddr(0, &flags);
   argaddr(1, &stack);
-  // A separate address space with SIGCHLD is fork/clone without sharing.
-  if (flags != 17) return -22;
+  argaddr(LINUX_CLONE_CHILD_TID_ARG, &child_tid);
+  // glibc fork also requests child TID lifecycle, without sharing an mm.
+  uint64 tid_flags = LINUX_CLONE_CHILD_SETTID | LINUX_CLONE_CHILD_CLEARTID;
+  if ((flags & ~tid_flags) != 17) return -22;
   if (stack && (stack & 15)) return -22;
-  int pid = kclone(stack);
+  int pid = kclone(stack, flags, child_tid);
   return pid < 0 ? -11 : pid;
+}
+
+uint64
+sys_linux_set_tid_address(void)
+{
+  uint64 address;
+  argaddr(0, &address);
+  myproc()->clear_child_tid = address;
+  return myproc()->pid;
+}
+
+// The existing filesystem/DAC model has exactly one root identity: all
+// processes and newly created native objects have uid=gid=0, with no setters,
+// set-id exec or capability transition. These queries expose that real fixed
+// identity; they do not claim a multi-user credential implementation.
+uint64
+sys_linux_root_id(void)
+{
+  return 0;
 }
 
 uint64
@@ -244,13 +322,14 @@ sys_wait(void)
 uint64
 sys_sbrk(void)
 {
+  struct proc *p = myproc();
   uint64 addr;
   int t;
   int n;
 
   argint(0, &n);
   argint(1, &t);
-  addr = myproc()->sz;
+  addr = p->sz;
 
   if (t == SBRK_EAGER || n < 0) {
     if (growproc(n) < 0) {
@@ -262,9 +341,24 @@ sys_sbrk(void)
     // memory, vmfault() will allocate it.
     if (addr + n < addr)
       return -1;
-    if (addr + n > TRAPFRAME)
+    uint64 upper=p->syscall_abi==ABI_LINUX?SIGTRAMP:TRAPFRAME;
+    if (addr + n > upper)
       return -1;
-    myproc()->sz += n;
+    p->sz += n;
+  }
+  if (n < 0) {
+    // Shrinking can remove a mixture of resident and lazy pages.
+    proc_publish_vm(p);
+  } else if (n > 0) {
+    // Successful eager allocation adds precisely these rounded pages. Lazy
+    // growth changes only the virtual extent; vmfault publishes each new RSS
+    // page. The process owns this unshared address space throughout the call.
+    uint64 bytes = PGROUNDUP(p->sz);
+    uint64 added = t == SBRK_EAGER ? (bytes - PGROUNDUP(addr)) / PGSIZE : 0;
+    acquire(&p->lock);
+    p->vm_bytes = bytes;
+    p->resident_pages += added;
+    release(&p->lock);
   }
   return addr;
 }
@@ -285,7 +379,10 @@ sys_pause(void)
       release(&tickslock);
       return -1;
     }
-    sleep_prepare(&ticks);
+    if (sleep_prepare_interruptible(&ticks) < 0) {
+      release(&tickslock);
+      return -1;
+    }
     release(&tickslock);
     sleep();
     acquire(&tickslock);

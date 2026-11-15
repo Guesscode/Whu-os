@@ -18,6 +18,12 @@ CHECKS = {
     'getppid': [r'getppid success\. ppid : [1-9]\d*'],
     'gettimeofday': [r'gettimeofday success\.'],
     'mkdir_': [r'mkdir ret: 0', r'mkdir success\.'],
+    'mmap': [r'(?m)^file len: 27\r?$',
+             r'(?m)^mmap content:   Hello, mmap successfully!\r?$'],
+    'munmap': [r'(?m)^file len: 27\r?$', r'(?m)^munmap return: 0\r?$',
+               r'(?m)^munmap successfully!\r?$'],
+    'mount': [r'(?m)^mount return: 0\r?$', r'(?m)^mount successfully\r?$',
+              r'(?m)^umount return: 0\r?$'],
     'openat': [r'open dir fd: [1-9]\d*', r'openat fd: [1-9]\d*', r'openat success\.'],
     'open': [r'Hi, this is a text file\.', r'syscalls testing success!'],
     'pipe': [r'cpid: 0', r'cpid: [1-9]\d*', r'Write to pipe successfully\.'],
@@ -26,6 +32,8 @@ CHECKS = {
     'times': [r'mytimes success', r'tms_utime:'],
     'uname': [r'Uname: Linux .* riscv64'],
     'unlink': [r'unlink success!'],
+    'umount': [r'(?m)^mount return: 0\r?$', r'(?m)^umount success\.\r?$',
+               r'(?m)^return: 0\r?$'],
     'wait': [r'This is child process', r'wait child success\.', r'wstatus: 0'],
     'waitpid': [r'This is child process', r'waitpid successfully\.', r'wstatus: 3'],
     'write': [r'Hello operating system contest\.'],
@@ -45,6 +53,18 @@ def validate(name, output, machine="riscv64"):
     body = text[start:]
     if '========== END ' not in body:
         return 'validation-failed', 'missing end marker'
+    if name in ('mmap', 'munmap', 'mount', 'umount'):
+        # A later test's successful output cannot justify this test. These four
+        # programs have matching markers; execve intentionally ends in main.
+        block = re.search(r'(?ms)^========== START test_' + name +
+                          r' ==========\r?\n.*?^========== END test_' + name +
+                          r' ==========\r?$', body)
+        if block is None:
+            return 'validation-failed', 'missing matching test markers'
+        body = block.group(0)
+        returns = re.findall(r'(?m)^(?:(?:mount|umount|munmap) )?return: (-?\d+)\r?$', body)
+        if any(int(value) != 0 for value in returns):
+            return 'validation-failed', 'nonzero operation result'
     if re.search(r'Assert Fatal|usertrap\(\)|\b(?:error|failed)\b', body, re.I):
         return 'validation-failed', 'failure in output'
     # These optional calls come from the real loader, including during execve.

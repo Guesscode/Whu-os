@@ -20,6 +20,7 @@
 #include "fs.h"
 #include "buf.h"
 #include "file.h"
+#include "boot/boot.h"
 
 #define min(a, b) ((a) < (b) ? (a) : (b))
 // there should be one superblock per disk device, but we run with
@@ -42,6 +43,10 @@ void
 fsinit(int dev)
 {
   readsb(dev, &sb);
+  if (sb.magic == FSMAGIC_V1)
+    panic("native fs v1: rebuild separate image");
+  if (sb.magic == FSMAGIC_V2)
+    panic("native fs v2: rebuild separate image");
   if (sb.magic != FSMAGIC)
     panic("invalid file system");
   initlog(dev, &sb);
@@ -210,6 +215,13 @@ ialloc(uint dev, short type)
     if (dip->type == 0) { // a free inode
       memset(dip, 0, sizeof(*dip));
       dip->type = type;
+      dip->mode = 0777; // Native callers retain their existing permissions.
+      uint64 now;
+      if (boot_realtime_ns(&now) == 0) {
+        dip->atime = dip->mtime = dip->ctime = now / 1000000000UL;
+        dip->atime_ns = dip->mtime_ns = dip->ctime_ns = now % 1000000000UL;
+        dip->time_valid = INODE_TIME_ATIME | INODE_TIME_MTIME | INODE_TIME_CTIME;
+      }
       log_write(bp); // mark it allocated on the disk
       brelse(bp);
       return iget(dev, inum);
@@ -218,6 +230,24 @@ ialloc(uint dev, short type)
   }
   printk("ialloc: no inodes\n");
   return 0;
+}
+
+// Caller holds ip->lock. Clock failure is represented, not replaced with a
+// fabricated wall time. Reads use noatime and never call this helper.
+static void
+inode_time_now(struct inode *ip, int fields)
+{
+  uint64 now = 0;
+  int valid = boot_realtime_ns(&now) == 0;
+  if (fields & INODE_TIME_MTIME) {
+    ip->mtime = now / 1000000000UL;
+    ip->mtime_ns = now % 1000000000UL;
+  }
+  if (fields & INODE_TIME_CTIME) {
+    ip->ctime = now / 1000000000UL;
+    ip->ctime_ns = now % 1000000000UL;
+  }
+  ip->time_valid = (ip->time_valid & ~fields) | (valid ? fields : 0);
 }
 
 // Copy a modified in-memory inode to disk.
@@ -232,11 +262,20 @@ iupdate(struct inode *ip)
 
   bp = bread(ip->dev, IBLOCK(ip->inum, sb));
   dip = (struct dinode *)bp->data + ip->inum % IPB;
+  // An explicit metadata update also covers changes outside this inode's
+  // fields, such as renaming its directory entry without changing nlink.
+  inode_time_now(ip, INODE_TIME_CTIME);
   dip->type = ip->type;
   dip->major = ip->major;
   dip->minor = ip->minor;
   dip->nlink = ip->nlink;
+  dip->mode = ip->mode;
+  dip->time_valid = ip->time_valid;
   dip->size = ip->size;
+  dip->atime = ip->atime; dip->mtime = ip->mtime; dip->ctime = ip->ctime;
+  dip->atime_ns = ip->atime_ns;
+  dip->mtime_ns = ip->mtime_ns;
+  dip->ctime_ns = ip->ctime_ns;
   memmove(dip->addrs, ip->addrs, sizeof(ip->addrs));
   log_write(bp);
   brelse(bp);
@@ -273,6 +312,7 @@ iget(uint dev, uint inum)
   ip->inum = inum;
   ip->ref = 1;
   ip->valid = 0;
+  ip->mmap_refs = 0;
   release(&itable.lock);
 
   return ip;
@@ -309,7 +349,13 @@ ilock(struct inode *ip)
     ip->major = dip->major;
     ip->minor = dip->minor;
     ip->nlink = dip->nlink;
+    ip->mode = dip->mode;
+    ip->time_valid = dip->time_valid;
     ip->size = dip->size;
+    ip->atime = dip->atime; ip->mtime = dip->mtime; ip->ctime = dip->ctime;
+    ip->atime_ns = dip->atime_ns;
+    ip->mtime_ns = dip->mtime_ns;
+    ip->ctime_ns = dip->ctime_ns;
     memmove(ip->addrs, dip->addrs, sizeof(ip->addrs));
     brelse(bp);
     ip->valid = 1;
@@ -487,7 +533,27 @@ itrunc(struct inode *ip)
   }
 
   ip->size = 0;
+  inode_time_now(ip, INODE_TIME_MTIME);
   iupdate(ip);
+}
+
+// Actual allocation in stat's 512-byte units, including the indirect block.
+// Caller holds ip->lock; neither file size nor an access allocates blocks here.
+uint
+iblocks(struct inode *ip)
+{
+  uint blocks = 0;
+  for (uint i = 0; i < NDIRECT; i++)
+    if (ip->addrs[i]) blocks++;
+  if (ip->addrs[NDIRECT]) {
+    struct buf *bp = bread(ip->dev, ip->addrs[NDIRECT]);
+    uint *addresses = (uint *)bp->data;
+    blocks++;
+    for (uint i = 0; i < NINDIRECT; i++)
+      if (addresses[i]) blocks++;
+    brelse(bp);
+  }
+  return blocks * (BSIZE / 512);
 }
 
 // Copy stat information from inode.
@@ -518,6 +584,10 @@ readi(struct inode *ip, int user_dst, uint64 dst, uint off, uint n)
     n = ip->size - off;
 
   for (tot = 0; tot < n; tot += m, off += m, dst += m) {
+    m = min(n - tot, BSIZE - off % BSIZE);
+    int cached = linux_mmap_cached_read(ip, user_dst, dst, off, m);
+    if (cached < 0) { tot = -1; break; }
+    if (cached) continue;
     uint addr = bmap(ip, off / BSIZE);
     if (addr == 0)
       break;
@@ -545,24 +615,30 @@ writei(struct inode *ip, int user_src, uint64 src, uint off, uint n)
 {
   uint tot, m;
   struct buf *bp;
+  uint original_size = ip->size, original_addrs[NDIRECT + 1];
 
   if (off > ip->size || off + n < off)
     return -1;
   if (off + n > MAXFILE * BSIZE)
     return -1;
+  memmove(original_addrs, ip->addrs, sizeof(original_addrs));
 
   for (tot = 0; tot < n; tot += m, off += m, src += m) {
+    m = min(n - tot, BSIZE - off % BSIZE);
+    if (user_src) m = min(m, PGSIZE - src % PGSIZE);
     uint addr = bmap(ip, off / BSIZE);
     if (addr == 0)
       break;
     bp = bread(ip->dev, addr);
-    m = min(n - tot, BSIZE - off % BSIZE);
-    if (either_copyin(bp->data + (off % BSIZE), user_src, src, m) == -1) {
-      // Might have partially updated the block, so we need to log it.
-      log_write(bp);
+    // Each source fragment stays in one user page. copyin validates that page
+    // before copying, so failure has changed neither buffer nor shared cache.
+    // This relies on the current process having no CLONE_VM peer.
+    if (either_copyin(bp->data + off % BSIZE, user_src, src, m) < 0) {
       brelse(bp);
       break;
     }
+    linux_mmap_cached_write(ip, (const char *)bp->data + off % BSIZE,
+                           off, m, user_src ? 0 : src);
     log_write(bp);
     brelse(bp);
   }
@@ -570,10 +646,13 @@ writei(struct inode *ip, int user_src, uint64 src, uint off, uint n)
   if (off > ip->size)
     ip->size = off;
 
-  // write the i-node back to disk even if the size didn't change
-  // because the loop above might have called bmap() and added a new
-  // block to ip->addrs[].
-  iupdate(ip);
+  // An overwrite updates mtime/ctime; newly allocated block pointers must be
+  // persisted even after a data fault. A no-op write changes no timestamps.
+  if (tot || ip->size != original_size ||
+      memcmp(original_addrs, ip->addrs, sizeof(original_addrs))) {
+    if (tot) inode_time_now(ip, INODE_TIME_MTIME);
+    iupdate(ip);
+  }
 
   return tot;
 }
@@ -693,6 +772,14 @@ namex(char *path, int nameiparent, char *name)
 {
   struct inode *ip, *next;
 
+  // Reject an overlong component before looking up any truncated prefix.
+  // Exact DIRSIZ-byte names remain valid non-NUL-terminated disk fields.
+  int len = 0;
+  for (char *s = path; *s; s++) {
+    if (*s == '/') len = 0;
+    else if (++len > DIRSIZ) return 0;
+  }
+
   if (*path == '/')
     ip = iget(ROOTDEV, ROOTINO);
   else
@@ -738,4 +825,28 @@ struct inode *
 nameiparent(char *path, char *name)
 {
   return namex(path, 1, name);
+}
+
+int
+native_statfs(struct native_space *space)
+{
+  memset(space,0,sizeof(*space));
+  space->blocks=sb.nblocks;
+  space->inodes=sb.ninodes-1;
+  // Counts are coherent per buffer, like other live filesystem statistics;
+  // another operation may allocate after a buffer is sampled.
+  for(uint block=0;block<sb.size;) {
+    struct buf *bp=bread(ROOTDEV,BBLOCK(block,sb));
+    uint end=block+BPB;if(end>sb.size)end=sb.size;
+    for(;block<end;block++)if(!(bp->data[(block%BPB)/8]&(1U<<(block%8))))space->free_blocks++;
+    brelse(bp);
+  }
+  for(uint inum=1;inum<sb.ninodes;) {
+    struct buf *bp=bread(ROOTDEV,IBLOCK(inum,sb));
+    struct dinode *entries=(struct dinode *)bp->data;
+    uint end=(inum/IPB+1)*IPB;if(end>sb.ninodes)end=sb.ninodes;
+    for(;inum<end;inum++)if(!entries[inum%IPB].type)space->free_inodes++;
+    brelse(bp);
+  }
+  return 0;
 }

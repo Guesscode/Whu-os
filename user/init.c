@@ -8,8 +8,14 @@
 #include "kernel/file.h"
 #include "user/user.h"
 #include "kernel/fcntl.h"
+#include "kernel/linux_device.h"
+#include "kernel/linux_mount.h"
 
+#ifdef PLATFORM_SUBMISSION
+char *argv[] = {"contest", 0};
+#else
 char *argv[] = {"sh", 0};
+#endif
 
 int
 main(void)
@@ -20,9 +26,43 @@ main(void)
     mknod("console", CONSOLE, 0);
     open("console", O_RDWR);
   }
+  // These are actual character-device nodes, shared by all Linux workloads.
+  mkdir("/dev");
+  mknod("/dev/null",LINUX_DEVICE_NULL,0);
+  mknod("/dev/zero",LINUX_DEVICE_ZERO,0);
+  mknod("/dev/tty",CONSOLE,0);
+  mknod("/dev/rtc",LINUX_DEVICE_RTC,0);
+  mknod("/dev/rtc0",LINUX_DEVICE_RTC,0);
+  mknod("/dev/vda",LINUX_BLOCK_MAJOR,0);
+  mknod("/dev/vda1",LINUX_BLOCK_MAJOR,1);
+  mknod("/dev/vda2",LINUX_BLOCK_MAJOR,2);
   dup(0); // stdout
   dup(0); // stderr
 
+#ifdef PLATFORM_SUBMISSION
+  printf("init: starting official basic BusyBox Lua and libctest tests\n");
+  pid = fork();
+  if (pid == 0) {
+    exec("contest", argv);
+    printf("init: exec contest failed\n");
+    exit(127);
+  }
+  int status = -1;
+  if (pid < 0) {
+    printf("init: contest fork failed\n");
+  } else {
+    // Reap any orphaned test children while the runner is alive.
+    do {
+      wpid = wait(&status);
+    } while (wpid >= 0 && wpid != pid);
+    if (wpid != pid) status = -1;
+  }
+  printf("submission: runner exit=%d; powering off\n", status);
+  sync();
+  poweroff();
+  // init must never exit, even if the firmware cannot power off.
+  for (;;) pause(100);
+#else
   for (;;) {
     printf("init: starting sh\n");
     pid = fork();
@@ -51,4 +91,5 @@ main(void)
       }
     }
   }
+#endif
 }

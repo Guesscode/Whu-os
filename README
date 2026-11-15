@@ -64,7 +64,11 @@ make qemu PROFILE=riscv-qemu BOOT_ARGS='boot.selftest=services'
 make qemu PROFILE=loongarch-qemu BOOT_ARGS='boot.selftest=services'
 ```
 
-产物位于 `build/<profile>/`。默认文件系统镜像由实际用户态输入散列命名，
+`make build` 的交互模式产物位于 `build/<profile>/`。`make all` 使用隔离的
+`build/submission/<profile>/`，向根目录导出 `kernel-rv`、`kernel-la`、`disk.img`、
+`disk-la.img`，供平台自动测试并关机。平台先接官方盘、再接辅助盘，详情见
+`docs/spec/platform-submission.md`；不能用日常磁盘顺序启动提交模式。
+默认文件系统镜像由实际用户态输入散列命名，
 已有镜像不会被截断；QEMU 默认使用 `-snapshot`，`make clean` 保留磁盘镜像。
 需要复用显式 `FS_IMAGE` 时只能指向已核对的镜像或新的目标路径。
 
@@ -81,6 +85,10 @@ bash scripts/boot/docker-smoke.sh loongarch-qemu --cpus 4 --bootargs boot.selfte
 # 官方 basic（磁盘只读，按项独立运行）
 bash scripts/boot/docker-basic.sh riscv-qemu images/oscomp-preliminary-riscv64.img
 bash scripts/boot/docker-basic.sh loongarch-qemu images/oscomp-preliminary-loongarch64.img
+
+# 平台提交链路：make all、官方磁盘顺序、无输入自动运行、自然关机
+bash scripts/boot/docker-submission.sh images/oscomp-preliminary-riscv64.img \
+  images/oscomp-preliminary-loongarch64.img
 ```
 
 LoongArch 初赛资源使用 `images/oscomp-preliminary-loongarch64.img`，基线副本
@@ -90,7 +98,8 @@ LoongArch 初赛资源使用 `images/oscomp-preliminary-loongarch64.img`，基�
 
 Docker 脚本从当前源码建立私有快照，在镜像内使用固定工具链和 QEMU。官方盘
 同时以只读卷和 QEMU snapshot 打开，并核对运行前后散列；原生盘也使用 snapshot。
-当前官方 basic 的已知结果为两架构各 54/64，失败和未验证项不能视为通过。
+当前官方 basic 为两架构各 60/64，独立启动与 --shared 连续运行结果一致。
+剩余 mount/umount 按已确认的资源边界保留真实失败；详见 basic 兼容性说明。
 
 文档入口
 
@@ -98,5 +107,6 @@ Docker 脚本从当前源码建立私有快照，在镜像内使用固定工具�
 - `docs/spec/boot-firmware-contract.md`：固件、入口、内存、SMP、IRQ 和 ABI 契约。
 - `docs/spec/architecture-instruction-map.md`：RV/LA 公共接口与真实指令映射。
 - `docs/spec/firmware-dual-entry-validation.md`：Docker 环境、命令、结果与边界。
+- `docs/plans/README.md`：Linux 兼容性各阶段计划、ADR/spec、提交及最终结果。
 - `docs/lecture/README.md`：面向新手的逐模块讲义。
 - `kernel/boot/README.md`：boot 目录逐文件和调用关系说明。

@@ -11,6 +11,7 @@
 #define BOOT_DTB_LIMIT (1024U * 1024)
 #define BOOT_ARGS_LIMIT 1024
 #define BOOT_STACK_SIZE 8192
+#define BOOT_RNG_SEED_SIZE 32U
 
 struct boot_range { uint64 start, end; };
 struct boot_cpu_desc { uint64 hwid; uint32 intc_phandle, plic_context; };
@@ -19,6 +20,8 @@ struct boot_resources {
   struct boot_cpu_desc cpu[BOOT_MAX_CPUS];
   uint ram_count, reserved_count, cpu_count;
   uint64 dtb_size, timebase_hz, initrd_start, initrd_end;
+  // Offset of the bounded /chosen/rng-seed in the original DTB; zero if absent.
+  uint64 rng_seed_offset;
   uint64 uart, plic;
   uint32 uart_irq;
   char args[BOOT_ARGS_LIMIT];

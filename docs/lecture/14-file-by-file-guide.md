@@ -117,7 +117,7 @@ git diff -- kernel/sleeplock.c kernel/vm.c
 | 58. [kernel/platform/loongarch/qemu/boot.c](../../kernel/platform/loongarch/qemu/boot.c) / 新增 | 原无 LA 平台启动后端 → direct-ELF 参数、IOCSR 次核/IPI、TCFG timer 和 GED 电源。 | 这些是当前 QEMU 实现细节，不应放入薄 start.c。 | 物理 0 命令行正确读取，次核无描述符，服务仍为静态直接调用。 | [03 讲](03-entry-stack-and-bss.md)、[04 讲](04-smp-and-publication.md)、[08 讲](08-interrupts-and-time.md) |
 | 59. [kernel/platform/loongarch/qemu/irq.c](../../kernel/platform/loongarch/qemu/irq.c) / 新增 | 原只有 RV PLIC → IOCSR/ExtIOI/PCH 初始化、路由、claim/complete。 | LA 中断控制链不同。 | 路由到真实主核，父 pending 在 handler 前确认，避免新事件丢失。 | [08 讲](08-interrupts-and-time.md) |
 | 60. [kernel/platform/loongarch/qemu/virtio.c](../../kernel/platform/loongarch/qemu/virtio.c) / 新增 | 原无 LA transport → ECAM/BAR/capability、VERSION_1、物理队列和 INTx。 | LA virt 的块设备呈现为 PCI。 | 两块盘可接入；范围有界，不提供 MSI-X 或任意平台 PCI 框架。 | [09 讲](09-virtio-and-dma.md) |
-| 61. [kernel/platform/riscv/qemu/virtio.c](../../kernel/platform/riscv/qemu/virtio.c) / 新增 | 原 MMIO 代码散在两个磁盘驱动 → 集中探测/协商/队列/通知/复位。 | 避免原生盘与只读盘重复实现 transport。 | 继续要求 modern VirtIO 及正确 RO/容量检查。 | [09 讲](09-virtio-and-dma.md) |
+| 61. [kernel/platform/riscv/qemu/virtio.c](../../kernel/platform/riscv/qemu/virtio.c) / 新增 | 原 MMIO 代码散在两个磁盘驱动 → 集中探测/协商/队列/通知/复位。 | 避免原生盘与只读盘重复实现 transport。 | 支持平台默认 legacy 与本地 modern，保留设备写权限及容量检查。 | [09 讲](09-virtio-and-dma.md) |
 | 62. [kernel/platform/virtio_transport.h](../../kernel/platform/virtio_transport.h) / 新增 | 原上层队列直接用 MMIO → 定义设备状态和窄 vt_* 函数。 | 分离队列语义与平台寄存器。 | 编译时恰选一份实现，没有每次 I/O 的平台搜索。 | [09 讲](09-virtio-and-dma.md) |
 | 63. [kernel/plic.c](../../kernel/plic.c) / 修改 | 固定 hart*2 等 context/IRQ 假定 → 读取 boot_cpus 中真实 context 并开放已注册源。 | DTB 的 M/S context 序号不能由 CPU 数组下标猜测。 | 设备路由真实主核，支持非零 boot hart；LA 链接其平台控制器实现。 | [08 讲](08-interrupts-and-time.md) |
 | 64. [kernel/printk.c](../../kernel/printk.c) / 修改 | 仅把 riscv.h 引用换为 arch.h，其余文件内容相同。 | 公共代码/用户辅助代码需要选择 RV 或 LA 机制，而非固定 RV 头。 | 原算法与业务逻辑不变；这项变更本身不代表独立压力/专项已运行。 | [02 讲](02-architecture-and-headers.md) |
@@ -196,7 +196,7 @@ git diff -- kernel/sleeplock.c kernel/vm.c
 | [固件与启动契约](../spec/boot-firmware-contract.md) | 分散的入口假设 → 一份当前契约 | 固定参数、资源、CPU、同步、IRQ、ABI 与性能边界 |
 | [指令映射](../spec/architecture-instruction-map.md) | 公共名曾偏向 RV → 公共操作到 RV/LA 指令的对照 | 防止把 LA 操作误解成 RV CSR/PLIC |
 | [验收记录](../spec/firmware-dual-entry-validation.md) | 原无双架构证据 → 固定环境、结果、日志和未测范围 | 区分实际通过、失败和未验证 |
-| [basic 兼容性](../spec/basic-compatibility.md) | 主要描述 RV → 双架构逐项结果 | 说明 54/64 的真实含义与剩余 ABI 缺口 |
+| [basic 兼容性](../spec/basic-compatibility.md) | 主要描述 RV → 双架构逐项结果 | 说明当前 60/64 的真实含义、原通过保护与剩余 ABI 缺口 |
 | [测试资源清单](../spec/test-inventory.md) | 只有部分盘内枚举 → 双架构资源散列和执行入口 | 区分镜像完整性、盘内存在与内核运行 |
 | [本讲义目录](README.md) | 原无新手导读 → 14 讲及 SVG 图 | 用前后对比、例子和源码链接解释最终实现 |
 

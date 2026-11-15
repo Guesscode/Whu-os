@@ -1,7 +1,14 @@
 # 双架构入口 Docker 验收记录
 
-状态：当前合并候选已在固定 Docker 环境中完成入口矩阵、故障回归、原生压力、
-官方 basic 和性能复验。本文只陈述实际运行范围，不把 QEMU 结果外推到实机。
+本文保留入口最初整合的复现方法与历史记录，不外推到实机。
+最新阶段10 B240在固定Docker的入口19/19、FDT37/37、负向/电源27/27及默认RV8/LA12
+usertests/writebig通过，具体源码/命令/日志与原收尾缺一条收据的同源补跑见
+[最新测试表](official-test-status.md)。LA完整NX固定QEMU限制未记通过，见
+[页保护契约](elf-and-page-protection.md)。
+
+下文2026-11-12的18组及54/64为历史基线，日志已在主目录
+logs/archive/merge-prep-20261113/logs/run/保留。它们不替代阶段0—10的新源码实测；
+各阶段演进已归并[总结](../plans/README.md)，当前平台流程另见[提交契约](platform-submission.md)。
 
 ## 环境
 
@@ -95,7 +102,7 @@ LoongArch: 1aa79d03cf41e2a80ae4ed43771101c1e67ec8db41c3c20b77792fe6b1b85b50
 
 未验收实机、EFI/U-Boot、稀疏 CPU ID、热插拔、suspend/resume、共享用户 mm、
 向量/LSX/LASX、网络、完整 mount/mmap/VFS 或全部官方套件。官方 basic 的
-54/64 不是“全部官方测试通过”；原生 `usertests -q` 也不能替代官方盘。
+历史 54/64 和阶段增量的 60/64 都不是“全部官方测试通过”；原生 `usertests -q` 也不能替代官方盘。
 
 ## 复现与判定
 
@@ -103,6 +110,6 @@ WSL 可通过 `DOCKER_BIN` 指向 Docker Desktop 客户端。无法 bind WSL 路
 可同时指定 `DOCKER_TEST_VOLUMES_FROM` 和 `DOCKER_TEST_IMAGE_DIR`，脚本仍会
 按 basename 选择只读盘并核对宿主/容器及测试前后的散列。
 
-验收必须同时满足：汇总脚本退出 0、测例断言通过、原 54 个 basic 项按架构/
-libc/名称不回退、磁盘散列不变。只看到 shell、退出 0 或 `PASS` 字符串不足以
+验收必须同时满足：汇总脚本退出 0、测例断言通过、当前基线的 60 个 basic 项按架构/
+libc/名称不回退、磁盘散列不变。54 项为入口阶段的旧基线。只看到 shell、退出 0 或 `PASS` 字符串不足以
 替代对应断言。

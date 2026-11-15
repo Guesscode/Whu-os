@@ -9,8 +9,14 @@ struct spinlock;
 struct sleeplock;
 struct stat;
 struct superblock;
+struct file_iovec;
 struct ext4_ro_volume;
 struct ext4_ro_inode;
+
+// linux_mmap.c: readi/writei callers hold the inode sleeplock.
+void            linux_mmap_init(void);
+int             linux_mmap_cached_read(struct inode*, int, uint64, uint, uint);
+void            linux_mmap_cached_write(struct inode*, const char*, uint, uint, uint64);
 
 // bio.c
 void            binit(void);
@@ -26,14 +32,24 @@ void            consoleintr(int);
 void            consputc(int);
 
 // exec.c
-int             kexec(char*, char**, char**);
+int             kexec(char*, char**, char**, char*);
+
+// exec_random.c: boot seed; independent AT_RANDOM and public-byte domains.
+void            exec_random_init(const uchar*);
+int             exec_random(uchar[16]);
+int             user_random(uchar*, uint);
 
 // file.c
 struct file*    filealloc(void);
 void            fileclose(struct file*);
 struct file*    filedup(struct file*);
 void            fileinit(void);
+uint            filegetflags(struct file*);
+int             filesetflags(struct file*, uint64);
+long            fileseek(struct file*, long, int);
+long            filevector(struct file*, struct file_iovec**, int, int, int);
 int             fileread(struct file*, uint64, int n);
+int             filepread(struct file*, uint64, int, uint64);
 int             filestat(struct file*, uint64 addr);
 int             filewrite(struct file*, uint64, int n);
 
@@ -42,6 +58,7 @@ void            fsinit(int);
 int             dirlink(struct inode*, char*, uint);
 struct inode*   dirlookup(struct inode*, char*, uint*);
 struct inode*   ialloc(uint, short);
+uint            iblocks(struct inode*);
 struct inode*   idup(struct inode*);
 void            iinit();
 void            ilock(struct inode*);
@@ -66,6 +83,14 @@ void            kinit(void);
 // linux_fs.c
 int             linux_abspath(const char*, char*);
 int             linux_abspath_from(const char*, const char*, char*);
+int             linux_resolve_at_flags(int, const char*, char*, int);
+void            linux_fs_init(void);
+int             linux_overlay_dirs(char*);
+void            linux_namespace_lock(void);
+void            linux_namespace_unlock(void);
+int             filegetpath(struct file*, char*);
+int             filerebasepaths(const char*, const char*, int);
+int             linux_cwd_rebase(const char*, const char*, int);
 int             linux_overlay_compatible(const char*);
 int             linux_ext4_open(const char*, struct ext4_ro_volume*, struct ext4_ro_inode*);
 
@@ -80,6 +105,10 @@ int             pipealloc(struct file**, struct file**);
 void            pipeclose(struct pipe*, int);
 int             piperead(struct pipe*, uint64, int);
 int             pipewrite(struct pipe*, uint64, int);
+int             pipepoll(struct pipe*, int, int);
+int             pipevector(struct pipe*, struct file_iovec**, int, int, int, int);
+int             consolepoll(void);
+int             uartwrite_ready(void);
 
 // printk.c
 int             printk(char*, ...) __attribute__ ((format (printf, 1, 2)));
@@ -90,7 +119,7 @@ void            printkinit(void);
 int             cpuid(void);
 void            kexit(int);
 int             kfork(void);
-int             kclone(uint64);
+int             kclone(uint64, uint64, uint64);
 int             linux_wait4(int, uint64, int);
 int             growproc(int);
 void            proc_mapstacks(pagetable_t);
@@ -127,6 +156,7 @@ void            pop_off(void);
 
 // sleeplock.c
 void            acquiresleep(struct sleeplock*);
+int             acquiresleep_interruptible(struct sleeplock*);
 void            releasesleep(struct sleeplock*);
 int             holdingsleep(struct sleeplock*);
 void            initsleeplock(struct sleeplock*, char*);
@@ -158,7 +188,7 @@ void            prepare_return(void);
 // uart.c
 void            uartinit(void);
 void            uartintr(void);
-void            uartwrite(char [], int);
+int             uartwrite(char [], int);
 void            uartputc_sync(int);
 
 // vm.c
@@ -171,6 +201,7 @@ uint64          uvmalloc(pagetable_t, uint64, uint64, int);
 uint64          uvmdealloc(pagetable_t, uint64, uint64);
 int             uvmcopy(pagetable_t, pagetable_t, uint64);
 void            uvmfree(pagetable_t, uint64);
+void            uvmprune(pagetable_t);
 void            uvmunmap(pagetable_t, uint64, uint64, int);
 void            uvmclear(pagetable_t, uint64);
 pte_t *         walk(pagetable_t, uint64, int);
@@ -186,5 +217,9 @@ void            virtio_disk_init(void);
 void            virtio_disk_rw(struct buf *, int);
 void            virtio_disk_intr(void);
 
+struct native_space;
+int             native_statfs(struct native_space*);
+
 // number of elements in fixed-size array
+void            proc_publish_vm(struct proc*);
 #define NELEM(x) (sizeof(x) / sizeof((x)[0]))

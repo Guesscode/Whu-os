@@ -23,7 +23,9 @@ setup:
         csrrd $tp, 0x20
         andi $tp, $tp, 0x1ff
         li.w $t0, NCPU
-        bgeu $tp, $t0, boot_bad_cpu
+        bltu $tp, $t0, 1f
+        b boot_bad_cpu
+1:
         dbar 0
         la.global $sp, boot_stack
         addi.d $t0, $tp, 1

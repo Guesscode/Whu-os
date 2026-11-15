@@ -1,0 +1,88 @@
+# 实际负载运行器与专项入口
+
+本页维护复现入口与协议；当前成绩只见[测试表](official-test-status.md)，
+阶段演进见[总结](../plans/README.md)。原盘、独立构建、日志和snapshot规则见[资源清单](test-inventory.md)。
+
+## 包装器与小探针
+
+linux_run /absolute/path [args ...]在子进程真实execve并等待，输出真实退出，不截获syscall
+或伪造正文。docker-workloads.sh每架构分别调用两libc BusyBox的true/false/echo/basename，
+仅8次小探针；false预期1，其余0，并检查具体正文。它不代表完整BusyBox脚本成绩。
+
+```sh
+bash scripts/boot/docker-workloads.sh riscv-qemu <RV官方盘>
+bash scripts/boot/docker-workloads.sh loongarch-qemu <LA官方盘>
+```
+
+## 完整BusyBox与Lua
+
+linux_suite以本libc真实BusyBox shell执行原busybox_testcode.sh，保持cwd/PATH和脚本字节，
+按序保留55条记录及重复命令。原wrapper只报告success/fail，false被豁免、回显受read/eval
+影响，未采集原exit记未知。另测false=1、追加内容、后台终止与回收；不拿补充结果倒填原调用。
+参考评分期待盘缺的kill10，故55条完整记录也不等于55分。
+
+linux_lua执行原九项嵌套脚本，内核通过有界shebang启动真实解释器；用户态准备/核对普通
+链接并按身份/拥有权清理。另测日期、文件、数学/字符串、随机有限性质、真实退出与耗时。
+数学/排序仍由真实Lua/libm执行，不在内核实现测例算法。原脚本、语义检查与参考评分分别报告。
+
+```sh
+bash scripts/boot/docker-busybox.sh riscv-qemu <RV官方盘>
+bash scripts/boot/docker-lua.sh riscv-qemu <RV官方盘>
+```
+
+另一架构替换profile和匹配官方盘；具体参数先读脚本，完整平台以提交运行器为准。
+
+## 完整libctest与窄回归
+
+完整命令为linux_libctest <musl|glibc> suite；host运行：
+
+```sh
+bash scripts/boot/docker-libctest.sh riscv-qemu <RV官方盘> --full
+bash scripts/boot/docker-libctest.sh loongarch-qemu <LA官方盘> --full
+```
+
+每libc独立私有VM，官方盘只读，native snapshot。通过同libc真实BusyBox ash执行原top/
+run-static.sh→run-dynamic.sh，107+110身份；不过滤线程/socket，不跨libc调度，不重放改写
+脚本。四份BusyBox已核验支持ash；LA sh选择hush且无无shebang回退，不能从sh的零退出推断执行。
+cwd、PATH=/本libc/bin:/本libc、LC_ALL=C、LD_LIBRARY_PATH=/本libc/lib明确准备。
+
+musl解释器普通链接、/tmp、/bin/sh只能借用正确旧对象或创建缺失对象；冲突拒绝，回收只
+删除本方创建且身份/类型/目标仍一致的对象。full可能派生/关闭fd，使用独立负载、单调PID、
+稳定controller下的多轮proc证明新增成员已Z/消失；未知活成员、读取/容量/稳定性不确定
+均defer，不清资源，停止平台或整个私有VM。未来PID复用/线程模型须重新设计。
+
+解析器逐身份检查原START/END/Pass!/FAIL、次序、正文与控制记录，保留原字节及独立退出。
+原runtest在Pass时也可exit1，top末尾echo又可exit0；harness与functional状态分别报告，
+真实FAIL仍使严格driver1。普通body异常字节影响该case，控制标记污染/组外异常是协议错误。
+原runner每项5秒不变，参考220与盘217的三缺项分别记录，不能补造。
+
+原五项argv/clock_gettime/env/fdopen/string的窄CLI仍保留，用于定位和回归，不外推全套。
+它们的继承EOF证明限于原范围，不能套到full。rawexec诊断只分清exec失败与loader退出，
+不能代替原runner。提交链的整组预算/门闩/自动关机见[提交契约](platform-submission.md)。
+
+## 项目专项
+
+| 程序 | 主要检查 | 安装范围 |
+| --- | --- | --- |
+| linux_names | 长名称、边界、同前缀/枚举、旧格式拒绝 | 默认；盘格式见名称契约 |
+| linux_vm / linux_sparse | VMA/共享文件、空洞、OOM/fork/exec/exit和回收 | 默认 |
+| linux_protect | normal含NX/icache及文件/共享生命周期；mapping含NONE/FIXED/ext4 EOF | 默认；LA完整NX限制单列 |
+| linux_fd / linux_entry | OFD/CLOEXEC/管道/向量I/O及clone/TID/ppoll | 默认 |
+| linux_exe + linux_exetest | 当前执行对象、rename/unlink/替换、fork/exec/引用回收 | 选装 |
+| linux_pread + linux_preadtest | 真实位置读取、共享位置不变、64位seek及溢出/EOF | 选装 |
+| linux_devtest / linux_mounttest / linux_systemtest | zero/设备、FAT挂载与统计、proc/系统观察 | 选装 |
+| linux_rlimittest / linux_timedwaittest / linux_sigwaittest | NOFILE/固定STACK/身份、137/133/信号/错误/guard | 选装 |
+| linux_randomtest | 278参数/short read、fork/exec和AT_RANDOM域、资源回收 | 选装；样本不重复不是熵证明 |
+
+选装由SMOKE_TEST_PROGRAMS传入；不要一次装满所有程序再拿有限默认盘的writebig作比较。
+示例为已用过的选装组合，不在这个盘上追加默认盘容量验收：
+
+```sh
+SMOKE_TEST_PROGRAMS='linux_exe linux_exetest linux_pread linux_preadtest linux_rlimittest linux_devtest' \
+  bash scripts/boot/docker-smoke.sh riscv-qemu --cpus 4 --bootargs boot.selftest=services \
+  --commands 'linux_pread,linux_exe,linux_run /linux_devtest'
+```
+
+无官方盘参数的normal专项不证明ext4；mapping原输入依赖匹配盘，按实际运行器带盘取证。
+故障注入仅私有快照，补丁/ABI差异另记，不能提交私有诊断syscall或计入官方成绩。
+host脚本的协议反例/算法模型不替代真实页表、架构或客体EINTR/确定跨CPU迁移验证。

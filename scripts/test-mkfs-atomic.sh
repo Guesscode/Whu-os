@@ -10,9 +10,12 @@ printf 'preserve\n' > existing.img
 printf 'input\n' > input
 mkdir badinput
 
+# 固定目录项v2名称上限62字节；63字节必须拒绝，不能截断为已有名称。
+longname=$(printf '%062d' 0)
+toolong="${longname}x"
 # 文件不存在、读取目录失败、文件名断言失败，均不得发布目标。
-for bad in missing badinput name-longer-than-fourteen; do
-  if [ "$bad" = name-longer-than-fourteen ]; then
+for bad in missing badinput "$toolong"; do
+  if [ "$bad" = "$toolong" ]; then
     printf 'x' > "$bad"
   fi
   if "$mkfs" failed.img "$bad" > /dev/null 2>&1; then
@@ -29,7 +32,8 @@ fi
 if find . -name 'existing.img.tmp.*' | grep -q .; then
   echo 'FAIL: 覆盖失败后遗留临时文件' >&2; exit 1
 fi
-"$mkfs" fresh.img input > /dev/null
+printf 'long name input\n' > "$longname"
+"$mkfs" fresh.img input "$longname" > /dev/null
 [ -s fresh.img ] || { echo 'FAIL: 未发布新镜像' >&2; exit 1; }
 if find . -name 'fresh.img.tmp.*' | grep -q .; then
   echo 'FAIL: 成功后遗留临时文件' >&2; exit 1

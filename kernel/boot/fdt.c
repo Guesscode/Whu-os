@@ -278,6 +278,11 @@ int boot_fdt_parse(const void *blob, uint64 accessible, struct boot_resources *o
         int size = bounded_string(value, len);
         if (size < 0 || (uint)size >= BOOT_ARGS_LIMIT) return BOOT_BAD_PROPERTY;
         for (int i = 0; i <= size; i++) out->args[i] = value[i];
+      } else if (p->chosen && eq(name, "rng-seed")) {
+        // Retain only its location; the boot owner consumes and erases the seed.
+        // One seed is allowed even if malformed input repeats the chosen node.
+        if (len != BOOT_RNG_SEED_SIZE || out->rng_seed_offset) return BOOT_BAD_PROPERTY;
+        out->rng_seed_offset = pos;
       } else if (p->chosen && (eq(name, "linux,initrd-start") || eq(name, "linux,initrd-end"))) {
         uint64 v;
         if ((len != 4 && len != 8) || cells(value, len / 4, &v)) return BOOT_BAD_PROPERTY;

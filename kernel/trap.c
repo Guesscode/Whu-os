@@ -70,7 +70,24 @@ usertrap(void)
   } else {
     printk("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
     printk("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
-    setkilled(p);
+    if (p->syscall_abi == ABI_LINUX) {
+      uint64 cause = r_scause(), address = p->trapframe->epc;
+      int sig = 4, code = 4; // ILL_ILLTRP for an unknown user trap
+      if (cause == 0 || cause == 4 || cause == 6) { sig = 7; code = 1; }
+      else if (cause == 1 || cause == 5 || cause == 7) { sig = 11; code = 2; }
+      else if (cause == 2) { sig = 4; code = 1; }
+      else if (cause == 3) { sig = 5; code = 1; }
+      else if (cause == 12 || cause == 13 || cause == 15) {
+        address = r_stval(); sig = 11; code = 1;
+        pte_t *pte = address < MAXVA ? walk(p->pagetable, address, 0) : 0;
+        if (pte && (*pte & PTE_V) && (pte_is_user(*pte) || (*pte & PTE_NONE)))
+          code = 2;
+        uint access = cause == 12 ? 4 : cause == 15 ? 2 : 1;
+        int mapped_signal = linux_mmap_fault_signal(p, address, access);
+        if (mapped_signal) { sig = mapped_signal; code = 2; }
+      }
+      linux_signal_force(p, sig, code, address);
+    } else setkilled(p);
   }
 
   if (killed(p))
@@ -96,6 +113,8 @@ void
 prepare_return(void)
 {
   struct proc *p = myproc();
+
+  linux_signal_deliver(p);
 
   // we're about to switch the destination of traps from
   // kerneltrap() to usertrap(). because a trap from kernel

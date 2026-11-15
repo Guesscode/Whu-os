@@ -184,6 +184,13 @@ void boot_primary(uint64 hwid,uint64 dtb)
 #endif
   reserve(dtb,dtb+r->dtb_size);
   boot_ranges_normalize(r->reserved,&r->reserved_count);
+  // Consume only after validating and reserving the complete firmware DTB.
+  // Missing seed leaves native boot usable; standard Linux exec will fail.
+  uchar *seed = r->rng_seed_offset ? (uchar *)pa_to_kva(dtb) + r->rng_seed_offset : 0;
+  exec_random_init(seed);
+  if (seed)
+    for (uint i = 0; i < BOOT_RNG_SEED_SIZE; i++) ((volatile uchar *)seed)[i] = 0;
+  r->rng_seed_offset = 0;
   if(boot_info.selftest==5)asm volatile(".word 0");
   kernel_main();
   boot_panic("kernel main returned");
