@@ -46,6 +46,8 @@ struct proc {
   uint64 linux_brk_min;        // Linux 堆下界；不允许 brk 收缩到栈或镜像
   uint64 linux_brk;            // current break, independent of mmap high-water mark
   uint64 set_child_tid, clear_child_tid; // Linux independent-mm clone lifecycle
+  uint64 nofile_cur, nofile_max; // Descriptor allocation limit; fork copies, exec preserves.
+  struct file *exe_file;      // Pinned executed object; independent of its pathname.
   struct linux_signals signals;
   char linux_cwd[MAXPATH];     // Linux virtual filesystem working directory
   int linux_cwd_valid;         // native cwd may exceed the Linux path buffer

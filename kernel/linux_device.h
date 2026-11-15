@@ -6,6 +6,7 @@
 // Native device numbers; console/tty retain the existing major 1, minor 0.
 #define LINUX_DEVICE_NULL 2
 #define LINUX_DEVICE_RTC 3
+#define LINUX_DEVICE_ZERO 5
 #define LINUX_RTC_RD_TIME 0x80247009U
 
 // Call once during device initialization, before publishing device nodes.

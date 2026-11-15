@@ -184,7 +184,9 @@ static void
 anonymous_tests(void)
 {
   CHECK(anon(0,3)==(word)-22);
-  CHECK(anon(PAGE,0)==(word)-95);
+  word none=anon(PAGE,0); CHECK(valid(none));
+  CHECK(call(64,1,none,1,0,0,0)==-14); // Resident NONE must reject kernel copyin.
+  CHECK(unmap(none,PAGE)==0);
   CHECK(call(222,0,PAGE,3,0x32,-1,0)==-22);
   word a=anon(3*PAGE,3); CHECK(valid(a));
   volatile char *p=(void *)a;

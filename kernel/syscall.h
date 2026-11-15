@@ -44,6 +44,7 @@
 #define LINUX_SYS_write       64
 #define LINUX_SYS_readv       65
 #define LINUX_SYS_writev      66
+#define LINUX_SYS_pread64     67
 #define LINUX_SYS_ppoll       73
 #define LINUX_SYS_readlinkat  78
 #define LINUX_SYS_newfstatat  79
@@ -68,6 +69,10 @@
 #define LINUX_SYS_gettimeofday 169
 #define LINUX_SYS_getpid      172
 #define LINUX_SYS_getppid     173
+#define LINUX_SYS_getuid      174
+#define LINUX_SYS_geteuid     175
+#define LINUX_SYS_getgid      176
+#define LINUX_SYS_getegid     177
 #define LINUX_SYS_gettid      178
 #define LINUX_SYS_brk         214
 #define LINUX_SYS_munmap      215

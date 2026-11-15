@@ -206,12 +206,14 @@ static void ofd_tests(void)
   CHECK(seek(d,-1,2)==2);read_text(a,"C");
   CHECK(seek(a,-1,0)==-22 && seek(a,0,1)==3);
   CHECK(seek(a,(long)(1UL<<63),1)==-22 && seek(a,0,1)==3);
-  CHECK(seek(a,0x7fffffffffffffffL,0)==-75 && seek(a,0,1)==3);
-  CHECK(seek(a,0x100000000UL,0)==-75 && seek(a,0,1)==3);
+  CHECK(seek(a,0x7fffffffffffffffL,0)==0x7fffffffffffffffL);
+  CHECK(seek(a,1,1)==-75 && seek(a,0,1)==0x7fffffffffffffffL);
+  CHECK(seek(a,0x100000000UL,0)==0x100000000UL);
+  CHECK(call(63,a,1,1,0,0,0)==0 && seek(a,0,1)==0x100000000UL);
   CHECK(seek(a,0xffffffffUL,0)==0xffffffffUL);
-  CHECK(seek(a,1,1)==-75 && seek(a,0,1)==0xffffffffUL);
+  CHECK(seek(a,1,1)==0x100000000UL && seek(a,0,1)==0x100000000UL);
   CHECK(call(64,a,(word)"gap",3,0,0,0)==-22);
-  CHECK(seek(a,-1,1)==0xfffffffeUL && seek(a,0,3)==-22);
+  CHECK(seek(a,-1,1)==0xffffffffUL && seek(a,0,3)==-22);
   CHECK(seek(a,4,0)==4 && call(64,a,(word)"gap",3,0,0,0)==-22);
   CHECK(seek(a,0,2)==3);struct stat64 st;stat_fd(a,&st);CHECK(st.size==3);
   long console=open_file("/console",RDONLY,0);

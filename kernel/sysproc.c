@@ -285,6 +285,16 @@ sys_linux_set_tid_address(void)
   return myproc()->pid;
 }
 
+// The existing filesystem/DAC model has exactly one root identity: all
+// processes and newly created native objects have uid=gid=0, with no setters,
+// set-id exec or capability transition. These queries expose that real fixed
+// identity; they do not claim a multi-user credential implementation.
+uint64
+sys_linux_root_id(void)
+{
+  return 0;
+}
+
 uint64
 sys_linux_wait4(void)
 {

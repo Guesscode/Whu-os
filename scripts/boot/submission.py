@@ -82,7 +82,7 @@ def suite_scope_errors(data, spans):
     """
     errors, valid = [], []
     for number, (suite, libc, start, end) in enumerate(spans, 1):
-        if suite not in ('busybox', 'lua') or libc not in ('musl', 'glibc'):
+        if suite not in ('busybox', 'lua', 'libctest') or libc not in ('musl', 'glibc'):
             errors.append(f'suite scope: unknown body type {number}: {suite}/{libc}')
             continue
         if not 0 <= start <= end <= len(data):
@@ -92,17 +92,25 @@ def suite_scope_errors(data, spans):
             if max(start, left) < min(end, right):
                 errors.append(f'suite scope: overlapping bodies {previous} and {number}')
         valid.append((number, suite, libc, start, end))
-    for token in re.finditer(rb'testcase |linux-suite: |linux-lua: ', data):
+    for token in re.finditer(rb'testcase |linux-suite: |linux-lua: |linux-libctest: |'
+                             rb'========== (?:START|END) entry-(?:static|dynamic)\.exe |'
+                             rb'^Pass!$|^FAIL ', data, re.M):
         line = data.count(b'\n', 0, token.start()) + 1
         tail = data[token.end():]
         libc = None
         if token[0] == b'testcase ':
             identity = re.match(rb'(busybox|lua) ', tail)
             suite = identity[1].decode() if identity else None
-        else:
+        elif token[0] in (b'linux-suite: ', b'linux-lua: '):
             suite = 'busybox' if token[0] == b'linux-suite: ' else 'lua'
             identity = re.match(rb'(musl|glibc) ', tail)
             libc = identity[1].decode() if identity else None
+        else:
+            suite = 'libctest'
+            identity = True
+            if token[0] == b'linux-libctest: ':
+                identity = re.match(rb'[a-z-]+ (musl|glibc) suite all ', tail)
+                libc = identity[1].decode() if identity else None
         if not identity:
             errors.append(f'suite scope: line {line} has unknown record type')
         owners = [owner for owner in valid
@@ -119,7 +127,7 @@ def contest_contract_errors(data, basic_paths):
     errors = []
     marker_forms = (
         (rb'#### OS COMP TEST GROUP',
-         rb'#### OS COMP TEST GROUP (?:START|END) (?:basic|busybox|lua)-(?:musl|glibc) ####\n'),
+         rb'#### OS COMP TEST GROUP (?:START|END) (?:basic|busybox|lua|libctest)-(?:musl|glibc) ####\n'),
         (rb'contest: start\b', rb'contest: start \S+\n'),
         (rb'contest: end\b', rb'contest: end \S+ exit=-?\d+\n'),
     )
@@ -133,13 +141,13 @@ def contest_contract_errors(data, basic_paths):
             if re.search(token, line) and not re.fullmatch(form, line):
                 errors.append(f'line {number}: malformed or prefixed platform marker')
     expected_groups = [f'#### OS COMP TEST GROUP {edge} {suite}-{libc} ####'.encode()
-                       for suite in ('basic', 'busybox', 'lua')
+                       for suite in ('basic', 'busybox', 'lua', 'libctest')
                        for libc in ('musl', 'glibc') for edge in ('START', 'END')]
     groups = re.findall(rb'^#### OS COMP TEST GROUP .*? ####$', data, re.M)
     if groups != expected_groups:
-        errors.append('missing/out-of-order basic/BusyBox/Lua group markers')
+        errors.append('missing/out-of-order basic/BusyBox/Lua/libctest group markers')
     expected = list(basic_paths) + [f'/{libc}/{suite}_testcode.sh'
-                                  for suite in ('busybox', 'lua')
+                                  for suite in ('busybox', 'lua', 'libctest')
                                   for libc in ('musl', 'glibc')]
     boundaries = list(re.finditer(rb'^contest: (start|end) (\S+)(?: exit=(-?\d+))?$',
                                  data, re.M))
@@ -148,7 +156,7 @@ def contest_contract_errors(data, basic_paths):
     if observed != ordered or any((match[1] == b'end') != (match[3] is not None)
                                   for match in boundaries):
         errors.append('runner order/coverage differs from official manifest')
-    complete = b'contest: complete basic=64 busybox-groups=2 lua-groups=2 nonzero=0'
+    complete = b'contest: complete basic=64 busybox-groups=2 lua-groups=2 libctest-groups=2 nonzero=0'
     summaries = list(re.finditer(rb'contest: complete[^\n]*', data))
     if (len(summaries) != 1 or summaries[0][0] != complete or
             (summaries[0].start() and data[summaries[0].start() - 1] != 10) or
@@ -162,13 +170,15 @@ def parse_suite_body(data, profile, suite, libc, manifest):
     """Retain the original shell result and check the enclosing launcher exit."""
     from busybox import parse_transcript as parse_busybox
     from lua import parse_transcript as parse_lua
-    parser = {'busybox': parse_busybox, 'lua': parse_lua}[suite]
+    from libctest import parse_suite_transcript as parse_libctest
+    parser = {'busybox': parse_busybox, 'lua': parse_lua, 'libctest': parse_libctest}[suite]
     path = f'/{libc}/{suite}_testcode.sh'
     pattern = (rb'^contest: start ' + re.escape(path.encode()) + rb'\n(.*?)'
                rb'^contest: end ' + re.escape(path.encode()) + rb' exit=(-?\d+)\n')
     matches = list(re.finditer(pattern, data, re.M | re.S))
     body = matches[0][1] if matches else b''
-    result = parser(body, profile, libc, manifest, require_semantics=True)
+    result = (parser(body, profile, libc, manifest) if suite == 'libctest' else
+              parser(body, profile, libc, manifest, require_semantics=True))
     result['launcher_exit'] = int(matches[0][2]) if len(matches) == 1 else None
     if len(matches) != 1:
         result['errors'].append(f'expected one complete launcher body, got {len(matches)}')
@@ -176,6 +186,8 @@ def parse_suite_body(data, profile, suite, libc, manifest):
         result['errors'].append('launcher missing or nonzero')
     if result['errors']:
         result['status'] = 'failed'
+        if suite == 'libctest':
+            result['harness_status'] = 'failed'
     spans = [(suite, libc, *match.span(1)) for match in matches]
     return result, body, spans
 
@@ -202,8 +214,10 @@ def run(profile, disk, out, timeout):
     sys.path.insert(0,str(ROOT/'scripts/boot'))
     from busybox import extract_inputs as extract_busybox_inputs
     from lua import extract_inputs as extract_lua_inputs
+    from libctest import extract_inputs as extract_libctest_inputs
     busybox_inputs=extract_busybox_inputs(profile,disk,out/'busybox-inputs',('musl','glibc'))
     lua_inputs=extract_lua_inputs(profile,disk,out/'lua-inputs',('musl','glibc'))
+    libctest_inputs=extract_libctest_inputs(profile,disk,out/'libctest-inputs',('musl','glibc'),full=True)
     before = {str(p): digest(p) for p in (disk, native)}
     (out / 'images.before.json').write_text(json.dumps(before, indent=2) + '\n')
     expected_sha = os.environ.get('RV_SHA' if rv else 'LA_SHA')
@@ -295,10 +309,24 @@ def run(profile, disk, out, timeout):
                                              shell_exit=result['shell_exit'],
                                              launcher_exit=result['launcher_exit'],
                                              supplemental_semantics=result['supplemental_semantics']))
+    suite_results['libctest'] = []
+    for libc in ('musl', 'glibc'):
+        result, body, spans = parse_suite_body(data, profile, 'libctest', libc, libctest_inputs[libc])
+        suite_spans.extend(spans)
+        if result['status'] != 'passed':
+            errors.append(f'{libc}: complete libctest validation failed')
+        (out / f'libctest-{libc}.json').write_text(json.dumps(result, indent=2) + '\n')
+        (out / f'libctest-{libc}.log').write_bytes(body)
+        counts = dict(collections.Counter(row['status'] for row in result['rows']))
+        suite_results['libctest'].append(dict(libc=libc, status=result['status'],
+                                             harness_status=result['harness_status'],
+                                             cases=counts, shell_exit=result['shell_exit'],
+                                             launcher_exit=result['launcher_exit']))
     errors.extend(suite_scope_errors(data, suite_spans))
     summary = dict(profile=profile, status='failed' if errors else 'passed', errors=errors,
                    cases=dict(collections.Counter(case['status'] for case in cases)),
-                   busybox=suite_results['busybox'], lua=suite_results['lua'])
+                   busybox=suite_results['busybox'], lua=suite_results['lua'],
+                   libctest=suite_results['libctest'])
     (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     print(json.dumps(summary), flush=True)
     return bool(errors)
@@ -309,7 +337,7 @@ def main():
     parser.add_argument('--rv-disk', type=Path, required=True)
     parser.add_argument('--la-disk', type=Path, required=True)
     parser.add_argument('--logs', type=Path, required=True)
-    parser.add_argument('--timeout', type=int, default=600)
+    parser.add_argument('--timeout', type=int, default=4200)
     args = parser.parse_args()
     os.chdir(ROOT)
     failed = False

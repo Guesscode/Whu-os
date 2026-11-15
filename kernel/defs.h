@@ -32,7 +32,7 @@ void            consoleintr(int);
 void            consputc(int);
 
 // exec.c
-int             kexec(char*, char**, char**);
+int             kexec(char*, char**, char**, char*);
 
 // exec_random.c: boot seed; independent AT_RANDOM and public-byte domains.
 void            exec_random_init(const uchar*);
@@ -49,6 +49,7 @@ int             filesetflags(struct file*, uint64);
 long            fileseek(struct file*, long, int);
 long            filevector(struct file*, struct file_iovec**, int, int, int);
 int             fileread(struct file*, uint64, int n);
+int             filepread(struct file*, uint64, int, uint64);
 int             filestat(struct file*, uint64 addr);
 int             filewrite(struct file*, uint64, int n);
 
@@ -200,6 +201,7 @@ uint64          uvmalloc(pagetable_t, uint64, uint64, int);
 uint64          uvmdealloc(pagetable_t, uint64, uint64);
 int             uvmcopy(pagetable_t, pagetable_t, uint64);
 void            uvmfree(pagetable_t, uint64);
+void            uvmprune(pagetable_t);
 void            uvmunmap(pagetable_t, uint64, uint64, int);
 void            uvmclear(pagetable_t, uint64);
 pte_t *         walk(pagetable_t, uint64, int);

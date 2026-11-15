@@ -16,9 +16,14 @@ void linux_load_tick(uint);
 uint linux_system_processes(uint64 loads[3]);
 uint linux_cached_pages(void);
 
-// Virtual proc entries: 1=root, 2=PID directory, 3=PID stat, 4=meminfo,
-// 5=mounts. Contents are bounded per-open snapshots of the real data source.
+enum { PROC_ROOT=1, PROC_PID, PROC_STAT, PROC_MEMINFO, PROC_MOUNTS,
+       PROC_SELF, PROC_EXE };
+// Proc file contents are bounded per-open snapshots. SELF is a dynamic link;
+// EXE follows the current task's pinned object, never its displayed pathname.
 int linux_proc_lookup(const char*, int*, int*);
+int linux_proc_exe_get(int, struct file**);
+int linux_proc_exe_copy(struct file*, int);
+int linux_proc_readlink(int, int, char*, uint);
 int linux_proc_open(struct file*, int, int);
 int linux_proc_read(struct file*, uint64, int);
 int linux_proc_getdents(struct file*, uint64, uint64);

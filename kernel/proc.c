@@ -141,6 +141,8 @@ found:
   p->set_child_tid = p->clear_child_tid = 0;
   linux_signal_proc_init(p);
   memset(p->vma, 0, sizeof(p->vma));
+  p->nofile_cur = p->nofile_max = NOFILE;
+  p->exe_file = 0;
   memset(p->cloexec, 0, sizeof(p->cloexec));
   safestrcpy(p->linux_cwd, "/", sizeof(p->linux_cwd));
   p->linux_cwd_valid = 1;
@@ -181,6 +183,10 @@ found:
 static void
 freeproc(struct proc *p)
 {
+  // Last native inode release may sleep. Exit drops it before taking p.lock;
+  // failed fork installs the executable reference only after fallible work.
+  if (p->exe_file)
+    panic("freeproc executable reference");
   if (p->trapframe)
     kfree((void *)p->trapframe);
   p->trapframe = 0;
@@ -316,10 +322,13 @@ kclone(uint64 child_stack, uint64 flags, uint64 child_tid)
   np->syscall_abi = p->syscall_abi;
   if(np->syscall_abi==ABI_LINUX &&
      mappages(np->pagetable,SIGTRAMP,PGSIZE,linux_signal_page(),PTE_R|PTE_X|PTE_U)<0) {
+    linux_mmap_clear(np, 0);
     acquire(&np->lock);freeproc(np);release(&np->lock);return -1;
   }
   np->linux_brk_min = p->linux_brk_min;
   np->linux_brk = p->linux_brk;
+  np->nofile_cur = p->nofile_cur;
+  np->nofile_max = p->nofile_max;
   linux_namespace_lock();
   safestrcpy(np->linux_cwd, p->linux_cwd, sizeof(np->linux_cwd));
   np->linux_cwd_valid = p->linux_cwd_valid;
@@ -346,6 +355,7 @@ kclone(uint64 child_stack, uint64 flags, uint64 child_tid)
     }
 
   safestrcpy(np->name, p->name, sizeof(p->name));
+  if (p->exe_file) np->exe_file = filedup(p->exe_file);
   proc_publish_vm(np);
 
   pid = np->pid;
@@ -434,6 +444,10 @@ kexit(int status)
       fileclose(f);
     }
   }
+
+  struct file *old_exe = p->exe_file;
+  p->exe_file = 0;
+  if (old_exe) fileclose(old_exe); // No proc spinlock spans inode/log release.
 
   begin_op();
   iput(p->cwd);
@@ -755,7 +769,7 @@ forkret(void)
 
     // We can invoke kexec() now that file system is initialized.
     // Put the return value (argc) of kexec into a0.
-    p->trapframe->a0 = kexec("/init", (char *[]){"/init", 0}, (char *[]){0});
+    p->trapframe->a0 = kexec("/init", (char *[]){"/init", 0}, (char *[]){0}, "/init");
     if ((long)p->trapframe->a0 < 0) {
       panic("exec");
     }

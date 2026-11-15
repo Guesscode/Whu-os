@@ -29,6 +29,7 @@ main(void)
   // These are actual character-device nodes, shared by all Linux workloads.
   mkdir("/dev");
   mknod("/dev/null",LINUX_DEVICE_NULL,0);
+  mknod("/dev/zero",LINUX_DEVICE_ZERO,0);
   mknod("/dev/tty",CONSOLE,0);
   mknod("/dev/rtc",LINUX_DEVICE_RTC,0);
   mknod("/dev/rtc0",LINUX_DEVICE_RTC,0);
@@ -39,7 +40,7 @@ main(void)
   dup(0); // stderr
 
 #ifdef PLATFORM_SUBMISSION
-  printf("init: starting official basic and BusyBox tests\n");
+  printf("init: starting official basic BusyBox Lua and libctest tests\n");
   pid = fork();
   if (pid == 0) {
     exec("contest", argv);

@@ -12,8 +12,6 @@
 #include "linux_system.h"
 #include "virtio_ro.h"
 
-enum { PROC_ROOT=1, PROC_PID, PROC_STAT, PROC_MEMINFO, PROC_MOUNTS };
-
 struct text_buffer {
   char *data;
   uint used;
@@ -46,8 +44,9 @@ text_number(struct text_buffer *b, uint64 value)
 static uint64
 proc_ino(int kind, int pid)
 {
-  if (kind == PROC_PID || kind == PROC_STAT)
-    return ((uint64)(uint)pid << 8) | (kind == PROC_PID ? 16 : 17);
+  if (kind == PROC_PID || kind == PROC_STAT || kind == PROC_EXE)
+    return ((uint64)(uint)pid << 8) | (kind == PROC_PID ? 16 : kind == PROC_STAT ? 17 : 18);
+  if (kind == PROC_SELF) return 4;
   return kind == PROC_ROOT ? 1 : kind == PROC_MEMINFO ? 2 : 3;
 }
 
@@ -75,23 +74,97 @@ linux_proc_lookup(const char *path, int *kind, int *pid)
     *kind = special; *pid = 0;
     return 0;
   }
-  if (!n || name[0] == '0') return -2;
-  uint number = 0;
-  for (int i = 0; i < n; i++) {
-    if (name[i] < '0' || name[i] > '9' ||
-        number > (0x7fffffffU - (name[i] - '0')) / 10) return -2;
-    number = number * 10 + name[i] - '0';
+  int self = component(name, n, "self");
+  uint number = self ? myproc()->pid : 0;
+  if (!self) {
+    if (!n || name[0] == '0') return -2;
+    for (int i = 0; i < n; i++) {
+      if (name[i] < '0' || name[i] > '9' ||
+          number > (0x7fffffffU - (name[i] - '0')) / 10) return -2;
+      number = number * 10 + name[i] - '0';
+    }
   }
   struct linux_process_info info;
   if (linux_process_info(number, &info) < 0) return -2;
   while (*p == '/') p++;
-  if (!*p) { *kind = PROC_PID; *pid = number; return 0; }
+  if (!*p) { *kind = self ? PROC_SELF : PROC_PID; *pid = number; return 0; }
   name = p;
   while (*p && *p != '/') p++;
-  if (!component(name, p - name, "stat")) return -2;
+  int executable = component(name, p - name, "exe");
+  if (!executable && !component(name, p - name, "stat")) return -2;
   if (*p) return -20;
-  *kind = PROC_STAT; *pid = number;
+  if (executable && number != myproc()->pid) return -95;
+  if (executable && !myproc()->exe_file) return -2;
+  *kind = executable ? PROC_EXE : PROC_STAT; *pid = number;
   return 0;
+}
+
+// Only the current task is supported. Its independent-mm exec/exit cannot
+// race this syscall, so no proc spinlock is held over a final fileclose.
+int
+linux_proc_exe_get(int pid, struct file **out)
+{
+  struct proc *p = myproc();
+  if (pid != p->pid) return -95;
+  if (!p->exe_file) return -2;
+  *out = filedup(p->exe_file);
+  return 0;
+}
+
+// Fill either an allocated open-file description or a metadata-only handle.
+// A real open has its own offset; dup of the executable pin would share it.
+int
+linux_proc_exe_copy(struct file *out, int pid)
+{
+  struct file *source;
+  int rc = linux_proc_exe_get(pid, &source);
+  if (rc) return rc;
+  out->type = source->type;
+  if (source->type == FD_INODE) out->ip = idup(source->ip);
+  else if (source->type == FD_EXT4) {
+    out->ext4_volume = source->ext4_volume;
+    out->ext4_inode = source->ext4_inode;
+  } else { fileclose(source); return -95; }
+  out->readable = 1; out->writable = 0; out->off = 0;
+  if (filegetpath(source, out->linux_path)) out->linux_path[0] = 0;
+  fileclose(source);
+  return 0;
+}
+
+// Namespace-serialized caller. The string describes the pinned object; it is
+// never reopened to follow the magic link. Missing/replaced native names get
+// Linux's deleted suffix even if another hard link still names the inode.
+int
+linux_proc_readlink(int kind, int pid, char *out, uint capacity)
+{
+  char target[MAXPATH + 11];
+  uint length = 0;
+  if (kind == PROC_SELF) {
+    char reverse[12]; int n = 0; uint value = myproc()->pid;
+    do { reverse[n++] = '0' + value % 10; value /= 10; } while (value);
+    while (n) target[length++] = reverse[--n];
+  } else if (kind == PROC_EXE) {
+    struct file *source;
+    int rc = linux_proc_exe_get(pid, &source);
+    if (rc) return rc;
+    if (filegetpath(source, target)) { fileclose(source); return -95; }
+    length = strlen(target);
+    if (source->type == FD_INODE) {
+      begin_op();
+      struct inode *named = namei(target);
+      int deleted = named != source->ip;
+      if (named) iput(named);
+      end_op();
+      if (deleted) {
+        memmove(target + length, " (deleted)", 10);
+        length += 10;
+      }
+    }
+    fileclose(source);
+  } else return -22;
+  if (length > capacity) length = capacity;
+  memmove(out, target, length);
+  return length;
 }
 
 struct proc_dirent {
@@ -131,9 +204,12 @@ proc_directory(char *data, int kind, int pid)
   if (rc) return rc;
   if (kind == PROC_PID) {
     rc = dirent_add(data, &used, proc_ino(PROC_STAT, pid), 8, "stat");
+    if (!rc && pid == myproc()->pid && myproc()->exe_file)
+      rc = dirent_add(data, &used, proc_ino(PROC_EXE, pid), 10, "exe");
   } else {
     rc = dirent_add(data, &used, proc_ino(PROC_MEMINFO, 0), 8, "meminfo");
     if (!rc) rc = dirent_add(data, &used, proc_ino(PROC_MOUNTS, 0), 8, "mounts");
+    if (!rc) rc = dirent_add(data, &used, proc_ino(PROC_SELF, 0), 10, "self");
     // Each observation is stable; a process may exit after enumeration. Bound
     // the snapshot even if processes are continuously created during a scan.
     int after = 0;
@@ -304,7 +380,15 @@ int
 linux_proc_stat(struct file *f, uint64 *ino, uint *mode, uint64 *size)
 {
   if (!f || !ino || !mode || !size ||
-      f->special_kind < PROC_ROOT || f->special_kind > PROC_MOUNTS) return -22;
+      f->special_kind < PROC_ROOT || f->special_kind > PROC_EXE) return -22;
+  if (f->special_kind == PROC_SELF || f->special_kind == PROC_EXE) {
+    char target[MAXPATH + 11];
+    int n = linux_proc_readlink(f->special_kind, f->special_pid, target, sizeof(target));
+    if (n < 0) return n;
+    *ino = proc_ino(f->special_kind, f->special_pid);
+    *mode = 0120777; *size = n;
+    return 0;
+  }
   int directory = f->special_kind == PROC_ROOT || f->special_kind == PROC_PID;
   *ino = proc_ino(f->special_kind, f->special_pid);
   *mode = directory ? 0040555 : 0100444;
@@ -381,16 +465,33 @@ sys_linux_prlimit64(void)
   uint resource = (uint)raw_resource;
   if (resource >= 16 || pid < 0) return -22;
   struct proc *p = myproc();
-  // Read-only subset: reject settings/other tasks/resources without touching
-  // either pointer. This is not Linux's full new-copy/permission ordering.
-  if (resource != 3 || (pid && pid != p->pid) || newaddr) return -95;
+  // Self-only: no cross-task credential/capability model. STACK remains the
+  // read-only fixed exec policy; NOFILE is enforced at descriptor allocation.
+  if ((pid && pid != p->pid) || (resource != 3 && resource != 7) ||
+      (resource == 3 && newaddr)) return -95;
   // The standard Linux exec stack is fixed at this cap with a guard and no
   // automatic growth. Legacy private ELF stacks can be smaller. This query
   // reports the policy, not allocated bytes or arbitrary mmap-backed stacks.
   uint64 cap = (uint64)LINUX_USERSTACK * PGSIZE;
-  struct linux_rlimit64 limit = {cap, cap};
+  struct linux_rlimit64 limit = resource == 3 ?
+    (struct linux_rlimit64){cap, cap} :
+    (struct linux_rlimit64){p->nofile_cur, p->nofile_max};
+  struct linux_rlimit64 requested;
+  if (newaddr) {
+    // Snapshot before output, including aliased input/output buffers. Validate
+    // and copy the old value before committing; EFAULT never changes limits.
+    if (copyin(p->pagetable, p->sz, (char *)&requested, newaddr,
+               sizeof(requested)) < 0) return -14;
+    if (requested.current > requested.maximum) return -22;
+    // No CAP_SYS_RESOURCE support: a lowered hard limit cannot be raised.
+    if (requested.maximum > NOFILE || requested.maximum > p->nofile_max) return -1;
+  }
   if (oldaddr && copyout(p->pagetable, p->sz, oldaddr,
                          (char *)&limit, sizeof(limit)) < 0) return -14;
+  if (newaddr) {
+    p->nofile_cur = requested.current;
+    p->nofile_max = requested.maximum;
+  }
   return 0;
 }
 

@@ -34,7 +34,8 @@ static int countfree(void)
 
 int main(int argc, char **argv)
 {
-  CHECK(argc==1 || (argc==2 && strcmp(argv[1],"io-fail")==0));
+  CHECK(argc==1 || (argc==2 && (strcmp(argv[1],"io-fail")==0 ||
+                              strcmp(argv[1],"mapping")==0)));
   char dir[]="prot_tmp0",path[]="/prot_tmp0/data";
   int slot;
   for(slot=0;slot<10;slot++) {
@@ -43,7 +44,9 @@ int main(int argc, char **argv)
   }
   CHECK(slot<10);
   path[9]='0'+slot;
-  if(argc==2)run(path,argv[1]); // Only for a recorded private fault-injection build.
+  // mapping exercises shared dual-architecture VM semantics without an NX
+  // instruction test; io-fail requires a recorded private fault-injection build.
+  if(argc==2)run(path,argv[1]);
   else {
     run(path,"normal");
     countfree();

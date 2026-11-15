@@ -1,6 +1,9 @@
 #include "syscall_arch.h"
+#include "kernel/param.h"
 
-// Optional standard-Linux launcher for the five original stage-8 invocations.
+// Standard-Linux launcher for the five stage-8 invocations or the complete
+// unchanged disk script. Full-suite lifecycle checks require a private VM
+// with one workload and stable native parent/watchdog processes.
 // A successful launcher is lifecycle evidence, never a substitute for Pass!.
 typedef unsigned long word;
 #if defined(__loongarch__)
@@ -79,11 +82,11 @@ struct object {int owned,verified;word dev,ino,type;};
 struct alias_state {struct object dir,link,tmp;};
 static long identity(const char *path,struct stat64 *st)
 { return call(79,-100,(word)path,(word)st,0x100,0); }
-static int matches_target(void)
+static int link_matches(const char *path,const char *expected)
 {
-  char target[128];long n=call(78,-100,(word)ALIAS_PATH,(word)target,sizeof(target)-1,0);
+  char target[128];long n=call(78,-100,(word)path,(word)target,sizeof(target)-1,0);
   if(n<0) return 0;
-  target[n]=0;return equal(target,ALIAS_TARGET);
+  target[n]=0;return equal(target,expected);
 }
 static int remember(struct object *obj,const char *path,word type)
 {
@@ -107,10 +110,10 @@ static int alias_prepare(struct alias_state *state)
   if(rc<0 && rc!=-17) {error("link-create",rc);return -1;}
   state->link.owned=rc==0;
   if(remember(&state->link,ALIAS_PATH,0120000)<0) return -1;
-  if(!matches_target()) {error("link-target",-17);return -1;}
+  if(!link_matches(ALIAS_PATH,ALIAS_TARGET)) {error("link-target",-17);return -1;}
   return 0;
 }
-static int remove_owned(struct object *obj,const char *path,int directory)
+static int remove_owned(struct object *obj,const char *path,int directory,const char *target)
 {
   if(!obj->owned) return 0;
   struct stat64 st;
@@ -118,16 +121,16 @@ static int remove_owned(struct object *obj,const char *path,int directory)
   // atomic defense against another writer renaming the object before unlink.
   if(!obj->verified || identity(path,&st)<0 || st.dev!=obj->dev ||
      st.ino!=obj->ino || (st.mode&0170000)!=obj->type ||
-     (!directory && !matches_target())) {error("cleanup-identity",-17);return -1;}
+     (!directory && !link_matches(path,target))) {error("cleanup-identity",-17);return -1;}
   long rc=call(35,-100,(word)path,directory?0x200:0,0,0);
   if(rc<0) {error("cleanup-remove",rc);return -1;}
   obj->owned=0;return 0;
 }
 static int alias_cleanup(struct alias_state *state)
 {
-  int failed=remove_owned(&state->link,ALIAS_PATH,0)<0;
-  if(!failed && remove_owned(&state->dir,ALIAS_DIR,1)<0) failed=1;
-  if(remove_owned(&state->tmp,"/tmp",1)<0) failed=1;
+  int failed=remove_owned(&state->link,ALIAS_PATH,0,ALIAS_TARGET)<0;
+  if(!failed && remove_owned(&state->dir,ALIAS_DIR,1,0)<0) failed=1;
+  if(remove_owned(&state->tmp,"/tmp",1,0)<0) failed=1;
   return failed?-1:0;
 }
 static const char *ownership(struct object *obj)
@@ -152,8 +155,195 @@ static int supported(const char *name)
   return 0;
 }
 
+static int
+shell_prepare(struct alias_state *state,const char *busybox)
+{
+  if(directory_prepare(&state->dir,"/bin",0755)<0) return -1;
+  long rc=call(36,(word)busybox,-100,(word)"/bin/sh",0,0);
+  if(rc<0 && rc!=-17) {error("shell-link-create",rc);return -1;}
+  state->link.owned=rc==0;
+  if(remember(&state->link,"/bin/sh",0120000)<0) return -1;
+  if(!link_matches("/bin/sh",busybox)) {error("shell-link-target",-17);return -1;}
+  return 0;
+}
+
+static void
+shell_prepared(struct alias_state *state,const char *busybox,int ok)
+{
+  record("suite-interpreter");field("status",ok?"ok":"failed");
+  field("path","/bin/sh");field("target",busybox);
+  field("dir",ownership(&state->dir));numeric("dir_dev",state->dir.dev);
+  numeric("dir_ino",state->dir.ino);numeric("dir_type",state->dir.type);
+  field("link",ownership(&state->link));numeric("link_dev",state->link.dev);
+  numeric("link_ino",state->link.ino);numeric("link_type",state->link.type);emit();
+}
+
+static int
+shell_cleanup(struct alias_state *state,const char *busybox)
+{
+  if(remove_owned(&state->link,"/bin/sh",0,busybox)<0) return -1;
+  return remove_owned(&state->dir,"/bin",1,0);
+}
+
+// A newly opened /proc contains one bounded PID snapshot. Unlike the selected
+// five-case pipe, this does not assume arbitrary tests keep inherited fds open.
+#define PID_SNAPSHOT_CAPACITY 128
+static unsigned char proc_entries[4096];
+static int
+process_snapshot(int *pids,int *count)
+{
+  *count=0;
+  long fd=call(56,-100,(word)"/proc",0x90000,0,0);
+  if(fd<0) return -1;
+  int failed=0;
+  for(;;) {
+    long n=call(61,fd,(word)proc_entries,sizeof(proc_entries),0,0);
+    if(n==-4) continue;
+    if(n<0 || n>(long)sizeof(proc_entries)) {failed=1;break;}
+    if(!n) break;
+    word offset=0;
+    while(offset<(word)n) {
+      if((word)n-offset<24) {failed=1;break;}
+      unsigned char *entry=proc_entries+offset;
+      unsigned size=entry[16]|((unsigned)entry[17]<<8);
+      if(size<24 || size%8 || size>(word)n-offset) {failed=1;break;}
+      char *name=(char *)entry+19;unsigned limit=size-19,used=0;
+      while(used<limit && name[used]) used++;
+      if(used==limit) {failed=1;break;}
+      if(name[0]>='0' && name[0]<='9') {
+        unsigned pid=0;
+        for(unsigned i=0;i<used;i++) {
+          if(name[i]<'0' || name[i]>'9' || pid>(2147483647U-(name[i]-'0'))/10) {
+            failed=1;break;
+          }
+          pid=pid*10+name[i]-'0';
+        }
+        if(failed || !pid || *count>=PID_SNAPSHOT_CAPACITY) {failed=1;break;}
+        for(int i=0;i<*count;i++) if(pids[i]==(int)pid) failed=1;
+        if(failed) break;
+        pids[(*count)++]=pid;
+      }
+      offset+=size;
+    }
+    if(failed) break;
+  }
+  // proc root bounds its enumeration to NPROC candidates. A full candidate
+  // list can be truncated under continuous fork/exit; do not accept it as a
+  // complete lifecycle observation.
+  if(*count>=NPROC) failed=1;
+  if(call(57,fd,0,0,0,0)<0) failed=1;
+  return failed?-1:0;
+}
+
+static int
+new_processes_closed(const int *before,int count)
+{
+  int proven[PID_SNAPSHOT_CAPACITY],proven_count=0;
+  // A task can fork after one directory snapshot and exit before its stat is
+  // read. Reopen /proc after proving each newly observed task closed; only a
+  // subsequent scan containing no unproved task establishes the boundary.
+  // This relies on current monotonic PIDs, fork publishing children before
+  // returning, and the private VM's stable parent/watchdog not spawning work.
+  for(int round=0;round<PID_SNAPSHOT_CAPACITY;round++) {
+    int after[PID_SNAPSHOT_CAPACITY],n,added=0;
+    if(process_snapshot(after,&n)<0) return -1;
+    for(int i=0;i<n;i++) {
+      int known=0;
+      for(int j=0;j<count;j++) if(after[i]==before[j]) known=1;
+      for(int j=0;j<proven_count;j++) if(after[i]==proven[j]) known=1;
+      if(known) continue;
+      if(proven_count>=PID_SNAPSHOT_CAPACITY) return -1;
+      char path[64];copy(number(copy(path,"/proc/"),after[i]),"/stat");
+      long fd=call(56,-100,(word)path,0x80000,0,0);
+      // ENOENT proves this previously observed PID has already been reaped.
+      if(fd!=-2) {
+        if(fd<0) return -1;
+        char text[1024];long used=0,got;
+        do {
+          got=call(63,fd,(word)(text+used),sizeof(text)-1-used,0,0);
+          if(got>0) used+=got;
+        } while(got==-4 || (got>0 && used<(long)sizeof(text)-1));
+        long closed=call(57,fd,0,0,0,0);
+        if(got<0 || closed<0 || !used || used==(long)sizeof(text)-1) return -1;
+        text[used]=0;
+        char *end=0;
+        for(char *p=text;*p;p++) if(*p==')') end=p;
+        // Zombies have already closed resources; init can reap them later.
+        if(!end || end[1]!=' ' || end[2]!='Z' || end[3]!=' ') return -1;
+      }
+      proven[proven_count++]=after[i];added=1;
+    }
+    if(!added) return 0;
+  }
+  return -1;
+}
+
+static void __attribute__((noreturn))
+run_suite(void)
+{
+  mode="suite";test="all";
+  int musl=equal(libc,"musl");
+  char *directory=musl?"/musl":"/glibc";
+  char *busybox=musl?"/musl/busybox":"/glibc/busybox";
+  // The LA musl image maps "sh" to hush, which rejects no-shebang run-*.sh.
+  // Both fixed images provide the real ash applet; select it explicitly while
+  // retaining this libc's disk binary, original scripts, cwd and environment.
+  char *argv[]={"busybox","ash","./libctest_testcode.sh",0};
+  char *env[]={musl?"PATH=/musl/bin:/musl":"PATH=/glibc/bin:/glibc",
+               "LC_ALL=C",musl?"LD_LIBRARY_PATH=/musl/lib":"LD_LIBRARY_PATH=/glibc/lib",0};
+  struct alias_state state,shell;clear(&state,sizeof(state));clear(&shell,sizeof(shell));
+  record("suite-begin");field("script","libctest_testcode.sh");
+  field("path",env[0]+5);field("library_path",env[2]+16);
+  field("alias",musl?ALIAS_PATH:"none");
+  field("dispatcher",busybox);field("applet","ash");emit();
+  int failed=directory_prepare(&state.tmp,"/tmp",0777)<0;
+  if(!failed && musl && alias_prepare(&state)<0) failed=1;
+  prepared(&state,!failed,musl);
+  if(!failed && shell_prepare(&shell,busybox)<0) failed=1;
+  shell_prepared(&shell,busybox,!failed);
+  int before[PID_SNAPSHOT_CAPACITY],count=0;
+  if(!failed && process_snapshot(before,&count)<0) {error("process-before",-1);failed=1;}
+  long pid=-1,rc=-1;
+  int raw=-1; // Linux wait4 writes a four-byte int, including on RV64/LA64.
+  if(!failed) {
+    pid=call(220,17,0,0,0,0);
+    if(!pid) {
+      rc=call(49,(word)directory,0,0,0,0);
+      if(rc<0) {error("suite-cwd",rc);finish(126);}
+      rc=call(221,(word)busybox,(word)argv,(word)env,0,0);
+      error("suite-exec",rc);finish(127);
+    }
+    if(pid<0) {error("suite-clone",pid);failed=1;}
+    else {
+      do {rc=call(260,pid,(word)&raw,0,0,0);} while(rc==-4);
+      if(rc!=pid) {error("suite-wait",rc);failed=1;}
+      if(raw!=0) failed=1;
+    }
+  }
+  record("suite-shell");numeric("raw",raw);
+  numeric("exit",raw<0?255:(raw&127)?128+(raw&127):(raw>>8)&255);emit();
+  int closed=pid<=0 || (rc==pid && new_processes_closed(before,count)==0);
+  if(!closed) failed=1;
+  record("suite-lifecycle");field("status",closed?"closed":"deferred");emit();
+  const char *cleanup="deferred";
+  if(closed) {
+    int shell_failed=shell_cleanup(&shell,busybox)<0;
+    cleanup=alias_cleanup(&state)<0 || shell_failed?"failed":"ok";
+  }
+  if(!equal(cleanup,"ok")) failed=1;
+  record("suite-cleanup");field("status",cleanup);emit();
+  // The original shell's zero exit is transport evidence only. Its 217
+  // original Pass!/FAIL bodies are judged independently by the host/scorer.
+  record("suite-end");numeric("status",failed?1:0);emit();finish(failed?1:0);
+}
+
 void __attribute__((noreturn)) libctest_entry(word *stack)
 {
+  if(stack[0]==3 && equal((char *)stack[3],"suite")) {
+    libc=(char *)stack[2];
+    if(!equal(libc,"musl") && !equal(libc,"glibc")) finish(2);
+    run_suite();
+  }
   if(stack[0]!=4) finish(2);
   libc=(char *)stack[2];mode=(char *)stack[3];test=(char *)stack[4];
   if((!equal(libc,"musl") && !equal(libc,"glibc")) ||

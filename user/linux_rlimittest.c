@@ -1,5 +1,4 @@
-// Raw Linux prlimit64 query subset and the real fixed standard-ELF stack.
-// No libc, private syscall personality, PROT_NONE, or resource-limit setters.
+// Raw Linux prlimit64 stack query and enforced descriptor limits.
 #include "syscall_arch.h"
 
 typedef unsigned long word;
@@ -124,7 +123,7 @@ static void queries_and_errors(void)
       CHECK(limit(identities[i], resources[j], 0, 0) == 0);
     }
   for (word resource = 0; resource < 16; resource++)
-    if (resource != STACK_RESOURCE) {
+    if (resource != STACK_RESOURCE && resource != 7) {
       rejected(0, resource, 0, -95);
       rejected(pid(), resource | (1UL << 32), ~0UL, -95);
     }
@@ -251,13 +250,75 @@ static void fork_and_exec(void)
   CHECK(wait_status(child) == 0); unchanged();
 }
 
+static void nofile_query(word current, word maximum)
+{
+  struct limit64 value = {~0UL, ~0UL};
+  CHECK(limit(0, 7, 0, (word)&value) == 0);
+  CHECK(value.cur == current && value.max == maximum);
+}
+
+static void nofile_tests(void)
+{
+  phase = "descriptor-limits";
+  // All mutations stay in a child; the parent's resources and hard limit
+  // survive both successful exec and failed setter/copyout paths.
+  nofile_query(128, 128);
+  long child = fork_child();
+  if (!child) {
+    struct limit64 value = {43, 42};
+    CHECK(limit(0, 7, (word)&value, 0) == -22);
+    value = (struct limit64){1, 129};
+    CHECK(limit(0, 7, (word)&value, 0) == -1);
+    value = (struct limit64){42, 42};
+    CHECK(limit(0, 7, 1, 0) == -14);
+    CHECK(limit(0, 7, (word)&value, 1) == -14);
+    nofile_query(128, 128);
+    // Lowering a limit must preserve already open descriptors above it.
+    CHECK(call(24, 1, 70, 0, 0, 0, 0) == 70);
+    CHECK(limit(0, 7, (word)&value, (word)&value) == 0);
+    CHECK(value.cur == 128 && value.max == 128);
+    nofile_query(42, 42);
+    CHECK(call(25, 70, 1, 0, 0, 0, 0) == 0); // F_GETFD
+    CHECK(call(24, 1, 42, 0, 0, 0, 0) == -9);
+    CHECK(call(25, 1, 0, 42, 0, 0, 0) == -22);
+    value = (struct limit64){43, 43};
+    CHECK(limit(0, 7, (word)&value, 0) == -1);
+    long grandchild = fork_child();
+    if (!grandchild) {
+      nofile_query(42, 42);
+      char *argv[] = {(char *)self, "after-nofile-exec", 0}, *env[] = {0};
+      call(221, (word)self, (word)argv, (word)env, 0, 0, 0);
+      CHECK(0);
+    }
+    CHECK(wait_status(grandchild) == 0);
+    int maximum = 0; long fd;
+    while ((fd = call(23, 1, 0, 0, 0, 0, 0)) >= 0) {
+      CHECK(fd < 42);
+      if (fd > maximum) maximum = fd;
+    }
+    CHECK(fd == -24 && maximum == 41);
+    close_fd(70);
+    CHECK(call(23, 1, 0, 0, 0, 0, 0) == -24);
+    close_fd(41);
+    CHECK(call(23, 1, 0, 0, 0, 0, 0) == 41);
+    quit(0);
+  }
+  CHECK(wait_status(child) == 0);
+  nofile_query(128, 128);
+}
+
 void __attribute__((noreturn)) rlimit_entry(word *initial)
 {
   word argc = initial[0]; char **argv = (void *)(initial + 1);
   CHECK((argc == 1 || argc == 2) && argv[argc] == 0);
+  // The same fixed root identity must survive fork and both exec branches.
+  for (word nr = 174; nr <= 177; nr++) CHECK(call(nr,0,0,0,0,0,0) == 0);
   stack_top = call(214, 0, 0, 0, 0, 0, 0);
   CHECK(stack_top == (((word)initial + PAGE - 1) & ~(PAGE - 1)));
   if (argc == 2) {
+    if (equal(argv[1], "after-nofile-exec")) {
+      nofile_query(42, 42); quit(0);
+    }
     CHECK(equal(argv[1], "after-exec"));
     query(0, STACK_RESOURCE); query(pid(), STACK_RESOURCE);
     stack_bounds((word)initial); quit(0);
@@ -268,13 +329,13 @@ void __attribute__((noreturn)) rlimit_entry(word *initial)
   int retained[2]; pipe_new(retained); put_byte(retained[1]);
   queries_and_errors(); pointer_errors();
   CHECK(mask_get() == blocked && pending() == BIT(10));
-  fork_and_exec(); stack_bounds((word)initial);
+  fork_and_exec(); stack_bounds((word)initial); nofile_tests();
   CHECK(mask_get() == blocked && pending() == BIT(10) && marker == CANARY);
   get_byte(retained[0]); close_fd(retained[0]); close_fd(retained[1]);
   word set = BIT(10); struct timespec64 zero = {0, 0};
   CHECK(call(137, (word)&set, 0, (word)&zero, 8, 0, 0) == 10);
   mask_set(original_mask); CHECK(mask_get() == original_mask && pending() == 0);
   CHECK(call(260, -1, 0, 0, 0, 0, 0) == -10);
-  print("linux_rlimittest: PASS query abi truncation pointers refusals fork exec stack guard resources\n");
+  print("linux_rlimittest: PASS query abi truncation pointers refusals fork exec stack guard resources nofile\n");
   quit(0);
 }

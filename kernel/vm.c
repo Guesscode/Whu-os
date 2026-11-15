@@ -159,6 +159,8 @@ walkaddr(pagetable_t pagetable, uint64 va)
     return 0;
   if (!pte_is_user(*pte))
     return 0;
+  if (!pte_is_leaf(*pte) || !(*pte & PTE_R) || (*pte & PTE_NONE))
+    return 0;
   pa = PTE2PA(*pte);
   return pa_to_kva(pa); // kernel-accessible alias; never pass this directly to DMA.
 }
@@ -303,6 +305,46 @@ freewalk(pagetable_t pagetable)
     }
   }
   kfree((void *)pagetable);
+}
+
+// Detach only empty lower-level tables. Detached pages temporarily form their
+// own free list; release them after invalidating any cached table walks. This
+// also rolls back mmap's fallible destination hierarchy preallocation.
+static int
+prune_empty_tables(pagetable_t table, void **retired)
+{
+  int empty = 1;
+  for (int i = 0; i < 512; i++) {
+    pte_t entry = table[i];
+    if (!(entry & PTE_V)) continue;
+    if (!pte_is_leaf(entry)) {
+      pagetable_t child = (void *)pa_to_kva(PTE2PA(entry));
+      if (prune_empty_tables(child, retired)) {
+        table[i] = 0;
+        *(void **)child = *retired;
+        *retired = child;
+        continue;
+      }
+    }
+    empty = 0;
+  }
+  return empty;
+}
+
+void
+uvmprune(pagetable_t root)
+{
+  void *retired = 0;
+  prune_empty_tables(root, &retired);
+  if (!retired) return;
+  struct proc *p = myproc();
+  if (p && p->pagetable == root) tlb_flush_mm_range(&p->mm, 0, MAXVA);
+  else arch_tlb_flush(root, 0, MAXVA);
+  while (retired) {
+    void *next = *(void **)retired;
+    kfree(retired);
+    retired = next;
+  }
 }
 
 // Free user memory pages,
@@ -539,7 +581,7 @@ user_leaf_pages(pagetable_t table, int level, uint64 base, uint64 limit)
     uint64 address = base + ((uint64)i << (PGSHIFT + 9*level));
     if (!(entry & PTE_V) || address >= limit) continue;
     if (pte_is_leaf(entry)) {
-      if (pte_is_user(entry)) pages += 1UL << (9*level);
+      if (pte_is_user(entry) || (entry & PTE_NONE)) pages += 1UL << (9*level);
     } else if (level) {
       pages += user_leaf_pages((pagetable_t)pa_to_kva(PTE2PA(entry)), level-1, address, limit);
     }
@@ -552,7 +594,8 @@ proc_publish_vm(struct proc *p)
 {
   uint64 limit=p->syscall_abi==ABI_LINUX?SIGTRAMP:TRAPFRAME;
   uint64 pages = user_leaf_pages(p->pagetable, PTLEVELS-1, 0, limit);
-  uint64 bytes = p->syscall_abi == ABI_LINUX ? pages*PGSIZE : PGROUNDUP(p->sz);
+  uint64 bytes = p->syscall_abi == ABI_LINUX ?
+    (pages + linux_mmap_hole_pages(p))*PGSIZE : PGROUNDUP(p->sz);
   acquire(&p->lock);
   p->vm_bytes = bytes;
   p->resident_pages = pages;

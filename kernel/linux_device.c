@@ -9,13 +9,15 @@
 #include "fcntl.h"
 #include "linux_poll.h"
 #include "linux_device.h"
+#include "linux_signal.h"
 #include "boot/boot.h"
 
 struct linux_rtc_time {
   int sec, min, hour, mday, mon, year, wday, yday, isdst;
 };
 _Static_assert(sizeof(struct linux_rtc_time) == 36, "Linux RTC_RD_TIME payload");
-_Static_assert(LINUX_DEVICE_NULL < NDEV && LINUX_DEVICE_RTC < NDEV,
+_Static_assert(LINUX_DEVICE_NULL < NDEV && LINUX_DEVICE_RTC < NDEV &&
+               LINUX_DEVICE_ZERO < NDEV,
                "native device table slots");
 
 static int
@@ -46,6 +48,27 @@ rtc_read(int user, uint64 address, int count)
 }
 
 static int
+zero_read(int user, uint64 address, int count)
+{
+  static const char zeros[PGSIZE];
+  if (count < 0) return -22;
+  int done = 0;
+  while (done < count) {
+    if (user && (killed(myproc()) || linux_signal_pending(myproc())))
+      return done ? done : -LINUX_ERESTARTSYS;
+    if (address > ~0UL - (uint)done) return done ? done : -14;
+    uint n = PGSIZE - ((address + done) % PGSIZE);
+    if (n > (uint)(count - done)) n = count - done;
+    // One page per copy: a later bad page preserves the completed prefix,
+    // without exposing an unreported prefix from a failed cross-page copy.
+    if (either_copyout(user, address + done, (void *)zeros, n) < 0)
+      return done ? done : -14;
+    done += n;
+  }
+  return done;
+}
+
+static int
 rtc_write(int user, uint64 address, int count)
 {
   (void)user;
@@ -58,6 +81,8 @@ linux_device_init(void)
 {
   devsw[LINUX_DEVICE_NULL].read = null_read;
   devsw[LINUX_DEVICE_NULL].write = null_write;
+  devsw[LINUX_DEVICE_ZERO].read = zero_read;
+  devsw[LINUX_DEVICE_ZERO].write = null_write;
   devsw[LINUX_DEVICE_RTC].read = rtc_read;
   devsw[LINUX_DEVICE_RTC].write = rtc_write;
 }
@@ -66,13 +91,14 @@ int
 linux_device_check(int major, int minor, int access, uint flags)
 {
   if (minor != 0 || (major != CONSOLE && major != LINUX_DEVICE_NULL &&
-                     major != LINUX_DEVICE_RTC))
+                     major != LINUX_DEVICE_RTC && major != LINUX_DEVICE_ZERO))
     return -6; // ENXIO: no such device instance.
   if (access < 0 || access > 2)
     return -22;
   if (major == LINUX_DEVICE_RTC && access != 0)
     return -13; // This RTC interface is read-only.
-  if (major != LINUX_DEVICE_NULL && (flags & LINUX_O_NONBLOCK))
+  if (major != LINUX_DEVICE_NULL && major != LINUX_DEVICE_ZERO &&
+      (flags & LINUX_O_NONBLOCK))
     return -95; // No nonblocking console or RTC event-stream contract.
   if (major == LINUX_DEVICE_RTC) {
     uint64 now;
@@ -88,7 +114,7 @@ linux_device_poll(int major, int minor)
     return LINUX_POLLERR;
   if (major == CONSOLE)
     return consolepoll();
-  if (major == LINUX_DEVICE_NULL)
+  if (major == LINUX_DEVICE_NULL || major == LINUX_DEVICE_ZERO)
     return LINUX_POLLIN | LINUX_POLLOUT | LINUX_POLLRDNORM | LINUX_POLLWRNORM;
   if (major == LINUX_DEVICE_RTC) {
     uint64 now;

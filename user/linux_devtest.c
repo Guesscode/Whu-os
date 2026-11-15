@@ -1,4 +1,4 @@
-// Real null/console/RTC Linux device ABI, without libc or interactive input.
+// Real null/zero/console/RTC device ABI, without libc or interactive input.
 #include "syscall_arch.h"
 #include "kernel/linux_device.h"
 
@@ -101,6 +101,34 @@ static void null_tests(void)
   fd=open_device("/dev/null",1);CHECK(call(63,fd,(word)data,1,0,0,0)==-9);close_device(fd);
 }
 
+static void zero_tests(void)
+{
+  long fd=open_device("/dev/zero",2|NONBLOCK);device_number(fd,LINUX_DEVICE_ZERO);
+  unsigned char bytes[33];for(unsigned i=0;i<sizeof(bytes);i++)bytes[i]=0xa5;
+  CHECK(call(63,fd,(word)bytes,sizeof(bytes),0,0,0)==sizeof(bytes));
+  for(unsigned i=0;i<sizeof(bytes);i++)CHECK(bytes[i]==0);
+  CHECK(call(63,fd,1,16,0,0,0)==-14);
+  CHECK(call(63,fd,~0UL,0,0,0,0)==0);
+  CHECK(call(64,fd,1,16,0,0,0)==16); // A discard write never reads its source.
+  word map=call(222,0,8192,3,0x22,-1,0);CHECK(map<(word)-4095);
+  CHECK(call(215,map+4096,4096,0,0,0,0)==0);
+  unsigned char *edge=(void *)(map+4096-17);
+  for(int i=0;i<17;i++)edge[i]=0xa5;
+  CHECK(call(63,fd,(word)edge,34,0,0,0)==17);
+  for(int i=0;i<17;i++)CHECK(edge[i]==0);
+  CHECK(call(226,map,4096,1,0,0,0)==0);
+  CHECK(call(63,fd,map,1,0,0,0)==-14);
+  CHECK(call(226,map,4096,0,0,0,0)==0);
+  CHECK(call(63,fd,map,1,0,0,0)==-14);
+  CHECK(call(215,map,4096,0,0,0,0)==0);
+  struct pollfd64 p={(int)fd,5,0};struct timespec64 zero={0,0};
+  CHECK(call(73,(word)&p,1,(word)&zero,0,0,0)==1 && p.revents==5);
+  CHECK(ioctl(fd,LINUX_RTC_RD_TIME,~0UL)==-25);
+  close_device(fd);
+  fd=open_device("/dev/zero",0);CHECK(call(64,fd,0,1,0,0,0)==-9);close_device(fd);
+  fd=open_device("/dev/zero",1);CHECK(call(63,fd,0,1,0,0,0)==-9);close_device(fd);
+}
+
 static void tty_tests(void)
 {
   long fd=open_device("/dev/tty",2);device_number(fd,1);
@@ -139,7 +167,7 @@ static void rtc_tests(void)
 
 void __attribute__((noreturn)) device_entry(word *stack)
 {
-  CHECK(stack[0]==1);null_tests();tty_tests();rtc_tests();
+  CHECK(stack[0]==1);null_tests();zero_tests();tty_tests();rtc_tests();
   CHECK(ioctl(-1,LINUX_RTC_RD_TIME,~0UL)==-9);
-  print("linux_devtest: PASS null tty rtc\n");quit(0);
+  print("linux_devtest: PASS null zero tty rtc\n");quit(0);
 }

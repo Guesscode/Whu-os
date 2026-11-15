@@ -16,7 +16,7 @@ struct file {
   uint special_size;
   struct linux_mount *mount;
   struct fat16_node fat_node;
-  uint off;          // FD_INODE
+  uint64 off;        // Shared open-description position; nonnegative signed off_t.
   short major;       // FD_DEVICE
   struct ext4_ro_volume ext4_volume;
   struct ext4_ro_inode ext4_inode;

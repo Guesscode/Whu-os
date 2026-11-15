@@ -13,6 +13,7 @@
 #include "ext4_ro.h"
 #include "virtio_ro.h"
 #include "linux_mount.h"
+#include "linux_system.h"
 
 // Each read-only ext4 executable handle owns a scratch page.
 struct execfile {
@@ -21,6 +22,7 @@ struct execfile {
   struct ext4_ro_inode inode;
   void *scratch;
   uint64 size;
+  char path[MAXPATH]; // Display name only; native/EXT4 identity is held above.
 };
 
 // Canonical Linux paths only. Check virtual backends before reserving native
@@ -28,7 +30,10 @@ struct execfile {
 static int
 exec_backend_check(char *path)
 {
-  if (!strncmp(path, "/proc", 5) && (!path[5] || path[5] == '/')) return -13;
+  if (!strncmp(path, "/proc", 5) && (!path[5] || path[5] == '/')) {
+    int kind, pid, rc = linux_proc_lookup(path, &kind, &pid);
+    return rc ? rc : kind == PROC_EXE ? 0 : -13;
+  }
   struct linux_mount *mount;
   struct fat16_node node;
   int fat = linux_fat_lookup(path, &mount, &node);
@@ -43,6 +48,35 @@ static int
 execopen(struct execfile *f, char *path)
 {
   memset(f, 0, sizeof(*f));
+  if (!strncmp(path, "/proc", 5) && (!path[5] || path[5] == '/')) {
+    int kind, pid, rc = linux_proc_lookup(path, &kind, &pid);
+    if (rc || kind != PROC_EXE) return rc ? rc : -13;
+    struct file *source;
+    rc = linux_proc_exe_get(pid, &source);
+    if (rc) return rc;
+    filegetpath(source, f->path);
+    if (source->type == FD_INODE) f->ip = idup(source->ip);
+    else if (source->type == FD_EXT4) {
+      f->volume = source->ext4_volume;
+      f->inode = source->ext4_inode;
+    } else { fileclose(source); return -95; }
+    fileclose(source);
+    if (f->ip) {
+      ilock(f->ip);
+      if (f->ip->type != T_FILE || !(f->ip->mode & 0111)) {
+        iunlockput(f->ip); f->ip = 0; return -13;
+      }
+      f->size = f->ip->size;
+      return 0;
+    }
+    if (!(f->scratch = kalloc())) return -12;
+    if ((f->inode.mode & 0170000) != 0100000 || !(f->inode.mode & 0111)) {
+      kfree(f->scratch); f->scratch = 0; return -13;
+    }
+    f->size = f->inode.size;
+    return 0;
+  }
+  if (path[0] == '/') safestrcpy(f->path, path, sizeof(f->path));
   int linux_path = myproc()->syscall_abi == ABI_LINUX ||
                    strncmp(path, "/musl/", 6) == 0 ||
                    strncmp(path, "/glibc/", 7) == 0;
@@ -81,6 +115,25 @@ execopen(struct execfile *f, char *path)
   }
   f->size = f->inode.size;
   return 0;
+}
+
+// The candidate is allocated before any old-image mutation. A file reference
+// pins native inode storage across unlink/rename; immutable ext4 keeps its real
+// volume/inode. This consumes the existing NFILE budget, never an unbounded pool.
+static struct file *
+execpin(struct execfile *source)
+{
+  struct file *pin = filealloc();
+  if (!pin) return 0;
+  if (source->ip) { pin->type = FD_INODE; pin->ip = idup(source->ip); }
+  else {
+    pin->type = FD_EXT4;
+    pin->ext4_volume = source->volume;
+    pin->ext4_inode = source->inode;
+  }
+  pin->readable = 1;
+  safestrcpy(pin->linux_path, source->path, sizeof(pin->linux_path));
+  return pin;
 }
 
 static void
@@ -183,7 +236,7 @@ flags2perm(int flags)
 // the implementation of the exec() system call
 //
 int
-kexec(char *path, char **argv, char **envp)
+kexec(char *path, char **argv, char **envp, char *execfn)
 {
   char *s, *last;
   int i;
@@ -202,15 +255,22 @@ kexec(char *path, char **argv, char **envp)
   pagetable_t pagetable = 0, oldpagetable;
   struct proc *p = myproc();
   struct exec_scripts *scripts = 0;
-  char *execfn = path, *operand = path;
+  struct file *new_exe = 0;
+  char *operand = execfn;
+  char canonical[MAXPATH];
 
   linux_namespace_lock();
-  int checked = exec_backend_check(path);
+  // Preserve AT_EXECFN's original operand. A native path whose cwd cannot be
+  // represented still executes normally; only its readlink display is limited.
+  char *opened_path = path;
+  if (path[0] != '/' && linux_abspath(path, canonical) == 0)
+    opened_path = canonical;
+  int checked = exec_backend_check(opened_path);
   if (checked) { linux_namespace_unlock(); return checked; }
   begin_op();
 
   // Open the executable file.
-  int opened = execopen(&file, path);
+  int opened = execopen(&file, opened_path);
   linux_namespace_unlock();
   if (opened < 0) {
     end_op();
@@ -370,6 +430,8 @@ kexec(char *path, char **argv, char **envp)
   if ((linux_stack && (!phdr || !entry_ok)) ||
       (has_dynamic && !has_interp) || (elf.type == 3 && !has_interp))
     goto bad;
+  new_exe = execpin(&file);
+  if (!new_exe) { error = -23; goto bad; }
   execclose(&file);
   uint64 program_entry = entry;
   if (has_interp) {
@@ -377,7 +439,8 @@ kexec(char *path, char **argv, char **envp)
     // at root. This explicit image layout alias applies only to its test trees;
     // all other executable and interpreter paths retain exact lookup semantics.
     char *interp_path = interp;
-    if ((strncmp(path, "/musl/", 6) == 0 || strncmp(path, "/glibc/", 7) == 0) &&
+    if ((strncmp(file.path, "/musl/", 6) == 0 ||
+         strncmp(file.path, "/glibc/", 7) == 0) &&
         strncmp(interp, LINUX_INTERP, sizeof(LINUX_INTERP)) == 0)
       interp_path = LINUX_INTERP_IMAGE;
     // No inode or log reservation may span namespace/FAT path resolution.
@@ -539,6 +602,10 @@ kexec(char *path, char **argv, char **envp)
   p->trapframe->epc = entry;     // 动态程序先进入解释器
   p->trapframe->sp = sp;         // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);
+  struct file *old_exe = p->exe_file;
+  p->exe_file = new_exe;
+  new_exe = 0;
+  if (old_exe) fileclose(old_exe);
 
   // syscall() writes this into the new image's a0. Standard ELF takes argc
   // from its stack; a0 is the optional rtld finalizer and must start null.
@@ -553,6 +620,7 @@ bad:
   execclose(&file);
   if (in_op)
     end_op();
+  if (new_exe) fileclose(new_exe);
   if (scripts) kfree(scripts);
   return error;
 }

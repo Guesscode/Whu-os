@@ -227,6 +227,10 @@ static int file_fat_io(struct file *f,uint64 address,int length,int writing)
 static int
 file_read_locked(struct file *f, uint64 addr, int n)
 {
+  const uint64 maximum = 0x7fffffffffffffffUL;
+  if (f->off > maximum) return -75;
+  if ((uint)n > maximum - f->off) n = maximum - f->off;
+  if (!n) return 0;
   int r = 0;
   if (f->type == FD_PROC) return linux_proc_read(f,addr,n);
   if (f->type == FD_FAT) return file_fat_io(f,addr,n,0);
@@ -243,9 +247,12 @@ file_read_locked(struct file *f, uint64 addr, int n)
     }
     // A failing later user page must not erase progress from an earlier page.
     while (r < n) {
+      // Native inode offsets are uint32. Check EOF before narrowing so a
+      // seek past 4 GiB cannot wrap around and read the file's beginning.
+      if (f->off >= f->ip->size) break;
       int chunk = PGSIZE - (addr + r) % PGSIZE;
       if (chunk > n - r) chunk = n - r;
-      int got = readi(f->ip, 1, addr + r, f->off, chunk);
+      int got = readi(f->ip, 1, addr + r, (uint)f->off, chunk);
       if (got < 0) { if (!r) r = -14; break; }
       f->off += got;
       r += got;
@@ -254,6 +261,7 @@ file_read_locked(struct file *f, uint64 addr, int n)
     iunlock(f->ip);
   } else if (f->type == FD_EXT4) {
     if ((f->ext4_inode.mode & 0xf000U) == 0x4000U) return -21;
+    if (f->off >= f->ext4_inode.size) return 0;
     char *scratch = kalloc(), *data = kalloc();
     if (!scratch || !data) {
       if (scratch) kfree(scratch);
@@ -328,7 +336,7 @@ file_write_locked(struct file *f, uint64 addr, int n)
       } else {
         if ((uint)n1 > MAXFILE * BSIZE - f->off)
           n1 = MAXFILE * BSIZE - f->off;
-        r = writei(f->ip, 1, addr + i, f->off, n1);
+        r = writei(f->ip, 1, addr + i, (uint)f->off, n1);
       }
       if (r > 0)
         f->off += r;
@@ -400,6 +408,28 @@ fileread(struct file *f, uint64 addr, int n)
 }
 
 int
+filepread(struct file *f, uint64 addr, int n, uint64 position)
+{
+  if (!f->readable) return -9;
+  if (position > 0x7fffffffffffffffUL || n < 0) return -22;
+  if (f->type != FD_INODE && f->type != FD_EXT4 && f->type != FD_PROC &&
+      f->type != FD_FAT && !(f->type == FD_DEVICE && f->major == LINUX_BLOCK_MAJOR))
+    return -29; // ESPIPE: streams have no positional-read contract.
+  if (!n) return 0;
+  if (acquiresleep_interruptible(&f->ext4_lock) < 0) return -LINUX_ERESTARTSYS;
+  // Every read/write/vector/seek/getdents position consumer takes ext4_lock.
+  // Current independent-mm tasks cannot concurrently close this task's fd.
+  // Keep the lock across the temporary position and restore it on every result,
+  // including partial reads and errors; dup/fork peers never observe it.
+  uint64 saved = f->off;
+  f->off = position;
+  int result = file_read_locked(f, addr, n);
+  f->off = saved;
+  releasesleep(&f->ext4_lock);
+  return result;
+}
+
+int
 filewrite(struct file *f, uint64 addr, int n)
 {
   if (n < 0) return -1;
@@ -431,11 +461,13 @@ fileseek(struct file *f, long delta, int whence)
       if(rc){releasesleep(&f->ext4_lock);return rc;}
     } else base = f->type == FD_PROC ? f->special_size : f->ext4_inode.size;
   }
+  const uint64 maximum = 0x7fffffffffffffffUL;
   long result;
   if (delta < 0) {
     uint64 magnitude = -(uint64)delta; // also represents LONG_MIN safely
-    result = magnitude > base ? -22 : (long)(base - magnitude);
-  } else if ((uint64)delta > 0xffffffffUL || base > 0xffffffffUL - delta) {
+    if (magnitude > base) result = -22;
+    else result = base - magnitude > maximum ? -75 : (long)(base - magnitude);
+  } else if (base > maximum || (uint64)delta > maximum - base) {
     result = -75;
   } else result = base + delta;
   if (result >= 0) f->off = result;

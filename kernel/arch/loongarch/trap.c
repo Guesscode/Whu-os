@@ -72,7 +72,10 @@ uint64 usertrap(void)
       int sig=11,code=1;uint64 address=la_badv();
       if(ecode>=1 && ecode<=7) {
         pte_t *pte=address<MAXVA?walk(p->pagetable,address,0):0;
-        if(pte && (*pte&PTE_V) && pte_is_user(*pte))code=2;
+        if(pte && (*pte&PTE_V) && (pte_is_user(*pte) || (*pte&PTE_NONE)))code=2;
+        uint access=ecode==3 || ecode==6?4:ecode==2 || ecode==4?2:1;
+        int mapped_signal=linux_mmap_fault_signal(p,address,access);
+        if(mapped_signal){sig=mapped_signal;code=2;}
       } else if(ecode==8 || ecode==9) {sig=7;code=ecode==8?2:1;}
       else if(ecode==12) {
         address=pc;

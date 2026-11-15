@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Run five original libctest invocations through the image's runtest/entry.
+"""Run selected invocations or the complete original libctest script.
 
 The fixed runner returns 1 even after Pass!. Keep that protocol, setup errors,
-body judgement and host transport status separate. This is not a full suite or
-an official scorer. The default optional launcher prepares dynamic resources;
+body judgement and host transport status separate. Default mode selects five
+invocations; --full runs static107/dynamic110. This is not an official scorer.
+The default optional launcher prepares dynamic resources;
 --baseline retains basic_prep's original empty environment. A common runner
 blocker leaves the other cases not-run.
 """
@@ -124,7 +125,7 @@ def digest(path):
     return value.hexdigest()
 
 
-def manifest_rows(data, mode):
+def manifest_rows(data, mode, *, full=False):
     if mode not in MODES:
         raise ValueError('unsupported entry mode')
     text = data.decode('utf-8')
@@ -138,29 +139,30 @@ def manifest_rows(data, mode):
             raise ValueError(f'unexpected original invocation at line {ordinal}: {line}')
         name = match[1]
         names.append(name)
-        if name in CASES:
+        if full or name in CASES:
             rows.append(dict(ordinal=ordinal, case=name, raw_command=line,
                              entry=f'entry-{mode}.exe'))
-    if tuple(row['case'] for row in rows) != CASES:
+    if not full and tuple(row['case'] for row in rows) != CASES:
         raise ValueError('missing, repeated or reordered selected original invocation')
     if len(set(names)) != len(names):
         raise ValueError('duplicate original case identity')
     return rows
 
 
-def extract_inputs(profile, disk, out, libcs):
+def extract_inputs(profile, disk, out, libcs, *, full=False):
     inputs = {}
     for libc in libcs:
         target = out / libc
         target.mkdir(parents=True, exist_ok=True)
         files, contents = {}, {}
-        for name in ('libctest_testcode.sh', 'run-static.sh', 'run-dynamic.sh',
-                     'runtest.exe', 'entry-static.exe', 'entry-dynamic.exe'):
+        names = ('libctest_testcode.sh', 'run-static.sh', 'run-dynamic.sh',
+                 'runtest.exe', 'entry-static.exe', 'entry-dynamic.exe') + (('busybox',) if full else ())
+        for name in names:
             path = f'/{libc}/{name}'
             data = image_cat(disk, path, target / (name + '.debugfs.log'))
             (target / name).write_bytes(data)
             row = dict(path=path, sha256=hashlib.sha256(data).hexdigest(), size=len(data))
-            if name.endswith('.exe'):
+            if name.endswith('.exe') or name == 'busybox':
                 if len(data) < 64 or data[:6] != b'\x7fELF\x02\x01':
                     raise ValueError(f'{path}: expected ELF64 little-endian')
                 machine = struct.unpack_from('<H', data, 18)[0]
@@ -171,14 +173,22 @@ def extract_inputs(profile, disk, out, libcs):
             else:
                 contents[name] = data
             files[name] = row
-        commands = {mode: manifest_rows(contents[f'run-{mode}.sh'], mode) for mode in MODES}
+        commands = {mode: manifest_rows(contents[f'run-{mode}.sh'], mode, full=full) for mode in MODES}
+        if full:
+            if {mode: len(rows) for mode, rows in commands.items()} != {'static': 107, 'dynamic': 110}:
+                raise ValueError('full original libctest inventory is not static107/dynamic110')
+            expected_script = (f'\n./busybox echo "#### OS COMP TEST GROUP START libctest-{libc} ####"\n'
+                               './run-static.sh\n./run-dynamic.sh\n'
+                               f'./busybox echo "#### OS COMP TEST GROUP END libctest-{libc} ####"\n\n').encode()
+            if contents['libctest_testcode.sh'] != expected_script:
+                raise ValueError('original libctest group script differs from verified protocol')
         inputs[libc] = dict(files=files, commands=commands)
         write_json(target / 'manifest.json', inputs[libc])
     write_json(out / 'manifest.json', inputs)
     return inputs
 
 
-def parse_transcript(data, profile, libc, mode, row, *, launcher=False):
+def parse_transcript(data, profile, libc, mode, row, *, launcher=False, parent_required=True):
     """Require a unique complete original START/END and native exit record.
 
     Do not strip arbitrary prefixes, whitespace, isolated CR, foreign records or
@@ -260,9 +270,11 @@ def parse_transcript(data, profile, libc, mode, row, *, launcher=False):
         calls.extend(int(value) for value in re.findall(r'linux syscall (\d+) not implemented', line))
     if len(starts) != 1 or len(ends) != 1:
         protocol.append(f'expected unique START/END, got {len(starts)}/{len(ends)}')
-    if len(parents) != 1:
+    if not parent_required and parents:
+        protocol.append('unexpected per-case native parent inside original suite script')
+    elif parent_required and len(parents) != 1:
         protocol.append(f'expected one native exit, got {len(parents)}')
-    elif parents[0]['code'] != (0 if launcher else 1):
+    elif parent_required and parents[0]['code'] != (0 if launcher else 1):
         protocol.append(f'native parent expected exit={0 if launcher else 1}, got {parents[0]["code"]}')
     runner_exit = parents[0]['code'] if len(parents) == 1 and not launcher else None
     raw_status = None
@@ -271,7 +283,7 @@ def parse_transcript(data, profile, libc, mode, row, *, launcher=False):
         protocol.extend(launch['protocol'])
         setup.extend(launch['setup'])
         runner_exit, raw_status = launch['runner_exit'], launch['raw_status']
-    elif len(parents) == 1 and parents[0]['code'] != 1:
+    elif parent_required and len(parents) == 1 and parents[0]['code'] != 1:
         protocol.append(f'fixed original runner must return 1, got {parents[0]["code"]}')
     if len(passes) > 1 or (passes and failures):
         protocol.append('duplicate Pass! or contradictory Pass!/FAIL')
@@ -310,6 +322,185 @@ def parse_transcript(data, profile, libc, mode, row, *, launcher=False):
                 launch_mode='launcher' if launcher else 'baseline', launcher_records=launch_records,
                 body_raw_exit=None, body_raw_exit_status='not-directly-collected',
                 unimplemented_syscalls=sorted(set(calls)), common_blocker=blocker,
+                reference_scoring='not-run')
+
+
+def parse_suite_transcript(data, profile, libc, manifest, *, require_native=False):
+    """Judge every original script invocation without inventing per-case exits.
+
+    The shell returns zero even when individual original runtest invocations
+    return one or print FAIL. Preserve those layers and every partial case.
+    """
+    expected = [(mode, row['case']) for mode in MODES for row in manifest['commands'][mode]]
+    if len(set(expected)) != len(expected):
+        raise ValueError('duplicate full-suite manifest identity')
+    errors, seen, completed, records, groups, native = [], [], {}, {}, [], []
+    active = None
+    offset = 0
+    group_start = f'#### OS COMP TEST GROUP START libctest-{libc} ####'
+    group_end = f'#### OS COMP TEST GROUP END libctest-{libc} ####'
+    phase = 'before'
+    for number, raw in enumerate(data.splitlines(keepends=True), 1):
+        complete = raw.endswith(b'\n')
+        physical = raw[:-1] if complete else raw
+        if complete and physical.endswith(b'\r'):
+            physical = physical[:-1]
+        line = physical.decode('utf-8', errors='replace')
+        if any(token in line for token in ('\r', '\0', '\ufffd')):
+            # Programs can emit arbitrary bytes in their error diagnostics
+            # (socket.c prints an unfilled zero byte with %c). Preserve them
+            # and reject that case under the strict body parser. Only actual
+            # protocol/control corruption or bytes outside a case invalidate
+            # the enclosing harness; no byte is stripped or repaired.
+            control = ('#### OS COMP TEST GROUP', '========== START', '========== END',
+                       'linux-libctest', 'linux-run:', 'Pass!', 'FAIL',
+                       'START entry-', 'END entry-')
+            if active is None or any(token in line for token in control):
+                errors.append(f'line {number}: invalid control or undecodable byte')
+        start = re.fullmatch(r'========== START entry-(static|dynamic)\.exe ([a-zA-Z0-9_]+) ==========', line)
+        end = re.fullmatch(r'========== END entry-(static|dynamic)\.exe ([a-zA-Z0-9_]+) ==========', line)
+        if line == group_start:
+            groups.append(('START', number))
+            if phase != 'before' or active or not complete:
+                errors.append(f'line {number}: misplaced group START')
+            phase = 'inside'
+        elif line == group_end:
+            groups.append(('END', number))
+            if phase != 'inside' or active or not complete:
+                errors.append(f'line {number}: misplaced group END')
+            phase = 'after'
+        elif '#### OS COMP TEST GROUP' in line:
+            errors.append(f'line {number}: malformed, duplicate or foreign group marker')
+        if start:
+            key = start.groups()
+            seen.append(key)
+            if phase != 'inside' or active or key not in expected or key in completed or not complete:
+                errors.append(f'line {number}: misplaced, duplicate or foreign case START')
+            if active is None:
+                active = (key, offset, number)
+        elif end:
+            key = end.groups()
+            if active is None or active[0] != key or not complete:
+                errors.append(f'line {number}: unmatched case END')
+            else:
+                if key in completed:
+                    errors.append(f'line {number}: duplicate complete case')
+                else:
+                    completed[key] = (active[1], offset + len(raw))
+                active = None
+        elif ('========== START' in line or '========== END' in line or
+              re.search(r'\b(?:START|END) entry-(?:static|dynamic)\.exe', line)):
+            errors.append(f'line {number}: malformed or prefixed case marker')
+        if ('Pass!' in line or 'FAIL' in line) and active is None:
+            errors.append(f'line {number}: judgement outside an active case')
+        if 'linux-libctest' in line:
+            if active or phase == 'inside' or not complete:
+                errors.append(f'line {number}: misplaced launcher record')
+            match = re.fullmatch(r'linux-libctest: ([a-z-]+) ' + re.escape(libc) + r' suite all (.+)', line)
+            if not match:
+                errors.append(f'line {number}: malformed or foreign launcher record')
+            else:
+                records.setdefault(match[1], []).append((number, match[2]))
+        if 'linux-run:' in line:
+            match = re.fullmatch(r'linux-run: /linux_libctest exit=(-?\d+)', line)
+            if match is None or phase != 'after' or active or not complete:
+                errors.append(f'line {number}: malformed, foreign or misplaced native exit')
+            else:
+                native.append((number, int(match[1])))
+        if active is None and (SOURCE_HINT.search(line) or SETUP_DIAGNOSTIC.search(line) or FAULT.search(line)):
+            errors.append(f'line {number}: diagnostic outside an original case: {line}')
+        offset += len(raw)
+    if groups and [edge for edge, _ in groups] != ['START', 'END']:
+        errors.append('group markers are not unique and ordered')
+    if len(groups) != 2:
+        errors.append('missing complete original group markers')
+    if seen != expected:
+        errors.append('original case coverage/order differs from complete manifest')
+    if active:
+        errors.append('last original case has no END')
+    required = ('suite-begin', 'prepare', 'suite-interpreter', 'suite-shell',
+                'suite-lifecycle', 'suite-cleanup', 'suite-end')
+    if set(records) != set(required):
+        errors.append('missing or unexpected full-suite launcher stages')
+    single = {}
+    for stage in required:
+        values = records.get(stage, [])
+        if len(values) != 1:
+            errors.append(f'expected one {stage} launcher record')
+        else:
+            single[stage] = values[0]
+    expected_begin = (f'script=libctest_testcode.sh path=/{libc}/bin:/{libc} '
+                      f'library_path=/{libc}/lib alias={ALIASES[profile] if libc == "musl" else "none"} '
+                      f'dispatcher=/{libc}/busybox applet=ash')
+    required_payload = {'suite-begin': expected_begin, 'suite-shell': 'raw=0 exit=0',
+                        'suite-lifecycle': 'status=closed', 'suite-cleanup': 'status=ok',
+                        'suite-end': 'status=0'}
+    for stage, payload in required_payload.items():
+        if stage in single and single[stage][1] != payload:
+            errors.append(f'{stage}: original shell/lifecycle/resources did not complete successfully')
+    if 'prepare' in single:
+        prepare = re.fullmatch(
+            r'status=ok dir=(new|borrowed|none) dir_dev=(\d+) dir_ino=(\d+) dir_type=(\d+)'
+            r' link=(new|borrowed|none) link_dev=(\d+) link_ino=(\d+) link_type=(\d+) target=(\S+)'
+            r' tmp=(new|borrowed) tmp_dev=(\d+) tmp_ino=(\d+) tmp_type=(\d+)', single['prepare'][1])
+        if prepare is None:
+            errors.append('invalid full-suite preparation identity')
+        else:
+            values = prepare.groups()
+            if (int(values[12]) != 0o40000 or not int(values[11]) or
+                    (values[0] == 'new' and values[4] != 'new') or
+                    (libc == 'musl' and (values[0] == 'none' or values[4] == 'none' or
+                     int(values[3]) != 0o40000 or int(values[7]) != 0o120000 or
+                     not int(values[2]) or not int(values[6]) or values[8] != '/musl/lib/libc.so')) or
+                    (libc == 'glibc' and values[:9] != ('none', '0', '0', '0', 'none', '0', '0', '0', 'none'))):
+                errors.append('incorrect prepared object type/identity/target')
+    if 'suite-interpreter' in single:
+        interpreter = re.fullmatch(
+            r'status=ok path=/bin/sh target=/' + re.escape(libc) + r'/busybox'
+            r' dir=(new|borrowed) dir_dev=(\d+) dir_ino=(\d+) dir_type=16384'
+            r' link=(new|borrowed) link_dev=(\d+) link_ino=(\d+) link_type=40960',
+            single['suite-interpreter'][1])
+        if (interpreter is None or not int(interpreter[3]) or not int(interpreter[6]) or
+                (interpreter[1] == 'new' and interpreter[4] != 'new')):
+            errors.append('full-suite shell interpreter identity/target not established')
+    if all(stage in single for stage in required) and len(groups) == 2:
+        order = [single['suite-begin'][0], single['prepare'][0], single['suite-interpreter'][0],
+                 groups[0][1], groups[1][1],
+                 single['suite-shell'][0], single['suite-lifecycle'][0],
+                 single['suite-cleanup'][0], single['suite-end'][0]]
+        if order != sorted(set(order)):
+            errors.append('suite launcher/group records are out of order')
+    if require_native:
+        if len(native) != 1 or native[0][1] != 0:
+            errors.append('full-suite native parent exit missing, duplicate or nonzero')
+        elif 'suite-end' in single and native[0][0] <= single['suite-end'][0]:
+            errors.append('native parent exit precedes suite-end')
+    elif native:
+        errors.append('unexpected native diagnostic in platform suite body')
+    rows = []
+    for mode in MODES:
+        for row in manifest['commands'][mode]:
+            key = (mode, row['case'])
+            if key in completed:
+                left, right = completed[key]
+                result = parse_transcript(data[left:right], profile, libc, mode, row, parent_required=False)
+                result.update(raw_span=[left, right], native_exit_collection='not-collected-in-original-script',
+                              launch_mode='full-original-script')
+            elif active and active[0] == key:
+                result = parse_transcript(data[active[1]:], profile, libc, mode, row, parent_required=False)
+                result.update(status='incomplete', raw_span=[active[1], len(data)])
+            else:
+                result = not_run(profile, libc, mode, row, 'missing original invocation body')
+            rows.append(result)
+    return dict(profile=profile, libc=libc, rows=rows, errors=errors,
+                status='passed' if not errors and all(row['status'] == 'passed' for row in rows) else 'not-passed',
+                harness_status='passed' if not errors else 'failed',
+                functional_status='passed' if all(row['status'] == 'passed' for row in rows) else 'not-passed',
+                case_status_counts={status: sum(row['status'] == status for row in rows)
+                                    for status in sorted({row['status'] for row in rows})},
+                shell_exit=0 if single.get('suite-shell', (None, None))[1] == 'raw=0 exit=0' else None,
+                launcher_exit=native[0][1] if len(native) == 1 else None,
+                source='complete original libctest_testcode.sh, static then dynamic',
                 reference_scoring='not-run')
 
 
@@ -386,6 +577,68 @@ def run_group(profile, disk, out, libc, mode, manifest, timeout, *, baseline=Fal
     return result
 
 
+def run_full_suite(profile, disk, out, libc, manifest, timeout):
+    """One original complete script in one disposable VM per libc."""
+    out.mkdir(parents=True, exist_ok=True)
+    qemu = command(profile, 1, disk=str(disk))
+    config = dict(line.split('=', 1) for line in
+                  (ROOT / 'build' / profile / 'run.conf').read_text().splitlines())
+    native = ROOT / config['FS_IMAGE']
+    before = digest(native)
+    invocation = f'linux_run /linux_libctest {libc} suite'
+    write_json(out / 'command.json', dict(qemu=qemu, invocation=invocation,
+               cwd=f'/{libc}', original_script='libctest_testcode.sh',
+               host_timeout_seconds=timeout, original_case_timeout_seconds=5,
+               lifecycle='private single-workload VM; before/after proc snapshot; no inherited-fd assumption'))
+    guest, problem, raw = None, None, b''
+    started = time.monotonic()
+    try:
+        guest = Guest(qemu, out / 'guest.log')
+        guest.expect(b'$ ', 45)
+        offset = len(guest.data)
+        guest.send(invocation)
+        try:
+            guest.expect(b'linux-run: /linux_libctest exit=', timeout)
+            guest.expect(b'\n', 5)
+            guest.expect(b'$ ', 10)
+        except Exception as failure:
+            problem = str(failure)[-2000:]
+        raw = bytes(guest.data[offset:])
+    except Exception as failure:
+        problem = str(failure)[-2000:]
+    finally:
+        if guest is not None:
+            try:
+                guest.close()
+            except Exception as failure:
+                problem = (problem or '') + '\ncleanup: ' + str(failure)
+    (out / 'suite.raw.log').write_bytes(raw)
+    result = parse_suite_transcript(raw, profile, libc, manifest, require_native=True)
+    for row in result['rows']:
+        row['input_sha256'] = {name: info['sha256'] for name, info in manifest['files'].items()}
+        if 'raw_span' in row:
+            left, right = row['raw_span']
+            case_out = out / row['mode']
+            case_out.mkdir(exist_ok=True)
+            path = case_out / (row['case'] + '.log')
+            path.write_bytes(raw[left:right])
+            row.update(log=str(path.relative_to(out)), log_sha256=digest(path))
+    unchanged = digest(native) == before
+    result.update(transport_error=problem, elapsed_seconds=time.monotonic()-started,
+                  native_source_sha256=before, native_source_unchanged=unchanged,
+                  isolation='fresh VM and native snapshot per libc; entire VM terminated',
+                  raw_log='suite.raw.log', raw_sha256=hashlib.sha256(raw).hexdigest())
+    if problem or not unchanged:
+        result['status'] = 'not-passed'
+        result['harness_status'] = 'failed'
+    write_json(out / 'results.json', result)
+    print(f'{profile} {libc} full: ' + ', '.join(
+        f'{status}={sum(row["status"] == status for row in result["rows"])}'
+        for status in ('passed', 'failed', 'setup-blocked', 'incomplete', 'not-run')) +
+        f'; lifecycle/protocol-errors={len(result["errors"])}', flush=True)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--profile', required=True, choices=tuple(MACHINES))
@@ -397,9 +650,17 @@ def main():
     parser.add_argument('--extract-only', action='store_true')
     parser.add_argument('--baseline', action='store_true',
                         help='use original basic_prep empty-env invocation; default uses linux_libctest')
+    parser.add_argument('--full', action='store_true',
+                        help='run the complete unchanged original script in a fresh VM per libc')
+    parser.add_argument('--suite-timeout', default=1800, type=float,
+                        help='full-script host limit; original per-case runner limit remains five seconds')
     args = parser.parse_args()
     if not 5 < args.timeout <= 300:
         parser.error('host timeout must be >5 and <=300 seconds; original runner timeout remains 5')
+    if args.full and (args.baseline or args.mode != 'both'):
+        parser.error('--full runs the original script and requires both modes and the suite launcher')
+    if not 5 < args.suite_timeout <= 3600:
+        parser.error('suite host limit must be >5 and <=3600 seconds; original case limit remains five')
     args.logs = args.logs.resolve()
     args.logs.mkdir(parents=True, exist_ok=True)
     libcs = LIBCS if args.libc == 'both' else (args.libc,)
@@ -407,7 +668,7 @@ def main():
     os.chdir(ROOT)
     try:
         args.disk = args.disk.resolve(strict=True)
-        inputs = extract_inputs(args.profile, args.disk, args.logs / 'inputs', libcs)
+        inputs = extract_inputs(args.profile, args.disk, args.logs / 'inputs', libcs, full=args.full)
     except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as error:
         write_json(args.logs / 'summary.json', dict(status='environment-error', error=str(error), groups_run=0))
         print(str(error), flush=True)
@@ -416,11 +677,17 @@ def main():
         write_json(args.logs / 'summary.json', dict(status='inputs-extracted', groups_run=0))
         return 0
     groups = []
-    for mode in modes:
+    if args.full:
         for libc in libcs:
-            groups.append(run_group(args.profile, args.disk, args.logs / libc / mode,
-                                    libc, mode, inputs[libc], args.timeout, baseline=args.baseline))
+            groups.append(run_full_suite(args.profile, args.disk, args.logs / libc / 'full',
+                                         libc, inputs[libc], args.suite_timeout))
             write_json(args.logs / 'results.json', groups)
+    else:
+        for mode in modes:
+            for libc in libcs:
+                groups.append(run_group(args.profile, args.disk, args.logs / libc / mode,
+                                        libc, mode, inputs[libc], args.timeout, baseline=args.baseline))
+                write_json(args.logs / 'results.json', groups)
     rows = [row for group in groups for row in group['rows']]
     passed = all(group['status'] == 'passed' for group in groups)
     write_json(args.logs / 'summary.json', dict(status='passed' if passed else 'not-passed',
@@ -430,7 +697,8 @@ def main():
                not_run=sum(row['status'] == 'not-run' for row in rows), cpus=1, jobs=1,
                modes=list(modes), libcs=list(libcs), reference_scoring='not-run',
                launch_mode='baseline' if args.baseline else 'launcher',
-               scope='five original invocations per combination; not full static107/dynamic110'))
+               scope=('complete original static/dynamic script' if args.full else
+                      'five original invocations per combination; not full static107/dynamic110')))
     return int(not passed)
 
 

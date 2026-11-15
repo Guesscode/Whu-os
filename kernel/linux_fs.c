@@ -43,7 +43,16 @@ lookup_raw(const char *path, int *type, char *target)
   if (!strncmp(path,"/proc",5) && (!path[5] || path[5]=='/')) {
     int kind,pid,rc=linux_proc_lookup(path,&kind,&pid);
     if(rc)return rc;
-    *type=(kind==1 || kind==2)?T_DIR:T_FILE;
+    *type=(kind==PROC_ROOT || kind==PROC_PID)?T_DIR:
+          (kind==PROC_SELF || kind==PROC_EXE)?T_SYMLINK:T_FILE;
+    if (target && kind == PROC_SELF) {
+      rc = linux_proc_readlink(kind, pid, target, MAXPATH - 1);
+      if (rc < 0) return rc;
+      target[rc] = 0;
+    }
+    // A final executable magic link must reach the backend as an object,
+    // never be expanded to a pathname that unlink/rename can redirect.
+    if (target && kind == PROC_EXE) return 1;
     return 0;
   }
   begin_op();
@@ -125,6 +134,10 @@ resolve_from(const char *cwd, const char *input, char *out, int follow_final)
     int follow = more || follow_final > 0 ||
                  (follow_final == 0 && (slash || force_directory));
     int error = lookup_raw(out, &type, follow ? target : 0);
+    if (error == 1) {
+      if (more || slash || force_directory) return -20;
+      return 0; // Final /proc/PID/exe is followed by the object consumer.
+    }
     if (error == -2 && !more) {
       // Creation callers may materialise the final component. Keep a trailing
       // slash so file creation cannot erase a directory-only request.

@@ -72,9 +72,9 @@ static void memory_tests(void)
 {
   word a=anon(3*PAGE,3);CHECK(valid(a));
   CHECK(protect(a+1,PAGE,1)==-22 && protect(a,~0UL,1)==-22);
-  CHECK(protect(a,PAGE,8)==-22 && protect(a,PAGE,0)==-95);
+  CHECK(protect(a,PAGE,8)==-22);
   CHECK(protect(a,PAGE,2)==-95 && protect(a,PAGE,4)==-95 && protect(a,PAGE,6)==-95);
-  CHECK(protect(0,0,1)==0 && protect(1,0,1)==-22 && protect(a,0,0)==-95);
+  CHECK(protect(0,0,1)==0 && protect(1,0,1)==-22 && protect(a,0,0)==0);
   CHECK(protect(TOP,0,1)==-22 && protect(TOP-PAGE,2*PAGE,1)==-22);
   CHECK(protect(0,PAGE,1)==-12);
   store(a,11);store(a+PAGE,22);store(a+2*PAGE,33);
@@ -220,12 +220,162 @@ static void file_tests(const char *self,const char *path)
   message("linux_protecttest: file/shared/lifecycle PASS\n");
 }
 
+static word fixed_map(word at,word n,word prot,word flags,long fd,word off)
+{return call(222,at,n,prot,flags|0x10,fd,off);}
+
+static void access_fault(word address,int writing,int signal)
+{
+  long pid=clone();CHECK(pid>=0);
+  if(!pid){if(writing)store(address,7);else (void)load(address);quit(0);}
+  CHECK(wait_child(pid)==signal);
+}
+
+static void none_tests(void)
+{
+  word a=anon(3*PAGE,3);CHECK(valid(a));
+  store(a,11);store(a+PAGE,22);store(a+2*PAGE,33);
+  CHECK(protect(a+PAGE,PAGE,0)==0);
+  access_fault(a+PAGE,0,11);access_fault(a+PAGE,1,11);
+  CHECK(call(169,a+PAGE,0,0,0,0,0)==-14); // copyout
+  CHECK(call(66,1,a+PAGE,1,0,0,0)==-14);  // copyin iovec
+  CHECK(open_file((void *)(a+PAGE),0)==-14); // copyinstr
+  long pid=clone();CHECK(pid>=0);
+  if(!pid){CHECK(protect(a+PAGE,PAGE,3)==0 && load(a+PAGE)==22);store(a+PAGE,99);quit(0);}
+  CHECK(wait_child(pid)==0);
+  CHECK(protect(a+PAGE,PAGE,3)==0 && load(a+PAGE)==22);
+  CHECK(load(a)==11 && load(a+2*PAGE)==33);
+  for(int i=0;i<32;i++) {
+    CHECK(protect(a+PAGE,PAGE,0)==0);yield();
+    CHECK(call(169,a+PAGE,0,0,0,0,0)==-14);
+    CHECK(protect(a+PAGE,PAGE,3)==0);yield();store(a+PAGE,22);
+  }
+  CHECK(unmap(a,3*PAGE)==0);
+  a=anon(PAGE,0);CHECK(valid(a));access_fault(a,0,11);
+  CHECK(protect(a,PAGE,3)==0 && load(a)==0);store(a,44);
+  CHECK(protect(a,PAGE,0)==0 && unmap(a,PAGE)==0);
+  // The software NONE marker also distinguishes ordinary ELF pages from guards.
+  word elf=(word)elf_page;store(elf,55);CHECK(protect(elf,PAGE,0)==0);
+  CHECK(call(66,1,elf,1,0,0,0)==-14);
+  CHECK(protect(elf,PAGE,3)==0 && load(elf)==55);
+  word heap=call(214,0,0,0,0,0,0),guard=heap-17*PAGE;
+  CHECK(protect(guard,PAGE,0)==-12 && protect(guard,PAGE,3)==-12);
+  message("linux_protecttest: NONE/access/fork/guard PASS\n");
+}
+
+static void fixed_tests(const char *path)
+{
+  word a=anon(3*PAGE,3);CHECK(valid(a));
+  store(a,11);store(a+PAGE,22);store(a+2*PAGE,33);
+  CHECK(fixed_map(a+PAGE,PAGE,3,0x22,-1,0)==a+PAGE);
+  CHECK(load(a)==11 && load(a+PAGE)==0 && load(a+2*PAGE)==33);
+  store(a+PAGE,44);
+  CHECK(fixed_map(a+1,PAGE,3,0x22,-1,0)==(word)-22);
+  CHECK(fixed_map(DOWN((word)_start),PAGE,3,0x22,-1,0)==(word)-22);
+  CHECK(fixed_map(TOP-PAGE,PAGE,3,0x22,-1,0)==(word)-22);
+  CHECK(fixed_map(a+PAGE,PAGE,1,2,-1,0)==(word)-9);
+  CHECK(fixed_map(a+PAGE,PAGE,1,0x422,-1,0)==(word)-22);
+  CHECK(load(a)==11 && load(a+PAGE)==44 && load(a+2*PAGE)==33);
+  create_file(path);long fd=open_file(path,0);CHECK(fd>=0);
+  CHECK(fixed_map(a+PAGE,PAGE,1,2,fd,PAGE)==a+PAGE);close_file(fd);
+  CHECK(load(a)==11 && load(a+PAGE)=='b' && load(a+2*PAGE)==33);
+  access_fault(a+PAGE,1,11);CHECK(unmap(a,3*PAGE)==0);
+
+  // A fully occupied interval table cannot silently destroy the old middle.
+  word maps[32];
+  for(int i=0;i<32;i++){maps[i]=anon(i?PAGE:3*PAGE,(i&1)?1:3);CHECK(valid(maps[i]));}
+  a=maps[0];store(a,66);store(a+PAGE,77);store(a+2*PAGE,88);
+  CHECK(fixed_map(a+PAGE,PAGE,1,0x22,-1,0)==(word)-12);
+  CHECK(unmap(maps[31],PAGE)==0);
+  CHECK(fixed_map(a+PAGE,PAGE,1,0x22,-1,0)==(word)-12);
+  CHECK(load(a)==66 && load(a+PAGE)==77 && load(a+2*PAGE)==88);
+  CHECK(unmap(maps[30],PAGE)==0);
+  CHECK(fixed_map(a+PAGE,PAGE,1,0x22,-1,0)==a+PAGE);
+  CHECK(load(a)==66 && load(a+PAGE)==0 && load(a+2*PAGE)==88);
+  CHECK(unmap(a,3*PAGE)==0);
+  for(int i=1;i<30;i++)CHECK(unmap(maps[i],PAGE)==0);
+
+  fd=open_file(path,2);CHECK(fd>=0);a=file_map(fd,3*PAGE,3,1);CHECK(valid(a));close_file(fd);
+  store(a,'L');store(a+PAGE,'M');store(a+2*PAGE,'N');
+  CHECK(fixed_map(a+PAGE,PAGE,3,0x22,-1,0)==a+PAGE);
+  CHECK(load(a)=='L' && load(a+PAGE)==0 && load(a+2*PAGE)=='N');
+  CHECK(unmap(a,3*PAGE)==0);read_file(path,'L','M','N');truncate_file(path);
+  message("linux_protecttest: FIXED/split/shared/writeback PASS\n");
+}
+
+static void fixed_oom_test(void)
+{
+  word a=anon(3*PAGE,3);CHECK(valid(a));
+  store(a,11);store(a+PAGE,22);store(a+2*PAGE,33);
+  word maps[128],lengths[128];int count=0;
+  const word sizes[]={32*1024*1024,1024*1024,65536,PAGE};
+  for(int s=0;s<4;s++)for(;;) {
+    word m=anon(sizes[s],3);
+    if(!valid(m)){CHECK(m==(word)-12);break;}
+    CHECK(count<128);maps[count]=m;lengths[count++]=sizes[s];
+  }
+  CHECK(fixed_map(a,3*PAGE,3,0x22,-1,0)==(word)-12);
+  CHECK(load(a)==11 && load(a+PAGE)==22 && load(a+2*PAGE)==33);
+  for(int i=0;i<count;i++)CHECK(unmap(maps[i],lengths[i])==0);
+  CHECK(unmap(a,3*PAGE)==0);
+  a=anon(3*PAGE,3);CHECK(valid(a) && unmap(a,3*PAGE)==0);
+  message("linux_protecttest: FIXED OOM rollback/recovery PASS\n");
+}
+
+static void ext4_tests(const char *self,const char *path)
+{
+  const char *library="/glibc/lib/libm.so.6";
+  long fd=open_file(library,0);CHECK(fd>=0);
+  word size=call(62,fd,0,2,0,0,0),rounded=(size+PAGE-1)&~(PAGE-1);
+  CHECK(valid(size) && size>PAGE && rounded<32*1024*1024-PAGE);
+  CHECK(call(62,fd,0,0,0,0,0)==0);
+  CHECK(call(63,fd,(word)buffer,PAGE,0,0,0)==PAGE);
+  CHECK(call(62,fd,17,0,0,0,0)==17);
+  word a=call(222,0,rounded+PAGE,1,0x802,fd,0);CHECK(valid(a));
+  CHECK(call(62,fd,0,1,0,0,0)==17);
+  for(word i=0;i<PAGE;i++)CHECK(load(a+i)==buffer[i]);
+  for(word i=size;i<rounded;i++)CHECK(load(a+i)==0);
+  CHECK(call(66,1,a+rounded,1,0,0,0)==-14); // EOF pages stay absent to copyin.
+  CHECK(call(169,a+rounded,0,0,0,0,0)==-14);
+  access_fault(a+rounded,0,7);access_fault(a+rounded,1,11); // protection checked first
+  CHECK(protect(a+rounded,PAGE,3)==0);access_fault(a+rounded,1,7);
+  CHECK(protect(a+rounded,PAGE,0)==0);access_fault(a+rounded,0,11);
+  CHECK(protect(a+rounded,PAGE,1)==0);
+  CHECK(fixed_map(a+rounded,PAGE,3,0x22,-1,0)==a+rounded);
+  CHECK(load(a+rounded)==0);store(a+rounded,77);
+  CHECK(protect(a,PAGE,3)==0);store(a,buffer[0]^0xff);
+  CHECK(call(62,fd,0,0,0,0,0)==0 && call(63,fd,(word)(buffer+PAGE),1,0,0,0)==1);
+  CHECK(buffer[PAGE]==buffer[0]); // PRIVATE writes never alter the official file.
+  word b=call(222,0,PAGE,3,0x802,fd,PAGE);CHECK(valid(b));
+  CHECK(call(62,fd,PAGE,0,0,0,0)==PAGE && call(63,fd,(word)buffer,1,0,0,0)==1);
+  CHECK(load(b)==buffer[0]);close_file(fd);
+  char *missing[]={"/linux_protecttest/absent",0};
+  CHECK(call(221,(word)missing[0],(word)missing,0,0,0,0)<0 && load(a+rounded)==77);
+  long pid=clone();CHECK(pid>=0);
+  if(!pid) {
+    CHECK(load(a+rounded)==77 && load(b)==buffer[0]);store(b,buffer[0]^0xff);
+    char *args[]={(char *)self,(char *)path,"after-mapping-exec",0};
+    call(221,(word)self,(word)args,0,0,0,0);quit(2);
+  }
+  CHECK(wait_child(pid)==0 && load(b)==buffer[0]);
+  CHECK(unmap(a,rounded+PAGE)==0 && unmap(b,PAGE)==0);
+  // This reproduces the loader's alignment reservation and file replacement.
+  a=call(222,0,8*PAGE,0,0x822,-1,0);CHECK(valid(a));
+  b=(a+4*PAGE-1)&~(4*PAGE-1);fd=open_file(library,0);CHECK(fd>=0);
+  CHECK(fixed_map(b,2*PAGE,5,0x802,fd,0)==b);close_file(fd);
+  CHECK(load(b)==0x7f && load(b+1)=='E');CHECK(unmap(a,8*PAGE)==0);
+  message("linux_protecttest: ext4 PRIVATE/offset/EOF/SIGBUS/lifecycle PASS\n");
+}
+
 void __attribute__((noreturn)) protect_entry(word *initial)
 {
   CHECK(initial[0]==3);
   const char *self=(void *)initial[1],*path=(void *)initial[2],*mode=(void *)initial[3];
   if(equal(mode,"after-exec")){read_file(path,'L','y','z');truncate_file(path);quit(0);}
+  if(equal(mode,"after-mapping-exec"))quit(0);
   if(equal(mode,"io-fail")){io_failure_test(path);quit(0);}
+  if(equal(mode,"mapping")) {
+    none_tests();fixed_tests(path);fixed_oom_test();ext4_tests(self,path);quit(0);
+  }
   CHECK(equal(mode,"normal"));
   memory_tests();execution_tests();capacity_tests();file_tests(self,path);quit(0);
 }

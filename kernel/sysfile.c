@@ -47,7 +47,7 @@ fdalloc_from(struct file *f, int first)
   int fd;
   struct proc *p = myproc();
 
-  for (fd = first; fd < NOFILE; fd++) {
+  for (fd = first; fd < p->nofile_cur; fd++) {
     if (p->ofile[fd] == 0) {
       p->ofile[fd] = f;
       p->cloexec[fd] = 0;
@@ -165,7 +165,10 @@ sys_linux_getdents64(void)
   acquiresleep(&f->ext4_lock);
   while ((uint64)written < count) {
     struct linux_dirent64 entry;
-    uint next = f->off;
+    // This merged-directory cookie has an explicit 32-bit format. Large seeks
+    // must fail rather than silently narrowing to an earlier directory entry.
+    if (f->off > 0xffffffffUL) { error = -22; break; }
+    uint next = (uint)f->off;
     int namelen = 0;
     memset(&entry, 0, sizeof(entry));
     if (!(next & 0x80000000U)) {
@@ -236,6 +239,19 @@ sys_linux_read(void)
 }
 
 uint64
+sys_linux_pread64(void)
+{
+  struct file *f;
+  uint64 address, count, position;
+  argaddr(1, &address); argaddr(2, &count); argaddr(3, &position);
+  if (argfd(0, 0, &f) < 0 || !f->readable) return -9;
+  if (position > 0x7fffffffffffffffUL) return -22;
+  if (count > 0x7ffff000UL) count = 0x7ffff000UL;
+  if (address > ~0UL - count) return -14;
+  return filepread(f, address, (int)count, position);
+}
+
+uint64
 sys_linux_close(void)
 {
   int fd;
@@ -266,7 +282,7 @@ sys_linux_dup3(void)
   argint(0, &oldfd); argint(1, &newfd); argint(2, &flags);
   if (oldfd == newfd || (flags & ~LINUX_O_CLOEXEC)) return -22;
   if (argfd(0, &oldfd, &f) < 0) return -9;
-  if (newfd < 0 || newfd >= NOFILE) return -9;
+  if (newfd < 0 || (uint)newfd >= myproc()->nofile_cur) return -9;
   struct proc *p = myproc();
   struct file *old = p->ofile[newfd];
   p->ofile[newfd] = filedup(f);
@@ -292,7 +308,7 @@ sys_linux_fcntl(void)
   if (cmd == 3) return filegetflags(f); // F_GETFL: open-file-description state
   if (cmd == 4) return filesetflags(f, arg); // F_SETFL
   if (cmd == 0 || cmd == 1030) {      // F_DUPFD / F_DUPFD_CLOEXEC
-    if (arg >= NOFILE) return -22;    // includes negative and wide arguments
+    if (arg >= myproc()->nofile_cur) return -22; // includes negative/wide arguments
     int copy = fdalloc_from(f, (int)arg);
     if (copy < 0) return -24;
     filedup(f);
@@ -470,6 +486,8 @@ linux_metadata_at(int dirfd, const char *input, int flags, struct file *metadata
     int kind, pid;
     int e = linux_proc_lookup(path,&kind,&pid);
     if (e) return e;
+    if (kind == PROC_EXE && !(flags & LINUX_AT_SYMLINK_NOFOLLOW))
+      return linux_proc_exe_copy(metadata, pid);
     metadata->type = FD_PROC;metadata->special_kind=kind;metadata->special_pid=pid;
     return 0;
   }
@@ -1241,6 +1259,20 @@ linux_openat_impl(void)
     rc = linux_proc_lookup(path,&kind,&pid);
     if (rc) return rc;
     if (exclusive) return -17;
+    if (kind == PROC_EXE || kind == PROC_SELF) {
+      if (flags & 0x20000) return -40; // O_NOFOLLOW rejects the link itself.
+      if (kind != PROC_EXE) return -20; // SELF normally resolved to its PID dir.
+      if (flags & 0x10000) return -20;
+      if (mode || trunc) return -26; // Executed object is read-only text.
+      f=filealloc();if(!f)return -23;
+      rc=linux_proc_exe_copy(f,pid);
+      if(rc){fileclose(f);return rc;}
+      f->status_flags=flags&(LINUX_O_NONBLOCK|LINUX_O_LARGEFILE);
+      int fd=fdalloc(f);
+      if(fd<0){fileclose(f);return -24;}
+      myproc()->cloexec[fd]=!!(flags&LINUX_O_CLOEXEC);
+      return fd;
+    }
     if (mode || trunc) return -30;
     if ((flags&0x10000) && kind!=1 && kind!=2) return -20;
     f=filealloc();if(!f)return -23;
@@ -1439,6 +1471,10 @@ linux_readlinkat_impl(void)
         kfree(scratch);
       }
     }
+  } else if (metadata.type == FD_PROC) {
+    uint n = length > PGSIZE ? PGSIZE : length;
+    actual = linux_proc_readlink(metadata.special_kind, metadata.special_pid, buffer, n);
+    if (actual < 0) rc = actual;
   } else rc = -22;
   if (!rc && copyout(myproc()->pagetable, myproc()->sz, address, buffer, actual) < 0)
     rc = -14;
@@ -1871,7 +1907,16 @@ exec_common(int with_env)
     if (error) goto bad;
     exec_path = absolute;
   }
-  int ret = kexec(exec_path, argv, envp);
+  // Keep the existing normalized operand contract for ordinary paths and
+  // scripts. A proc executable magic link alone retains its pre-expansion
+  // operand rather than exposing resolver-generated /proc/PID/exe in auxv.
+  char *execfn = exec_path;
+  if (!strncmp(exec_path, "/proc/", 6)) {
+    int kind, pid;
+    if (!linux_proc_lookup(exec_path, &kind, &pid) && kind == PROC_EXE)
+      execfn = path;
+  }
+  int ret = kexec(exec_path, argv, envp, execfn);
   for (i = 0; i < NELEM(argv) && argv[i]; i++)
     kfree(argv[i]);
   for (i = 0; i < NELEM(envp) && envp[i]; i++)

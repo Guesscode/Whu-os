@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Five original libctest commands, private build and QEMU snapshot disks.
+# Original libctest commands (--full for the complete script), private snapshots.
 set -euo pipefail
 if [[ $# -lt 2 ]]; then
   echo "用法: $0 <riscv-qemu|loongarch-qemu> <宿主官方镜像> [libctest.py 参数...]" >&2
@@ -80,5 +80,5 @@ sha256sum -- "$disk" > "$out/image.host.after.sha256"
 cmp "$out/image.host.before.sha256" "$out/image.host.after.sha256" || status=1
 printf '%s\n' "$status" > "$out/driver-exit.txt"
 tail -12 "$out/runner.log"
-printf '本轮 libctest 原 runner 小集合结果: %s\n' "$out"
+printf '本轮 libctest 原 runner 结果: %s\n' "$out"
 exit "$status"

@@ -430,5 +430,149 @@ class OriginalManifest(unittest.TestCase):
                 libctest.manifest_rows(data, 'static')
 
 
+class FullSuiteProtocol(unittest.TestCase):
+    def manifest(self):
+        return {'commands': {mode: libctest.manifest_rows(
+            f'./runtest.exe -w entry-{mode}.exe argv\n'.encode(), mode, full=True)
+            for mode in libctest.MODES}}
+
+    def transcript(self, *, native=True, libc='musl'):
+        alias = '/lib/ld-musl-riscv64-sf.so.1' if libc == 'musl' else 'none'
+        objects = ('dir=new dir_dev=1 dir_ino=11 dir_type=16384 '
+                   'link=new link_dev=1 link_ino=12 link_type=40960 target=/musl/lib/libc.so'
+                   if libc == 'musl' else
+                   'dir=none dir_dev=0 dir_ino=0 dir_type=0 '
+                   'link=none link_dev=0 link_ino=0 link_type=0 target=none')
+        begin = (f'linux-libctest: suite-begin {libc} suite all script=libctest_testcode.sh '
+                 f'path=/{libc}/bin:/{libc} library_path=/{libc}/lib alias={alias} '
+                 f'dispatcher=/{libc}/busybox applet=ash\n'
+                 f'linux-libctest: prepare {libc} suite all status=ok {objects} '
+                 'tmp=new tmp_dev=1 tmp_ino=13 tmp_type=16384\n'
+                 f'linux-libctest: suite-interpreter {libc} suite all status=ok path=/bin/sh target=/{libc}/busybox '
+                 'dir=new dir_dev=1 dir_ino=14 dir_type=16384 link=new link_dev=1 link_ino=15 link_type=40960\n'
+                 f'#### OS COMP TEST GROUP START libctest-{libc} ####\n')
+        bodies = ''.join(f'========== START entry-{mode}.exe argv ==========\nPass!\n'
+                         f'========== END entry-{mode}.exe argv ==========\n'
+                         for mode in libctest.MODES)
+        trailer = (f'#### OS COMP TEST GROUP END libctest-{libc} ####\n'
+                   f'linux-libctest: suite-shell {libc} suite all raw=0 exit=0\n'
+                   f'linux-libctest: suite-lifecycle {libc} suite all status=closed\n'
+                   f'linux-libctest: suite-cleanup {libc} suite all status=ok\n'
+                   f'linux-libctest: suite-end {libc} suite all status=0\n')
+        return (begin+bodies+trailer+('linux-run: /linux_libctest exit=0\n$ ' if native else '')).encode()
+
+    def parse(self, data, *, native=True, libc='musl'):
+        return libctest.parse_suite_transcript(data, 'riscv-qemu', libc, self.manifest(),
+                                               require_native=native)
+
+    def test_complete_original_script_has_no_invented_case_exit(self):
+        for libc in libctest.LIBCS:
+            for native in (True, False):
+                for newline in (b'\n', b'\r\n'):
+                    result = self.parse(self.transcript(libc=libc, native=native).replace(b'\n', newline),
+                                        libc=libc, native=native)
+                    self.assertEqual(result['errors'], [])
+                    self.assertEqual(result['status'], 'passed')
+                    self.assertEqual(len(result['rows']), 2)
+                    self.assertTrue(all(row['runner_exit'] is None for row in result['rows']))
+                    self.assertTrue(all(row['native_exit_collection'] == 'not-collected-in-original-script'
+                                        for row in result['rows']))
+
+    def test_full_manifest_retains_unselected_original_cases(self):
+        data = b'./runtest.exe -w entry-static.exe basename\n./runtest.exe -w entry-static.exe argv\n'
+        self.assertEqual([row['case'] for row in libctest.manifest_rows(data, 'static', full=True)],
+                         ['basename', 'argv'])
+        with self.assertRaises(ValueError):
+            libctest.manifest_rows(data+data, 'static', full=True)
+
+    def test_shell_and_launcher_zero_do_not_override_body_failure(self):
+        result = self.parse(self.transcript().replace(b'Pass!', b'FAIL argv [timed out]', 1))
+        self.assertEqual(result['shell_exit'], 0)
+        self.assertEqual(result['launcher_exit'], 0)
+        self.assertEqual(result['rows'][0]['status'], 'failed')
+        self.assertEqual(result['status'], 'not-passed')
+        self.assertEqual(result['harness_status'], 'passed')
+        self.assertEqual(result['functional_status'], 'not-passed')
+        self.assertEqual(result['case_status_counts'], {'failed': 1, 'passed': 1})
+
+    def test_setup_diagnostic_with_pass_is_still_blocked(self):
+        result = self.parse(self.transcript().replace(b'Pass!', b'src/common/setrlim.c:11: getrlimit failed\nPass!', 1))
+        self.assertEqual(result['rows'][0]['status'], 'setup-blocked')
+        self.assertNotEqual(result['status'], 'passed')
+
+    def test_binary_body_error_is_case_failure_without_inventing_harness_failure(self):
+        raw = self.transcript().replace(b'Pass!', b"src/functional/socket.c:31: got '\x00'\nFAIL argv [status 1]", 1)
+        result = self.parse(raw)
+        self.assertEqual(result['rows'][0]['status'], 'failed')
+        self.assertEqual(result['harness_status'], 'passed')
+        self.assertEqual(result['status'], 'not-passed')
+        self.assertTrue(result['rows'][0]['protocol_errors'])
+        self.assertIn(b'\x00', raw)
+
+    def test_binary_control_record_or_outside_byte_is_still_harness_failure(self):
+        data = self.transcript()
+        for changed in (b'\x00\n'+data,
+                        data.replace(b'========== START entry-static', b'\x00========== START entry-static'),
+                        data.replace(b'========== END entry-static', b'========== END entry-static\x00'),
+                        data.replace(b'Pass!', b'Pass!\x00', 1),
+                        data.replace(b'Pass!', b'FAIL argv [status 1]\x00', 1),
+                        data.replace(b'suite-end musl', b'suite-end\x00 musl')):
+            result = self.parse(changed)
+            self.assertEqual(result['harness_status'], 'failed')
+            self.assertNotEqual(result['status'], 'passed')
+
+    def test_incomplete_case_and_missing_cases_remain_distinct(self):
+        data = self.transcript().split(b'Pass!', 1)[0]
+        result = self.parse(data)
+        self.assertEqual([row['status'] for row in result['rows']], ['incomplete', 'not-run'])
+        self.assertTrue(result['errors'])
+
+    def test_duplicate_missing_reordered_and_foreign_cases_fail(self):
+        data = self.transcript()
+        block = (b'========== START entry-static.exe argv ==========\nPass!\n'
+                 b'========== END entry-static.exe argv ==========\n')
+        dynamic = block.replace(b'entry-static', b'entry-dynamic')
+        for changed in (data.replace(block, b''), data.replace(block, block+block),
+                        data.replace(block+dynamic, dynamic+block),
+                        data.replace(b'entry-static.exe argv', b'entry-static.exe other')):
+            self.assertNotEqual(self.parse(changed)['status'], 'passed')
+
+    def test_malformed_prefixed_and_outside_judgements_fail(self):
+        data = self.transcript()
+        for changed in (b'Pass!\n'+data, data+b'Pass!\n', data.replace(b'Pass!', b'prefix Pass!', 1),
+                        data.replace(b'========== START entry-static', b'prefix ========== START entry-static'),
+                        data.replace(b'Pass!\n', b'Pass!\nFAIL argv [status 1]\n', 1),
+                        data.replace(b'Pass!', b'Pass!\rbroken', 1)):
+            self.assertNotEqual(self.parse(changed)['status'], 'passed')
+
+    def test_full_lifecycle_cannot_use_inherited_pipe_or_unknown_state(self):
+        for old, new in ((b'status=closed', b'status=deferred'),
+                         (b'suite-cleanup musl suite all status=ok', b'suite-cleanup musl suite all status=deferred'),
+                         (b'raw=0 exit=0', b'raw=256 exit=1'),
+                         (b'tmp_type=16384', b'tmp_type=32768'),
+                         (b'path=/bin/sh target=/musl/busybox', b'path=/bin/sh target=/glibc/busybox'),
+                         (b'link_ino=15', b'link_ino=0'),
+                         (b'link=new link_dev=1 link_ino=12', b'link=borrowed link_dev=1 link_ino=12'),
+                         (b'link=new link_dev=1 link_ino=15', b'link=borrowed link_dev=1 link_ino=15'),
+                         (b'alias=/lib/ld-musl-riscv64-sf.so.1', b'alias=/wrong'),
+                         (b'library_path=/musl/lib', b'library_path=/glibc/lib')):
+            self.assertNotEqual(self.parse(self.transcript().replace(old, new))['status'], 'passed')
+
+    def test_actual_same_libc_dispatcher_and_ash_are_required(self):
+        data = self.transcript()
+        for old, new in ((b'dispatcher=/musl/busybox', b'dispatcher=/glibc/busybox'),
+                         (b'applet=ash', b'applet=sh'), (b'applet=ash', b'applet=hush')):
+            self.assertNotEqual(self.parse(data.replace(old, new))['status'], 'passed')
+
+    def test_missing_duplicate_and_reordered_lifecycle_records_fail(self):
+        data = self.transcript()
+        stage = b'linux-libctest: suite-lifecycle musl suite all status=closed\n'
+        shell = b'linux-libctest: suite-shell musl suite all raw=0 exit=0\n'
+        for changed in (data.replace(stage, b''), data.replace(stage, stage+stage),
+                        data.replace(shell+stage, stage+shell),
+                        data.replace(b'linux-run: /linux_libctest exit=0', b'linux-run: /linux_libctest exit=1')):
+            self.assertNotEqual(self.parse(changed)['status'], 'passed')
+
+
 if __name__ == '__main__':
     unittest.main()
