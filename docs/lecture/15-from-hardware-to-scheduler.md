@@ -5,7 +5,8 @@
 本文最初依据 **主工作区 `/home/sevailen/whu-os`、分支 `xv6-test`、提交 `cbfd840`**
 编写，作为 2026-11-13 的教学基线。2026-11-14 同步至 `whu-os-linux-compat` 时，
 已对照其 `0580677` 核验：本文的入口、启动同步和调度主路线仍适用。后续 Linux
-兼容能力以本 worktree 的[阶段索引](../plans/README.md)及相应 spec 为准。平台修复与
+兼容能力以本 worktree 的[最新状态表](../spec/official-test-status.md)及相应 spec 为准，
+后续教学从[第 16 讲](16-linux-compatibility-roadmap.md)接续。平台修复与
 兼容性成果整合后，本文一并迁入 `whu-os-platform-submit`，保留上述历史教学基线。本文不要求
 你先了解 LoongArch，也不要求你改代码才能阅读。
 
