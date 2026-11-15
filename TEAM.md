@@ -107,7 +107,7 @@ make all               # 双架构（riscv + loongarch，比赛提交用）
 
 - **日常编译** = `make build` 生成 `build/<profile>/kernel.elf` 及对应用户程序和镜像。
 - **平台提交** = `make all` 在 `build/submission/<profile>/` 独立构建，并导出根目录
-  `kernel-rv`、`kernel-la`、`disk.img`、`disk-la.img`；此模式开机串行执行basic、完整BusyBox和Lua后关机；实际验收查阶段计划。
+  `kernel-rv`、`kernel-la`、`disk.img`、`disk-la.img`；开机串行执行basic、BusyBox、Lua和完整libctest清单后关机；接入不等于全通过，实际验收查阶段计划。
   磁盘顺序及无人工输入的验收见 [平台提交契约](docs/spec/platform-submission.md)。
 - **运行** = 把内核二进制在 QEMU 里启动执行、跑测试、打印输出。
 

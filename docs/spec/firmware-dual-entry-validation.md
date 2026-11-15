@@ -1,26 +1,14 @@
 # 双架构入口 Docker 验收记录
 
-状态：当前合并候选已在固定 Docker 环境中完成入口矩阵、故障回归、原生压力、
-官方 basic 和性能复验。本文只陈述实际运行范围，不把 QEMU 结果外推到实机。
+本文保留入口最初整合的复现方法与历史记录，不外推到实机。
+最新阶段10 B240在固定Docker的入口19/19、FDT37/37、负向/电源27/27及默认RV8/LA12
+usertests/writebig通过，具体源码/命令/日志与原收尾缺一条收据的同源补跑见
+[最新测试表](official-test-status.md)。LA完整NX固定QEMU限制未记通过，见
+[页保护契约](elf-and-page-protection.md)。
 
-2026-11-15 阶段 5 最终源码的完整入口为 **19/19**：新增 ChaCha20 向量，FDT
-扩为 37/37，故障/电源仍为 27/27；双架构高核 usertests 及其余既定项目通过。
-日志 `logs/run/firmware-validation-vudNEjyW/firmware-full-jhq9p5k5`，环境仍为下述
-固定镜像。该矩阵没有执行 NX 故障专项，不能覆盖原版 QEMU 9.2.1/10.0.2 的 LA PNX
-递归；专项及独立辅助 QEMU 证据见[阶段 5 计划](../plans/stage-5-elf-and-page-protection.md)。
-源码、原失败记录及平台两版本复验均在该计划中分开列出；下文历史结果保持原版本含义。
-
-2026-11-14 平台与兼容性 worktree 的整合验收单独记录在
-[平台提交契约](platform-submission.md#兼容性阶段整合验收2026-11-14)，不能沿用旧日志作为新测试。
-
-2026-11-13 的 Linux 兼容性增量在相同镜像上再次完成完整入口矩阵 **18/18**，
-FDT 25/25、故障 / 电源 27/27 和两架构高核数 usertests 均通过。新日志：
-`/home/sevailen/whu-os-linux-compat/logs/run/final/firmware-validation-i1lqO8Qu/firmware-full-f6bwnn6d`。
-新 basic 已为两架构各 60/64，独立 / 连续启动结果一致，详见
-[basic 兼容性](basic-compatibility.md)和[阶段索引](../plans/README.md)。
-下文 2026-11-12 的命令、样本和 54/64 是原入口阶段基线，不替代这次增量记录。
-原入口日志已归档到主工作区 `logs/archive/merge-prep-20261113/logs/run/`，旧
-merge-prep worktree 已移除；下文历史日志名在该归档中查找。
+下文2026-11-12的18组及54/64为历史基线，日志已在主目录
+logs/archive/merge-prep-20261113/logs/run/保留。它们不替代阶段0—10的新源码实测；
+各阶段演进已归并[总结](../plans/README.md)，当前平台流程另见[提交契约](platform-submission.md)。
 
 ## 环境
 

@@ -5,10 +5,11 @@
 第 01—15 讲主要解释双架构启动。本讲开始解释 Linux 兼容性阶段 0—7：为什么这些改动
 要按现在的顺序进行，以及每一层解决了什么问题。第 17—19 讲再展开阶段 5—7 的实现。
 
-本组新增讲义核对的是 `/home/sevailen/whu-os-platform-submit`、`fix/platform-submission`，
+本组讲义最初核对的是 `/home/sevailen/whu-os-platform-submit`、`fix/platform-submission`，
 HEAD 为 `9af2721`，**还包括阶段 6、7 未提交源码**。阶段 7 的 227 项构建输入归档 SHA 为
 `45a9c449cb1d0adc1ed95f8c6531f8b35e9788664742426e4062e7134c39965c`。
-只检出这个 HEAD 不能还原这里讲解的全部功能。最新成绩统一查[状态表](../spec/official-test-status.md)。
+这些是历史讲解基线，后续阶段8—10已补齐更多接口并在本轮整合发布，见[第20讲](20-libctest-and-online-feedback.md)。
+只检出历史HEAD不能还原后续功能；最新成绩统一查[状态表](../spec/official-test-status.md)。
 
 ## 1. 一条 `cat` 命令为什么会牵动整个内核
 
@@ -203,5 +204,5 @@ LA ELF 的高虚拟地址使旧装载器分配前方空洞，glibc 则需要真�
 
 本轮新增讲义只解释和核对既有实现，没有再次运行内核测试。当前结果及版本绑定用
 [最新测试状态表](../spec/official-test-status.md)承接；下一阶段提案见
-[阶段 8 计划](../plans/stage-8-libctest-runner-and-dynamic-entry.md)。本文编写后用户已启动阶段8，
-其新增实现和本轮测试以该计划为准，不把本讲的历史基线冒充阶段8验收。
+[第20讲](20-libctest-and-online-feedback.md)。阶段8—10实际交付及下一步范围见
+[统一阶段总结](../plans/README.md)，历史基线不冒充最新验收。

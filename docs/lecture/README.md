@@ -3,7 +3,7 @@
 这组讲义面向第一次接触内核入口的读者。这里不要求你先懂操作系统课程，也不要求
 先读完汇编；先看问题、图和例子，再顺着链接看代码即可。第 01—14 讲比较 Git 提交
 `c2f2dc8` 中的单 RISC-V 内核与双架构入口实现；第 15 讲另有其历史教学基线。
-第 16—19 讲接续 Linux 兼容性阶段 0—7，以当前平台 worktree 的实际源码为准。
+第 16—20 讲接续 Linux 兼容性阶段 0—10，结合历史问题与当前源码解释真实接口。
 早期讲义里的“尚未支持”应按该讲版本理解，最新能力和成绩查[状态表](../spec/official-test-status.md)。
 
 ## 先回答：到底改了什么
@@ -43,6 +43,7 @@
 | [17 稀疏 ELF、随机初始栈与页保护](17-sparse-elf-and-page-protection.md) | 4.5 GiB 虚拟地址怎样装入有限 RAM？mprotect 为什么还要处理写回和 TLB？ |
 | [18 basic 与完整 BusyBox](18-basic-and-busybox.md) | 一个 shell 命令怎样依赖 fd、进程、信号、文件、时间、设备和真实挂载？ |
 | [19 Lua、exec 与测试证据](19-lua-exec-and-test-evidence.md) | 为什么单项能跑而原脚本失败？错误号、shebang 和真实时钟怎样影响结果？ |
+| [20 libctest、线上反馈与完整提交](20-libctest-and-online-feedback.md) | 信号/随机/映射/文件身份如何接通原runner？怎样测热点并如实解释完整成绩？ |
 
 第一次阅读建议只顺着 01→04，弄明白“机器怎样走到 `kernel_main()`”；
 第二次读 05→09，理解“内核怎样安全地使用机器”；最后读用户态和测试。
@@ -52,15 +53,13 @@
 该讲以主工作区 `cbfd840` 为基准，连接硬件交接、entry/start、多核启动门、scheduler
 及首次进入 `/init` 的实际代码路径。
 
-若你正在理解最近几阶段，建议按 **16→17→18→19** 阅读；第 16 讲先补足阶段 0—4 的基础，
-后面三讲分别展开阶段 5、6、7。示例地址与伪代码均有标注，不需先改内核或运行测试。
+若你正在理解兼容性工作，建议按 **16→17→18→19→20** 阅读；前四讲解释阶段0—7，
+第20讲接续阶段8—10的普通信号等待、随机域、线上热点、glibc映射、真实exe和完整libctest。
+例如第17讲最初拒绝NONE、第19讲阶段7缺proc exe都属于历史，当前实现及后果在第20讲说明。
 
-本 worktree 已整合 Linux 兼容性阶段成果；第 15 讲同时说明 `MAP_SHARED`
-共享物理页与多个 CPU 共享同一用户页表的区别。阶段 7 实际交付查
-[阶段 7 交接](../plans/stage-7-lua-and-libctest-discovery.md)，最新成绩只维护在状态表。
-[阶段 8 计划](../plans/stage-8-libctest-runner-and-dynamic-entry.md)已在后续用户指令下启动，
-新增信号等待与原runner调查进度以该计划为准；
-既有[总计划索引](../plans/README.md)含旧阶段快照，不能替代这些逐阶段状态。
+后续工作位置为主目录`/home/sevailen/whu-os`。完成内容看[统一阶段总结](../plans/README.md)，
+当前成绩看[唯一状态表](../spec/official-test-status.md)，新功能范围看[下一步计划](../plans/next-stage-linux-compatibility.md)。
+讲义中的历史数字不随着新一轮测评自动变成当前成绩，也不把源代码说明当作实测。
 
 查公共接口具体执行哪种机器操作，可直接看 [双架构接口与指令映射表](../spec/architecture-instruction-map.md)。
 

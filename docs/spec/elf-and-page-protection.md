@@ -1,13 +1,9 @@
 # ELF 稀疏装载与 mprotect：契约及验收
 
-状态：**5A 与 5B 源码已实现；basic 已恢复，固定 QEMU 的 LoongArch NX 故障投递仍阻塞验收**。
-日期：2026-11-14—15；本轮基线：`945cef8`。源码交付和固定画像验收分别记录。
-
-当前标准 Linux LOAD 已稀疏分配，syscall 226 已接入真实 PTE / VMA 权限修改。
-下文描述实现契约，AT_RANDOM 前置已获授权并通过双架构真实交接与缺源测试，
-并与 [ELF 契约](linux-dynamic-elf.md)和[内存映射契约](linux-memory-mapping.md)同步。
-关联[阶段计划](../plans/stage-5-elf-and-page-protection.md)及
-[ADR 0012](../adr/0012-sparse-elf-and-page-protection.md)。
+状态：稀疏LOAD与真实mprotect已交付，阶段10进一步支持NONE/EOF洞；固定QEMU的LA完整NX仍有环境限制。
+本文维护ELF/页保护契约，文件映射/固定替换的事务另见[映射](linux-memory-mapping.md)，
+随机初始栈见[ELF](linux-dynamic-elf.md)，实测及版本只见[测试表](official-test-status.md)。
+决策归并于[兼容性决策](../adr/0006-linux-compatibility.md)。
 
 ## 1. 5A 当前行为：高地址不等于需要大量物理内存
 
@@ -28,17 +24,20 @@ Linux syscall 226：`mprotect(addr, len, prot)`，仅修改当前进程地址空
 
 | 输入 / 场景 | 实现结果 |
 | --- | --- |
-| 页对齐地址、非零有效长度、R/RW/RX/RWX | 长度向上按页取整，完整预检后修改对应用户页 |
+| 页对齐地址、非零有效长度、NONE/R/RW/RX/RWX | 长度向上按页取整，完整预检后修改对应用户页；NONE为阶段10扩展 |
 | 地址页对齐且低于 SIGTRAMP、保护组合合法，len 为 0 | 无操作成功，不要求该地址已映射，不发生页表修改 |
 | 地址不对齐、长度 / 取整溢出、非法 prot 位、越过允许的用户范围 | EINVAL |
-| 合法范围内包含未映射页、用户 guard 或非用户页 | ENOMEM；范围内所有原权限不变 |
-| PROT_NONE、仅 W、仅 X 等首版未支持组合 | EOPNOTSUPP；不伪装为已支持 |
+| 合法范围内包含未登记空洞、用户guard或非用户页 | ENOMEM；范围内所有原权限不变；已登记ext4 EOF洞按VMA改保护 |
+| 非零且不含R，例如仅W、仅X | EOPNOTSUPP；不伪装为已支持 |
 | VMA 拆分需要更多槽位但容量不足 | ENOMEM；原 PTE、VMA 和引用不变 |
 | 文件 SHARED 映射申请 W，但持有的 file 不可写 | EACCES |
 | 撤销共享写权限前写回失败 | EIO；权限保持原状，已完成的文件写入不保证回滚 |
 
 具体范围包括真实 ELF / RELRO、有效堆 / 栈和已建立的 mmap；不能只允许 mmap arena。
 不得把 guard、SIGTRAMP、TRAPFRAME、TRAMPOLINE 或内核页变为用户可访问页面。
+阶段10的驻留NONE页另用PTE_NONE标记并撤销用户位；只有该标记可恢复，不能解锁普通guard。
+文件映射和内核拷贝的具体行为见[最新映射契约](linux-memory-mapping.md)，
+阶段5的历史成绩保留，不借来宣称阶段10新增机制已验收。
 阶段 6 加入信号返回页后，当前检查上界已由 TRAPFRAME 收紧为 SIGTRAMP；该变化可在
 `linux_mprotect()` 与 `memlayout.h` 核对。错误码是本阶段
 明确子集，不声称覆盖全部 Linux 参数优先级和扩展标志。
@@ -91,11 +90,15 @@ VMA.prot 和 PTE。否则原 `flush_range()` 在看到只读 prot 后会跳过�
 硬件权限。但这两版 QEMU 在处理 PNX 时再次从 NX 页取指，重复触发异常，无法进入
 内核。因此完整 `linux_protect` 在固定画像仍受环境阻塞，不能记为通过。
 只回移上游 PNX 修复的独立 QEMU 上，同一内核已通过实际 NX 故障、权限升级和
-全部生命周期专项；该辅助证据不替代固定版本验收，日志及上游提交见阶段计划。
+全部生命周期专项；该辅助证据不替代固定版本验收。上游依据为
+[PNX db2325f](https://github.com/qemu/qemu/commit/db2325f79481fab87211e5a287580d753f582cb8)及
+[LDPTE 2d877bc](https://github.com/qemu/qemu/commit/2d877bc02a3b94998cbdd784d194c173d308a98a)。
+历史补丁/二进制/日志仍保留于原worktree的logs/run/stage5-qemu1002-pnx-aux-9dw48hg1/；
+不把它变更为正式QEMU画像。
 
 ## 4. 运行器与验收方式
 
-以下是总体验收入口，分阶段实际执行结果见阶段计划，不能将命令清单当作通过证据。
+以下是总体验收入口，实际执行结果见测试表，不能将命令清单当作通过证据。
 两项专项已接入 smoke：`--commands linux_sparse,linux_protect`。
 `linux_protect io-fail` 只用于归档了注入补丁的私有故障快照，不能对产品构建声称通过。
 

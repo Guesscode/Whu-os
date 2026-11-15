@@ -75,59 +75,62 @@ e2fsck -fn images/oscomp-preliminary-loongarch64.img
 
 ## 实际执行入口
 
+以下命令是可用入口，不是已通过声明。每次先核对脚本参数、源码快照、镜像 ID、
+实际 QEMU/CPU/RAM、官方盘 SHA 与私有日志/可写盘隔离。
+
 ```sh
-# 双架构构建、入口、多核、ABI/ELF/FP、usertests、故障及性能
+# 双架构入口、多核、ABI/ELF/FP、原生压力、故障与既有性能回归
 bash scripts/firmware-entry-test.sh
 
-# 指定画像冒烟
+# 指定画像冒烟；linux_sparse/linux_protect 等由 --commands 显式选择
 bash scripts/boot/docker-smoke.sh riscv-qemu --cpus 4 --bootargs boot.selftest=services
 bash scripts/boot/docker-smoke.sh loongarch-qemu --cpus 4 --bootargs boot.selftest=services
 
-# 官方 basic 逐项运行
+# 官方 basic；追加 --shared 可检查同一单核客体中的连续执行
 bash scripts/boot/docker-basic.sh riscv-qemu images/oscomp-preliminary-riscv64.img
 bash scripts/boot/docker-basic.sh loongarch-qemu images/oscomp-preliminary-loongarch64.img
 
-# 同一单核客体中连续运行 basic
-bash scripts/boot/docker-basic.sh riscv-qemu images/oscomp-preliminary-riscv64.img --shared
-bash scripts/boot/docker-basic.sh loongarch-qemu images/oscomp-preliminary-loongarch64.img --shared
+# 原 BusyBox/Lua 脚本；另一架构使用对应 profile 和官方盘
+bash scripts/boot/docker-busybox.sh riscv-qemu images/oscomp-preliminary-riscv64.img
+bash scripts/boot/docker-lua.sh riscv-qemu images/oscomp-preliminary-riscv64.img
 
-# 小型真实 BusyBox 探针，结果不是完整套件通过率
-bash scripts/boot/docker-workloads.sh riscv-qemu images/oscomp-preliminary-riscv64.img
-bash scripts/boot/docker-workloads.sh loongarch-qemu images/oscomp-preliminary-loongarch64.img
+# 完整原 libctest：static107 + dynamic110，保留每项原 5 秒限制
+bash scripts/boot/docker-libctest.sh riscv-qemu images/oscomp-preliminary-riscv64.img --full
+bash scripts/boot/docker-libctest.sh loongarch-qemu images/oscomp-preliminary-loongarch64.img --full
+
+# 从源码构建导出，按提交磁盘顺序无输入串行执行并关机
+bash scripts/boot/docker-submission.sh images/oscomp-preliminary-riscv64.img images/oscomp-preliminary-loongarch64.img
 ```
 
-官方源盘只读挂入Docker；QEMU按各运行器使用readonly或snapshot保护，并核对前后散列。
-原生文件系统使用独立QEMU snapshot。各架构/libc当前通过数、未运行项及对应源码快照以
-[最新状态表](official-test-status.md)为准；本页不再维护另一份当前成绩。
-长名和VM专项使用`linux_names`、`linux_vm`，后者覆盖
-共享页、生命周期、失败写入、容量与 OOM 回滚。BusyBox 探针结果见
-[负载契约](workload-probes.md)，不与 basic 数量混算。
-阶段 5 增加 `linux_sparse`（高地址 ELF、空洞、OOM/exec、AT_RANDOM 生命周期）和
-`linux_protect`（真实权限故障、拆分、共享写回、fork/exec/exit）。这两项需显式通过
-smoke 的 `--commands` 选择；完整入口另增加 RFC 8439 向量并将 FDT 夹具扩为 37 项。
-`linux_protect io-fail` 仅适用于归档注入补丁的私有快照。迁移证据来自诊断日志的
-实际 CPU / generation / 故障链，不只依据 CPU 数。
+`docker-libctest.sh` 不加 `--full` 仍只运行原清单中的 argv/clock_gettime/env/fdopen/string
+五项；`--baseline` 保留 basic_prep 的空环境调用，不准备 /tmp。
+当前默认 launcher `linux_libctest` 准备真实 /tmp、同 libc 的解释器链接与 glibc 查库环境；
+`--full` 通过同 libc 的真实 BusyBox ash 运行原脚本，要求同时执行 static/dynamic。
+脚本、runner、原 case 超时和断言不改，真实 FAIL 会使严格 host 验收非零。
+启动器/原 shell 退出与测试自身 Pass!/FAIL 分别判断，细节见[负载契约](workload-probes.md)。
 
-2026-11-15 的阶段 5 候选完整入口 19/19，但固定 QEMU 9.2.1/10.0.2 的 LA NX
-故障投递仍阻塞完整页保护专项；辅助 QEMU 的通过成绩单列于
-[阶段 5 计划](../plans/stage-5-elf-and-page-protection.md)。新增两个标准 ELF fixture
-不携带 DWARF，保持原生盘 FSSIZE=2000 且容纳原 writebig；没有改官方盘或测试断言。
-磁盘中存在程序、清单工具成功、QEMU 进入 shell 和测试退出 0 都是不同证据，
-报告时必须分别表述。
+`docker-workloads.sh <profile> <官方盘>` 仅运行 true/false/echo/basename 小探针，
+不能代替完整 BusyBox。Lua 与 libctest 有各自清单，不由 basic inventory 推导。
+完整平台的 basic→BusyBox→Lua→libctest 顺序、组标记和总预算见[提交契约](platform-submission.md)；
+接入完整清单不等于全部通过。
 
+## 项目专项与覆盖边界
 
-阶段7新增独立Lua入口`bash scripts/boot/docker-lua.sh <profile> <官方盘>`，它使用专门清单
-而非上述basic inventory扫描器。`linux_lua`及`linux_execerrtest`仅显式TEST_PROGRAMS选装，
-提交盘自动装Lua；FSSIZE仍2000，选装诊断盘不运行writebig，默认盘继续覆盖原生写满盘回归。
-exec探针使用`linux_execerrtest errno/script/oom`三模式，clock5由`linux_clocktest`补充；
-完整入口、两版平台与最新各套件结果见[状态表](official-test-status.md)。
+- `linux_names`、`linux_vm` 检查长名及映射/共享页/生命周期/容量和 OOM 回滚。
+- `linux_sparse` 检查高地址 ELF、空洞、OOM/exec 和 AT_RANDOM；`linux_protect` 检查
+  权限故障、拆分、共享写回和回收，`linux_protect mapping` 另覆盖 NONE/FIXED/ext4/EOF。
+  `linux_protect io-fail` 仅适用归档了注入补丁的私有快照，不是产品接口。
+- 普通信号 133 的 `linux_sigwaittest` 与 137 的 `linux_timedwaittest` 分别选装；
+  不因前者名字含 sigwait 就推定已覆盖 137。`linux_rlimittest`、`linux_randomtest`、
+  `linux_exe/linux_exetest`、`linux_pread/linux_preadtest` 等也须按 Makefile 选装。
+- 日常构建中的 `linux_lua`、`linux_libctest` 需要 TEST_PROGRAMS；SUBMISSION 自动安装
+  两者及 contest。`linux_rlimittest`、`linux_randomtest` 等专项不因此进入提交 NAMES。
+- 默认原生分区保持 FSSIZE=2000；选装/提交盘与默认盘的实际占块分别核对。
+  默认盘保留原 writebig 回归，不能在增加诊断文件后借旧余量声明容量足够。
+- 完整入口包含 RFC 8439 向量及 37 个 FDT 夹具。固定 QEMU 9.2.1/10.0.2 的 LA NX
+  故障投递限制仍存在，辅助 QEMU 的通过单列；迁移须有实际 CPU/generation/故障链证据，
+  不能仅凭多 CPU 或 yield 宣称已测跨核迁移。
 
-阶段8新增`bash scripts/boot/docker-libctest.sh <profile> <官方盘>`，默认仅原static/dynamic
-五项候选，保留原序号、runner协议和共同阻塞后的not-run，不等于全套107/110。
-`linux_timedwaittest`为显式选装的无libc专项，原`linux_sigwaittest`仍只覆盖133；两者与
-官方原runner分别计证据，实际命令和判定见[负载契约](workload-probes.md#阶段8普通信号等待与原libctest小集合)。
-后续A+B增加选装`linux_rlimittest`及`linux_libctest`；默认libctest运行器使用后者准备/tmp、
-真实解释器链接及查库环境，`--baseline`保留原basic_prep命令/空env，不自动补/tmp。
-两新程序均不进入默认/提交NAMES，不挤占默认writebig；新环境和原空盘结果分别保留。
-随后获批最小278增加选装`linux_randomtest`；同样不进默认/提交清单。raw随机专项、
-原static/dynamic小集合及完整basic/BusyBox/Lua分别计证据，不相加为“全套测试通过率”。
+官方源盘只读挂入 Docker，QEMU 使用各脚本的 readonly/snapshot 保护，运行前后核对 SHA；
+原生可写盘使用独立 snapshot/副本。所有专项、故障注入、性能采样与官方原测例分开记录，
+不相加为总体通过率；最新成绩、源码身份和未覆盖项只维护在[状态表](official-test-status.md)。

@@ -3,10 +3,14 @@
 实现位于 `kernel/linux_mmap.c`，RISC-V 与 LoongArch 共用。本文描述代码契约，
 实际 Docker 验收结果与被测源码快照另行记录，不能用契约代替运行结果。
 
-- 每进程最多 32 个 VMA，单次映射最多 32 MiB；立即分配，可读匿名 PRIVATE，
-  原生普通文件的 PRIVATE/SHARED。全局最多 128 个不同文件共享页（512 KiB）。
-- mmap 地址参数是可忽略提示；不支持 MAP_FIXED、PROT_NONE、仅写保护、
-  匿名 SHARED 和共享地址空间线程。flags/长度/偏移非法返回 EINVAL，
+- 每进程最多 32 个 VMA，单次映射最多 32 MiB；驻留页立即分配，匿名 PRIVATE、
+  原生普通文件的 PRIVATE/SHARED，以及只读ext4普通文件的PRIVATE。
+  全局最多 128 个不同原生文件共享页（512 KiB）。阶段10新增映射已完成双架构专项、
+  故障回滚及完整清单验证；libctest仍有其他失败，成绩另见阶段计划。
+- 非固定mmap地址参数仍是可忽略提示；MAP_FIXED限mmap arena内真实替换。
+  PROT_NONE和含R的1/3/5/7保护可用；不支持仅写/仅执行保护、
+  匿名 SHARED 和共享地址空间线程。MAP_DENYWRITE作已废弃兼容位忽略，其他未知flags拒绝。
+  flags/长度/偏移非法返回 EINVAL，
   不支持的保护返回 EOPNOTSUPP，资源不足返回 ENOMEM。
 - brk 保留区与 mmap 区分离。首个空洞优先复用，相邻同保护匿名区间可合并。
 - munmap 地址页对齐、长度非零，长度向上取整；只允许操作 mmap 区，允许
@@ -14,16 +18,36 @@
 - fork 复制私有页；失败 exec 保留旧映射，成功 exec 和退出清理 VMA。
   Linux 空洞不会触发原生 lazy sbrk 补页。PTE 撤销与回收经过 TLB gather。
 
+## 固定替换与失败回滚（阶段10）
+
+MAP_FIXED的地址必须页对齐，整个取整后范围位于`[linux_mmap_base(p), SIGTRAMP)`。
+ELF、初始栈/guard、brk保留区和内核特殊页保持受保护；不提供任意地址覆盖或NOREPLACE。
+普通hint仍可忽略。最终VMA片段数先预检，槽不足返回ENOMEM且不改变旧映射。
+
+新物理页和文件内容先放私有staging页表，预建目标页表层级，所有旧SHARED写回成功后才
+提交：持有最终各片段引用、撤销旧PTE并完成失效/页回收、移入新PTE、发布最终VMA，
+最后同步新映射及新增X的指令缓存。此提交阶段不再执行可能失败的分配或文件I/O。
+准备失败只释放新页/引用；`uvmprune`先detach空分支，TLB失效后回收空页表，旧页和VMA保持。
+已完成的文件写回不可回滚；失败返回仍不得安装半个新映射。
+
+`linux_protect mapping`覆盖独立mm下NONE、固定替换、槽耗尽/OOM及ext4/EOF生命周期；
+具体实测与补充故障注入以[阶段10](../plans/README.md)为准，
+不把新增测试程序存在当验收完成。决策见[兼容性决策](../adr/0006-linux-compatibility.md)。
+
 ## 文件映射
 
 文件映射要求有效且可读 fd；可写 SHARED 还要求 fd 可写，权限不匹配返回
-EACCES，非法 fd 返回 EBADF。只读 ext4、目录、设备和管道返回 ENODEV。
-偏移必须页对齐；空文件或映射超过文件最后一页返回 EINVAL，尚不提供 Linux
-越过 EOF 后产生 SIGBUS 的机制。EOF 页剩余字节初始为零且不会导致文件扩展。
+EACCES，非法 fd 返回 EBADF。目录、设备和管道返回 ENODEV；FAT/proc仍不支持。
+偏移必须页对齐。原生文件仍要求映射不超过EOF末页，越界/空文件返回EINVAL。
+ext4只支持PRIVATE，持有真实file引用，使用ext4_ro_pread按显式偏移读取，不改fd偏移、
+不写官方盘；ext4 SHARED返回EOPNOTSUPP。EOF末页剩余字节清零且不扩文件，
+其后整页仅保留VMA、不分配PTE，允许原loader作占位及固定重映射。
+访问先检查VMA保护，不许可为SIGSEGV/ACCERR；许可但位于EOF后整页为SIGBUS/ADRERR。
+copyin/out/instr对该洞返回EFAULT，不替用户态产生SIGBUS。
 
 VMA 独立持有 file 引用。fd 关闭和 unlink 不使映射失效；最后 VMA 释放时
 才归还对应引用。存在 PRIVATE 或 SHARED 映射时，Linux O_TRUNC 返回 EBUSY，
-原生 O_TRUNC 返回 -1；这是首版明确边界，不支持映射中截断。
+原生 O_TRUNC 返回 -1；这是明确边界，不支持映射中截断。ext4本身只读，不存在映射中截断。
 
 同 inode、同页偏移的 SHARED 映射共享一个物理页，包括 fork 后的映射。
 PRIVATE 在 mmap 时复制当前可见内容，在 fork 时继续复制，修改不写回。
@@ -57,14 +81,18 @@ writei 将源片段限制在单用户页内，校验失败不回填磁盘旧数�
 运行 `linux_vm`；官方 mmap/munmap 仍需另行运行两架构/两套 libc 的 basic，
 不能把项目测试的 PASS 当成官方程序已通过。
 
-设计见 [ADR 0008](../adr/0008-linux-mapping-regions.md)与
-[ADR 0009](../adr/0009-file-mapping-shared-pages.md)。
+设计理由见[兼容性决策](../adr/0006-linux-compatibility.md)。
 
 ## mprotect 页保护
 
-Linux syscall 226 已接入 `linux_mprotect()`。支持 R/RW/RX/RWX，范围包括 mmap、
-ELF、已映射堆和栈；长度按页向上取整，必须全部为有效用户叶页。guard 和空洞返回
-ENOMEM。首版不支持 PROT_NONE 或撤销读权限，未改变 mmap 的保护组合边界。
+Linux syscall 226 已接入 `linux_mprotect()`。支持 NONE/R/RW/RX/RWX，范围包括 mmap、
+ELF、已映射堆和栈；长度按页向上取整，必须全部为有效用户叶页或合法ext4 EOF映射洞。
+guard和未登记空洞返回ENOMEM；仍不支持非零且不含R的保护。
+
+NONE驻留页使用独立的软件PTE_NONE标记并撤销用户位，保留合法叶和物理页所有权；
+RV标记为bit8，LA为bit9，不把RV有效但RWX全清的条目误作叶。恢复仅认NONE标记，
+不能把原stack guard升级；内核拷贝统一检查叶/用户/读权限和NONE，copyout另查W。
+fork复制NONE页并保留EOF空页；RSS包含NONE驻留页，VM大小包含EOF虚拟洞。
 
 先预检完整范围、文件写许可和拆分槽位，再写回撤销 W 的 SHARED 区间，最后提交
 VMA 与 PTE，并发布 mm generation 和 TLB 失效；新增 X 时同步指令。写回失败返回
@@ -74,42 +102,10 @@ EIO，PTE / VMA 权限不变，已完成的磁盘写入不能撤销。拆分保�
 `linux_protect` / `user/linux_protecttest.c` 覆盖实际写入及执行故障、copyout 拒绝、
 权限升级、拆分容量、共享写回及 fork/exec/exit 回收。跨核与 EIO 使用记录补丁的
 私有诊断快照取证，不能把四核启动等同于已经迁移。完整错误码和当前验收状态见
-[阶段 5 契约](elf-and-page-protection.md)与[阶段计划](../plans/stage-5-elf-and-page-protection.md)。
+[阶段 5 契约](elf-and-page-protection.md)与[阶段计划](../plans/README.md)。
 
-## 阶段 2B Docker 验收记录（历史）
+## 验证
 
-2026-11-13，固定镜像 `zhouzhouyi/os-contest:20260510`（ID 见总体计划）。最终候选
-源码逐文件与开发 worktree 的 kernel/user/mkfs/scripts/mk/Makefile/README 核对一致；
-私有容器保存实际 `source.sha256`，文档更新与运行后基线晋升不改变被测内核。
-
-| 项目 | RISC-V | LoongArch |
-| --- | --- | --- |
-| 四核 services / ABI / ELF / FP / usertests -q | 全部通过 | 全部通过 |
-| linux_vm | 匿名、共享、文件一致性、128 页容量恢复及 OOM fork 回滚通过 | 同左 |
-| 官方 basic | 60/64，musl / glibc 各 30/32 | 同左 |
-| 原阶段 1 基线 | 56/56 保留 | 56/56 保留 |
-
-命令：
-
-```sh
-bash scripts/boot/docker-smoke.sh <profile> --cpus 4 --bootargs boot.selftest=services \
-  --commands linux_names,linux_vm,abi_test,linux_p0,linux_static,linux_dyn,fp_test,'usertests -q'
-bash scripts/boot/docker-basic.sh <profile> <对应官方盘>
-```
-
-日志位于当前 worktree `logs/run/final/`：
-
-- `smoke-docker-riscv-qemu-WTwEdddq`、`smoke-docker-loongarch-qemu-BrKijKep`。
-- `basic-docker-riscv-qemu-VKYNFMwJ`、`basic-docker-loongarch-qemu-YLAvfcWz`。
-
-两架构官方盘在宿主 / 容器及测试前后散列一致。新增通过身份已纳入基线，后续保护
-各 60 项；剩余 mount / umount 的资源边界见[挂载说明](mount-resources.md)。
-同一内核候选又通过完整入口矩阵 18/18：包括 FDT 25/25、负向及电源 27/27、
-RISC-V 1/3/8 核 auto/SBI、LoongArch 1/4/12 核，以及两架构高核数 usertests 和
-性能检查。日志：`logs/run/final/firmware-validation-i1lqO8Qu/firmware-full-f6bwnn6d`。
-性能组通过不等于整个 OS 相比旧版本加速，此处不作跨负载性能推断。
-
-同次启动顺序运行全部 basic，两架构也各 60/64，并用晋升后的基线再次确认各
-60 个身份全部保留。日志：`logs/run/final/basic-docker-riscv-qemu-ezCXvkJX`、
-`logs/run/final/basic-docker-loongarch-qemu-DZN0rNmC`。该模式为单核，不替代上面的
-多核语义和原生压力检查。
+运行linux_vm、linux_sparse、linux_protect mapping及相关错误/生命周期专项；
+原官方mmap/munmap另由双架构双libc basic原断言验证，不能由项目PASS代替。
+当前源码绑定、30次私有故障回滚和完整脚本/入口回归统一见[测试表](official-test-status.md)。

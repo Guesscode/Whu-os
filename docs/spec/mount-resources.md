@@ -1,8 +1,8 @@
 # 原生辅助盘、FAT 与挂载契约
 
 阶段6F当前源码采用真实MBR辅助盘；运行证据与最终候选状态见
-[阶段6计划](../plans/stage-6-basic-and-busybox.md)。本页替代“只能保留60/64”的旧资源现状，
-不追改阶段3/5历史成绩。决策见[ADR0014](../adr/0014-basic-and-busybox-roadmap.md)。
+[阶段6计划](../plans/README.md)。本页替代“只能保留60/64”的旧资源现状，
+不追改阶段3/5历史成绩。决策见[兼容性决策](../adr/0006-linux-compatibility.md)。
 
 ## 资源和设备身份
 

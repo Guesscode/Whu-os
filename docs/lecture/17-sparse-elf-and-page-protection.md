@@ -7,9 +7,10 @@
 
 核对基线为 `fix/platform-submission`、HEAD `9af2721`，日期为 2026-11-15。阶段 5 的功能
 分别已提交为 `2b06f2b`（稀疏 ELF 与 AT_RANDOM）、`5878cd9`（mprotect 与权限同步）；
-`9af2721` 是随后交接文档提交。当前源码还包含**未提交的阶段 6、7 改动**，不能只用 HEAD
-代表整个工作树。下文会指出信号边界等后续变化；阶段 5 历史证据查
-[阶段计划](../plans/stage-5-elf-and-page-protection.md)，最新测试数量只查
+`9af2721`是随后交接文档提交；本讲初写时还叠加未提交阶段6、7，这是历史基线。
+本轮已将后续成果纳入交付；阶段8—10的新增机制见[第20讲](20-libctest-and-online-feedback.md)。
+下文会指出信号边界等后续变化；阶段总结查
+[阶段计划](../plans/README.md)，最新测试数量只查
 [官方测试状态表](../spec/official-test-status.md)，不在讲义复制另一份成绩。
 
 ## 1. 地址很大，为什么不必有那么多 RAM
@@ -155,14 +156,15 @@ X 表示 CPU 可以从那里取指执行。它不分配新内存，也不负责�
 典型需求是 **RELRO**：动态链接器先写入需要重定位的数据，准备完成后把相关页面降为只读，
 避免程序随意改写。只让 syscall 返回 0、而不改变 PTE，会让调用者以为保护已生效。
 
-当前 Linux syscall 226 经 [sysproc.c](../../kernel/sysproc.c) 的 `sys_linux_mprotect()`
-进入 [linux_mmap.c](../../kernel/linux_mmap.c) 的 `linux_mprotect()`，接受 R、RW、RX、RWX。
-不支持 PROT_NONE、仅 W、仅 X 等去掉 R 的组合；这与现有页表叶项和用户拷贝边界相配套。
+Linux syscall 226 经 [sysproc.c](../../kernel/sysproc.c) 的 `sys_linux_mprotect()`
+进入 [linux_mmap.c](../../kernel/linux_mmap.c) 的 `linux_mprotect()`。
+阶段5首次只支持含R的保护；阶段10后来补PROT_NONE驻留叶标记、恢复及用户拷贝边界，
+见[第20讲](20-libctest-and-online-feedback.md)。仅W、仅X等非零且不含R的组合仍不支持。
 
-起始地址必须页对齐，长度向上按页取整，范围必须全部是有效用户叶页，包括 ELF、已映射堆、
+起始地址必须页对齐，长度向上按页取整，阶段5要求范围全部是有效用户叶页，包括ELF、已映射堆、
 栈和 mmap。当前工作树已加入阶段 6 的信号返回页，检查上界为 **SIGTRAMP**；不能照搬阶段 5
 早期的 TRAPFRAME 上界，更不能把 SIGTRAMP、trapframe、trampoline 或 guard 改成任意用户页。
-相关保留位置见 [memlayout.h](../../kernel/memlayout.h)。
+阶段10还识别合法ext4 EOF虚拟洞，仍不允许guard或未登记空洞。相关保留位置见 [memlayout.h](../../kernel/memlayout.h)。
 
 非法地址/保护位返回 EINVAL；遇洞、guard 或拆分槽不足返回 ENOMEM；共享文件写权限不符
 返回 EACCES；必要写回失败返回 EIO。合法参数下长度为零直接成功，不要求该地址已有映射。
@@ -249,7 +251,7 @@ NR/NX 高位；[trapvec.S](../../kernel/arch/loongarch/trapvec.S) 的 `handle_tl
 
 阶段 5 在仅回移上游 PNX 修复的独立 QEMU 上验证了同一内核的完整权限专项。这是定位
 环境问题的辅助证据，不替代固定版本验收。上游修复、私有补丁和证据见
-[阶段 5 计划](../plans/stage-5-elf-and-page-protection.md)。当时故障沿旧路径终止进程；
+[阶段 5 计划](../plans/README.md)。当时故障沿旧路径终止进程；
 当前 [RV trap](../../kernel/trap.c) / [LA trap](../../kernel/arch/loongarch/trap.c) 已接入阶段 6
 的 Linux 信号处理，页权限故障可交付 SIGSEGV；这仍不能证明上述模拟器问题消失。
 
@@ -284,7 +286,7 @@ PTE/VMA 和引用不发生半套更改；两者都需要实际访问和资源恢
 | 改权、共享写回、拆分与资源回收 | [linux_protecttest.c](../../user/linux_protecttest.c)、[包装器](../../user/linux_protect.c) | mprotect 返回 0、四核启动成功 |
 | 随机算法与输入边界 | [ChaCha20 向量](../../scripts/chacha20-test.c)、[FDT 测试](../../scripts/boot/fdt-test.py) | 输出看起来杂乱、每个字节都非零 |
 
-设计理由见 [ADR0012](../adr/0012-sparse-elf-and-page-protection.md)，当前细节见
+设计理由见 [兼容性决策](../adr/0006-linux-compatibility.md)，当前细节见
 [页保护契约](../spec/elf-and-page-protection.md)与[文件映射契约](../spec/linux-memory-mapping.md)。
 历史里“尚无挂载/信号”等状态按对应阶段阅读；阶段 6、7 的实际交付和最新测试状态以
 [状态表](../spec/official-test-status.md)及其证据链接为准，不能由阶段 5 的局部通过外推。

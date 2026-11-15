@@ -31,8 +31,10 @@ LOAD 要求 `filesz <= memsz`，虚拟地址与文件偏移的页内偏移相同
 Linux 用户访问和用户拷贝不会用原生 lazy-sbrk 规则补洞。
 
 LOAD 继续使用已有可读权限集合，尚未支持共享页 LOAD、ASLR 或完整动态链接器接口。
-阶段 2B 文件映射仅支持原生普通文件，不能替代 ext4 文件映射；mprotect 已接入真实
-用户页，当前架构验收状态见[阶段 5 契约](elf-and-page-protection.md)。
+阶段10在原生普通文件映射上补充只读ext4 PRIVATE、受限MAP_FIXED、PROT_NONE和真实EOF
+整页SIGBUS；仍为当前独立mm/eager模型，不是F7LY式通用缺页框架。
+mprotect已接入真实用户页及登记的EOF洞，完整边界见[映射契约](linux-memory-mapping.md)，
+当前架构验收状态分别查阶段5历史与[阶段10](../plans/README.md)。
 初始 auxv 已加入 AT_RANDOM。此前未补该项的稀疏候选使解释器读取空随机源指针，
 导致 basic 回退；失败记录保留，补充后的实测结果另见阶段计划。
 
@@ -86,7 +88,7 @@ Linux execve区分ENOENT、ENOTDIR、ENOEXEC、EACCES、EIO、ENOMEM以及参数
 ENAMETOOLONG、E2BIG；底层namespace未细分的错误仍继承原返回，不承诺全部Linux errno。
 字符串正常用copyinstr，失败后按页辨别坏地址与可读但过长，不检查NUL后的无关地址。
 成功exec关闭CLOEXEC，失败保留fd及共享偏移、旧mm与信号状态。决策见
-[ADR0015](../adr/0015-exec-errors-and-shell-fallback.md)。
+[兼容性决策](../adr/0006-linux-compatibility.md)。
 
 ## 官方盘解释器路径适配
 
@@ -105,9 +107,30 @@ PT_INTERP 精确匹配当前架构的已知名称时，才使用下表中的镜�
 `/lib/ld-musl-riscv64-sf.so.1`、LA`/lib64/ld-musl-loongarch-lp64d.so.1`均指向本盘
 `/musl/lib/libc.so`。目标machine/flags及入口=_dlstart已逐架构核验，不是新增内核通配alias。
 glibc dynamic显式以`LD_LIBRARY_PATH=/glibc/lib`启动原runner，这是新增运行环境。
-对象身份/拥有权及继承者EOF后清理见[负载契约](workload-probes.md#阶段8普通信号等待与原libctest小集合)。
-官方盘和原测例不改；两架构musl dynamic五项已通过，glibc仍有真实mmap首阻塞。
-该结果不能推导完整动态链接器或ext4 mmap已实现，逐版本证据见[状态表](official-test-status.md)。
+对象身份/拥有权及继承者EOF后清理见[负载契约](workload-probes.md#完整libctest与窄回归)。
+官方盘和原测例不改；阶段8当时两架构musl dynamic五项通过，glibc有真实mmap首阻塞。
+阶段10已补真实映射并运行完整原libctest清单，不能将历史失败当作
+当前仍未实现。逐版本/资源的真实结果见[状态表](official-test-status.md)，仍非完整Linux loader。
+
+## 当前执行文件与无shebang回退
+
+进程持有真实只读exe file引用，native pin inode、ext4 pin实际volume/inode；fork共享该引用，
+成功exec在旧mm清理前准备候选并于提交后替换，失败保持旧身份，退出锁外释放。
+候选file对象受NFILE容量约束，满时ENFILE且原mm/fd/身份不变。
+最终ELF（脚本的解释器）才是exe对象，PT_INTERP不替换主程序身份；路径仅用于展示。
+
+`/proc/self/exe`或自身数字PID/exe由open/exec直接取得该对象，rename/unlink/同名新inode
+不能把它改指到另一个文件；open有独立位置，readlink短缓冲按真实字节截断而不补NUL。
+原名失效时显示` (deleted)`，未能表达native规范路径时显示操作EOPNOTSUPP；对象操作仍可用。
+其他PID/exe、O_PATH和完整proc权限模型未实现。此引用保证对象生命周期，不是原生文件
+历史内容快照，也未扩展为全局执行文本写入互斥。
+
+原有普通/相对/普通symlink路径保留既有规范化AT_EXECFN与脚本operand，仅proc magic
+执行保留展开前operand，避免把`/proc/self/exe`污染成当前数字PID路径。
+BusyBox ash遇真实ENOEXEC后可以exec自身来解释原无shebang脚本；内核仍拒绝任意非ELF/
+非shebang文本，不按测例文件名决定解释方式。LA盘内sh选择hush且不具同一回退，完整
+libctest启动器明确选同libc已核验ash，原脚本/原runner/原5秒均不变。
+设计修订见[兼容性决策](../adr/0006-linux-compatibility.md)，专项为选装linux_exe/exetest。
 
 ## 验证
 
@@ -122,4 +145,4 @@ CLOEXEC/信号/旧mm保留和OOM恢复，第三轮双架构4核通过；证据�
 
 后续文件映射和页保护扩展须保持旧镜像失败回滚、栈 / guard 保护、机器类型检查
 及解释器路径边界，并同步本页。文档校正依据见
-[ADR 0006](../adr/0006-linux-compatibility-validation.md)。
+[兼容性决策](../adr/0006-linux-compatibility.md)。

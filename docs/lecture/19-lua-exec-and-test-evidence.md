@@ -1,10 +1,10 @@
 # 第 19 讲：从 Lua 脚本启动失败，理解 exec、时间与测试证据
 
-[讲义目录](README.md) · [上一篇：basic 与 BusyBox](18-basic-and-busybox.md) · [阶段 8 规划](../plans/stage-8-libctest-runner-and-dynamic-entry.md)
+[讲义目录](README.md) · [上一篇：basic 与 BusyBox](18-basic-and-busybox.md) · [下一讲：libctest与线上反馈](20-libctest-and-online-feedback.md)
 
-本讲解释阶段 7。源码版本边界沿用[第 16 讲](16-linux-compatibility-roadmap.md)：
-阶段 6、7 的必要源码尚未提交，不能只凭 HEAD 判断功能。具体限制见
-[ELF 契约](../spec/linux-dynamic-elf.md)、[ADR0015](../adr/0015-exec-errors-and-shell-fallback.md)；
+本讲解释阶段7的历史问题与交付；其后阶段8—10已继续补齐libctest链路，见[第20讲](20-libctest-and-online-feedback.md)。
+本轮将现有成果整合交接主目录，历史测试仍以当时源码快照为依据。具体限制见
+[ELF 契约](../spec/linux-dynamic-elf.md)、[兼容性决策](../adr/0006-linux-compatibility.md)；
 最新逐组合成绩统一查[状态表](../spec/official-test-status.md)。
 
 本讲希望你读完能回答：为什么 Lua 本身能运行，完整 Lua 脚本却失败？为什么
@@ -85,7 +85,8 @@ flowchart TD
 /proc/self/exe  → ENOENT
 ```
 
-盘中的回退还想重新执行 `/proc/self/exe`，而当前 proc 子集没有这个可执行身份接口。
+盘中的回退还想重新执行 `/proc/self/exe`，而阶段7当时没有这个可执行身份接口。
+阶段10后来加入真实执行对象pin，现支持self/自身数字PID的exe；详见第20讲，不能把此历史缺口当现状。
 阶段 7 没有为此扩成完整 proc 文件引用模型；原 test.sh 本身已有真实 `#!/bin/busybox sh`，
 因此实现通用、有界的 shebang，并由用户态建立正常的解释器链接。
 
@@ -135,7 +136,8 @@ Linux 沿用已有规范化结果；不是最后变成解释器 ELF 的路径，
 这里 dev/ino 是设备与文件实体的标识。路径字符串仍相同，不保证实体还是原来那个；
 这就是清理时还要查身份的原因。
 
-主文件和解释器都保持 native/ext4 普通文件、至少一个执行位等限制；proc/FAT 仍拒绝执行。
+主文件和解释器都保持native/ext4普通文件、至少一个执行位等限制；一般proc/FAT仍拒绝执行。
+阶段10仅为self/自身数字PID exe增加真实对象magic入口，不是允许任意proc文件执行。
 后端检查在预留原生文件日志空间之前，避免与 FAT 卸载的锁顺序相反。
 shebang 和 PT_INTERP 在同一 namespace 锁内解析、检查、打开；主 exec 路径仍是先规范化、
 再锁内检查/打开的两阶段模型，不宣称整次路径查找原子。
@@ -195,11 +197,12 @@ NUL 字节读回和删除后 ENOENT，sin 使用明确的 `1e-12` 容差，排�
 
 [lua.py](../../scripts/boot/lua.py)拒绝缺项、重复、错序、错误 libc、补充失败和非零 launcher。
 [submission.py](../../scripts/boot/submission.py)还检查每个记录只属于一个正确套件片段，
-全局六组顺序和完整汇总都一致。不能只抽取一段正确正文，把多出来的失败或组外记录丢掉。
+阶段7全局六组顺序和完整汇总都一致；阶段10后扩为含libctest的八组。不能只抽取一段正确正文，把多出来的失败或组外记录丢掉。
 
 ## 9. 平台提交也是完整调用链的一部分
 
-当前[contest](../../user/contest.c)顺序执行 basic 两组、BusyBox 两组、Lua 两组，
+阶段7的[contest](../../user/contest.c)顺序执行basic两组、BusyBox两组、Lua两组；
+当前又加入libctest两组，原脚本与生命周期见第20讲。
 [init](../../user/init.c)在 runner 结束后同步并关机。basic 每项、BusyBox 每组、Lua 每组
 分别有既定 watchdog；超时停止整轮，避免残余后代与后续测例混跑。
 
@@ -220,6 +223,7 @@ libctest 不只是一堆独立程序。原 `runtest.exe` 会创建子进程、�
 内核 exec 拒绝和 loader 启动失败。原 runner 源码还有“打印 Pass! 后仍 return 1”的约定，
 下阶段必须按照其 Pass!/FAIL、信号和超时协议判断。
 
-这些是阶段7已有证据和未解问题。[阶段 8 计划](../plans/stage-8-libctest-runner-and-dynamic-entry.md)
-将其拆成可单独验证的增量。本讲初写时只做讲义与规划；随后用户已明确启动阶段8，137的
-新增实现、原runner结果与尚需处理的依赖以该计划为准，不追写成阶段7已经具备的能力。
+这些是阶段7当时的证据与问题。随后阶段8—10补137、资源/随机、glibc映射和执行文件身份，
+已经完整执行四组合原清单，但仍有线程/socket等真实失败。后续说明见
+[第20讲](20-libctest-and-online-feedback.md)及[统一阶段总结](../plans/README.md)，
+下一功能阶段见[计划](../plans/next-stage-linux-compatibility.md)，不追写成阶段7已有能力。

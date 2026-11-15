@@ -164,7 +164,7 @@ WSL 如果默认 `docker` 不可用，要先按本机情况设置 `DOCKER_BIN`�
 每个测试的结果应绑定实际源码和镜像 ID，不能凭“用了同一个 tag”认定版本没变。
 
 上述目录说明对应日常 `make build`。平台 `make all` 另用
-`build/submission/<profile>/`，其中 init 会自动运行 basic 后关机，不能混用
+`build/submission/<profile>/`，其中init会自动运行basic→BusyBox→Lua→完整libctest后关机，不能混用
 日常磁盘顺序；具体要求见[平台提交契约](../spec/platform-submission.md)。
 
 ## 9. 脚本变化也要看语义

@@ -105,7 +105,7 @@
 常用入口（执行前阅读脚本参数与所选测试范围）：
 
 - 容器内交互构建：`make build PROFILE=riscv-qemu`、`make build PROFILE=loongarch-qemu`；
-  `make all` 独立构建并导出两套平台 ELF/辅助盘，启动后串行运行basic、完整BusyBox与Lua并关机，实际验收状态查阶段计划。
+  `make all`独立构建并导出两套平台ELF/辅助盘，启动后串行运行basic、BusyBox、Lua与完整libctest清单并关机；接入不等于全部通过，实际验收查阶段计划。
 - 平台交付验收：`bash scripts/boot/docker-submission.sh <RV官方盘> <LA官方盘>`，核对实际分组、磁盘顺序和无输入执行。
 - 指定画像运行：`scripts/boot/docker-smoke.sh`；通过 `--commands`、`--cpus` 和 `--bootargs` 选择相关检查。
 - 入口完整验收：`scripts/firmware-entry-test.sh`；官方 basic：`scripts/boot/docker-basic.sh <profile> <镜像路径>`。
@@ -132,7 +132,7 @@
   总线示例，不把日常强制 modern 的 RV 配置当作平台默认配置。软件只读访问不要求设备宣告只读能力。
 - 启动后无需人工输入即可接入官方盘并串行执行本次支持范围内的真实测例；保持脚本规定的组标记、
   libc 后缀及输出格式，结束后主动关机。官方允许跳过未支持项，但必须如实记录未运行、不计为通过。
-  当前固定basic、BusyBox与Lua清单仅表示本项目接入范围，不代表官方仅要求这三组，也不宣称扫描运行全部套件。
+  当前basic、BusyBox、Lua和libctest清单仅表示本项目接入范围，不代表官方仅要求这四组，也不宣称扫描运行全部套件。
 - 提交模式的诊断输出不得破坏测例正文及官方评分器要求的行位置；区分程序退出码、本地语义验证
   和官方断言得分。保留真实错误返回，不用伪造成功、删除有效断言或放宽验证器掩盖问题。
 - 影响提交链路的变更及阶段最终候选须按已有契约运行 `scripts/boot/docker-submission.sh`，

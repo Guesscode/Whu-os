@@ -16,7 +16,10 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 ## Linux 已分派接口
 
-阶段8新增137、只读261及278后分派表共 **62个入口**（A+B为61、137轮为60、阶段6G为59、阶段5B为32）；278专项、原static20及约定保基线/两版平台验收通过，glibc dynamic仍映射受阻，见[当前状态](official-test-status.md)。相同函数可承接多个入口，例如 `exit` 与
+分派表共 **67个入口**（阶段10新增4个固定root身份查询及pread64；阶段8为62、A+B为61、
+137轮为60、阶段6G为59、阶段5B为32）。阶段10还在既有mmap/mprotect/prlimit等入口
+补真实语义，不因扩展能力重复计算syscall数量；
+历史小集合和最新全量结果分别见[当前状态](official-test-status.md)。相同函数可承接多个入口，例如 `exit` 与
 `exit_group`，两者不意味着已经实现线程组。
 
 | 编号 | 调用 | 当前能力与限制 |
@@ -34,6 +37,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 63、64 | `read`、`write` | 使用真实文件 / 管道 / 设备后端；ext4 只读；部分后端错误统一折算，尚非完整 Linux 错误细分 |
 | 73 | `ppoll` | 实际fd就绪、逐槽revents、单调超时和临时mask；观察延迟至多一个现有tick，详见下节 |
 | 62、65、66 | `lseek`、`readv`、`writev` | 普通文件 / 管道向量 I/O、共享偏移及部分完成；管道不可 seek，设备多 iovec readv 不支持 |
+| 67 | `pread64` | 真实位置读取，保持共享OFD位置；支持既有可seek后端，流为ESPIPE，边界与前缀见下节 |
 | 36、38、78、276 | `symlinkat`、`renameat`、`readlinkat`、`renameat2` | 通用链接与原生目录 / 文件原子 rename；renameat2 仅 0 / NOREPLACE，跨后端 EXDEV、下层迁移不支持 |
 | 48、79、88 | `faccessat`、`newfstatat`、`utimensat` | raw faccessat 旧三参 ABI；root 单用户检查、持久 mode/time、NOFOLLOW / EMPTY_PATH，见下节 |
 | 80、291 | `fstat`、`statx` | 转换原生 / ext4 元数据；`statx` 支持限定 path / fd / flags，不能外推完整身份、时间戳或文件系统能力 |
@@ -48,14 +52,15 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 153 | `times` | 基于进程 tick 统计转换为 Linux 时钟单位，精度受内核调度 tick 限制 |
 | 160 | `uname` | 返回当前架构及兼容 ABI 标识，不表示内核源自所报 Linux 版本 |
 | 172、173 | `getpid`、`getppid` | 读取进程及父进程身份 |
+| 174—177 | `getuid`、`geteuid`、`getgid`、`getegid` | 暴露既有单用户模型的真实固定root身份0；无身份setter、set-id exec或能力切换，不宣称多用户凭据 |
 | 214 | `brk` | 堆位于镜像 / 解释器 / 栈之后，增长上限 32 MiB；失败返回原 break |
 | 215 | `munmap` | 解除 mmap 区域，支持部分解除及区间拆分；不解除 ELF / 堆 / 栈 |
 | 220 | `clone` | 接受SIGCHLD及CHILD_SETTID/CLEARTID组合，复制独立地址空间；16字节对齐新栈，无CLONE_VM/线程；child_tid槽RV=a4、LA=a3 |
 | 221 | `execve` | 支持 path / argv / envp、ELF及最多4层有界shebang；保留路径/格式/权限/I/O/分配/参数错误，详见[ELF契约](linux-dynamic-elf.md#脚本与错误返回) |
-| 222 | `mmap` | 受限匿名私有映射及原生普通文件的 PRIVATE / SHARED，详见下节 |
-| 226 | `mprotect` | 真实修改已有用户页的 R/RW/RX/RWX，预检、共享写回、VMA 拆分及架构同步；验收状态见[阶段 5](elf-and-page-protection.md) |
+| 222 | `mmap` | 匿名PRIVATE、原生PRIVATE/SHARED、ext4 PRIVATE；支持受限MAP_FIXED、NONE及EOF洞，详见下节 |
+| 226 | `mprotect` | 真实修改已有用户页的NONE/R/RW/RX/RWX，预检、共享写回、VMA拆分及架构同步；契约见[页保护](elf-and-page-protection.md) |
 | 260 | `wait4` | 支持正pid/-1、WNOHANG/WUNTRACED/WCONTINUED、真实signal/stop/continue状态；不支持进程组或非空rusage |
-| 261 | `prlimit64` | 只读当前进程STACK固定策略上限查询，cur/max均64KiB；设置、他PID及其他有效资源不支持，详见下节 |
+| 261 | `prlimit64` | 当前进程STACK固定64KiB只读查询及真实NOFILE查询/设置；他PID及其他资源仍不支持，详见下节 |
 | 278 | `getrandom` | 真实DTB种子/ChaCha20独立public域，支持flags0/1，单次最多256字节，按页返回真实copyout前缀；不含熵池/重播种，详见下节 |
 
 `set_robust_list`（99）仍未实现；
@@ -63,9 +68,11 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 ### 只读固定栈上限查询
 
-`prlimit64(pid, resource, new, old)`当前只实现pid=0/self、resource=3、new=NULL。
+`prlimit64(pid, resource, new, old)`支持pid=0/self；resource=3仅接受new=NULL，
+resource=7的描述符设置见下一节（阶段10已完成双架构专项和原完整清单验证）。
 pid取低32位有符号值，resource取低32位无符号值；资源编号不在0—15或负PID先EINVAL。
-其后其他有效资源、其他PID或new非NULL一律EOPNOTSUPP，拒绝时不访问任何new/old指针。
+其后除resource=7以外的其他有效资源、其他PID或resource=3的new非NULL一律
+EOPNOTSUPP，拒绝时不访问任何new/old指针。
 支持的查询old=NULL可返回0；否则输出两个连续uint64 cur/max（16字节），值均为
 `LINUX_USERSTACK * PGSIZE`，输出失败EFAULT。跨页失败可能已写前缀，不承诺原子copyout。
 
@@ -73,10 +80,25 @@ pid取低32位有符号值，resource取低32位无符号值；资源编号不�
 总量。exec实际分配16页及guard，Linux fault不自动补栈洞；旧ff/2私有ABI_LINUX仍只有
 一页，小于此cap且不自动增长。固定策略无可变状态，fork和exec不会改变查询值；没有完整
 rlimit设置/权限模型。Linux完整261会先读new并按其进程查找规则报错，本子集的拒绝优先级
-不冒充完整Linux顺序；参考及取舍见[ADR0017](../adr/0017-fixed-stack-query-and-runtime-bindings.md)。
+不冒充完整Linux顺序；参考及取舍见[兼容性决策](../adr/0006-linux-compatibility.md)。
 
 原libctest helper要求100KiB，高于此真实hard cap时自己返回-1，原start忽略该结果；
 本实现不修改runner、不宣称设置100KiB。原五项是否通过仍由完整runner实际协议决定。
+
+### 描述符数量限制（阶段10）
+
+resource=7（RLIMIT_NOFILE）支持查询和设置本进程的soft/hard limit，初值均为NOFILE=128。
+fork复制两值，成功/失败exec保留；降低上限不关闭已有高编号fd，现有fd仍可读写/关闭。
+open/pipe/dup通过共同分配入口只选择小于soft的fd，耗尽返回EMFILE；dup3目标达到soft
+返回EBADF，F_DUPFD/F_DUPFD_CLOEXEC的起点达到soft返回EINVAL。正常原生分配也遵守该进程限制。
+
+输入输出均为16字节LP64结构。先copyin新值再验证，cur>max返回EINVAL，max>128或
+提高本进程已降低的hard返回EPERM；当前没有CAP_SYS_RESOURCE提权或跨进程设置模型。
+new/old可以指向同一结构，返回变更前的值。输出失败时不提交新限制，copyout仍可留下
+输出前缀；任一失败不修改限制。new=NULL为纯查询，old=NULL不输出，不支持的资源仍明确拒绝。
+这不是完整Linux资源管理，未实现CPU/AS/NPROC等其他limit或可增长栈。
+对应测试为`linux_rlimittest`的nofile部分和原libctest `rlimit_open_files`；
+本节只描述当前源码，实测状态与版本见[阶段10](../plans/README.md)。
 
 ### 有界boot-seeded随机字节
 
@@ -94,7 +116,7 @@ flags合法后，length0不访问buffer/不消费状态；其他请求最多真�
 
 实现不写libc errno、不按测例名或固定8字节成功分支；恢复真实getrandom后，RV glibc
 启动路径不再新产生errno38，原clock调用及原断言保持。依据及限制见
-[ADR0018](../adr/0018-dtb-seeded-getrandom.md)，源码/实测绑定见阶段8第10.9节以后。
+[兼容性决策](../adr/0006-linux-compatibility.md)，源码/实测绑定见[测试表](official-test-status.md)。
 
 `proc.cloexec[]` 是描述符独立的标志，fork 复制，普通 dup / F_DUPFD 清新描述符标志；
 F_DUPFD_CLOEXEC、dup3(O_CLOEXEC)、pipe2(O_CLOEXEC) 设置新标志。
@@ -109,7 +131,7 @@ NONBLOCK 管道无数据 / 空间返回 EAGAIN，至多512字节 pipe writev 作
 
 ## 信号、进程与可中断等待
 
-信号定点、旧回归与完整shell均有双架构实测；逐轮快照及最终候选结果见[阶段计划](../plans/stage-6-basic-and-busybox.md)。
+信号定点、旧回归与完整shell均有双架构实测；逐轮快照及最终候选结果见[阶段计划](../plans/README.md)。
 canonical action、mask和pending由proc.lock保护，fork继承action/mask、pending从空开始；
 成功exec重置caught处置、保留ignore/mask/pending、重置方言/临时状态，失败exec不改变它们。
 原生/私有ELF转入时同样清除旧Linux handler，不能按原调用者ABI跳入旧地址。
@@ -167,7 +189,7 @@ NULL timeout无限，零值无目标时EAGAIN（已有目标优先取走）；�
 选择/消费与登记chan共用proc.lock，有限等待遵守tickslock→proc.lock；复用入队清chan及
 sleep最后检查，没有新等待框架。首轮双架构4CPU137/旧133/signal通过，精确快照及局限见
 `logs/run/stage8-timedwait-probe-4vh4qrc5/verification.json`；全阶段结果见
-[阶段8](../plans/stage-8-libctest-runner-and-dynamic-entry.md)，决策见[ADR0016](../adr/0016-synchronous-signal-wait.md)。
+[阶段8](../plans/README.md)，决策见[兼容性决策](../adr/0006-linux-compatibility.md)。
 
 ## 文件、路径与持久元数据
 
@@ -193,15 +215,37 @@ clock_nanosleep仅clock0/1、flags0/TIMER_ABSTIME，其他clock/flag为EINVAL；
 已逝时间，绝对等待与相应clock_gettime同源。相对EINTR写剩余，绝对模式忽略remaining，
 两者均不受SA_RESTART重启。源码接入和客体验收进度分别见阶段6计划。
 
+### 64位文件位置与pread64（阶段10）
+
+共享open-file description的off为uint64，但有效位置限定0..INT64_MAX。
+lseek的SET/CUR/END在加减前检查：负结果EINVAL，超出有效范围EOVERFLOW，失败不改位置。
+允许在普通文件上定位到4GiB以上；这不是扩大原生文件容量或新增稀疏洞写入。
+native读取先判断真实EOF再转成readi的32位偏移，越EOF读0，不绕回低位；
+写入仍遵守原生文件上限和原有拒洞规则，native目录超32位cookie的getdents明确EINVAL。
+ext4/FAT/块盘维持真实后端容量，不能把64位位置解释为无界数据存储。
+
+pread64使用LP64四参数fd/buffer/count/offset，count沿read上限0x7ffff000处理，
+拒绝负offset和溢出地址；只对支持seek的native/ext4/proc/FAT/实际块设备提供位置读取。
+pipe、console/RTC/null/zero等流仍ESPIPE。可中断OFD锁覆盖保存位置、真实读取和无条件恢复，
+所有read/write/vector/seek/getdents位置消费者使用同一锁；当前无CLONE_FILES/共享mm线程，
+dup/fork同OFD的并发操作也不会观察临时位置。错误、EOF与短读均保留原共享位置。
+后续线程阶段须重新核对fdget及锁序，不把现有证明直接外推并发close。
+
+坏用户页返回EFAULT或已复制的真实前缀，锁等待中断保留既有ERESTARTSYS语义。
+`linux_pread`/`linux_preadtest`为选装专项，覆盖位置保持、边界、dup/fork并发、
+EOF/拒洞及真实后端；host模型不等于guest锁等待EINTR已验证。原fflush_exit/lseek_large
+保持原断言，实际快照与结果见[阶段10](../plans/README.md)。
+
 ## 内存边界
 
 `brk` 在 fork 中继承，成功 exec 后重置；分配失败返回原 break。匿名 `mmap`
 支持 flags=`MAP_PRIVATE | MAP_ANONYMOUS`（0x22）、fd=-1、offset=0，允许忽略
-非固定地址提示。单次长度不超过 32 MiB，保护位仅可包含 R/W/X 且必须可读。
+非固定地址提示。单次长度不超过32MiB，保护支持NONE或含R的R/W/X组合。
 每进程最多 32 个映射区间，立即分配，在堆预留区之后寻找可用空洞；`munmap` 支持
 部分解除、拆分和空洞复用，fork / exec / exit 维护其生命周期。阶段 2B 支持原生
-普通文件的私有 / 共享映射，全局最多 128 个共享页；只读 ext4 文件映射、msync、
-映射中截断及完整 EOF / SIGBUS 语义仍未支持。边界与错误码见
+普通文件的私有/共享映射，全局最多128个共享页；阶段10新增只读ext4 PRIVATE、
+受限MAP_FIXED和兼容DENYWRITE，ext4 EOF后整页真实SIGBUS。原生文件仍拒绝超EOF映射，
+msync、映射中截断、匿名SHARED/共享mm线程仍未支持。边界与错误码见
 [映射契约](linux-memory-mapping.md)。
 
 Linux 文件短写返回实际已写字节数；原生 xv6 inode 写在 syscall 边界保持短写返回
@@ -246,12 +290,13 @@ Linux 栈大小调整而改变。
 官方 basic 则分别报告两架构、两套 libc 的实际结果，不能用上述原生探针替代。
 
 新增 syscall 时必须同时维护分派、参数 / 错误码、底层生命周期、对应测试及本表。
-阶段 0 的能力核对和验证器变更见 [ADR 0006](../adr/0006-linux-compatibility-validation.md)
-与[阶段计划](../plans/stage-0-validation.md)。
+阶段 0 的能力核对和验证器变更见 [兼容性决策](../adr/0006-linux-compatibility.md)
+与[阶段计划](../plans/README.md)。
 
 ## 系统观察与设备
 
-proc只提供实际BusyBox所需root/PID目录、PID/stat(字段1–24)、meminfo、mounts。每open一页
+proc提供root/PID目录、PID/stat(字段1–24)、meminfo、mounts，以及当前self/exe链接。
+普通文本/目录每open一页
 稳定快照，dup/fork共享偏移，最后close释放；cmdline未实现，用户程序以真实comm回退。
 PID/PPID/state来自进程表，VM/RSS由当前独立mm owner在exec/fork/brk/mmap/munmap等变更后
 发布，页表递归使用实际PTLEVELS，观察者不跨CPU读取正在变更的PTE。native sbrk成功增长设置
@@ -259,6 +304,14 @@ vm_bytes=PGROUNDUP(new_sz)，仅eager将resident_pages增加
 (PGROUNDUP(new_sz)-PGROUNDUP(old_sz))/PGSIZE；lazy增长RSS不变，实际fault成功后再增加1；
 shrink对可能混有lazy hole的页表重新计数，失败及零增量不改统计。exec/fork等仍从真实PTE发布。
 无进程组/session/controlling tty或fault accounting模型的字段为0，tpgid=-1；不是完整procfs。
+
+`/proc/self`动态指向当前PID目录；self或本进程数字PID的exe为真实执行对象magic link。
+native inode/ext4 volume+inode由独立file引用pin住，fork继承、成功exec替换、失败保留、
+退出在proc锁外释放；新exec候选受NFILE限制，耗尽ENFILE并保留旧镜像/对象。
+open返回独立位置的真实文件描述，exec从对象读取，rename/unlink/同名替换不改变对象身份。
+readlink显示被维护的实际路径，原名已删除/替换时加` (deleted)`；未知native规范名时
+EOPNOTSUPP，仍可按对象open/exec。其他活PID/exe未提供授权模型，EOPNOTSUPP；
+O_PATH未扩展。普通路径保持原AT_EXECFN规范化，proc magic保留展开前执行operand。
 
 sysinfo LP64为112字节，mem_unit4096，total/free取真实allocator managed/free页；
 无swap/shmem/highmem模型，对应0。MemAvailable保守等于free，不把尚不可回收的共享文件cache
@@ -270,7 +323,10 @@ printk独立4096字节ring只收内核输出，不截获consputc用户stdout；s
 /dev/null为major2/minor0，真实丢弃write/EOF read且无需解引用buffer；/dev/tty为既有console
 major1/minor0，未知terminal ioctl ENOTTY，不伪造TTY；/dev/rtc和rtc0为major3/minor0，
 RTC_RD_TIME九int/36字节取boot_realtime_ns校准UTC。RTC仅只读ioctl、不提供event stream/写时钟，
-console/RTC NONBLOCK不支持，null允许。节点check/poll/ioctl均按实际major/minor，不能按文件名
+console/RTC NONBLOCK不支持，null/zero允许。`/dev/zero`为实际major5/minor0节点，
+read按用户页复制真实零字节、后续坏页返回已完成前缀；无进展EFAULT，零长度不访问buffer。
+支持普通信号中断/重启，write与null一样真实丢弃且不读取源；poll可立即读写，未知ioctl ENOTTY。
+不支持zero文件映射或seek/pread，不把零字节当随机源。节点check/poll/ioctl均按实际major/minor，不能按文件名
 返回假设备；字符节点rdev编码真实身份，逻辑块设备见挂载契约。
 
 阶段6G实测RV ash wait还要求133 rt_sigsuspend；已实现并通过双架构定点及旧signal回归，

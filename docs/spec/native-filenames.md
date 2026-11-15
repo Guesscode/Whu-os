@@ -1,7 +1,7 @@
 # 原生文件系统名称与目录项契约
 
-状态：阶段 1 名称支持已验收；阶段 6D 元数据格式 v3 已接入，当前验收见阶段6计划。设计见 [ADR 0007](../adr/0007-native-long-filenames.md)，
-范围及验收见[阶段计划](../plans/stage-1-long-filenames.md)。
+状态：阶段 1 名称支持已验收；阶段 6D 元数据格式 v3 已接入，当前验收见[测试表](official-test-status.md)。设计见 [兼容性决策](../adr/0006-linux-compatibility.md)，
+范围及验收见[阶段计划](../plans/README.md)。
 
 ## 格式与边界
 
@@ -35,7 +35,7 @@ FSSIZE仍2000个1024字节块、inode数200，inode区增加13块。专项`linux
 向量I/O、并发管道/创建、持久属性和namespace；显式`--persist-prepare`/`--persist-check`
 必须在同一私有可写副本上跨两次启动运行，不能用关闭后重开代替重启持久证据。
 旧格式脚本现分别测试V1/V2，源盘前后散列不变。当前源码证据见
-[阶段6](../plans/stage-6-basic-and-busybox.md)，以下阶段1表格为历史快照，不代表v3验收。
+[阶段6](../plans/README.md)，具体历史快照不替代当前v3与默认盘验收。
 
 ## 回归与验收状态
 
@@ -49,28 +49,5 @@ FSSIZE仍2000个1024字节块、inode数200，inode区增加13块。专项`linux
   在 Docker 构建后运行，复制新盘并仅改 magic，确认内核在目录访问前拒绝；原盘散列不变。
 - 双架构官方 basic 和基础回归。
 
-2026-11-13 使用 `zhouzhouyi/os-contest:20260510`（镜像 ID 见总体计划），在阶段 1
-独立暂存树快照中完成以下验证，不依赖后续 VM 功能：
-
-| 测试 | RISC-V | LoongArch |
-| --- | --- | --- |
-| 官方 basic | 56/64，新增 musl/glibc openat | 56/64，新增 musl/glibc openat |
-| 原通过身份 | 54/54 保留 | 54/54 保留 |
-| 四核用户回归 | linux_names、abi_test、linux_static、linux_dyn、fp_test、usertests -q 通过 | 同左 |
-| mkfs | 长名边界、不覆盖及并发原子发布通过 | 同左 |
-| 旧 magic 隔离副本 | 预期 panic，源盘散列不变 | 同左 |
-
-容器内先运行 `make -j4 build PROFILE=<profile>`，然后运行上述
-`test-mkfs-atomic.sh` 和 `native-fs-test.py`；用户回归使用
-`python scripts/boot/smoke.py --profile <profile> --cpus 4 --commands
-linux_names,abi_test,linux_static,linux_dyn,fp_test,'usertests -q' --logs <目录>`。
-basic 使用 `bash scripts/boot/docker-basic.sh <profile> <对应官方盘>`。
-
-日志均归入当前 worktree 的 `logs/run/stage1/`：
-
-- `basic-docker-riscv-qemu-zmFk5Mz6`、`basic-docker-loongarch-qemu-1aOHpEum`：
-  逐项结果、原通过对照和官方盘测试前后散列。
-- `native-format/`：两画像构建、mkfs、格式拒绝和四核 smoke 日志。
-
-basic 仍有每架构 6 项非零退出及 2 项验证失败，属于尚未完成的映射和挂载。
-完整入口矩阵在最终集成后执行；本阶段结果不能外推完整 Linux 文件系统支持。
+当前快照、默认盘压力与官方openat等原断言结果统一见[测试表](official-test-status.md)。
+旧阶段1的56/64只是历史，不代表加入映射与挂载后的当前basic结果。

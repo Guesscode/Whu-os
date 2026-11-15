@@ -1,52 +1,40 @@
-# 开发计划与阶段状态
+# 阶段成果与继续开发入口
 
-## 已有阶段成果
+## 已完成的阶段
 
-下表描述来源分支已完成的工作，合并后的重新验收见下一节。
-
-| 阶段计划 | 状态与边界 | ADR / spec |
+| 阶段 | 实际修改 | 当前边界 |
 | --- | --- | --- |
-| [0：验证与 ABI](stage-0-validation.md) | 完成；验证器、ABI 契约和双架构连续模式 | [ADR 0006](../adr/0006-linux-compatibility-validation.md) / [ABI](../spec/syscall-abi.md)、[basic](../spec/basic-compatibility.md) |
-| [1：长文件名](stage-1-long-filenames.md) | 完成；原生文件名上限 62 字节，更新磁盘格式 | [ADR 0007](../adr/0007-native-long-filenames.md) / [名称契约](../spec/native-filenames.md) |
-| [2A：区间与 munmap](stage-2a-mapping-regions.md) | 完成；VMA 登记与解除映射 | [ADR 0008](../adr/0008-linux-mapping-regions.md) / [映射契约](../spec/linux-memory-mapping.md) |
-| [2B：文件映射](stage-2b-file-mapping.md) | 完成；PRIVATE / SHARED、写回和引用回收 | [ADR 0009](../adr/0009-file-mapping-shared-pages.md) / [映射契约](../spec/linux-memory-mapping.md) |
-| [3：挂载前提](stage-3-mount-prerequisites.md) | 调查完成；按阶段决定暂缓 mount / umount 实现 | [ADR 0010](../adr/0010-mount-resource-boundary.md) / [资源边界](../spec/mount-resources.md) |
-| [4：实际负载探针](stage-4-workload-probes.md) | 调查完成；历史 RV 4/8、LA 0/8，并非 BusyBox 全通过 | [ADR 0011](../adr/0011-workload-driven-abi.md) / [探针结果](../spec/workload-probes.md) |
-| [5：稀疏 ELF 与页保护](stage-5-elf-and-page-protection.md) | 来源版本 的草案一并保留；待审阅、未实施 | [拟议 ADR 0012](../adr/0012-sparse-elf-and-page-protection.md) / [拟议契约](../spec/elf-and-page-protection.md) |
+| 0：判定与ABI | 按原正文验证mmap/munmap/mount/umount，补双架构连续运行，核对真实调用链 | exit0、存在分派或打印success都不能单独证明通过 |
+| 1：长名 | 原生目录项支持62字节名称，升级文件系统格式，协调mkfs/查找/getdents | 不静默读取旧格式，不声称完整Linux文件名模型 |
+| 2A：映射区间 | 独立VMA、匿名PRIVATE、munmap拆分/空洞复用和回滚 | 每进程32项，保留ELF/堆/栈边界 |
+| 2B：文件映射 | 原生PRIVATE/SHARED、共享物理页、read/write可见性与写回引用 | 全局128个共享页；无msync、后台写回或共享mm线程 |
+| 3：挂载调查 | 核对官方设备、分区和FAT资源，当时暂缓实施 | 后来由阶段6交付真实FAT16，不再把调查状态写成现状 |
+| 4：实际负载 | 用真实BusyBox发现LA高地址连续分配及glibc页保护/入口问题 | 小探针成绩属于历史，不代替完整脚本 |
+| 5：ELF与保护 | 稀疏LOAD、真实DTB种子/ChaCha20的AT_RANDOM、页保护与拷贝权限 | 保持原虚拟地址、真实guard、失败回滚与架构同步；LA完整NX仍有环境限制 |
+| 6：basic/BusyBox | 修复标准ELF入口寄存器、共享OFD/CLOEXEC、进程/信号/等待、时间、文件/设备/真实FAT16挂载；原脚本与补充语义接通 | basic四组合各32程序/102原断言；BusyBox55记录完整，参考评分54/55 |
+| 7：Lua/exec | 细分exec错误、有界shebang、真实运行库路径、时钟与嵌套脚本 | Lua各9/9；shell回退由实际BusyBox决定 |
+| 8：原libctest入口 | 137同步信号等待、固定64KiB栈查询、资源生命周期、有界真实getrandom278 | AT_RANDOM与278独立随机域；无熵池/重播种；不是完整资源限制模型 |
+| 9：线上热点 | 实测inode/buffer锁释放后的空wakeup扫描；增加prepared-waiter计数 | 私有匹配find54.483→10.746秒；不是新线上成绩，不迁入全局channel/Pipe优化 |
+| 10：完整libctest | ext4 PRIVATE、NONE/受限FIXED/EOF SIGBUS、真实proc exe、NOFILE/身份查询、pread64/64位OFD、zero、完整脚本及提交接线 | 原868次全部执行；独立691通过，平台两版692/691；线程/futex/socket仍未支持 |
 
-阶段 0—2B 原验收：验证器 12 组；两架构 basic 独立 / 连续各 60/64；入口矩阵 18/18。
-阶段 3、4 的“完成”指调查与边界说明，不能表述为挂载和全部实际负载已实现。
+阶段6的mount、阶段10的glibc映射已经实现，旧计划中的“仅规划/待实施”不是当前状态。
 
-## 本次整合验收
+## 必要文档各负责什么
 
-状态：整合验收完成。QEMU 9.2.1 / 10.0.2 平台测试均为两架构各 60/64、
-完整入口矩阵 18/18、四核专项、12 项验证器和新旧磁盘格式检查通过。
-实际命令与日志见[平台提交契约](../spec/platform-submission.md#兼容性阶段整合验收2026-11-14)。
-验收覆盖平台无交互提交、双架构 basic、多核长名 / 内存映射专项及完整入口矩阵。
-原生磁盘必须按新 `DIRSIZ` / FS magic 重建，不能把旧镜像当作新格式继续使用。
-本地 basic 验证与平台断言计分是不同口径，不据此承诺 GitLab 得分。
+- [最新测试表](../spec/official-test-status.md)：唯一的当前官方套件成绩、线上/本地差别、源码和证据绑定。
+- [ABI](../spec/syscall-abi.md)、[ELF](../spec/linux-dynamic-elf.md)、[内存映射](../spec/linux-memory-mapping.md)：真实接口、错误、生命周期与限制。
+- [设备与挂载](../spec/mount-resources.md)、[原生名称](../spec/native-filenames.md)、[睡眠锁](../spec/sleep-locks.md)：各主题必须维持的不变量。
+- [提交契约](../spec/platform-submission.md)、[测试资源](../spec/test-inventory.md)、[运行入口](../spec/workload-probes.md)：如何复现；官方外部要求另外保留来源。
+- [Linux兼容性决策](../adr/0006-linux-compatibility.md)：合并后的决策、理由和后果，不再复制每轮通过数。
+- [讲义](../lecture/README.md)：面向新手的解释，16—20讲覆盖阶段0—10。
+- [下一步计划](next-stage-linux-compatibility.md)：线程/futex与随后本机socket的拟议功能阶段；[讨论簿](discussion-issues.md)保留性能研究方向。
 
-## 后续起点
+## 当前测试如何理解
 
-先确认上述整合验收，再按阶段 5 草案审阅范围推进 5A 稀疏 ELF、5B 页保护。
-本次合并不自动批准或实施阶段 5，不恢复已暂缓的挂载，不顺带实现其他 Linux syscall。
-已知 `execve` 诊断输出影响官方行位置计分的问题仍在，见上述提交契约；本地通过数
-不能直接当成官方得分，这一输出适配问题应在后续平台提交前另行处理。
-`docs/templates/` 作为本地未跟踪模板保留，不纳入本次提交。
+最近内核实测发生于2026-11-15，固定Docker镜像与真实官方盘，阶段10产品为B240。
+本轮发布C240只清理两个选装专项的EOF空行，并对双架构实际构建产物与B比较；
+无新guest实跑，不借此声称在项目重新执行整轮QEMU。
+完整libctest及平台为A实际运行，最终B仅改未被原脚本执行的项目filetest断言；
+B另有专项/入口实跑，并有实际内核/调用ELF重建及平台资源布局绑定，范围详见状态表。
 
-## 阶段来源提交
-
-| 提交 | 内容 |
-| --- | --- |
-| `3f164bc` | 总体计划和阶段索引 |
-| `c9c0ad5` | 阶段 0 验证器与 ABI / ELF 契约 |
-| `8efe91d` | 阶段 1 长名与原生盘格式 |
-| `7b7e34b` | 阶段 2A VMA 与 munmap |
-| `186aec6` | 阶段 2B 文件共享映射及回收 |
-| `01cb4c5` | 双架构连续 basic 与源码取证 |
-| `f1ed694` | 阶段 3 挂载资源边界 |
-| `e0f97fe` | 阶段 4 BusyBox 探针与后续依赖 |
-
-历史版本与输入校验标识：
-
-- `7da9ccc`
+## 接续约束

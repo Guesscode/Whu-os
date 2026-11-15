@@ -18,8 +18,8 @@ shell 要打开文件，把标准输出接到文件，再创建管道和子进�
 basic 主要检查单项接口；BusyBox 是一个包含许多小工具和 shell 的真实可执行文件。
 完整脚本把接口组合起来，也会暴露“每个接口单独能调用，组合后生命周期不对”的问题。
 本讲按“进入用户程序 → 共享资源 → 等待与通知 → 文件和设备 → 执行整组测试”来读。
-阶段的实际起点、取证及决策见[阶段6计划](../plans/stage-6-basic-and-busybox.md)与
-[ADR0014](../adr/0014-basic-and-busybox-roadmap.md)。
+阶段的实际起点、取证及决策见[阶段6计划](../plans/README.md)与
+[兼容性决策](../adr/0006-linux-compatibility.md)。
 
 ## 2. 标准 Linux ELF 入口的 a0 为什么必须是 0
 
@@ -196,7 +196,7 @@ RTC 的 `RTC_RD_TIME` 从真实时间源转换出日历字段，目前不支持�
 [linux_mount.c](../../kernel/linux_mount.c)验证块节点和目标目录，再由[fat16.c](../../kernel/fat16.c)
 验证真实 BPB/FAT。发布后 `/mnt/a.txt` 路由到 FAT；若 FAT 中没有它，查找应失败，
 不能又从被覆盖目录找出同名文件。卸载撤销路由后，原目录才重新可见。
-这使历史 basic 缺少的 mount/umount 有真实资源可用；60→64属于[阶段6对应快照](../plans/stage-6-basic-and-busybox.md)的演进。
+这使历史 basic 缺少的 mount/umount 有真实资源可用；60→64属于[阶段6对应快照](../plans/README.md)的演进。
 
 ## 10. 为什么 close(fd) 之后 umount 仍可能 EBUSY
 
@@ -226,7 +226,7 @@ PID、PPID、状态来自进程表；未实现的 session、控制终端等模�
 VM 是映射的虚拟空间量，RSS 是实际驻留页数：只做 lazy 扩堆而尚未触页时，两者可以不同。
 当前 mm 的拥有者在 exec、fork、映射变更等完成后发布统计，观察者不跨核遍历正在释放的页表。
 阶段6曾测到逐页 sbrk 每次全扫产生二次成本；现在成功增长按新增页更新，lazy fault单独计入，
-收缩仍对真实 PTE 重数。原因、单次性能对照和历史 oracle 证据见[阶段6交接](../plans/stage-6-basic-and-busybox.md)。
+收缩仍对真实 PTE 重数。原因、单次性能对照和历史 oracle 证据见[阶段6交接](../plans/README.md)。
 
 sysinfo 用4KiB的 `mem_unit` 返回 allocator 的总页数/空闲页；`/proc/meminfo` 中的
 Buffers、Cached 分别反映实际只读块缓存和共享文件页。
@@ -259,7 +259,7 @@ Buffers、Cached 分别反映实际只读块缓存和共享文件页。
 [init](../../user/init.c)建立设备节点，日常模式启动 shell；提交模式启动
 [contest](../../user/contest.c)，回收孤儿进程，结束后 sync/poweroff。
 contest 按清单启动真正的测例并设置 watchdog；超时后停止后续套件，避免尚存后代干扰下一项。
-当前平台还接入阶段7的 Lua，详细执行顺序见[平台契约](../spec/platform-submission.md)。
+当前平台还接入阶段7的Lua及阶段10的完整libctest，详细执行顺序见[平台契约](../spec/platform-submission.md)。
 
 basic 使用[basic_prep.S](../../user/basic_prep.S)进入测例目录后 exec；
 [linux_suite](../../user/linux_suite.c)建立对应 libc 的 cwd/PATH，以真实 BusyBox shell 运行原脚本。
@@ -272,7 +272,7 @@ basic 使用[basic_prep.S](../../user/basic_prep.S)进入测例目录后 exec；
 完整执行、补充语义、参考评分各自保留含义，最新差异仍查[状态表](../spec/official-test-status.md)。
 
 最后，35MiB辅助盘不意味着原生测试获得了35MiB空间：原生p1仍只有2000块，32MiB新增空间属于FAT。
-以[阶段7冻结时](../plans/stage-7-lua-and-libctest-discovery.md)的 LA 默认构建为例，mkfs后余270块，启动创建 `/dev` 再用1块，
+以[阶段7冻结时](../plans/README.md)的 LA 默认构建为例，mkfs后余270块，启动创建 `/dev` 再用1块，
 `writebig`需要268个数据块和1个间接块。把所有诊断程序都塞进默认盘，就可能挤掉这个空间。
 [Makefile](../../Makefile)因此把设备、挂载、系统等较大的新诊断放入 `TEST_PROGRAMS` 选装；
 完整默认回归与选装诊断分别使用私有镜像，不能删除 writebig 断言或增加原生容量掩盖冲突。
