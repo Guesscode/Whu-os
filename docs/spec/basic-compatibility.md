@@ -4,6 +4,12 @@
 [双架构验收记录](firmware-dual-entry-validation.md)，镜像来源与只读核验见
 [测试资源清单](test-inventory.md)。
 
+阶段6已将真实FAT16挂载、文件/进程语义接入，两架构各64/64、每libc32/32通过；
+当前完整执行入口要求每个请求项都passed，原60项基线仍仅作历史身份回归。
+历史最终候选、独立/同次启动和平台证据见[阶段6验收与交接](../plans/stage-6-basic-and-busybox.md)；
+后续exec修改后的最新回归以[状态表](official-test-status.md)及[阶段7](../plans/stage-7-lua-and-libctest-discovery.md)为准。
+这表示当前固定官方盘的basic通过，不代表完整Linux文件系统或全部官方套件。
+
 2026-11-14 合并平台修复后的提交模式验收、源码快照及本地判定与官方评分的已知差异，
 见[整合验收](platform-submission.md#兼容性阶段整合验收2026-11-14)。下文阶段日志为历史证据，
 阶段 0—4 的原始日志保留在 `/home/sevailen/whu-os-linux-compat/logs/run/`。
@@ -33,8 +39,8 @@ bash scripts/boot/docker-basic.sh loongarch-qemu /path/to/oscomp-preliminary-loo
 ```
 
 运行器为每项切分串口输出、匹配真实子进程状态并等到 shell 返回；超时后停止发送
-后续命令并将其标为 `not-run`，避免混用输出。timeout / not-run / exec-failed 使
-执行入口返回非零；预期的已知能力失败仍由逐项基线比较器判断。此模式检查状态残留，
+后续命令并将其标为 `not-run`，避免混用输出。任何请求项未passed均使执行入口返回非零，
+旧基线保留60项不能掩盖mount/umount等新增验收失败。此模式检查状态残留，
 不代表多核同时执行测试。Docker basic / smoke 均记录镜像 ID 和实际源码散列。
 
 ## 入口阶段已归档结果

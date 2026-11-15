@@ -1,8 +1,9 @@
 # 测试资源与执行清单
 
 本文区分“磁盘中有什么”和“内核实际运行通过什么”。资源清单工具只读镜像，
-不启动测例；执行结果见[双架构验收](firmware-dual-entry-validation.md)和
-[basic 兼容性](basic-compatibility.md)。
+不启动测例。服务器与本地测试集相同，当前各套件的最新通过情况统一维护在
+[官方测试集最新状态表](official-test-status.md)；本页保留资源、来源及执行入口。
+细节见[双架构验收](firmware-dual-entry-validation.md)和[basic兼容性](basic-compatibility.md)。
 
 12 组官方测试的内容、原理、内核能力要求及开发优先级见
 [官方测试要求分析](official-test-requirements.md)，其中包含 basic 32 项逐项说明。
@@ -95,9 +96,10 @@ bash scripts/boot/docker-workloads.sh riscv-qemu images/oscomp-preliminary-riscv
 bash scripts/boot/docker-workloads.sh loongarch-qemu images/oscomp-preliminary-loongarch64.img
 ```
 
-官方盘在 Docker 和 QEMU 两层只读，脚本核对测试前后散列；原生文件系统使用
-QEMU snapshot。当前双架构各 60/64 basic 通过，独立 / 连续运行均已验证；详情与
-未支持项见兼容性文档。长名和 VM 专项使用 `linux_names`、`linux_vm`，后者覆盖
+官方源盘只读挂入Docker；QEMU按各运行器使用readonly或snapshot保护，并核对前后散列。
+原生文件系统使用独立QEMU snapshot。各架构/libc当前通过数、未运行项及对应源码快照以
+[最新状态表](official-test-status.md)为准；本页不再维护另一份当前成绩。
+长名和VM专项使用`linux_names`、`linux_vm`，后者覆盖
 共享页、生命周期、失败写入、容量与 OOM 回滚。BusyBox 探针结果见
 [负载契约](workload-probes.md)，不与 basic 数量混算。
 阶段 5 增加 `linux_sparse`（高地址 ELF、空洞、OOM/exec、AT_RANDOM 生命周期）和
@@ -112,3 +114,20 @@ smoke 的 `--commands` 选择；完整入口另增加 RFC 8439 向量并将 FDT 
 不携带 DWARF，保持原生盘 FSSIZE=2000 且容纳原 writebig；没有改官方盘或测试断言。
 磁盘中存在程序、清单工具成功、QEMU 进入 shell 和测试退出 0 都是不同证据，
 报告时必须分别表述。
+
+
+阶段7新增独立Lua入口`bash scripts/boot/docker-lua.sh <profile> <官方盘>`，它使用专门清单
+而非上述basic inventory扫描器。`linux_lua`及`linux_execerrtest`仅显式TEST_PROGRAMS选装，
+提交盘自动装Lua；FSSIZE仍2000，选装诊断盘不运行writebig，默认盘继续覆盖原生写满盘回归。
+exec探针使用`linux_execerrtest errno/script/oom`三模式，clock5由`linux_clocktest`补充；
+完整入口、两版平台与最新各套件结果见[状态表](official-test-status.md)。
+
+阶段8新增`bash scripts/boot/docker-libctest.sh <profile> <官方盘>`，默认仅原static/dynamic
+五项候选，保留原序号、runner协议和共同阻塞后的not-run，不等于全套107/110。
+`linux_timedwaittest`为显式选装的无libc专项，原`linux_sigwaittest`仍只覆盖133；两者与
+官方原runner分别计证据，实际命令和判定见[负载契约](workload-probes.md#阶段8普通信号等待与原libctest小集合)。
+后续A+B增加选装`linux_rlimittest`及`linux_libctest`；默认libctest运行器使用后者准备/tmp、
+真实解释器链接及查库环境，`--baseline`保留原basic_prep命令/空env，不自动补/tmp。
+两新程序均不进入默认/提交NAMES，不挤占默认writebig；新环境和原空盘结果分别保留。
+随后获批最小278增加选装`linux_randomtest`；同样不进默认/提交清单。raw随机专项、
+原static/dynamic小集合及完整basic/BusyBox/Lua分别计证据，不相加为“全套测试通过率”。
