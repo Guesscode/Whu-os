@@ -99,15 +99,28 @@ NAMES += linux_vmtest linux_vm
 NAMES += linux_run
 NAMES += linux_sparse linux_sparsetest
 NAMES += linux_protect linux_protecttest
+NAMES += linux_suite
+NAMES += linux_entry linux_entrytest entryinterp
+NAMES += linux_fd
+NAMES += linux_task
+NAMES += linux_signaltest linux_filetest linux_clocktest
+# New device/mount/system diagnostics use separate private test disks. The
+# default native image retains all existing regressions and writebig capacity.
+TEST_PROGRAMS ?=
+ifneq ($(filter-out linux_devtest linux_mounttest linux_systemtest linux_sigwaittest,$(TEST_PROGRAMS)),)
+$(error TEST_PROGRAMS 仅接受 linux_devtest linux_mounttest linux_systemtest linux_sigwaittest)
+endif
+NAMES += $(TEST_PROGRAMS)
 UPROGS := $(addprefix $(B)/user/_,$(NAMES))
 ULIB := $(addprefix $(B)/user/,ulib.o usys.o printf.o umalloc.o)
 KERNEL_HEADERS := $(shell find kernel -type f -name '*.h' | sort)
 USER_INPUTS := $(filter-out user/usys.S,$(wildcard user/*.c user/*.h user/*.S user/*.pl user/*.ld))
-FS_KEY := $(shell { printf '%s\n' '$(CC)' '$(DYN_LD)' '$(UFLAGS)' '$(LDFLAGS)'; $(CC) -dumpfullversion; sha256sum $(USER_INPUTS) $(KERNEL_HEADERS) Makefile README mkfs/mkfs.c mk/platform/$(PROFILE).mk; } | sha256sum | cut -c1-12)
+FS_KEY := $(shell { printf '%s\n' '$(CC)' '$(DYN_LD)' '$(UFLAGS)' '$(LDFLAGS)' '$(NAMES)'; $(CC) -dumpfullversion; python3 scripts/mkaux.py --tool-id; sha256sum $(USER_INPUTS) $(KERNEL_HEADERS) Makefile README mkfs/mkfs.c scripts/mkaux.py mk/platform/$(PROFILE).mk; } | sha256sum | cut -c1-12)
+NATIVE_FS_IMAGE := $(B)/native-fs-$(FS_KEY).img
 FS_IMAGE ?= $(B)/fs-$(FS_KEY).img
 # FS_IMAGE 在目标声明前展开；build 依赖在此补入。
 build: $(FS_IMAGE)
-	@printf 'PROFILE=%s\nARCH=%s\nKERNEL=%s\nFS_IMAGE=%s\n' '$(PROFILE)' '$(ARCH)' '$(KERNEL)' '$(FS_IMAGE)' > $(B)/run.conf.tmp
+	@printf 'PROFILE=%s\nARCH=%s\nKERNEL=%s\nFS_IMAGE=%s\nNATIVE_FS_IMAGE=%s\nNATIVE_START_LBA=2048\nFAT_START_LBA=6144\n' '$(PROFILE)' '$(ARCH)' '$(KERNEL)' '$(FS_IMAGE)' '$(NATIVE_FS_IMAGE)' > $(B)/run.conf.tmp
 	@cmp -s $(B)/run.conf $(B)/run.conf.tmp || mv $(B)/run.conf.tmp $(B)/run.conf
 	@rm -f $(B)/run.conf.tmp
 $(B)/user/%.o: user/%.c $(B)/user-config.stamp
@@ -149,6 +162,43 @@ $(B)/user/_linux_sparsetest: user/linux_sparsetest.c user/linux_sparse.ld $(B)/u
 $(B)/user/_linux_protecttest: user/linux_protecttest.c $(B)/user-config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_suite: user/linux_suite.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_fd: user/linux_fd.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_task: user/linux_task.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_signaltest: user/linux_signaltest.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_filetest: user/linux_filetest.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_clocktest: user/linux_clocktest.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_devtest $(B)/user/_linux_mounttest $(B)/user/_linux_systemtest $(B)/user/_linux_sigwaittest: $(B)/user/_%: user/%.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+# Preserve native ABI and LOAD bytes; omit unneeded symbol/debug sections in this
+# new wrapper to retain space for the existing writebig regression.
+$(B)/user/_linux_entry: $(B)/user/linux_entry.o $(ULIB) user/user.ld
+	$(LD) $(LDFLAGS) --strip-all -T user/user.ld -o $@ $(B)/user/linux_entry.o $(ULIB)
+	perl -0777 -pi -e 'substr($$_,7,2)="\xff\x01"' $@
+$(B)/user/linux_entry.o: user/linux_entry.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -c -o $@ $<
+$(B)/user/_linux_entrytest: user/linux_entrytest.c user/linux_entrytest.ld $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-T,user/linux_entrytest.ld,-z,max-page-size=4096,--build-id=none -o $@ $<
+$(B)/user/entryinterp.o: user/entryinterp.S $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -g0 -c -o $@ $<
+$(B)/user/_entryinterp: $(B)/user/entryinterp.o user/dyninterp.ld
+	$(DYN_LD) $(LDFLAGS) --strip-all -pie --no-dynamic-linker -T user/dyninterp.ld -o $@ $<
 $(B)/user/_basic_prep: $(B)/user/basic_prep.o
 	$(LD) $(LDFLAGS) -static -e _start -Ttext=0x10000 -o $@ $<
 $(B)/user/_dynmain: $(B)/user/dynmain.o user/dynmain.ld
@@ -158,12 +208,15 @@ $(B)/user/_dyninterp: $(B)/user/dyninterp.o user/dyninterp.ld
 $(B)/host/mkfs: mkfs/mkfs.c kernel/fs.h kernel/param.h
 	@mkdir -p $(@D)
 	gcc -Wno-unknown-attributes -I. -o $@ $<
-$(FS_IMAGE): $(B)/host/mkfs README $(UPROGS)
+$(NATIVE_FS_IMAGE): $(B)/host/mkfs README $(UPROGS)
+	@mkdir -p $(@D)
+	@test -e $@ || $(B)/host/mkfs $@ README $(UPROGS)
+$(FS_IMAGE): $(NATIVE_FS_IMAGE) scripts/mkaux.py
 	@mkdir -p $(@D)
 ifeq ($(origin FS_IMAGE),file)
-	@test -e $@ || $(B)/host/mkfs $@ README $(UPROGS)
+	@test -e $@ || python3 scripts/mkaux.py --native $(NATIVE_FS_IMAGE) --output $@
 else
-	$(B)/host/mkfs $@ README $(UPROGS)
+	python3 scripts/mkaux.py --native $(NATIVE_FS_IMAGE) --output $@
 endif
 
 ifeq ($(ARCH),riscv)
@@ -200,4 +253,4 @@ clean:
 
 .PHONY: print-targets
 print-targets:
-	@printf '%s\n' $(KERNEL) $(UPROGS) $(B)/host/mkfs $(FS_IMAGE)
+	@printf '%s\n' $(KERNEL) $(UPROGS) $(B)/host/mkfs $(NATIVE_FS_IMAGE) $(FS_IMAGE)

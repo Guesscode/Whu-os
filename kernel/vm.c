@@ -507,6 +507,11 @@ vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
     kfree((void *)mem);
     return 0;
   }
+  if (p && p->pagetable == pagetable) {
+    acquire(&p->lock);
+    p->resident_pages++;
+    release(&p->lock);
+  }
   return mem;
 }
 
@@ -521,4 +526,35 @@ ismapped(pagetable_t pagetable, uint64 va)
     return 1;
   }
   return 0;
+}
+
+// Called only by the owner of an unshared mm (or before a new child is
+// runnable). Observers read the published counters, never another CPU's PTEs.
+static uint64
+user_leaf_pages(pagetable_t table, int level, uint64 base, uint64 limit)
+{
+  uint64 pages = 0;
+  for (uint i = 0; i < 512; i++) {
+    pte_t entry = table[i];
+    uint64 address = base + ((uint64)i << (PGSHIFT + 9*level));
+    if (!(entry & PTE_V) || address >= limit) continue;
+    if (pte_is_leaf(entry)) {
+      if (pte_is_user(entry)) pages += 1UL << (9*level);
+    } else if (level) {
+      pages += user_leaf_pages((pagetable_t)pa_to_kva(PTE2PA(entry)), level-1, address, limit);
+    }
+  }
+  return pages;
+}
+
+void
+proc_publish_vm(struct proc *p)
+{
+  uint64 limit=p->syscall_abi==ABI_LINUX?SIGTRAMP:TRAPFRAME;
+  uint64 pages = user_leaf_pages(p->pagetable, PTLEVELS-1, 0, limit);
+  uint64 bytes = p->syscall_abi == ABI_LINUX ? pages*PGSIZE : PGROUNDUP(p->sz);
+  acquire(&p->lock);
+  p->vm_bytes = bytes;
+  p->resident_pages = pages;
+  release(&p->lock);
 }

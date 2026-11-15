@@ -146,12 +146,16 @@ kexec(char *path, char **argv, char **envp)
     // Keep the existing fixed ET_DYN bias; sparse LOADs retain ELF addresses.
     bias = 0x200000;
   }
-  if (elf.entry > TRAPFRAME - bias)
+  uint64 user_top=new_abi==ABI_LINUX?SIGTRAMP:TRAPFRAME;
+  if (elf.entry > user_top - bias)
     goto bad;
   entry = elf.entry + bias;
 
   stack_pages=linux_stack?LINUX_USERSTACK:USERSTACK;
   if ((pagetable = proc_pagetable(p)) == 0)
+    goto bad;
+  if(new_abi==ABI_LINUX &&
+     mappages(pagetable,SIGTRAMP,PGSIZE,linux_signal_page(),PTE_R|PTE_X|PTE_U)<0)
     goto bad;
 
   // Load program into memory.
@@ -180,12 +184,12 @@ kexec(char *path, char **argv, char **envp)
     if (ph.off > file.size || ph.filesz > file.size - ph.off ||
         ph.memsz < ph.filesz)
       goto bad;
-    if (ph.vaddr > TRAPFRAME - bias)
+    if (ph.vaddr > user_top - bias)
       goto bad;
     ph.vaddr += bias;
     // 为保护页与用户栈保留空间，避免加法溢出或越过用户空间。
-    if (ph.vaddr > TRAPFRAME - (stack_pages + 1) * PGSIZE ||
-        ph.memsz > TRAPFRAME - (stack_pages + 1) * PGSIZE - ph.vaddr)
+    if (ph.vaddr > user_top - (stack_pages + 1) * PGSIZE ||
+        ph.memsz > user_top - (stack_pages + 1) * PGSIZE - ph.vaddr)
       goto bad;
     if (!linux_stack && ph.vaddr % PGSIZE != 0)
       goto bad;
@@ -327,11 +331,27 @@ kexec(char *path, char **argv, char **envp)
   // leaves the old address space intact, and the new image is discarded.
   if (linux_mmap_clear(p, 1) < 0) goto bad;
 
+  p->set_child_tid = p->clear_child_tid = 0;
+  linux_signal_exec(p, new_abi == ABI_LINUX);
+
+  // No fallible image work remains. Failed exec must preserve these fds;
+  // successful exec closes them for native, private and standard ELF alike.
+  for (i = 0; i < NOFILE; i++) {
+    if (p->ofile[i] && p->cloexec[i]) {
+      struct file *f = p->ofile[i];
+      p->ofile[i] = 0;
+      p->cloexec[i] = 0;
+      fileclose(f);
+    }
+  }
+
   // Save program name for debugging.
   for (last = s = path; *s; s++)
     if (*s == '/')
       last = s + 1;
+  acquire(&p->lock);
   safestrcpy(p->name, last, sizeof(p->name));
+  release(&p->lock);
 
   // Commit to the user image.
   p->trapframe->a1 = new_a1;
@@ -357,7 +377,11 @@ kexec(char *path, char **argv, char **envp)
   p->trapframe->sp = sp;         // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);
 
-  return argc; // this ends up in a0, the first argument to main(argc, argv)
+  // syscall() writes this into the new image's a0. Standard ELF takes argc
+  // from its stack; a0 is the optional rtld finalizer and must start null.
+  // Native xv6 and old private Linux probes still pass argc/argv in a0/a1.
+  proc_publish_vm(p);
+  return linux_stack ? 0 : argc;
 
 bad:
   if (pagetable)
@@ -388,10 +412,10 @@ loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
       elf.phoff > file.size ||
       elf.phnum > (file.size - elf.phoff) / sizeof(ph))
     goto out;
-  if (*sz > TRAPFRAME - 0x400000)
+  if (*sz > SIGTRAMP - 0x400000)
     goto out;
   *base = ((*sz + 0x1fffff) & ~0x1fffffULL) + 0x200000;
-  if (elf.entry > TRAPFRAME - *base)
+  if (elf.entry > SIGTRAMP - *base)
     goto out;
   *entry = *base + elf.entry;
   for (int i = 0; i < elf.phnum; i++) {
@@ -403,11 +427,11 @@ loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
     if (ph.type != ELF_PROG_LOAD)
       continue;
     if (ph.off > file.size || ph.filesz > file.size - ph.off ||
-        ph.memsz < ph.filesz || ph.vaddr > TRAPFRAME - *base)
+        ph.memsz < ph.filesz || ph.vaddr > SIGTRAMP - *base)
       goto out;
     ph.vaddr += *base;
-    if (ph.vaddr > TRAPFRAME - (LINUX_USERSTACK + 1) * PGSIZE ||
-        ph.memsz > TRAPFRAME - (LINUX_USERSTACK + 1) * PGSIZE - ph.vaddr ||
+    if (ph.vaddr > SIGTRAMP - (LINUX_USERSTACK + 1) * PGSIZE ||
+        ph.memsz > SIGTRAMP - (LINUX_USERSTACK + 1) * PGSIZE - ph.vaddr ||
         ph.vaddr % PGSIZE != ph.off % PGSIZE ||
         PGROUNDDOWN(ph.vaddr) < PGROUNDUP(load_end) ||
         (ph.align > 1 && ((ph.align & (ph.align - 1)) ||

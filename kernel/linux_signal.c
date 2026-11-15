@@ -1,0 +1,789 @@
+#include "types.h"
+#include "param.h"
+#include "arch.h"
+#include "memlayout.h"
+#include "spinlock.h"
+#include "proc.h"
+#include "defs.h"
+#include "linux_signal.h"
+
+#define SIGNAL_BIT(sig) (1UL << ((sig) - 1))
+#define UNBLOCKABLE (SIGNAL_BIT(LINUX_SIGKILL) | SIGNAL_BIT(LINUX_SIGSTOP))
+#define STOP_SIGNALS (SIGNAL_BIT(19) | SIGNAL_BIT(20) | SIGNAL_BIT(21) | SIGNAL_BIT(22))
+#define SIGNAL_USER_TOP (TRAPFRAME - PGSIZE)
+#define SS_DISABLE 2
+
+// 固定映像只实现普通信号；实时信号不能用一个 pending 位冒充排队语义。
+#define LAST_ORDINARY_SIGNAL 31
+
+struct signal_stack {
+  uint64 sp;
+  int flags, padding;
+  uint64 size;
+};
+
+struct signal_info {
+  int signo, error, code, padding;
+  union {
+    struct {
+      int pid, uid, status, padding;
+      uint64 utime, stime;
+    } child;
+    uint64 address;
+    char padding[112];
+  } data;
+};
+
+#if defined(__riscv)
+struct signal_fp {
+  uint64 regs[32];
+  uint32 fcsr;
+  uint32 unused[67];
+} __attribute__((aligned(16)));
+struct signal_mcontext {
+  uint64 regs[32];
+  struct signal_fp fp;
+};
+#else
+struct signal_mcontext {
+  uint64 pc, regs[32];
+  uint32 flags, padding;
+} __attribute__((aligned(16)));
+struct signal_extension {
+  uint32 magic, size;
+  uint64 padding;
+};
+struct signal_fp {
+  uint64 regs[32], fcc;
+  uint32 fcsr, padding;
+};
+#endif
+
+struct signal_ucontext {
+  uint64 flags, link;
+  struct signal_stack stack;
+  uint64 mask[16];
+  struct signal_mcontext machine;
+};
+
+struct signal_frame {
+  struct signal_info info;
+  struct signal_ucontext context;
+#if !defined(__riscv)
+  struct signal_extension fp_header;
+  struct signal_fp fp;
+  struct signal_extension end;
+#endif
+};
+
+#define OFFSET(type, field) __builtin_offsetof(type, field)
+_Static_assert(sizeof(struct signal_info) == 128, "Linux siginfo size");
+_Static_assert(sizeof(struct signal_stack) == 24, "Linux stack_t size");
+_Static_assert(OFFSET(struct signal_ucontext, mask) == 40, "ucontext mask");
+_Static_assert(OFFSET(struct signal_ucontext, machine) == 176, "ucontext machine");
+_Static_assert(OFFSET(struct signal_frame, context) == 128, "rt frame context");
+#if defined(__riscv)
+_Static_assert(sizeof(struct signal_mcontext) == 784, "RV mcontext size");
+_Static_assert(sizeof(struct signal_ucontext) == 960, "RV ucontext size");
+_Static_assert(sizeof(struct signal_frame) == 1088, "RV rt frame size");
+_Static_assert(OFFSET(struct signal_fp, fcsr) == 256, "RV fcsr offset");
+#else
+_Static_assert(sizeof(struct signal_mcontext) == 272, "LA mcontext size");
+_Static_assert(sizeof(struct signal_ucontext) == 448, "LA ucontext size");
+_Static_assert(OFFSET(struct signal_frame, fp_header) == 576, "LA extension offset");
+_Static_assert(sizeof(struct signal_fp) == 272, "LA FPU context size");
+_Static_assert(sizeof(struct signal_frame) == 880, "LA rt frame size");
+#endif
+
+extern char linux_sigreturn_start[], linux_sigreturn_end[];
+#if defined(__riscv)
+asm(".pushsection .rodata.linux_sigreturn,\"a\",@progbits\n"
+    ".balign 4\n.global linux_sigreturn_start, linux_sigreturn_end\n"
+    "linux_sigreturn_start:\n.option push\n.option norvc\n"
+    "li a7, 139\necall\n.option pop\n"
+    "linux_sigreturn_end:\n.popsection\n");
+#else
+asm(".pushsection .rodata.linux_sigreturn,\"a\",@progbits\n"
+    ".balign 4\n.global linux_sigreturn_start, linux_sigreturn_end\n"
+    "linux_sigreturn_start:\nli.d $a7, 139\nsyscall 0\n"
+    "linux_sigreturn_end:\n.popsection\n");
+#endif
+
+static void *signal_page;
+
+void
+linux_signal_init(void)
+{
+  if (signal_page)
+    return;
+  signal_page = kalloc();
+  if (!signal_page)
+    panic("signal return page");
+  memset(signal_page, 0, PGSIZE);
+  memmove(signal_page, linux_sigreturn_start,
+          linux_sigreturn_end - linux_sigreturn_start);
+}
+
+uint64
+linux_signal_page(void)
+{
+  return (uint64)signal_page;
+}
+
+static uint64
+clean_mask(uint64 mask)
+{
+  return mask & ~UNBLOCKABLE;
+}
+
+static int
+default_ignored(int sig)
+{
+  return sig == LINUX_SIGCHLD || sig == LINUX_SIGCONT || sig == 23 || sig == 28;
+}
+
+static int
+ignored(struct linux_signals *s, int sig)
+{
+  uint64 handler = s->action[sig - 1].handler;
+  return handler == LINUX_SIG_IGN || (handler == LINUX_SIG_DFL && default_ignored(sig));
+}
+
+// p.lock 已持；只报告会触发 handler/default 动作的未屏蔽普通信号。
+static int
+pending_locked(struct proc *p)
+{
+  uint64 ready = p->signals.pending & ~p->signals.blocked;
+  for (int sig = 1; sig <= LAST_ORDINARY_SIGNAL; sig++)
+    if ((ready & SIGNAL_BIT(sig)) && !ignored(&p->signals, sig))
+      return 1;
+  return 0;
+}
+
+void
+linux_signal_proc_init(struct proc *p)
+{
+  memset(&p->signals, 0, sizeof(p->signals));
+}
+
+void
+linux_signal_fork(struct proc *parent, struct proc *child)
+{
+  linux_signal_proc_init(child);
+  acquire(&parent->lock);
+  memmove(child->signals.action, parent->signals.action, sizeof(child->signals.action));
+  child->signals.blocked = parent->signals.blocked;
+  child->signals.legacy32 = parent->signals.legacy32;
+  release(&parent->lock);
+}
+
+void
+linux_signal_exec(struct proc *p, int new_linux_abi)
+{
+  // 原生/私有/标准 ELF 都重置旧 handler；忽略处置和 mask/pending 继续继承。
+  (void)new_linux_abi;
+  acquire(&p->lock);
+  for (int i = 0; i < LINUX_NSIG; i++) {
+    uint64 handler = p->signals.action[i].handler == LINUX_SIG_IGN ? LINUX_SIG_IGN : LINUX_SIG_DFL;
+    memset(&p->signals.action[i], 0, sizeof(p->signals.action[i]));
+    p->signals.action[i].handler = handler;
+  }
+  p->signals.legacy32 = 0;
+  p->signals.syscall_active = 0;
+  p->signals.mask_active = p->signals.restore_mask = 0;
+  release(&p->lock);
+}
+
+static void
+wake_signal_locked(struct proc *p)
+{
+  p->chan = 0;
+  if (p->state == SLEEPING)
+    p->state = RUNNABLE;
+}
+
+int
+linux_signal_queue_locked(struct proc *p, int sig, int sender, int code, int status)
+{
+  if (sig < 1 || sig > LINUX_NSIG)
+    return -22;
+  if (sig > LAST_ORDINARY_SIGNAL)
+    return -95;
+  if (p->state == UNUSED || p->state == USED)
+    return -3;
+  if (p->state == ZOMBIE)
+    return 0;
+  struct linux_signals *s = &p->signals;
+  if (p->pid == 1 && (sig == LINUX_SIGKILL || sig == LINUX_SIGSTOP ||
+                      s->action[sig - 1].handler == LINUX_SIG_DFL))
+    return -1;
+  if (sig == LINUX_SIGCONT) {
+    s->pending &= ~STOP_SIGNALS;
+    if (p->state == STOPPED) {
+      p->state = RUNNABLE;
+      p->chan = 0;
+      s->stop_pending = 0;
+      s->continued_pending = 1;
+    }
+  } else if (STOP_SIGNALS & SIGNAL_BIT(sig)) {
+    s->pending &= ~SIGNAL_BIT(LINUX_SIGCONT);
+  }
+  if (sig == LINUX_SIGKILL && p->state == STOPPED)
+    p->state = RUNNABLE;
+  uint64 bit = SIGNAL_BIT(sig);
+  // 被屏蔽的信号仍可成为 pending；解除屏蔽时再按当前处置丢弃。
+  if (!(s->blocked & bit) && ignored(s, sig))
+    return 0;
+  if (!(s->pending & bit)) {
+    s->info[sig - 1] = (struct linux_signal_info){ .sender = sender, .code = code, .status = status };
+    s->pending |= bit;
+  }
+  wake_signal_locked(p);
+  return 0;
+}
+
+int
+linux_signal_notify_parent(struct proc *child, int code, int status)
+{
+  struct proc *parent = child->parent;
+  if (!parent)
+    return 0;
+  acquire(&parent->lock);
+  struct linux_sigaction action = parent->signals.action[LINUX_SIGCHLD - 1];
+  int exiting = code == LINUX_CLD_EXITED || code == LINUX_CLD_KILLED || code == LINUX_CLD_DUMPED;
+  int autoreap = exiting && (action.handler == LINUX_SIG_IGN || (action.flags & LINUX_SA_NOCLDWAIT));
+  // wait 的状态事件不依赖 SIGCHLD 是否被忽略或设置 NOCLDSTOP。
+  if (parent->chan == parent)
+    wake_signal_locked(parent);
+  if (exiting || !(action.flags & LINUX_SA_NOCLDSTOP)) {
+    int pending = (parent->signals.pending & SIGNAL_BIT(LINUX_SIGCHLD)) != 0;
+    linux_signal_queue_locked(parent, LINUX_SIGCHLD, child->pid, code, status);
+    if (!pending && (parent->signals.pending & SIGNAL_BIT(LINUX_SIGCHLD))) {
+      parent->signals.info[LINUX_SIGCHLD - 1].utime = child->user_ticks * 10;
+      parent->signals.info[LINUX_SIGCHLD - 1].stime = child->system_ticks * 10;
+    }
+  }
+  release(&parent->lock);
+  return autoreap;
+}
+
+void
+linux_signal_force(struct proc *p, int sig, int code, uint64 address)
+{
+  if (sig < 1 || sig > LAST_ORDINARY_SIGNAL)
+    return;
+  acquire(&p->lock);
+  uint64 bit = SIGNAL_BIT(sig);
+  if ((p->signals.blocked & bit) || p->signals.action[sig - 1].handler == LINUX_SIG_IGN)
+    memset(&p->signals.action[sig - 1], 0, sizeof(p->signals.action[sig - 1]));
+  p->signals.blocked &= ~bit;
+  p->signals.pending &= ~bit;
+  if (linux_signal_queue_locked(p, sig, 0, code, 0) == 0)
+    p->signals.info[sig - 1].address = address;
+  release(&p->lock);
+}
+
+int
+linux_signal_pending(struct proc *p)
+{
+  acquire(&p->lock);
+  int ready = p->killed || pending_locked(p);
+  release(&p->lock);
+  return ready;
+}
+
+int
+sleep_prepare_interruptible(void *chan)
+{
+  if (!chan)
+    return -22;
+  struct proc *p = myproc();
+  acquire(&p->lock);
+  if (p->killed || pending_locked(p)) {
+    p->chan = 0;
+    release(&p->lock);
+    return -4;
+  }
+  p->chan = chan;
+  release(&p->lock);
+  return 0;
+}
+
+void
+linux_signal_syscall_enter(struct proc *p)
+{
+  p->signals.syscall_a0 = p->trapframe->a0;
+  p->signals.syscall_epc = p->trapframe->epc;
+  p->signals.syscall_active = 1;
+}
+
+static int
+user_range(uint64 addr, uint64 size)
+{
+  return addr < TRAPFRAME && size <= TRAPFRAME - addr;
+}
+
+static int
+read_user(struct proc *p, void *dst, uint64 addr, uint64 size)
+{
+  return user_range(addr, size) ? copyin(p->pagetable, p->sz, dst, addr, size) : -1;
+}
+
+static int
+write_user(struct proc *p, uint64 addr, void *src, uint64 size)
+{
+  return user_range(addr, size) ? copyout(p->pagetable, p->sz, addr, src, size) : -1;
+}
+
+int
+linux_signal_mask_begin(struct proc *p, uint64 usermask, uint64 sigsetsize)
+{
+  if (!usermask)
+    return 0;
+  if (sigsetsize != 8)
+    return -22;
+  uint64 mask;
+  if (read_user(p, &mask, usermask, sizeof(mask)) < 0)
+    return -14;
+  acquire(&p->lock);
+  if (p->signals.mask_active || p->signals.restore_mask) {
+    release(&p->lock);
+    return -22;
+  }
+  p->signals.saved_mask = p->signals.blocked;
+  p->signals.mask_active = 1;
+  p->signals.blocked = clean_mask(mask);
+  release(&p->lock);
+  return 0;
+}
+
+void
+linux_signal_mask_end(struct proc *p, int interrupted)
+{
+  acquire(&p->lock);
+  if (p->signals.mask_active) {
+    p->signals.mask_active = 0;
+    if (interrupted)
+      p->signals.restore_mask = 1;
+    else
+      p->signals.blocked = p->signals.saved_mask;
+  }
+  release(&p->lock);
+}
+
+static int
+user_pc(struct proc *p, uint64 pc)
+{
+#if defined(__riscv)
+  if (pc & 1)
+#else
+  if (pc & 3)
+#endif
+    return 0;
+  if (pc >= TRAPFRAME)
+    return 0;
+  pte_t *pte = walk(p->pagetable, pc, 0);
+  return pte && (*pte & PTE_V) && pte_is_user(*pte) && (*pte & PTE_X);
+}
+
+static int
+user_sp(struct proc *p, uint64 sp)
+{
+  if (sp < 16 || sp > SIGNAL_USER_TOP || (sp & 15))
+    return 0;
+  pte_t *pte = walk(p->pagetable, sp - 1, 0);
+  return pte && (*pte & PTE_V) && pte_is_user(*pte) && (*pte & PTE_W);
+}
+
+static void __attribute__((noreturn))
+signal_die(struct proc *p, int sig)
+{
+  acquire(&p->lock);
+  p->signals.fatal_signum = sig;
+  release(&p->lock);
+  kexit(-1);
+  __builtin_unreachable();
+}
+
+// 两架构 ra 之后正好是其余 30 个用户 GPR；这些字节不含内核字段。
+_Static_assert(OFFSET(struct trapframe, fregs) - OFFSET(struct trapframe, ra) == 31 * 8,
+               "contiguous user GPRs");
+
+static void
+save_machine(struct signal_frame *frame, struct trapframe *tf)
+{
+  struct signal_mcontext *m = &frame->context.machine;
+#if defined(__riscv)
+  m->regs[0] = tf->epc;
+  memmove(&m->regs[1], &tf->ra, 31 * sizeof(uint64));
+  memmove(m->fp.regs, tf->fregs, sizeof(tf->fregs));
+  m->fp.fcsr = tf->fcsr;
+#else
+  m->pc = tf->epc;
+  memmove(&m->regs[1], &tf->ra, 31 * sizeof(uint64));
+  m->flags = 1; // SC_USED_FP：现有陷阱入口总是保存 FPU。
+  frame->fp_header.magic = 0x46505501;
+  frame->fp_header.size = sizeof(frame->fp_header) + sizeof(frame->fp);
+  memmove(frame->fp.regs, tf->fregs, sizeof(tf->fregs));
+  frame->fp.fcsr = tf->fcsr;
+  frame->fp.fcc = tf->fcc;
+#endif
+}
+
+static int
+valid_machine(struct proc *p, struct signal_frame *frame)
+{
+  struct signal_mcontext *m = &frame->context.machine;
+#if defined(__riscv)
+  if (!user_pc(p, m->regs[0]) || !user_sp(p, m->regs[2]))
+    return 0;
+  // 当前只提供 D 状态；扩展 reserved 和 END header 不接受未知记录。
+  if ((m->fp.fcsr & ~0xffU) || m->fp.unused[64] ||
+      m->fp.unused[65] || m->fp.unused[66])
+    return 0;
+#else
+  if (!user_pc(p, m->pc) || !user_sp(p, m->regs[3]))
+    return 0;
+  if (m->regs[0] || m->flags != 1 || m->padding ||
+      frame->fp_header.magic != 0x46505501 || frame->fp_header.size != 288 ||
+      frame->fp_header.padding || frame->fp.padding ||
+      frame->end.magic || frame->end.size || frame->end.padding ||
+      (frame->fp.fcsr & ~0x1f1f031fU))
+    return 0;
+  // fcc 在当前架构 ABI 中是八个各占一字节的布尔条件码。
+  if (frame->fp.fcc & ~0x0101010101010101UL)
+    return 0;
+#endif
+  return 1;
+}
+
+static void
+restore_machine(struct trapframe *tf, struct signal_frame *frame)
+{
+  struct signal_mcontext *m = &frame->context.machine;
+  memmove(&tf->ra, &m->regs[1], 31 * sizeof(uint64));
+#if defined(__riscv)
+  tf->epc = m->regs[0];
+  memmove(tf->fregs, m->fp.regs, sizeof(tf->fregs));
+  tf->fcsr = m->fp.fcsr;
+#else
+  tf->epc = m->pc;
+  memmove(tf->fregs, frame->fp.regs, sizeof(tf->fregs));
+  tf->fcsr = frame->fp.fcsr;
+  tf->fcc = frame->fp.fcc;
+#endif
+}
+
+static void
+save_info(struct signal_info *info, int sig, struct linux_signal_info *pending)
+{
+  info->signo = sig;
+  info->code = pending->code;
+  if (pending->code > 0 && (sig == 4 || sig == 5 || sig == 7 || sig == 8 || sig == 11))
+    info->data.address = pending->address;
+  else {
+    info->data.child.pid = pending->sender;
+    if (sig == LINUX_SIGCHLD && pending->code > 0) {
+      info->data.child.status = pending->status;
+      info->data.child.utime = pending->utime;
+      info->data.child.stime = pending->stime;
+    }
+  }
+}
+
+static void
+syscall_restart(struct proc *p, const struct linux_sigaction *action)
+{
+  struct linux_signals *s = &p->signals;
+  uint64 result = p->trapframe->a0;
+  if (s->syscall_active && (result == (uint64)-LINUX_ERESTARTSYS ||
+                           result == (uint64)-LINUX_ERESTARTNOHAND)) {
+    // sigsuspend restarts only when no user handler is selected. A caught
+    // signal always returns EINTR, including a handler with SA_RESTART.
+    if (!action || (result == (uint64)-LINUX_ERESTARTSYS &&
+                    (action->flags & LINUX_SA_RESTART))) {
+      p->trapframe->epc = s->syscall_epc - 4;
+      p->trapframe->a0 = s->syscall_a0;
+    } else
+      p->trapframe->a0 = -4;
+  }
+  s->syscall_active = 0;
+}
+
+void
+linux_signal_deliver(struct proc *p)
+{
+  struct signal_frame frame;
+  for (;;) {
+    acquire(&p->lock);
+    if (p->killed) {
+      release(&p->lock);
+      kexit(-1);
+    }
+    struct linux_signals *s = &p->signals;
+    uint64 ready = s->pending & ~s->blocked;
+    int sig = 0;
+    if (ready & SIGNAL_BIT(LINUX_SIGKILL))
+      sig = LINUX_SIGKILL;
+    else
+      for (int n = 1; n <= LAST_ORDINARY_SIGNAL; n++)
+        if (ready & SIGNAL_BIT(n)) {
+          sig = n;
+          break;
+        }
+    if (!sig) {
+      // Resolve a no-handler restart before restoring the saved mask. A
+      // signal newly unblocked by that restoration must save the rewound PC,
+      // so returning from its handler still re-enters the suspended syscall.
+      syscall_restart(p, 0);
+      if (s->restore_mask) {
+        s->blocked = s->saved_mask;
+        s->restore_mask = 0;
+        release(&p->lock);
+        continue;
+      }
+      release(&p->lock);
+      return;
+    }
+    struct linux_sigaction action = s->action[sig - 1];
+    if (ignored(s, sig)) {
+      s->pending &= ~SIGNAL_BIT(sig);
+      release(&p->lock);
+      continue;
+    }
+    if (action.handler == LINUX_SIG_DFL && (STOP_SIGNALS & SIGNAL_BIT(sig))) {
+      // stop 服务在 wait_lock -> p.lock 下复核并消费该位，避免与 CONT 丢唤醒。
+      release(&p->lock);
+      linux_proc_stop(p, sig);
+      continue;
+    }
+    s->pending &= ~SIGNAL_BIT(sig);
+    if (action.handler == LINUX_SIG_DFL) {
+      release(&p->lock);
+      signal_die(p, sig);
+    }
+    struct linux_signal_info info = s->info[sig - 1];
+    uint64 old_mask = s->restore_mask ? s->saved_mask : s->blocked;
+    syscall_restart(p, &action);
+    if (action.flags & LINUX_SA_RESETHAND)
+      s->action[sig - 1].handler = LINUX_SIG_DFL;
+    release(&p->lock);
+
+    uint64 restorer = (action.flags & LINUX_SA_RESTORER) ? action.restorer : SIGNAL_USER_TOP;
+    if (!user_pc(p, action.handler) || !user_pc(p, restorer) ||
+        p->trapframe->sp < sizeof(frame) || p->trapframe->sp > SIGNAL_USER_TOP)
+      signal_die(p, LINUX_SIGSEGV);
+    uint64 sp = (p->trapframe->sp - sizeof(frame)) & ~15UL;
+    memset(&frame, 0, sizeof(frame));
+    save_info(&frame.info, sig, &info);
+    frame.context.stack.flags = SS_DISABLE;
+    frame.context.mask[0] = old_mask;
+    save_machine(&frame, p->trapframe);
+    if (write_user(p, sp, &frame, sizeof(frame)) < 0)
+      signal_die(p, LINUX_SIGSEGV);
+
+    acquire(&p->lock);
+    s->blocked = clean_mask(s->blocked | action.mask |
+                  ((action.flags & LINUX_SA_NODEFER) ? 0 : SIGNAL_BIT(sig)));
+    s->restore_mask = 0;
+    s->mask_active = 0;
+    release(&p->lock);
+    p->trapframe->epc = action.handler;
+    p->trapframe->sp = sp;
+    p->trapframe->ra = restorer;
+    p->trapframe->a0 = sig;
+    p->trapframe->a1 = sp + OFFSET(struct signal_frame, info);
+    p->trapframe->a2 = sp + OFFSET(struct signal_frame, context);
+    return;
+  }
+}
+
+uint64
+sys_linux_rt_sigreturn(void)
+{
+  struct proc *p = myproc();
+  struct signal_frame frame;
+  uint64 sp = p->trapframe->sp;
+  if ((sp & 15) || sp >= SIGNAL_USER_TOP || sizeof(frame) > SIGNAL_USER_TOP - sp ||
+      read_user(p, &frame, sp, sizeof(frame)) < 0 ||
+      frame.context.stack.flags != SS_DISABLE || frame.context.stack.sp ||
+      frame.context.stack.size || !valid_machine(p, &frame))
+    signal_die(p, LINUX_SIGSEGV);
+  restore_machine(p->trapframe, &frame);
+  acquire(&p->lock);
+  p->signals.blocked = clean_mask(frame.context.mask[0]);
+  p->signals.mask_active = p->signals.restore_mask = 0;
+  p->signals.syscall_active = 0;
+  release(&p->lock);
+#if !defined(__riscv)
+  // 不能把用户构造的已使能 FP cause 带入内核返回汇编；按 Linux 语义送 SIGFPE。
+  uint64 causes = p->trapframe->fcsr & ((p->trapframe->fcsr & 0x1f) << 24);
+  if (causes) {
+    p->trapframe->fcsr &= ~causes;
+    linux_signal_force(p, 8, 128, 0); // SI_KERNEL
+  }
+#endif
+  // 分派器随后写入同一个 a0；不能返回固定 0 覆盖被中断程序的寄存器。
+  return p->trapframe->a0;
+}
+
+struct signal_action24 { uint64 handler, flags, mask; };
+struct signal_action32 { uint64 handler, flags, restorer, mask; };
+_Static_assert(sizeof(struct signal_action24) == 24, "standard sigaction wire size");
+_Static_assert(sizeof(struct signal_action32) == 32, "legacy RV sigaction wire size");
+
+uint64
+sys_linux_rt_sigaction(void)
+{
+  int sig;
+  uint64 newaddr, oldaddr, size;
+  argint(0, &sig); argaddr(1, &newaddr); argaddr(2, &oldaddr); argaddr(3, &size);
+  if (sig < 1 || sig > LINUX_NSIG || size != 8 ||
+      (newaddr && (sig == LINUX_SIGKILL || sig == LINUX_SIGSTOP)))
+    return -22;
+  if (newaddr && sig > LAST_ORDINARY_SIGNAL)
+    return -95;
+  struct proc *p = myproc();
+  struct linux_sigaction action = {0}, old;
+  int legacy = 0;
+  if (newaddr) {
+    uint64 prefix[2];
+    if (read_user(p, prefix, newaddr, sizeof(prefix)) < 0)
+      return -14;
+    action.handler = prefix[0];
+    // libc 的 int sa_flags 可能在转 unsigned long 时符号扩展 SA_RESETHAND。
+    if (prefix[1] >> 32 && prefix[1] != (uint64)(long)(int)(uint32)prefix[1])
+      return -22;
+    action.flags = (uint32)prefix[1];
+    uint64 allowed = LINUX_SA_NOCLDSTOP | LINUX_SA_NOCLDWAIT | LINUX_SA_SIGINFO |
+                     LINUX_SA_ONSTACK | LINUX_SA_RESTART | LINUX_SA_NODEFER | LINUX_SA_RESETHAND;
+#if defined(__riscv)
+    allowed |= LINUX_SA_RESTORER;
+    legacy = (action.flags & LINUX_SA_RESTORER) != 0;
+#endif
+    if (action.flags & ~allowed)
+      return -22;
+    if (legacy) {
+      struct signal_action32 wire;
+      if (read_user(p, &wire, newaddr, sizeof(wire)) < 0)
+        return -14;
+      action.restorer = wire.restorer;
+      action.mask = clean_mask(wire.mask);
+      if (action.handler > LINUX_SIG_IGN && !user_pc(p, action.restorer))
+        return -22;
+    } else {
+      struct signal_action24 wire;
+      if (read_user(p, &wire, newaddr, sizeof(wire)) < 0)
+        return -14;
+      action.mask = clean_mask(wire.mask);
+    }
+  }
+  acquire(&p->lock);
+  old = p->signals.action[sig - 1];
+  int oldlegacy = newaddr ? legacy : p->signals.legacy32;
+  release(&p->lock);
+  if (oldaddr) {
+    int error;
+    if (oldlegacy) {
+      struct signal_action32 wire = { old.handler, old.flags, old.restorer, old.mask };
+      error = write_user(p, oldaddr, &wire, sizeof(wire));
+    } else {
+      struct signal_action24 wire = { old.handler, old.flags, old.mask };
+      error = write_user(p, oldaddr, &wire, sizeof(wire));
+    }
+    if (error < 0)
+      return -14;
+  }
+  if (newaddr) {
+    acquire(&p->lock);
+    p->signals.action[sig - 1] = action;
+    if (legacy)
+      p->signals.legacy32 = 1;
+    if (ignored(&p->signals, sig))
+      p->signals.pending &= ~SIGNAL_BIT(sig);
+    release(&p->lock);
+    if (sig == LINUX_SIGCHLD &&
+        (action.handler == LINUX_SIG_IGN || (action.flags & LINUX_SA_NOCLDWAIT)))
+      linux_reap_ignored_children(p);
+  }
+  return 0;
+}
+
+uint64
+sys_linux_rt_sigprocmask(void)
+{
+  int how;
+  uint64 newaddr, oldaddr, size, mask = 0, old;
+  argint(0, &how); argaddr(1, &newaddr); argaddr(2, &oldaddr); argaddr(3, &size);
+  if (size != 8 || (newaddr && (how < 0 || how > 2)))
+    return -22;
+  struct proc *p = myproc();
+  if (newaddr && read_user(p, &mask, newaddr, sizeof(mask)) < 0)
+    return -14;
+  acquire(&p->lock);
+  old = p->signals.blocked;
+  release(&p->lock);
+  if (oldaddr && write_user(p, oldaddr, &old, sizeof(old)) < 0)
+    return -14;
+  if (newaddr) {
+    acquire(&p->lock);
+    if (how == 0)
+      mask |= p->signals.blocked;
+    else if (how == 1)
+      mask = p->signals.blocked & ~mask;
+    p->signals.blocked = clean_mask(mask);
+    release(&p->lock);
+  }
+  return 0;
+}
+
+uint64
+sys_linux_rt_sigpending(void)
+{
+  uint64 addr, size, mask;
+  argaddr(0, &addr); argaddr(1, &size);
+  if (size > 8)
+    return -22;
+  if (!size)
+    return 0;
+  struct proc *p = myproc();
+  acquire(&p->lock);
+  mask = p->signals.pending & p->signals.blocked;
+  release(&p->lock);
+  return write_user(p, addr, &mask, size) < 0 ? -14 : 0;
+}
+
+uint64
+sys_linux_rt_sigsuspend(void)
+{
+  uint64 addr, size;
+  argaddr(0, &addr); argaddr(1, &size);
+  // Unlike ppoll's optional mask, sigsuspend requires an eight-byte sigset.
+  if (size != 8)
+    return -22;
+  if (!addr)
+    return -14;
+  struct proc *p = myproc();
+  int error = linux_signal_mask_begin(p, addr, size);
+  if (error < 0)
+    return error;
+  // Registration and pending checks share p.lock with signal enqueue. A
+  // signal between registration and sleep clears chan, preventing lost wake.
+  // Blocked/ignored signals and unrelated wakeups do not complete this call.
+  while (sleep_prepare_interruptible(&p->signals) == 0)
+    sleep();
+  linux_signal_mask_end(p, 1);
+  return -LINUX_ERESTARTNOHAND;
+}
+
+uint64
+sys_linux_kill(void)
+{
+  int pid, sig;
+  argint(0, &pid); argint(1, &sig);
+  if (sig < 0 || sig > LINUX_NSIG)
+    return -22;
+  if (sig > LAST_ORDINARY_SIGNAL)
+    return -95;
+  return linux_kill(pid, sig);
+}

@@ -196,7 +196,7 @@ find_hole(struct proc *p, uint64 length)
 {
   uint64 base = linux_mmap_base(p);
   for (;;) {
-    if (base >= TRAPFRAME || length > TRAPFRAME - base) return 0;
+    if (base >= SIGTRAMP || length > SIGTRAMP - base) return 0;
     uint64 next = base;
     for (int i = 0; i < LINUX_VMAS; i++) {
       struct linux_vma *v = &p->vma[i];
@@ -246,6 +246,7 @@ linux_mmap(struct proc *p, uint64 hint, uint64 len, uint64 prot,
   if (!anonymous) {
     if (fd >= NOFILE || !p->ofile[fd]) return -9;
     struct file *f = p->ofile[fd];
+    if (f->type == FD_FAT || f->type == FD_PROC) return -95;
     if (f->type != FD_INODE) return -19;
     if (!f->readable || (flags == LINUX_MAP_SHARED && (prot & 2) && !f->writable))
       return -13;
@@ -303,10 +304,10 @@ fail:
 int
 linux_munmap(struct proc *p, uint64 start, uint64 len)
 {
-  if (!len || start % PGSIZE || start >= TRAPFRAME ||
-      len > TRAPFRAME - start) return -22;
+  if (!len || start % PGSIZE || start >= SIGTRAMP ||
+      len > SIGTRAMP - start) return -22;
   uint64 end = start + PGROUNDUP(len);
-  if (end > TRAPFRAME || start < linux_mmap_base(p)) return -22;
+  if (end > SIGTRAMP || start < linux_mmap_base(p)) return -22;
   // At most one interval can straddle both boundaries. Reserve its extra slot
   // before any PTE is changed, so an exhausted table leaves the mapping intact.
   for (int i = 0; i < LINUX_VMAS; i++) {
@@ -344,13 +345,13 @@ linux_munmap(struct proc *p, uint64 start, uint64 len)
 int
 linux_mprotect(struct proc *p, uint64 start, uint64 len, uint64 prot)
 {
-  if (start % PGSIZE || start >= TRAPFRAME || (prot & ~7UL) ||
-      len > TRAPFRAME - start) return -22;
+  if (start % PGSIZE || start >= SIGTRAMP || (prot & ~7UL) ||
+      len > SIGTRAMP - start) return -22;
   // Keeping R avoids unsupported PROT_NONE and execute-only copyin semantics.
   if (!(prot & 1)) return -95;
   if (!len) return 0;
   uint64 end = start + PGROUNDUP(len);
-  if (end > TRAPFRAME) return -22;
+  if (end > SIGTRAMP) return -22;
 
   // This mm has no CLONE_VM peer. Its PTEs and VMAs stay stable over the
   // preflight and any sleeping file operations; do not hold a spinlock here.
@@ -476,4 +477,13 @@ linux_mmap_fork(struct proc *src, struct proc *dst)
 fail:
   linux_mmap_clear(dst, 0);
   return -1;
+}
+
+uint linux_cached_pages(void)
+{
+  uint pages = 0;
+  acquire(&shared.lock);
+  for (uint i = 0; i < SHARED_PAGES; i++) if (shared.page[i].data) pages++;
+  release(&shared.lock);
+  return pages;
 }

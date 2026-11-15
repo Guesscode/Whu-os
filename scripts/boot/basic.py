@@ -66,4 +66,4 @@ else:
 counts={s:sum(r['status']==s for r in results) for s in sorted({r['status'] for r in results})}
 (out/'summary.json').write_text(json.dumps(counts,indent=2)+'\n');print(counts)
 (out/'mode.json').write_text(json.dumps({'shared':a.shared,'cpus':1,'jobs':1 if a.shared else a.jobs},indent=2)+'\n')
-raise SystemExit(int(any(r['status'] in ('timeout','not-run','exec-failed') for r in results)))
+raise SystemExit(int(any(r['status'] != 'passed' for r in results)))

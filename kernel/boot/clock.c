@@ -4,6 +4,7 @@
 #include "kernel/proc.h"
 #include "kernel/defs.h"
 #include "boot.h"
+#include "kernel/linux_system.h"
 struct spinlock tickslock;
 uint ticks;
 static uint64 deadlines[NCPU];
@@ -22,7 +23,7 @@ void boot_clock_tick(int user)
     deadlines[slot]+=elapsed*interval;
     struct proc *p=myproc();
     if(p){if(user)p->user_ticks+=elapsed;else p->system_ticks+=elapsed;}
-    if(slot==boot_hartid){acquire(&tickslock);ticks+=elapsed;wakeup(&ticks);release(&tickslock);}
+    if(slot==boot_hartid){acquire(&tickslock);ticks+=elapsed;linux_load_tick(ticks);wakeup(&ticks);release(&tickslock);}
   }
   arch_timer_set_deadline(deadlines[slot]);
 }

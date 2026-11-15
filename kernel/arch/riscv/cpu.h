@@ -60,6 +60,7 @@ static inline uint64 pte_reprotect(uint64 pte, uint64 rwx) {
 static inline int pte_is_leaf(uint64 p) { return !!(p & (PTE_R | PTE_W | PTE_X)); }
 static inline int pte_is_user(uint64 p) { return !!(p & PTE_U); }
 #define ELF_MACHINE 243
+#define LINUX_CLONE_CHILD_TID_ARG 4
 #define ARCH_NAME "riscv64"
 #define LINUX_INTERP "/lib/ld-linux-riscv64-lp64d.so.1"
 #define LINUX_INTERP_IMAGE "/glibc/lib/ld-linux-riscv64-lp64d.so.1"

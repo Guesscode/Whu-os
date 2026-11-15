@@ -6,6 +6,10 @@
 
 #include "mm.h"
 #include "linux_mmap.h"
+#include "linux_signal.h"
+
+#define LINUX_CLONE_CHILD_SETTID  0x01000000UL
+#define LINUX_CLONE_CHILD_CLEARTID 0x00200000UL
 
 // Per-CPU state.
 struct cpu {
@@ -17,7 +21,7 @@ struct cpu {
 
 extern struct cpu cpus[NCPU];
 
-enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
+enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE, STOPPED };
 enum syscall_abi { ABI_XV6, ABI_LINUX };
 
 // Per-process state
@@ -30,6 +34,7 @@ struct proc {
   int killed;           // If non-zero, have been killed
   int xstate;           // Exit status to be returned to parent's wait
   int pid;              // Process ID
+  uint64 start_clock, vm_bytes, resident_pages; // published process-info snapshot
 
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process
@@ -40,7 +45,13 @@ struct proc {
   uint64 sz;                   // Size of process memory (bytes)
   uint64 linux_brk_min;        // Linux 堆下界；不允许 brk 收缩到栈或镜像
   uint64 linux_brk;            // current break, independent of mmap high-water mark
+  uint64 set_child_tid, clear_child_tid; // Linux independent-mm clone lifecycle
+  struct linux_signals signals;
   char linux_cwd[MAXPATH];     // Linux virtual filesystem working directory
+  int linux_cwd_valid;         // native cwd may exceed the Linux path buffer
+  int linux_cwd_backend;       // 0 native, 1 proc, 2 FAT
+  struct linux_mount *cwd_mount;
+  uint64 cwd_fat_entry;
   uint64 user_ticks, system_ticks, child_user_ticks, child_system_ticks;
   struct aspace mm;
   struct linux_vma vma[LINUX_VMAS]; // mmap arena; private to this unshared mm
@@ -48,6 +59,7 @@ struct proc {
   struct trapframe *trapframe; // data page for trampoline.S
   struct context context;      // swtch() here to run process
   struct file *ofile[NOFILE];  // Open files
+  uchar cloexec[NOFILE];      // Descriptor flags, independent across dup/fork
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
 };

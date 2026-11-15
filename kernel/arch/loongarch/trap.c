@@ -64,10 +64,36 @@ uint64 usertrap(void)
     } else if((ecode==1 || ecode==2) && vmfault(p->pagetable,p->sz,va,ecode==1))handled=1;
   }
   if(!handled) {
-    uint64 pc=la_era(),address=walkaddr(p->pagetable,pc);
+    uint64 pc=la_era();uint instruction=0;
+    int have_instruction=!(pc&3) && copyin(p->pagetable,p->sz,(char *)&instruction,pc,sizeof(instruction))==0;
     printk("usertrap: ecode=%u era=%lx badv=%lx pid=%d instruction=%x\n",ecode,pc,la_badv(),p->pid,
-      address?*(uint *)(address+(pc&4095)):0);
-    setkilled(p);
+      instruction);
+    if(p->syscall_abi==ABI_LINUX) {
+      int sig=11,code=1;uint64 address=la_badv();
+      if(ecode>=1 && ecode<=7) {
+        pte_t *pte=address<MAXVA?walk(p->pagetable,address,0):0;
+        if(pte && (*pte&PTE_V) && pte_is_user(*pte))code=2;
+      } else if(ecode==8 || ecode==9) {sig=7;code=ecode==8?2:1;}
+      else if(ecode==12) {
+        address=pc;
+        if(have_instruction) {
+          uint breakpoint=instruction&0x7fff;
+          sig=breakpoint==7 || breakpoint==6?8:5;
+          code=breakpoint==7?1:breakpoint==6?2:1;
+        }
+      } else if(ecode==13 || ecode==14) {sig=4;code=128;address=0;}
+      else if(ecode==18) {
+        sig=8;address=pc;
+        uint64 fcsr=p->trapframe->fcsr;
+        uint64 causes=fcsr&((fcsr&0x1f)<<24);
+        code=fcsr&0x10000000?7:fcsr&0x08000000?3:fcsr&0x04000000?4:
+             fcsr&0x02000000?5:fcsr&0x01000000?6:14;
+        p->trapframe->fcsr=fcsr&~causes;
+        asm volatile("movgr2fcsr $fcsr0, %0"::"r"(p->trapframe->fcsr):"memory");
+      }
+      linux_signal_force(p,sig,code,address);
+    }
+    else setkilled(p);
   }
   if(killed(p))kexit(-1);
   if(device==2)yield();
@@ -78,6 +104,7 @@ void prepare_return(void)
 {
   struct proc *p=myproc();
   extern pagetable_t kernel_pagetable;
+  linux_signal_deliver(p);
   intr_off();
   p->trapframe->kernel_satp=kva_to_pa((uint64)kernel_pagetable);
   p->trapframe->kernel_sp=p->kstack+KSTACK_PAGES*PGSIZE;

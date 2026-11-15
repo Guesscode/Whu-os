@@ -27,7 +27,32 @@ static struct {
   uint16 used_idx;
   uint64 capacity;
   int ready;
+  int present;
 } ro;
+
+// Bounded read-through cache for this permanently read-only disk.
+// ro.lock serializes lookup, page allocation, fill, and publication.
+#define RO_CACHE_BLOCKS 64
+struct ro_cache_entry {
+  char *data;
+  uint64 block, touched;
+  int valid;
+};
+static struct ro_cache_entry ro_cache[RO_CACHE_BLOCKS];
+static uint64 ro_cache_clock;
+static uint ro_cached_pages;
+
+uint
+virtio_ro_cache_pages(void)
+{
+  return __atomic_load_n(&ro_cached_pages, __ATOMIC_ACQUIRE);
+}
+
+static void
+ro_cache_invalidate(void)
+{
+  for (uint i = 0; i < RO_CACHE_BLOCKS; i++) ro_cache[i].valid = 0;
+}
 
 static void ro_irq(void *context) {(void)context;vt_ack(&ro.transport);}
 
@@ -41,6 +66,7 @@ virtio_ro_init(void)
 {
   initsleeplock(&ro.lock,"virtio_ro");
   if(vt_open(&ro.transport,VT_TEST_DISK,1))return;
+  ro.present = 1;
   memset(ro_queue,0,sizeof(ro_queue));
   ro.desc=(void *)ro_queue;
   ro.avail=(void *)(ro_queue+NUM*sizeof(struct virtq_desc));
@@ -66,6 +92,12 @@ int
 virtio_ro_available(void)
 {
   return __atomic_load_n(&ro.ready, __ATOMIC_ACQUIRE);
+}
+
+int
+virtio_ro_present(void)
+{
+  return ro.present;
 }
 
 unsigned long long
@@ -123,10 +155,49 @@ read_sector(uint64 sector)
   ro.used_idx++;
   return 0;
 fail:
+  ro_cache_invalidate();
   __atomic_store_n(&ro.ready, 0, __ATOMIC_RELEASE);
   vt_reset(&ro.transport);
   io_fence();
   return -1;
+}
+
+// Returns 0 with a complete valid block, 1 to fall back when no cache page
+// can be allocated, or -1 after a transport failure. Never publish a partial
+// fill. The final physical block may be shorter than PGSIZE at device EOF.
+static int
+ro_cache_block(uint64 block, char **data)
+{
+  struct ro_cache_entry *victim = 0;
+  for (uint i = 0; i < RO_CACHE_BLOCKS; i++) {
+    struct ro_cache_entry *entry = &ro_cache[i];
+    if (entry->valid && entry->block == block) {
+      entry->touched = ++ro_cache_clock;
+      *data = entry->data;
+      return 0;
+    }
+    if (!victim || (!entry->valid && victim->valid) ||
+        (entry->valid && victim->valid && entry->touched < victim->touched))
+      victim = entry;
+  }
+  if (!victim->data) {
+    victim->data = kalloc();
+    if (!victim->data) return 1;
+    __atomic_add_fetch(&ro_cached_pages, 1, __ATOMIC_RELEASE);
+  }
+  victim->valid = 0;
+  uint64 base = block * PGSIZE;
+  uint64 length = ro.capacity - base;
+  if (length > PGSIZE) length = PGSIZE;
+  for (uint inside = 0; inside < length; inside += RO_SECTOR_SIZE) {
+    if (read_sector((base + inside) / RO_SECTOR_SIZE) < 0) return -1;
+    memmove(victim->data + inside, ro.bounce, RO_SECTOR_SIZE);
+  }
+  victim->block = block;
+  victim->touched = ++ro_cache_clock;
+  victim->valid = 1;
+  *data = victim->data;
+  return 0;
 }
 
 int
@@ -143,6 +214,20 @@ virtio_ro_read(void *ctx, unsigned long long offset, void *data, unsigned int le
   }
   char *out = data;
   while (length) {
+    char *cached;
+    int hit = ro_cache_block(offset / PGSIZE, &cached);
+    if (hit < 0) {
+      releasesleep(&ro.lock);
+      return -1;
+    }
+    if (!hit) {
+      uint inside = offset % PGSIZE;
+      uint count = PGSIZE - inside;
+      if (count > length) count = length;
+      memmove(out, cached + inside, count);
+      out += count; offset += count; length -= count;
+      continue;
+    }
     unsigned int in_sector = offset % RO_SECTOR_SIZE;
     unsigned int count = RO_SECTOR_SIZE - in_sector;
     if (count > length)

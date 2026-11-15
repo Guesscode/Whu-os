@@ -5,49 +5,200 @@
 #include "proc.h"
 #include "defs.h"
 #include "fs.h"
+#include "stat.h"
+#include "sleeplock.h"
+#include "file.h"
 #include "ext4_ro.h"
 #include "virtio_ro.h"
+#include "linux_system.h"
+#include "linux_mount.h"
 
-// Normalise a Linux path into a bounded absolute path in the virtual namespace.
-// Symbolic links are not yet supported by the ext4 reader.
-int
-linux_abspath_from(const char *cwd, const char *path, char *out)
+static struct sleeplock namespace_lock;
+
+void linux_fs_init(void) { initsleeplock(&namespace_lock, "Linux namespace"); }
+void linux_namespace_lock(void) { acquiresleep(&namespace_lock); }
+void linux_namespace_unlock(void) { releasesleep(&namespace_lock); }
+
+static int
+ext4_errno(int rc)
 {
-  if (!path || !*path) return -2;
-  int n = 0;
-  if (*path != '/') {
-    n = strlen(cwd);
-    if (n >= MAXPATH) return -36;
-    memmove(out, cwd, n);
+  if (rc == EXT4_RO_NOT_FOUND) return -2;
+  if (rc == EXT4_RO_NOT_DIR) return -20;
+  if (rc == EXT4_RO_UNSUPPORTED) return -95;
+  return -5;
+}
+
+// No caller transaction is held: each native lookup owns its short operation.
+// Components already followed by the caller contain no unresolved symlinks.
+static int
+lookup_raw(const char *path, int *type, char *target)
+{
+  struct linux_mount *mount;struct fat16_node node;
+  int fat=linux_fat_lookup(path,&mount,&node);
+  if(fat!=1) {
+    if(fat)return fat;
+    *type=(node.attr&FAT16_ATTR_DIRECTORY)?T_DIR:T_FILE;
+    linux_mount_put(mount);return 0;
   }
-  if (!n) out[n++] = '/';
+  if (!strncmp(path,"/proc",5) && (!path[5] || path[5]=='/')) {
+    int kind,pid,rc=linux_proc_lookup(path,&kind,&pid);
+    if(rc)return rc;
+    *type=(kind==1 || kind==2)?T_DIR:T_FILE;
+    return 0;
+  }
+  begin_op();
+  struct inode *ip = linux_overlay_compatible(path) ? namei((char *)path) : 0;
+  if (ip) {
+    ilock(ip);
+    *type = ip->type;
+    int error = 0;
+    if (target && ip->type == T_SYMLINK) {
+      if (!ip->size || ip->size >= MAXPATH) error = ip->size ? -36 : -2;
+      else if (readi(ip, 0, (uint64)target, 0, ip->size) != ip->size) error = -5;
+      else { target[ip->size] = 0; if (strlen(target) != ip->size) error = -5; }
+    }
+    iunlockput(ip);
+    end_op();
+    return error;
+  }
+  end_op();
+  struct ext4_ro_volume volume;
+  struct ext4_ro_inode inode;
+  int rc = linux_ext4_open(path, &volume, &inode);
+  if (rc) return ext4_errno(rc);
+  uint mode = inode.mode & 0170000;
+  *type = mode == 0040000 ? T_DIR : mode == 0120000 ? T_SYMLINK :
+          mode == 0100000 ? T_FILE : T_DEVICE;
+  if (target && *type == T_SYMLINK) {
+    if (!inode.size || inode.size >= MAXPATH) return inode.size ? -36 : -2;
+    void *scratch = kalloc();
+    if (!scratch) return -12;
+    uint actual = 0;
+    rc = ext4_ro_readlink(&volume, &inode, target, inode.size, scratch, &actual);
+    kfree(scratch);
+    if (rc) return ext4_errno(rc);
+    if (actual != inode.size) return -5;
+    target[actual] = 0;
+    if (strlen(target) != actual) return -5;
+  }
+  return 0;
+}
+
+static int
+resolve_from(const char *cwd, const char *input, char *out, int follow_final)
+{
+  if (!input || !*input) return -2;
+  if (strlen(input) >= MAXPATH || strlen(cwd) >= MAXPATH) return -36;
+  char pending[MAXPATH], target[MAXPATH], expanded[MAXPATH];
+  safestrcpy(pending, input, sizeof(pending));
+  safestrcpy(out, *input == '/' ? "/" : cwd, MAXPATH);
+  int n = strlen(out), links = 0, force_directory = 0;
+  char *path = pending;
   while (*path) {
     while (*path == '/') path++;
     if (!*path) break;
     const char *part = path;
     int len = 0;
     while (*path && *path != '/') { path++; len++; }
+    int slash = *path == '/';
+    char *rest = path;
+    while (*rest == '/') rest++;
+    int more = *rest != 0;
     if (len == 1 && part[0] == '.') continue;
     if (len == 2 && part[0] == '.' && part[1] == '.') {
       if (n > 1) {
         while (n > 1 && out[n-1] != '/') n--;
         if (n > 1) n--;
       }
+      out[n] = 0;
       continue;
     }
+    int parent = n;
     if (n + (n > 1) + len >= MAXPATH) return -36;
     if (n > 1) out[n++] = '/';
     memmove(out + n, part, len);
     n += len;
+    out[n] = 0;
+    int type = 0;
+    // -1 is used by namespace mutations: a final link with a trailing slash
+    // is ENOTDIR, rather than an instruction to mutate its target directory.
+    int follow = more || follow_final > 0 ||
+                 (follow_final == 0 && (slash || force_directory));
+    int error = lookup_raw(out, &type, follow ? target : 0);
+    if (error == -2 && !more) {
+      // Creation callers may materialise the final component. Keep a trailing
+      // slash so file creation cannot erase a directory-only request.
+      if (slash || force_directory) {
+        if (n + 1 >= MAXPATH) return -36;
+        out[n++] = '/'; out[n] = 0;
+      }
+      return 0;
+    }
+    if (error) return error;
+    if (!more && follow_final < 0 && slash && type == T_SYMLINK) return -20;
+    if (type == T_SYMLINK && follow) {
+      if (++links > 40) return -40;
+      int length = strlen(target), tail = strlen(rest);
+      if (length + !!tail + tail >= MAXPATH) return -36;
+      memmove(expanded, target, length);
+      if (tail) expanded[length++] = '/';
+      memmove(expanded + length, rest, tail + 1);
+      if (target[0] == '/') { out[0] = '/'; out[1] = 0; n = 1; }
+      else { n = parent; out[n] = 0; }
+      if (!more && slash) force_directory = 1;
+      safestrcpy(pending, expanded, sizeof(pending));
+      path = pending;
+      continue;
+    }
+    if ((more || slash || force_directory) && type != T_DIR) return -20;
   }
   out[n] = 0;
   return 0;
 }
 
 int
+linux_abspath_from(const char *cwd, const char *path, char *out)
+{
+  return resolve_from(cwd, path, out, 1);
+}
+
+int
 linux_abspath(const char *path, char *out)
 {
-  return linux_abspath_from(myproc()->linux_cwd, path, out);
+  return linux_resolve_at_flags(-100, path, out, 1);
+}
+
+int
+linux_resolve_at_flags(int dirfd, const char *input, char *out, int follow_final)
+{
+  char cwd[MAXPATH];
+  struct proc *p = myproc();
+  if (input[0] == '/') safestrcpy(cwd, "/", sizeof(cwd));
+  else if (dirfd == -100) {
+    int removed=0;
+    if(!p->linux_cwd_backend){ilock(p->cwd);removed=!p->cwd->nlink;iunlock(p->cwd);}
+    if (removed) return -2;
+    acquire(&p->lock);
+    if (!p->linux_cwd_valid) { release(&p->lock); return -36; }
+    safestrcpy(cwd, p->linux_cwd, sizeof(cwd));
+    release(&p->lock);
+  } else {
+    if (dirfd < 0 || dirfd >= NOFILE || !p->ofile[dirfd]) return -9;
+    struct file *f = p->ofile[dirfd];
+    if (filegetpath(f, cwd) < 0) return -20;
+    int directory = 0;
+    if (f->type == FD_INODE) {
+      ilock(f->ip);
+      directory = f->ip->type == T_DIR;
+      int removed = !f->ip->nlink;
+      iunlock(f->ip);
+      if (removed) return -2;
+    } else if(f->type==FD_FAT) directory=!!(f->fat_node.attr&FAT16_ATTR_DIRECTORY);
+    else if (f->type == FD_PROC) directory = f->special_kind==1 || f->special_kind==2;
+    else if (f->type == FD_EXT4) directory = (f->ext4_inode.mode & 0170000) == 0040000;
+    if (!directory) return -20;
+  }
+  return resolve_from(cwd, input, out, follow_final);
 }
 
 // Native lookup also rejects long components. Keep this explicit check so
@@ -67,7 +218,10 @@ int
 linux_ext4_open(const char *path, struct ext4_ro_volume *volume,
                 struct ext4_ro_inode *inode)
 {
-  if (!virtio_ro_available()) return EXT4_RO_IO;
+  // The read-only lower layer is optional. Absence is a namespace miss;
+  // an online transport/read/parser failure remains an actual error.
+  if (!virtio_ro_available())
+    return virtio_ro_present() ? EXT4_RO_IO : EXT4_RO_NOT_FOUND;
   void *scratch = kalloc();
   if (!scratch) return EXT4_RO_IO;
   memset(volume, 0, sizeof(*volume));

@@ -65,7 +65,7 @@ static void fault(word address,int execute)
 {
   long pid=clone();CHECK(pid>=0);
   if(!pid){if(execute)((long(*)(void))address)();else store(address,7);quit(0);}
-  CHECK(wait_child(pid)==(255<<8)); // kexit(-1), not an ordinary assertion failure.
+  CHECK(wait_child(pid)==11); // SIGSEGV, not an ordinary assertion failure.
 }
 
 static void memory_tests(void)
@@ -83,7 +83,7 @@ static void memory_tests(void)
   store(a,44);store(a+2*PAGE,55);CHECK(load(a+PAGE)==22);
   long pid=clone();CHECK(pid>=0);
   if(!pid){CHECK(protect(a,PAGE,1)==0);store(a,99);quit(0);}
-  CHECK(wait_child(pid)==(255<<8));store(a,66); // Child permissions are independent.
+  CHECK(wait_child(pid)==11);store(a,66); // Child permissions are independent.
   CHECK(protect(a+PAGE,PAGE,3)==0);
   message("linux_protecttest: migration loop begin\n");
   for(int i=0;i<32;i++){
@@ -98,7 +98,7 @@ static void memory_tests(void)
       for(int j=0;j<32;j++)yield();
       store(a,68);quit(0); // The same mm must lose its cached write permission.
     }
-    CHECK(wait_child(pid)==(255<<8) && load(a)==66);
+    CHECK(wait_child(pid)==11 && load(a)==66);
   }
   message("linux_protecttest: migration loop end\n");
   CHECK(unmap(a+PAGE,PAGE)==0 && protect(a,3*PAGE,1)==-12);

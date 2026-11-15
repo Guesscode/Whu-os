@@ -1,21 +1,42 @@
 #include "param.h"
 #include "ext4_ro.h"
+#include "fat16.h"
+struct linux_mount;
 
 struct file {
-  enum { FD_NONE, FD_PIPE, FD_INODE, FD_DEVICE, FD_EXT4 } type;
+  enum { FD_NONE, FD_PIPE, FD_INODE, FD_DEVICE, FD_EXT4, FD_PROC, FD_FAT } type;
   int ref; // reference count
   char readable;
   char writable;
+  uint status_flags; // Linux access/status bits, shared by dup/fork; ftable.lock
   struct pipe *pipe; // FD_PIPE
   struct inode *ip;  // FD_INODE and FD_DEVICE
+  int special_kind, special_pid; // FD_PROC
+  char *special_data;
+  uint special_size;
+  struct linux_mount *mount;
+  struct fat16_node fat_node;
   uint off;          // FD_INODE
   short major;       // FD_DEVICE
   struct ext4_ro_volume ext4_volume;
   struct ext4_ro_inode ext4_inode;
   int ext4_dir_valid;
-  struct sleeplock ext4_lock; // protects shared offset on read-only ext4 handles
+  struct sleeplock ext4_lock; // serializes inode/ext4 offset, seek and vector I/O
   char linux_path[MAXPATH];   // canonical path for Linux directory descriptors
 };
+
+// Bounded kernel snapshot of user iovecs; four pages cover Linux IOV_MAX.
+#define FILE_IOV_MAX 1024
+#define FILE_IOV_PER_PAGE 256
+struct file_iovec {
+  uint64 base, len;
+};
+
+static inline struct file_iovec *
+file_iov_at(struct file_iovec **pages, int index)
+{
+  return &pages[index / FILE_IOV_PER_PAGE][index % FILE_IOV_PER_PAGE];
+}
 
 #define major(dev)  ((dev) >> 16 & 0xFFFF)
 #define minor(dev)  ((dev) & 0xFFFF)
@@ -34,7 +55,10 @@ struct inode {
   short major;
   short minor;
   short nlink;
+  ushort mode, time_valid;
   uint size;
+  uint64 atime, mtime, ctime;
+  uint atime_ns, mtime_ns, ctime_ns;
   uint addrs[NDIRECT + 1];
 };
 

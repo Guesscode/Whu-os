@@ -4,10 +4,11 @@ import argparse
 from collections import Counter
 import json
 from pathlib import Path
+import re
 import unittest
 
 from basic_validate import validate
-from boot.submission import execve_output_error
+from boot.submission import busybox_scope_errors, execve_output_error
 
 
 SUCCESS = {
@@ -25,7 +26,70 @@ def output(name, body):
             f'========== END test_{name} ==========\n').encode()
 
 
+def busybox_scope_fixture(before=b'', between=b'', after=b'', newline=b'\n'):
+    groups = []
+    for libc in ('musl', 'glibc'):
+        groups.append((f'contest: start /{libc}/busybox_testcode.sh\n'
+                       f'#### OS COMP TEST GROUP START busybox-{libc} ####\n'
+                       '\x1b[H\x1b[Jtestcase busybox clear success\n'
+                       f'#### OS COMP TEST GROUP END busybox-{libc} ####\n'
+                       f'linux-suite: {libc} semantics false=1 append=pass background=pass reap=pass\n'
+                       f'linux-suite: {libc} exit=0\n'
+                       f'contest: end /{libc}/busybox_testcode.sh exit=0\n').encode())
+    data = (before + groups[0] + between + groups[1] + after).replace(b'\n', newline)
+    spans = []
+    for libc in ('musl', 'glibc'):
+        path = f'/{libc}/busybox_testcode.sh'.encode()
+        match = re.search(rb'^contest: start ' + re.escape(path) + rb'\r?\n(.*?)'
+                          rb'^contest: end ' + re.escape(path) + rb' exit=0\r?\n',
+                          data, re.M | re.S)
+        spans.append(match.span(1))
+    return data, spans
+
+
 class EvidenceChecks(unittest.TestCase):
+    def test_submission_busybox_scope_complete_bodies(self):
+        for newline in (b'\n', b'\r\n'):
+            data, spans = busybox_scope_fixture(before=b'basic diagnostics\n', newline=newline)
+            with self.subTest(newline=newline):
+                self.assertEqual(busybox_scope_errors(data, spans), [])
+
+    def test_submission_busybox_scope_extra_cases_at_every_outer_position(self):
+        for location in ('before', 'between', 'after'):
+            for record in (b'testcase busybox false success\n',
+                           b'prefix-without-LFtestcase malformed\n'):
+                data, spans = busybox_scope_fixture(**{location: record})
+                with self.subTest(location=location, record=record):
+                    self.assertTrue(busybox_scope_errors(data, spans))
+
+    def test_submission_busybox_scope_extra_launchers_at_every_outer_position(self):
+        for location in ('before', 'between', 'after'):
+            for record in (b'linux-suite: musl exit=0\n',
+                           b'prefixlinux-suite: glibc semantics false=1 append=pass background=pass reap=pass\n'):
+                data, spans = busybox_scope_fixture(**{location: record})
+                with self.subTest(location=location, record=record):
+                    self.assertTrue(busybox_scope_errors(data, spans))
+
+    def test_submission_busybox_scope_duplicate_trailers_after_both_bodies(self):
+        data, spans = busybox_scope_fixture(between=b'linux-suite: musl exit=0\n',
+                                           after=b'linux-suite: glibc exit=0\n')
+        errors = busybox_scope_errors(data, spans)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(all('belongs to 0 bodies' in error for error in errors))
+
+    def test_submission_busybox_scope_overlapping_spans(self):
+        data, spans = busybox_scope_fixture()
+        errors = busybox_scope_errors(data, spans + [spans[0]])
+        self.assertTrue(any('overlapping bodies' in error for error in errors))
+        self.assertTrue(any('belongs to 2 bodies' in error for error in errors))
+
+    def test_submission_busybox_scope_missing_or_partial_token_ownership(self):
+        data, spans = busybox_scope_fixture()
+        self.assertTrue(busybox_scope_errors(data, []))
+        token = data.index(b'testcase ')
+        partial = [(spans[0][0], token + len(b'testcase ') - 1), spans[1]]
+        self.assertTrue(busybox_scope_errors(data, partial))
+
     def test_submission_execve_exact_output(self):
         good = output('execve', '  I am test_echo.\nexecve success.\n').replace(
             b'END test_execve', b'END main')

@@ -57,7 +57,7 @@ static void fault(word address, int write)
     else { unsigned char value=*p; (void)value; }
     quit(0); // Only an actual user fault is accepted by the parent.
   }
-  CHECK(wait_child(pid)==(255<<8));
+  CHECK(wait_child(pid)==11); // Real Linux SIGSEGV status, not exit(255).
 }
 
 static void inaccessible(word address)

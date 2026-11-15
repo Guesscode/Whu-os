@@ -21,6 +21,14 @@ with concurrent.futures.ThreadPoolExecutor(2) as ex:list(ex.map(build,profiles))
 for profile in profiles:
     targets=subprocess.check_output(options(profile)+['print-targets'],text=True).splitlines()
     assert all(Path(t).is_file() for t in targets)
+    config=dict(line.split('=',1) for line in (ROOT/'build'/profile/'run.conf').read_text().splitlines())
+    native=Path(config['NATIVE_FS_IMAGE']);aux=Path(config['FS_IMAGE'])
+    from importlib.util import spec_from_file_location,module_from_spec
+    spec=spec_from_file_location('mkaux',ROOT/'scripts/mkaux.py');module=module_from_spec(spec);spec.loader.exec_module(module)
+    layout=module.inspect(aux)
+    with aux.open('rb') as disk:
+        disk.seek(layout['partitions'][0]['start_lba']*512)
+        assert hashlib.sha256(disk.read(2000*1024)).hexdigest()==digest(native)
     before=mtimes(profile);build(profile,name='incremental');assert before==mtimes(profile)
     results.append(dict(test=profile+' complete/incremental',status='passed',targets=len(targets)))
 profile=profiles[0];kernel=ROOT/'build'/profile/'kernel.elf';before=digest(kernel)

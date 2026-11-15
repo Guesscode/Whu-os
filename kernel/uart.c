@@ -77,7 +77,7 @@ uartinit(void)
 // transmit buf[] to the uart. it blocks if the
 // uart is busy, so it cannot be called from
 // interrupts, only from write() system calls.
-void
+int
 uartwrite(char buf[], int n)
 {
   acquire(&tx_lock);
@@ -86,7 +86,10 @@ uartwrite(char buf[], int n)
   while (i < n) {
     while(tx_busy != 0){
       // wait for a UART interrupt to set tx_busy to 0.
-      sleep_prepare(&tx_chan);
+      if (sleep_prepare_interruptible(&tx_chan) < 0) {
+        release(&tx_lock);
+        return i ? i : -LINUX_ERESTARTSYS;
+      }
       release(&tx_lock);
       sleep();
       acquire(&tx_lock);
@@ -97,6 +100,16 @@ uartwrite(char buf[], int n)
   }
 
   release(&tx_lock);
+  return i;
+}
+
+int
+uartwrite_ready(void)
+{
+  acquire(&tx_lock);
+  int ready = !tx_busy;
+  release(&tx_lock);
+  return ready;
 }
 
 // write a byte to the uart without using

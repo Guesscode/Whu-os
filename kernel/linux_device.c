@@ -1,0 +1,150 @@
+#include "types.h"
+#include "arch.h"
+#include "param.h"
+#include "spinlock.h"
+#include "sleeplock.h"
+#include "fs.h"
+#include "file.h"
+#include "defs.h"
+#include "fcntl.h"
+#include "linux_poll.h"
+#include "linux_device.h"
+#include "boot/boot.h"
+
+struct linux_rtc_time {
+  int sec, min, hour, mday, mon, year, wday, yday, isdst;
+};
+_Static_assert(sizeof(struct linux_rtc_time) == 36, "Linux RTC_RD_TIME payload");
+_Static_assert(LINUX_DEVICE_NULL < NDEV && LINUX_DEVICE_RTC < NDEV,
+               "native device table slots");
+
+static int
+null_read(int user, uint64 address, int count)
+{
+  (void)user;
+  (void)address;
+  return count < 0 ? -22 : 0;
+}
+
+static int
+null_write(int user, uint64 address, int count)
+{
+  // Discarding data does not require dereferencing a user buffer. The common
+  // syscall/file layer still validates fd access mode and count arithmetic.
+  (void)user;
+  (void)address;
+  return count < 0 ? -22 : count;
+}
+
+static int
+rtc_read(int user, uint64 address, int count)
+{
+  (void)user;
+  (void)address;
+  // The supported RTC operation is RTC_RD_TIME, not an interrupt/event stream.
+  return count < 0 ? -22 : count == 0 ? 0 : -95;
+}
+
+static int
+rtc_write(int user, uint64 address, int count)
+{
+  (void)user;
+  (void)address;
+  return count < 0 ? -22 : count == 0 ? 0 : -13;
+}
+
+void
+linux_device_init(void)
+{
+  devsw[LINUX_DEVICE_NULL].read = null_read;
+  devsw[LINUX_DEVICE_NULL].write = null_write;
+  devsw[LINUX_DEVICE_RTC].read = rtc_read;
+  devsw[LINUX_DEVICE_RTC].write = rtc_write;
+}
+
+int
+linux_device_check(int major, int minor, int access, uint flags)
+{
+  if (minor != 0 || (major != CONSOLE && major != LINUX_DEVICE_NULL &&
+                     major != LINUX_DEVICE_RTC))
+    return -6; // ENXIO: no such device instance.
+  if (access < 0 || access > 2)
+    return -22;
+  if (major == LINUX_DEVICE_RTC && access != 0)
+    return -13; // This RTC interface is read-only.
+  if (major != LINUX_DEVICE_NULL && (flags & LINUX_O_NONBLOCK))
+    return -95; // No nonblocking console or RTC event-stream contract.
+  if (major == LINUX_DEVICE_RTC) {
+    uint64 now;
+    return boot_realtime_ns(&now); // Preserve unavailable/overflow errors.
+  }
+  return 0;
+}
+
+int
+linux_device_poll(int major, int minor)
+{
+  if (minor != 0)
+    return LINUX_POLLERR;
+  if (major == CONSOLE)
+    return consolepoll();
+  if (major == LINUX_DEVICE_NULL)
+    return LINUX_POLLIN | LINUX_POLLOUT | LINUX_POLLRDNORM | LINUX_POLLWRNORM;
+  if (major == LINUX_DEVICE_RTC) {
+    uint64 now;
+    // Reading the clock is an ioctl; no alarm/event source has been enabled.
+    return boot_realtime_ns(&now) ? LINUX_POLLERR : 0;
+  }
+  return LINUX_POLLERR;
+}
+
+static int
+leap_year(uint year)
+{
+  return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+}
+
+static void
+rtc_from_seconds(uint64 seconds, struct linux_rtc_time *time)
+{
+  static const uint days_in_month[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+  uint64 days = seconds / 86400;
+  uint within_day = seconds % 86400;
+  time->sec = within_day % 60;
+  time->min = within_day / 60 % 60;
+  time->hour = within_day / 3600;
+  time->wday = (days + 4) % 7; // 1970-01-01 was Thursday; Sunday is zero.
+  uint year = 1970;
+  // boot_realtime_ns is a uint64 nanosecond clock, so this loops at most 584
+  // years. Keep the Gregorian rules explicit, including century exceptions.
+  while (days >= (uint)(365 + leap_year(year))) {
+    days -= 365 + leap_year(year);
+    year++;
+  }
+  time->year = year - 1900;
+  time->yday = days;
+  uint month = 0;
+  while (days >= days_in_month[month] + (month == 1 && leap_year(year))) {
+    days -= days_in_month[month] + (month == 1 && leap_year(year));
+    month++;
+  }
+  time->mon = month;
+  time->mday = days + 1;
+  time->isdst = 0; // Hardware-calibrated UTC, independent of user timezone.
+}
+
+int
+linux_device_ioctl(int major, int minor, uint request, uint64 user_address)
+{
+  // /dev/tty is the existing console stream, without a termios/winsize model.
+  // Never turn failed isatty probing into fabricated terminal capabilities.
+  if (major != LINUX_DEVICE_RTC || minor != 0 || request != LINUX_RTC_RD_TIME)
+    return -25;
+  uint64 ns;
+  int error = boot_realtime_ns(&ns);
+  if (error)
+    return error;
+  struct linux_rtc_time time;
+  rtc_from_seconds(ns / 1000000000UL, &time);
+  return either_copyout(1, user_address, &time, sizeof(time)) < 0 ? -14 : 0;
+}

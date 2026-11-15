@@ -47,6 +47,32 @@ def execve_output_error(output):
     return 'missing start or end marker'
 
 
+def busybox_scope_errors(data, spans):
+    """Every BusyBox record token must belong to one complete launcher body.
+
+    Per-body parsing still checks identity, order, group markers and trailers.
+    This whole-transcript check keeps records outside those bodies visible;
+    it never strips prefixes or filters extra records before validation.
+    """
+    errors = []
+    valid = []
+    for number, (start, end) in enumerate(spans, 1):
+        if not 0 <= start <= end <= len(data):
+            errors.append(f'BusyBox scope: invalid body span {number}')
+            continue
+        for previous, left, right in valid:
+            if max(start, left) < min(end, right):
+                errors.append(f'BusyBox scope: overlapping bodies {previous} and {number}')
+        valid.append((number, start, end))
+    for token in re.finditer(rb'testcase |linux-suite: ', data):
+        owners = sum(start <= token.start() and token.end() <= end
+                     for _, start, end in valid)
+        if owners != 1:
+            line = data.count(b'\n', 0, token.start()) + 1
+            errors.append(f'BusyBox scope: line {line} token belongs to {owners} bodies')
+    return errors
+
+
 def run(profile, disk, out, timeout):
     out.mkdir(parents=True, exist_ok=True)
     rv = profile == 'riscv-qemu'
@@ -63,6 +89,12 @@ def run(profile, disk, out, timeout):
     for exported, internal in ((kernel, config['KERNEL']), (native, config['FS_IMAGE'])):
         if digest(exported) != digest(internal):
             raise RuntimeError(f'{exported}: stale submission artifact')
+    from mkaux import inspect as inspect_aux
+    layout=inspect_aux(native)
+    (out/'aux-layout.json').write_text(json.dumps(layout,indent=2)+'\n')
+    sys.path.insert(0,str(ROOT/'scripts/boot'))
+    from busybox import extract_inputs, parse_transcript
+    busybox_inputs=extract_inputs(profile,disk,out/'busybox-inputs',('musl','glibc'))
     before = {str(p): digest(p) for p in (disk, native)}
     (out / 'images.before.json').write_text(json.dumps(before, indent=2) + '\n')
     expected_sha = os.environ.get('RV_SHA' if rv else 'LA_SHA')
@@ -107,14 +139,15 @@ def run(profile, disk, out, timeout):
     errors = [problem] if problem else []
     if b'panic:' in data or b'BOOT-FAIL:' in data:
         errors.append('kernel boot/panic failure')
-    expected_groups = [f'#### OS COMP TEST GROUP {edge} basic-{libc} ####'.encode()
-                       for libc in ('musl', 'glibc') for edge in ('START', 'END')]
+    expected_groups = [f'#### OS COMP TEST GROUP {edge} {suite}-{libc} ####'.encode()
+                       for suite in ('basic','busybox') for libc in ('musl', 'glibc')
+                       for edge in ('START', 'END')]
     groups = re.findall(rb'^#### OS COMP TEST GROUP .*? ####$', data, re.M)
     if groups != expected_groups:
-        errors.append('missing/out-of-order basic group markers')
+        errors.append('missing/out-of-order basic/BusyBox group markers')
     if b'contest: complete' not in data:
         errors.append('runner did not complete')
-    expected = [row[3] for row in rows]
+    expected = [row[3] for row in rows]+[f'/{libc}/busybox_testcode.sh' for libc in ('musl','glibc')]
     starts = [p.decode() for p in re.findall(rb'^contest: start (\S+)$', data, re.M)]
     ends = [p.decode() for p in re.findall(rb'^contest: end (\S+) exit=-?\d+$', data, re.M)]
     if starts != expected or ends != expected:
@@ -142,14 +175,35 @@ def run(profile, disk, out, timeout):
                 status, reason = validate(name, body, machine)
         cases.append(dict(libc=libc, case=name, path=path, status=status,
                           exit=code, reason=reason))
+        if status != 'passed':
+            errors.append(f'{path}: {status}: {reason}')
     (out / 'results.json').write_text(json.dumps(cases, indent=2) + '\n')
     regression = subprocess.run([sys.executable, 'scripts/boot/basic-compare.py',
                                  '--profile', profile, '--results', str(out / 'results.json'),
                                  '--sha256', before[str(disk)]])
     if regression.returncode:
         errors.append('basic semantic regression')
+    busybox_results=[]
+    busybox_spans=[]
+    for libc in ('musl','glibc'):
+        path=f'/{libc}/busybox_testcode.sh'
+        pattern=(rb'^contest: start '+re.escape(path.encode())+rb'\n(.*?)'
+                 rb'^contest: end '+re.escape(path.encode())+rb' exit=(-?\d+)\n')
+        match=re.search(pattern,data,re.M|re.S)
+        body=match[1] if match else b''
+        if match:busybox_spans.append(match.span(1))
+        result=parse_transcript(body,profile,libc,busybox_inputs[libc],require_semantics=True)
+        if not match or int(match[2]) != 0:
+            result['errors'].append('launcher missing or nonzero')
+            result['status']='failed'
+        if result['errors']:errors.append(f'{libc}: BusyBox validation failed')
+        (out/f'busybox-{libc}.json').write_text(json.dumps(result,indent=2)+'\n')
+        (out/f'busybox-{libc}.log').write_bytes(body)
+        busybox_results.append(dict(libc=libc,status=result['status'],records=len(result['observed_records']),
+                                    supplemental_semantics=result['supplemental_semantics']))
+    errors.extend(busybox_scope_errors(data,busybox_spans))
     summary = dict(profile=profile, status='failed' if errors else 'passed', errors=errors,
-                   cases=dict(collections.Counter(case['status'] for case in cases)))
+                   cases=dict(collections.Counter(case['status'] for case in cases)),busybox=busybox_results)
     (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     print(json.dumps(summary), flush=True)
     return bool(errors)

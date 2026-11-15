@@ -4,6 +4,9 @@
 #include "arch.h"
 #include "spinlock.h"
 #include "proc.h"
+#include "linux_system.h"
+#include "disk.h"
+#include "linux_mount.h"
 #include "defs.h"
 #include "boot/boot.h"
 
@@ -47,13 +50,17 @@ proc_mapstacks(pagetable_t kpgtbl)
 }
 
 // initialize the proc table.
+static void linux_load_init(void);
+
 void
 procinit(void)
 {
   struct proc *p;
 
+  linux_load_init();
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+  linux_signal_init();
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
@@ -126,11 +133,18 @@ allocproc(void)
 
 found:
   p->pid = allocpid();
+  p->start_clock = r_time();
+  p->vm_bytes = p->resident_pages = 0;
   p->syscall_abi = ABI_XV6;
   p->linux_brk_min = 0;
   p->linux_brk = 0;
+  p->set_child_tid = p->clear_child_tid = 0;
+  linux_signal_proc_init(p);
   memset(p->vma, 0, sizeof(p->vma));
+  memset(p->cloexec, 0, sizeof(p->cloexec));
   safestrcpy(p->linux_cwd, "/", sizeof(p->linux_cwd));
+  p->linux_cwd_valid = 1;
+  p->linux_cwd_backend = 0;p->cwd_mount = 0;p->cwd_fat_entry=0;
   p->user_ticks = p->system_ticks = 0;
   p->child_user_ticks = p->child_system_ticks = 0;
   p->state = USED;
@@ -223,6 +237,9 @@ proc_freepagetable(pagetable_t pagetable, uint64 sz)
 {
   uvmunmap(pagetable, TRAMPOLINE, 1, 0);
   uvmunmap(pagetable, TRAPFRAME, 1, 0);
+  pte_t *stub=walk(pagetable,SIGTRAMP,0);
+  if(stub && (*stub&PTE_V) && PTE2PA(*stub)==kva_to_pa(linux_signal_page()))
+    uvmunmap(pagetable, SIGTRAMP, 1, 0);
   uvmfree(pagetable, sz);
 }
 
@@ -252,7 +269,8 @@ growproc(int n)
 
   sz = p->sz;
   if (n > 0) {
-    if (sz + n > TRAPFRAME) {
+    uint64 upper=p->syscall_abi==ABI_LINUX?SIGTRAMP:TRAPFRAME;
+    if (sz + n > upper) {
       return -1;
     }
     if ((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
@@ -268,7 +286,7 @@ growproc(int n)
 // Create a new process, copying the parent.
 // Sets up child kernel stack to return as if from fork() system call.
 int
-kclone(uint64 child_stack)
+kclone(uint64 child_stack, uint64 flags, uint64 child_tid)
 {
   int i, pid;
   struct proc *np;
@@ -296,9 +314,22 @@ kclone(uint64 child_stack)
   }
   np->sz = p->sz;
   np->syscall_abi = p->syscall_abi;
+  if(np->syscall_abi==ABI_LINUX &&
+     mappages(np->pagetable,SIGTRAMP,PGSIZE,linux_signal_page(),PTE_R|PTE_X|PTE_U)<0) {
+    acquire(&np->lock);freeproc(np);release(&np->lock);return -1;
+  }
   np->linux_brk_min = p->linux_brk_min;
   np->linux_brk = p->linux_brk;
+  linux_namespace_lock();
   safestrcpy(np->linux_cwd, p->linux_cwd, sizeof(np->linux_cwd));
+  np->linux_cwd_valid = p->linux_cwd_valid;
+  np->linux_cwd_backend=p->linux_cwd_backend;np->cwd_mount=p->cwd_mount;np->cwd_fat_entry=p->cwd_fat_entry;
+  if(np->cwd_mount)linux_mount_get(np->cwd_mount);
+  np->cwd = idup(p->cwd);
+  linux_namespace_unlock();
+  linux_signal_fork(p, np);
+  np->set_child_tid = (flags & LINUX_CLONE_CHILD_SETTID) ? child_tid : 0;
+  np->clear_child_tid = (flags & LINUX_CLONE_CHILD_CLEARTID) ? child_tid : 0;
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
@@ -309,11 +340,13 @@ kclone(uint64 child_stack)
 
   // increment reference counts on open file descriptors.
   for (i = 0; i < NOFILE; i++)
-    if (p->ofile[i])
+    if (p->ofile[i]) {
       np->ofile[i] = filedup(p->ofile[i]);
-  np->cwd = idup(p->cwd);
+      np->cloexec[i] = p->cloexec[i];
+    }
 
   safestrcpy(np->name, p->name, sizeof(p->name));
+  proc_publish_vm(np);
 
   pid = np->pid;
 
@@ -331,7 +364,29 @@ kclone(uint64 child_stack)
 int
 kfork(void)
 {
-  return kclone(0);
+  return kclone(0, 0, 0);
+}
+
+// Namespace lock is held by the rename caller. Include USED children so a
+// fork that has already copied cwd cannot publish an obsolete path later.
+int
+linux_cwd_rebase(const char *old, const char *new, int apply)
+{
+  int a = strlen(old), b = strlen(new);
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED && p->linux_cwd_valid && !strncmp(p->linux_cwd, old, a) &&
+        (!p->linux_cwd[a] || p->linux_cwd[a] == '/')) {
+      int tail = strlen(p->linux_cwd + a);
+      if (b + tail >= MAXPATH) { release(&p->lock); return -36; }
+      if (apply) {
+        memmove(p->linux_cwd + b, p->linux_cwd + a, tail + 1);
+        memmove(p->linux_cwd, new, b);
+      }
+    }
+    release(&p->lock);
+  }
+  return 0;
 }
 
 // Pass p's abandoned children to init.
@@ -360,6 +415,10 @@ kexit(int status)
   if (p == initproc)
     panic("init exiting");
 
+  // Every supported task has its own mm: Linux mm_release does not perform a
+  // shared-mm clear/futex wake here. Drop registrations; never forge a wake.
+  p->set_child_tid = p->clear_child_tid = 0;
+
   if (linux_mmap_clear(p, 1) < 0) {
     printk("mmap: exit writeback failed pid=%d\n", p->pid);
     status = -1;
@@ -370,8 +429,9 @@ kexit(int status)
   for (int fd = 0; fd < NOFILE; fd++) {
     if (p->ofile[fd]) {
       struct file *f = p->ofile[fd];
-      fileclose(f);
       p->ofile[fd] = 0;
+      p->cloexec[fd] = 0;
+      fileclose(f);
     }
   }
 
@@ -379,11 +439,25 @@ kexit(int status)
   iput(p->cwd);
   end_op();
   p->cwd = 0;
+  acquire(&p->lock);
+  struct linux_mount *old_mount=p->cwd_mount;
+  p->cwd_mount=0;p->linux_cwd_backend=0;p->linux_cwd_valid=0;
+  release(&p->lock);
+  linux_mount_put(old_mount);
 
   acquire(&wait_lock);
 
   // Give any children to init.
   reparent(p);
+
+  int cause = p->signals.fatal_signum;
+  int autoreap = linux_signal_notify_parent(p,
+      cause ? LINUX_CLD_KILLED : LINUX_CLD_EXITED, cause ? cause : status & 255);
+  if (autoreap) {
+    // Explicit SIG_IGN/NOCLDWAIT has no waitable child for the old parent.
+    // The existing init reaper owns the real zombie and releases its resources.
+    p->parent = initproc;
+  }
 
   // Parent might be sleeping in wait().
   wakeup(p->parent);
@@ -403,7 +477,7 @@ kexit(int status)
 // Wait for a child process to exit and return its pid.
 // Return -1 if this process has no children.
 static int
-wait_common(uint64 addr, int target, int nohang, int linux_status)
+wait_common(uint64 addr, int target, int options, int linux_status)
 {
   struct proc *pp;
   int havekids, pid;
@@ -420,16 +494,29 @@ wait_common(uint64 addr, int target, int nohang, int linux_status)
         acquire(&pp->lock);
 
         havekids = 1;
-        if (pp->state == ZOMBIE) {
+        int exited = pp->state == ZOMBIE;
+        int stopped = linux_status && (options & 2) && pp->state == STOPPED &&
+                      pp->signals.stop_pending;
+        int continued = linux_status && (options & 8) && pp->signals.continued_pending;
+        if (exited || stopped || continued) {
           // Found one.
           pid = pp->pid;
-          int status = linux_status ? (pp->xstate & 0xff) << 8 : pp->xstate;
+          int status = linux_status ? (pp->signals.fatal_signum ?
+                       pp->signals.fatal_signum : (pp->xstate & 0xff) << 8) : pp->xstate;
+          if (!exited) status = stopped ? (pp->signals.stop_signum << 8) | 0x7f : 0xffff;
           if (addr != 0 &&
               copyout(p->pagetable, p->sz, addr, (char *)&status,
                       sizeof(status)) < 0) {
             release(&pp->lock);
             release(&wait_lock);
             return linux_status ? -14 : -1;
+          }
+          if (!exited) {
+            if (stopped) pp->signals.stop_pending = 0;
+            else pp->signals.continued_pending = 0;
+            release(&pp->lock);
+            release(&wait_lock);
+            return pid;
           }
           p->child_user_ticks += pp->user_ticks + pp->child_user_ticks;
           p->child_system_ticks += pp->system_ticks + pp->child_system_ticks;
@@ -450,13 +537,16 @@ wait_common(uint64 addr, int target, int nohang, int linux_status)
       return linux_status ? err : -1;
     }
 
-    if (nohang) {
+    if (options & 1) {
       release(&wait_lock);
       return 0;
     }
 
     // Wait for a child to exit.
-    sleep_prepare(p); //DOC: wait-sleep
+    if (sleep_prepare_interruptible(p) < 0) {
+      release(&wait_lock);
+      return linux_status ? -LINUX_ERESTARTSYS : -1;
+    }
     release(&wait_lock);
     sleep();
     acquire(&wait_lock);
@@ -473,8 +563,80 @@ int
 linux_wait4(int pid, uint64 addr, int options)
 {
   if (pid != -1 && pid <= 0) return -38;
-  if (options & ~1) return -22;
-  return wait_common(addr, pid, options & 1, 1);
+  if (options & ~(1 | 2 | 8)) return -22;
+  return wait_common(addr, pid, options, 1);
+}
+
+// Changes of disposition also release already-exited children. Live children
+// keep their parent until exit so getppid and later dispositions stay real.
+void
+linux_reap_ignored_children(struct proc *parent)
+{
+  acquire(&wait_lock);
+  acquire(&parent->lock);
+  struct linux_sigaction action = parent->signals.action[LINUX_SIGCHLD - 1];
+  int reap = action.handler == LINUX_SIG_IGN || (action.flags & LINUX_SA_NOCLDWAIT);
+  release(&parent->lock);
+  if (reap) {
+    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+      if (p->parent != parent) continue;
+      acquire(&p->lock);
+      if (p->state == ZOMBIE) p->parent = initproc;
+      release(&p->lock);
+    }
+    wakeup(parent);
+    wakeup(initproc);
+  }
+  release(&wait_lock);
+}
+
+void
+linux_proc_stop(struct proc *p, int sig)
+{
+  acquire(&wait_lock);
+  acquire(&p->lock);
+  uint64 bit = 1UL << (sig - 1);
+  if (!(p->signals.pending & bit) || p->killed ||
+      (p->signals.pending & (1UL << (LINUX_SIGKILL - 1)))) {
+    release(&p->lock);
+    release(&wait_lock);
+    return;
+  }
+  p->signals.pending &= ~bit;
+  p->signals.stop_signum = sig;
+  p->signals.stop_pending = 1;
+  p->signals.continued_pending = 0;
+  p->state = STOPPED;
+  // wait_lock serialises these child->parent notifications. Retain the child
+  // lock until sched, so CONT cannot make it run on a second CPU too early.
+  linux_signal_notify_parent(p, LINUX_CLD_STOPPED, sig);
+  release(&wait_lock);
+  sched();
+  release(&p->lock);
+}
+
+int
+linux_kill(int pid, int sig)
+{
+  if (sig < 0 || sig > LINUX_NSIG) return -22;
+  if (sig >= 32) return -95; // no realtime queue or shared-thread groups
+  if (pid <= 0) return -38;  // no process-group namespace yet
+  int sender = myproc()->pid;
+  acquire(&wait_lock);
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->pid == pid && p->state != UNUSED && p->state != USED) {
+      int resumed = sig == LINUX_SIGCONT && p->state == STOPPED;
+      int result = sig ? linux_signal_queue_locked(p, sig, sender, 0, 0) : 0;
+      release(&p->lock);
+      if (!result && resumed) linux_signal_notify_parent(p, LINUX_CLD_CONTINUED, LINUX_SIGCONT);
+      release(&wait_lock);
+      return result;
+    }
+    release(&p->lock);
+  }
+  release(&wait_lock);
+  return -3;
 }
 
 // Per-CPU process scheduler.
@@ -585,6 +747,7 @@ forkret(void)
     // File system initialization must be run in the context of a
     // regular process (e.g., because it calls sleep), and thus cannot
     // be run from main().
+    if (disk_partitions_init() < 0) panic("auxiliary partition table");
     fsinit(ROOTDEV);
     // 第二盘使用独立只读探测，不参与 xv6 根文件系统挂载。
     extern void ext4_ro_probe(void);
@@ -596,6 +759,14 @@ forkret(void)
     if (p->trapframe->a0 == -1) {
       panic("exec");
     }
+  }
+
+  if (p->set_child_tid) {
+    uint64 address = p->set_child_tid;
+    p->set_child_tid = 0;
+    // schedule_tail semantics: write pid_t in the current child's address
+    // space and ignore an invalid pointer; Linux holes must remain holes.
+    copyout(p->pagetable, p->sz, address, (char *)&p->pid, sizeof(p->pid));
   }
 
   // return to user space, mimicing usertrap()'s return.
@@ -669,7 +840,8 @@ kkill(int pid)
     acquire(&p->lock);
     if (p->pid == pid) {
       p->killed = 1;
-      if (p->state == SLEEPING) {
+      p->chan = 0;
+      if (p->state == SLEEPING || p->state == STOPPED) {
         // Wake process from sleep().
         p->state = RUNNABLE;
       }
@@ -743,7 +915,8 @@ procdump(void)
     [SLEEPING]  = "sleep ",
     [RUNNABLE]  = "runble",
     [RUNNING]   = "run   ",
-    [ZOMBIE]    = "zombie"
+    [ZOMBIE]    = "zombie",
+    [STOPPED]   = "stopped"
     // clang-format on
   };
   struct proc *p;
@@ -760,4 +933,115 @@ procdump(void)
     printk("%d %s %s", p->pid, state, p->name);
     printk("\n");
   }
+}
+
+// Process observers use stable published fields, not the mutable page table.
+int
+linux_process_info(int pid, struct linux_process_info *out)
+{
+  int found = 0;
+  acquire(&wait_lock);
+  for (struct proc *p = proc; p < proc + NPROC; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED && p->state != USED && p->pid == pid) {
+      memset(out, 0, sizeof(*out));
+      out->pid = p->pid;
+      out->ppid = p->parent ? p->parent->pid : 0;
+      out->state = p->state == SLEEPING ? 'S' : p->state == ZOMBIE ? 'Z' :
+                   p->state == STOPPED ? 'T' : 'R';
+      safestrcpy(out->name, p->name, sizeof(out->name));
+      out->user_ticks = __atomic_load_n(&p->user_ticks, __ATOMIC_RELAXED);
+      out->system_ticks = __atomic_load_n(&p->system_ticks, __ATOMIC_RELAXED);
+      out->child_user_ticks = p->child_user_ticks;
+      out->child_system_ticks = p->child_system_ticks;
+      out->start_clock = p->start_clock;
+      out->vm_bytes = p->vm_bytes;
+      out->resident_pages = p->resident_pages;
+      found = 1;
+    }
+    release(&p->lock);
+    if (found) break;
+  }
+  release(&wait_lock);
+  return found ? 0 : -2;
+}
+
+int
+linux_process_next(int after)
+{
+  int next = 0;
+  for (struct proc *p = proc; p < proc + NPROC; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED && p->state != USED && p->pid > after &&
+        (!next || p->pid < next)) next = p->pid;
+    release(&p->lock);
+  }
+  return next;
+}
+
+static struct {
+  struct spinlock lock;
+  uint64 load[3]; // Linux sysinfo fixed point, FSHIFT=16
+  uint last_tick;
+} linux_load;
+
+// Called once per 5 seconds by the existing primary tick owner. Factors are
+// Linux's 1/5/15-minute exponential averages (FSHIFT=11 coefficients).
+void
+linux_load_tick(uint tick)
+{
+  if ((uint)(tick-linux_load.last_tick)<50) return; // current tick is 100ms
+  linux_load.last_tick=tick;
+  uint active = 0;
+  for (struct proc *p = proc; p < proc + NPROC; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE || p->state == RUNNING) active++;
+    release(&p->lock);
+  }
+  const uint factors[3] = {1884, 2014, 2037};
+  acquire(&linux_load.lock);
+  for (int i = 0; i < 3; i++) {
+    uint64 value = linux_load.load[i]*factors[i] + ((uint64)active<<16)*(2048-factors[i]);
+    linux_load.load[i] = (value + 1024) / 2048;
+  }
+  release(&linux_load.lock);
+}
+
+uint
+linux_system_processes(uint64 loads[3])
+{
+  uint count = 0;
+  for (struct proc *p = proc; p < proc+NPROC; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED && p->state != USED) count++;
+    release(&p->lock);
+  }
+  acquire(&linux_load.lock);
+  for (int i = 0; i < 3; i++) loads[i] = linux_load.load[i];
+  release(&linux_load.lock);
+  return count;
+}
+
+static void linux_load_init(void) { initlock(&linux_load.lock, "load average"); }
+
+int linux_mount_cwd_busy(struct linux_mount *m,const struct fat16_node *node)
+{
+  int found=0;
+  for(struct proc *p=proc;p<proc+NPROC;p++) {
+    acquire(&p->lock);
+    if(p->state!=UNUSED && p->cwd_mount==m && p->cwd_fat_entry==node->entry_offset)found=1;
+    release(&p->lock);if(found)break;
+  }
+  return found;
+}
+int linux_native_cwd_busy(const char *path)
+{
+  uint n=strlen(path);int busy=0;
+  for(struct proc *p=proc;p<proc+NPROC;p++) {
+    acquire(&p->lock);
+    if(p->state!=UNUSED && p->state!=USED && !p->linux_cwd_backend &&
+       (!p->linux_cwd_valid || (!strncmp(p->linux_cwd,path,n)&&(!p->linux_cwd[n]||p->linux_cwd[n]=='/'))))busy=1;
+    release(&p->lock);if(busy)break;
+  }
+  return busy;
 }

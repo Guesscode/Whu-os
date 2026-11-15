@@ -16,7 +16,7 @@ static char *cases[] = {
 
 // 0: child exited zero; 1: child failed; 2: stop (timeout/harness error).
 static int
-run_case(char *path)
+run_case(char *path, char *program, char *argument, int timeout_ticks)
 {
   printf("contest: start %s\n", path);
   int child = fork();
@@ -25,8 +25,8 @@ run_case(char *path)
     return 2;
   }
   if (child == 0) {
-    char *args[] = {"basic_prep", path, 0};
-    exec("basic_prep", args);
+    char *args[] = {program, argument, 0};
+    exec(program, args);
     printf("contest: error %s launcher exec failed\n", path);
     exit(127);
   }
@@ -38,7 +38,7 @@ run_case(char *path)
     return 2;
   }
   if (watchdog == 0) {
-    pause(CASE_TIMEOUT_TICKS);
+    pause(timeout_ticks);
     exit(124);
   }
 
@@ -85,7 +85,7 @@ main(void)
       strcpy(path + strlen(path), "/basic/");
       strcpy(path + strlen(path), cases[i]);
       printf("Testing %s :\n", cases[i]);
-      int result = run_case(path);
+      int result = run_case(path,"basic_prep",path,CASE_TIMEOUT_TICKS);
       if (result == 2) {
         printf("#### OS COMP TEST GROUP END basic-%s ####\n", libcs[libc]);
         printf("submission: aborted; remaining tests not run\n");
@@ -96,7 +96,20 @@ main(void)
     }
     printf("#### OS COMP TEST GROUP END basic-%s ####\n", libcs[libc]);
   }
-  printf("contest: complete executed=%d nonzero=%d; other groups not run\n",
-         executed, failed);
+  int busybox_groups=0;
+  for(uint libc=0;libc<sizeof(libcs)/sizeof(libcs[0]);libc++) {
+    char path[128];
+    strcpy(path,"/");strcpy(path+strlen(path),libcs[libc]);
+    strcpy(path+strlen(path),"/busybox_testcode.sh");
+    // The unchanged disk script prints its own group markers. linux_suite
+    // establishes cwd/PATH and waits for the actual shell, pipes and children.
+    int result=run_case(path,"linux_suite",libcs[libc],2400);
+    if(result==2) {
+      printf("submission: aborted; remaining tests not run\n");exit(2);
+    }
+    busybox_groups++;failed+=result;
+  }
+  printf("contest: complete basic=%d busybox-groups=%d nonzero=%d\n",
+         executed,busybox_groups,failed);
   exit(failed != 0);
 }

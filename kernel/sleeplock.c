@@ -33,6 +33,27 @@ acquiresleep(struct sleeplock *lk)
   release(&lk->lk);
 }
 
+// Only user-facing waits opt in. Filesystem/log/device internal locks keep
+// using acquiresleep(), so signals cannot interrupt kernel invariants.
+int
+acquiresleep_interruptible(struct sleeplock *lk)
+{
+  acquire(&lk->lk);
+  while (lk->locked) {
+    if (sleep_prepare_interruptible(lk) < 0) {
+      release(&lk->lk);
+      return -1;
+    }
+    release(&lk->lk);
+    sleep();
+    acquire(&lk->lk);
+  }
+  lk->locked = 1;
+  lk->pid = myproc()->pid;
+  release(&lk->lk);
+  return 0;
+}
+
 void
 releasesleep(struct sleeplock *lk)
 {

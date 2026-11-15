@@ -65,6 +65,7 @@ static inline uint64 pte_reprotect(uint64 pte, uint64 rwx) {
 static inline int pte_is_leaf(uint64 p) { return !!(p & PTE_P); }
 static inline int pte_is_user(uint64 p) { return (p & PTE_U) == PTE_U; }
 #define ELF_MACHINE 258
+#define LINUX_CLONE_CHILD_TID_ARG 3
 #define ARCH_NAME "loongarch64"
 #define LINUX_INTERP "/lib64/ld-linux-loongarch-lp64d.so.1"
 #define LINUX_INTERP_IMAGE "/glibc/lib/ld-linux-loongarch-lp64d.so.1"

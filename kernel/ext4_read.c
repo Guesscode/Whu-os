@@ -5,6 +5,9 @@
 #define INODE_TYPE_MASK 0xf000U
 #define INODE_DIRECTORY 0x4000U
 #define INODE_REGULAR 0x8000U
+#define INODE_SYMLINK 0xa000U
+// Compression, encryption, EA inode and inline-data representations.
+#define UNSUPPORTED_INODE_FLAGS (0x4U | 0x800U | 0x200000U | 0x10000000U)
 
 static unsigned int
 u16(const unsigned char *p)
@@ -99,10 +102,16 @@ read_inode(const struct ext4_ro_volume *v, unsigned int number,
   out->flags = u32(raw + 32);
   out->size = u32(raw + 4) | ((unsigned long long)u32(raw + 108) << 32);
   out->blocks = u32(raw + 28) | ((unsigned long long)u16(raw + 116) << 32);
-  if (!(out->flags & EXTENTS_FLAG))
-    return EXT4_RO_UNSUPPORTED;
   // 加密、压缩、inline data 等不能按普通 extent 文件解释。
-  if (out->flags & (0x4U | 0x800U | 0x10000000U))
+  if (out->flags & UNSUPPORTED_INODE_FLAGS)
+    return EXT4_RO_UNSUPPORTED;
+  int symlink = (out->mode & INODE_TYPE_MASK) == INODE_SYMLINK;
+  // External xattr blocks change the interpretation of i_blocks for fast
+  // symlinks. This reader supports only links without that representation.
+  if (symlink && (u32(raw + 104) || u16(raw + 118)))
+    return EXT4_RO_UNSUPPORTED;
+  if (!(out->flags & EXTENTS_FLAG) &&
+      (!symlink || out->size > sizeof(out->extent_root) || out->blocks))
     return EXT4_RO_UNSUPPORTED;
   for (unsigned int i = 0; i < sizeof(out->extent_root); i++)
     out->extent_root[i] = raw[40 + i];
@@ -295,17 +304,25 @@ ext4_ro_readdir(const struct ext4_ro_volume *v, const struct ext4_ro_inode *dir,
   return 1;
 }
 
-int
-ext4_ro_pread(const struct ext4_ro_volume *v, const struct ext4_ro_inode *inode,
-              unsigned long long offset, void *data, unsigned int length,
-              void *scratch, unsigned int *actual)
+static int
+read_arguments(const struct ext4_ro_volume *v, const struct ext4_ro_inode *inode,
+               void *data, unsigned int length, void *scratch, unsigned int *actual)
 {
   if (!v || !v->read || !inode || !scratch || !actual || (!data && length) ||
       v->geometry.block_size != BLOCK_SIZE || v->geometry.blocks > v->capacity / BLOCK_SIZE)
     return EXT4_RO_FORMAT;
   *actual = 0;
-  if ((inode->mode & INODE_TYPE_MASK) != INODE_REGULAR)
+  if (inode->flags & UNSUPPORTED_INODE_FLAGS)
     return EXT4_RO_UNSUPPORTED;
+  return 0;
+}
+
+// Shared byte reader for regular files and extent-backed symlink targets.
+static int
+read_extent_bytes(const struct ext4_ro_volume *v, const struct ext4_ro_inode *inode,
+                  unsigned long long offset, void *data, unsigned int length,
+                  void *scratch, unsigned int *actual)
+{
   if (offset >= inode->size)
     return 0;
   if (length > inode->size - offset)
@@ -327,5 +344,37 @@ ext4_ro_pread(const struct ext4_ro_volume *v, const struct ext4_ro_inode *inode,
     length -= n;
     *actual += n;
   }
+  return 0;
+}
+
+int
+ext4_ro_pread(const struct ext4_ro_volume *v, const struct ext4_ro_inode *inode,
+              unsigned long long offset, void *data, unsigned int length,
+              void *scratch, unsigned int *actual)
+{
+  int rc = read_arguments(v, inode, data, length, scratch, actual);
+  if (rc) return rc;
+  if ((inode->mode & INODE_TYPE_MASK) != INODE_REGULAR ||
+      !(inode->flags & EXTENTS_FLAG))
+    return EXT4_RO_UNSUPPORTED;
+  return read_extent_bytes(v, inode, offset, data, length, scratch, actual);
+}
+
+int
+ext4_ro_readlink(const struct ext4_ro_volume *v, const struct ext4_ro_inode *inode,
+                 void *data, unsigned int length, void *scratch, unsigned int *actual)
+{
+  int rc = read_arguments(v, inode, data, length, scratch, actual);
+  if (rc) return rc;
+  if ((inode->mode & INODE_TYPE_MASK) != INODE_SYMLINK)
+    return EXT4_RO_UNSUPPORTED;
+  if (inode->flags & EXTENTS_FLAG)
+    return read_extent_bytes(v, inode, 0, data, length, scratch, actual);
+  if (inode->size > sizeof(inode->extent_root) || inode->blocks)
+    return EXT4_RO_UNSUPPORTED;
+  if (length > inode->size) length = (unsigned int)inode->size;
+  unsigned char *out = data;
+  for (unsigned int i = 0; i < length; i++) out[i] = inode->extent_root[i];
+  *actual = length;
   return 0;
 }
