@@ -231,10 +231,10 @@ int linux_block_io(struct file *f,uint64 address,int length,int writing) {
     uint n=length-done;
     uint page=PGSIZE-(address+done)%PGSIZE;
     if(n>page)n=page;
-    if(writing && copyin(myproc()->pagetable,myproc()->mm->sz,data,address+done,n)<0){rc=-14;break;}
+    if(writing && copyin(myproc()->mm->root,myproc()->mm->sz,data,address+done,n)<0){rc=-14;break;}
     rc=writing?disk_write(minor,f->off,data,n):disk_read(minor,f->off,data,n);
     if(rc)break;
-    if(!writing && copyout(myproc()->pagetable,myproc()->mm->sz,address+done,data,n)<0){rc=-14;break;}
+    if(!writing && copyout(myproc()->mm->root,myproc()->mm->sz,address+done,data,n)<0){rc=-14;break;}
     f->off+=n;done+=n;
   }
   kfree(data);if(writing)linux_mount_unlock(&fat_mount);return done?done:rc;

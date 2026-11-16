@@ -52,7 +52,7 @@ uint64 usertrap(void)
   } else if((device=devintr(status))!=0)handled=1;
   else if(ecode>=1 && ecode<=7) {
     uint64 va=la_badv();
-    pte_t *pte=va<MAXVA?walk(p->pagetable,va,0):0;
+    pte_t *pte=va<MAXVA?walk(p->mm->root,va,0):0;
     if(pte && (*pte&PTE_V) && pte_is_user(*pte)) {
       int allowed=ecode==4 && (*pte&PTE_W) && !(*pte&PTE_D);
       if(allowed) {
@@ -61,17 +61,17 @@ uint64 usertrap(void)
         asm volatile("invtlb 0x6, %0, %1"::"r"(asid),"r"(pair):"memory");
         handled=1;
       }
-    } else if((ecode==1 || ecode==2) && vmfault(p->pagetable,p->mm->sz,va,ecode==1))handled=1;
+    } else if((ecode==1 || ecode==2) && vmfault(p->mm->root,p->mm->sz,va,ecode==1))handled=1;
   }
   if(!handled) {
     uint64 pc=la_era();uint instruction=0;
-    int have_instruction=!(pc&3) && copyin(p->pagetable,p->mm->sz,(char *)&instruction,pc,sizeof(instruction))==0;
+    int have_instruction=!(pc&3) && copyin(p->mm->root,p->mm->sz,(char *)&instruction,pc,sizeof(instruction))==0;
     printk("usertrap: ecode=%u era=%lx badv=%lx pid=%d instruction=%x\n",ecode,pc,la_badv(),p->pid,
       instruction);
     if(p->syscall_abi==ABI_LINUX) {
       int sig=11,code=1;uint64 address=la_badv();
       if(ecode>=1 && ecode<=7) {
-        pte_t *pte=address<MAXVA?walk(p->pagetable,address,0):0;
+        pte_t *pte=address<MAXVA?walk(p->mm->root,address,0):0;
         if(pte && (*pte&PTE_V) && (pte_is_user(*pte) || (*pte&PTE_NONE)))code=2;
         uint access=ecode==3 || ecode==6?4:ecode==2 || ecode==4?2:1;
         int mapped_signal=linux_mmap_fault_signal(p,address,access);
@@ -101,7 +101,7 @@ uint64 usertrap(void)
   if(killed(p))kexit(-1);
   if(device==2)yield();
   prepare_return();
-  return kva_to_pa((uint64)p->pagetable);
+  return kva_to_pa((uint64)p->mm->root);
 }
 void prepare_return(void)
 {
@@ -123,7 +123,7 @@ void arch_user_return(void)
 {
   extern void userret(uint64);
   prepare_return();
-  userret(kva_to_pa((uint64)myproc()->pagetable));
+  userret(kva_to_pa((uint64)myproc()->mm->root));
   panic("userret returned");
 }
 void kerneltrap(void)

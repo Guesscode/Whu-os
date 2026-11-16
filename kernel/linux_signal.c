@@ -367,13 +367,13 @@ user_range(uint64 addr, uint64 size)
 static int
 read_user(struct proc *p, void *dst, uint64 addr, uint64 size)
 {
-  return user_range(addr, size) ? copyin(p->pagetable, p->mm->sz, dst, addr, size) : -1;
+  return user_range(addr, size) ? copyin(p->mm->root, p->mm->sz, dst, addr, size) : -1;
 }
 
 static int
 write_user(struct proc *p, uint64 addr, void *src, uint64 size)
 {
-  return user_range(addr, size) ? copyout(p->pagetable, p->mm->sz, addr, src, size) : -1;
+  return user_range(addr, size) ? copyout(p->mm->root, p->mm->sz, addr, src, size) : -1;
 }
 
 int
@@ -423,7 +423,7 @@ user_pc(struct proc *p, uint64 pc)
     return 0;
   if (pc >= TRAPFRAME)
     return 0;
-  pte_t *pte = walk(p->pagetable, pc, 0);
+  pte_t *pte = walk(p->mm->root, pc, 0);
   return pte && (*pte & PTE_V) && pte_is_user(*pte) && (*pte & PTE_X);
 }
 
@@ -432,7 +432,7 @@ user_sp(struct proc *p, uint64 sp)
 {
   if (sp < 16 || sp > SIGNAL_USER_TOP || (sp & 15))
     return 0;
-  pte_t *pte = walk(p->pagetable, sp - 1, 0);
+  pte_t *pte = walk(p->mm->root, sp - 1, 0);
   return pte && (*pte & PTE_V) && pte_is_user(*pte) && (*pte & PTE_W);
 }
 

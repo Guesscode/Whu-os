@@ -64,7 +64,7 @@ usertrap(void)
   } else if ((which_dev = devintr()) != 0) {
     // ok
   } else if ((r_scause() == 15 || r_scause() == 13) &&
-             vmfault(p->pagetable, p->mm->sz, r_stval(),
+             vmfault(p->mm->root, p->mm->sz, r_stval(),
                      (r_scause() == 13) ? 1 : 0) != 0) {
     // page fault on lazily-allocated page
   } else {
@@ -79,7 +79,7 @@ usertrap(void)
       else if (cause == 3) { sig = 5; code = 1; }
       else if (cause == 12 || cause == 13 || cause == 15) {
         address = r_stval(); sig = 11; code = 1;
-        pte_t *pte = address < MAXVA ? walk(p->pagetable, address, 0) : 0;
+        pte_t *pte = address < MAXVA ? walk(p->mm->root, address, 0) : 0;
         if (pte && (*pte & PTE_V) && (pte_is_user(*pte) || (*pte & PTE_NONE)))
           code = 2;
         uint access = cause == 12 ? 4 : cause == 15 ? 2 : 1;
@@ -100,7 +100,7 @@ usertrap(void)
   prepare_return();
 
   // the user page table to switch to, for trampoline.S
-  uint64 satp = MAKE_SATP(p->pagetable);
+  uint64 satp = MAKE_SATP(p->mm->root);
 
   // return to trampoline.S; satp value in a0.
   return satp;
@@ -225,6 +225,6 @@ void arch_user_return(void)
   extern char userret[];
   prepare_return();
   uint64 address=TRAMPOLINE+(userret-trampoline);
-  ((void (*)(uint64))address)(MAKE_SATP(myproc()->pagetable));
+  ((void (*)(uint64))address)(MAKE_SATP(myproc()->mm->root));
   panic("user return returned");
 }

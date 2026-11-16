@@ -339,7 +339,7 @@ linux_proc_read(struct file *f, uint64 address, int count)
   while (done < count) {
     int n = PGSIZE - (address + done) % PGSIZE;
     if (n > count - done) n = count - done;
-    if (copyout(myproc()->pagetable, myproc()->mm->sz, address + done,
+    if (copyout(myproc()->mm->root, myproc()->mm->sz, address + done,
                  f->special_data + f->off, n) < 0) return done ? done : -14;
     f->off += n;
     done += n;
@@ -368,7 +368,7 @@ linux_proc_getdents(struct file *f, uint64 address, uint64 count)
     memmove(&size, f->special_data + f->off + 16, sizeof(size));
     if (size < 24 || size > f->special_size - f->off) return done ? done : -5;
     if (size > count - done) return done ? done : -22;
-    if (copyout(myproc()->pagetable, myproc()->mm->sz, address + done,
+    if (copyout(myproc()->mm->root, myproc()->mm->sz, address + done,
                  f->special_data + f->off, size) < 0) return done ? done : -14;
     f->off += size;
     done += size;
@@ -431,7 +431,7 @@ sys_linux_sysinfo(void)
   uint processes = linux_system_processes(info.loads);
   if (processes > 0xffff) return -75;
   info.procs = processes;
-  if (copyout(myproc()->pagetable, myproc()->mm->sz, address,
+  if (copyout(myproc()->mm->root, myproc()->mm->sz, address,
                 (char *)&info, sizeof(info)) < 0) return -14;
   return 0;
 }
@@ -483,13 +483,13 @@ sys_linux_prlimit64(void)
   if (newaddr) {
     // Snapshot before output, including aliased input/output buffers. Validate
     // and copy the old value before committing; EFAULT never changes limits.
-    if (copyin(p->pagetable, p->mm->sz, (char *)&requested, newaddr,
+    if (copyin(p->mm->root, p->mm->sz, (char *)&requested, newaddr,
                sizeof(requested)) < 0) return -14;
     if (requested.current > requested.maximum) return -22;
     // No CAP_SYS_RESOURCE support: a lowered hard limit cannot be raised.
     if (requested.maximum > NOFILE || requested.maximum > limit.maximum) return -1;
   }
-  if (oldaddr && copyout(p->pagetable, p->mm->sz, oldaddr,
+  if (oldaddr && copyout(p->mm->root, p->mm->sz, oldaddr,
                          (char *)&limit, sizeof(limit)) < 0) return -14;
   if (newaddr) {
     acquire(&p->files->lock);
@@ -525,7 +525,7 @@ sys_linux_getrandom(void)
     uint count = PGSIZE - (address + done) % PGSIZE;
     if (count > n - done) count = n - done;
     if (address + done < address ||
-        copyout(p->pagetable, p->mm->sz, address + done,
+        copyout(p->mm->root, p->mm->sz, address + done,
                   (char *)bytes + done, count) < 0) break;
     done += count;
   }

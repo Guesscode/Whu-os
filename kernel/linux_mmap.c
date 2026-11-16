@@ -437,7 +437,7 @@ linux_mmap(struct proc *p, uint64 hint, uint64 len, uint64 prot,
   if (result) goto fail;
   for (uint64 a = base; a < v.end; a += PGSIZE) {
     pte_t *src = walk(staged, a, 0);
-    if (src && (*src & PTE_V) && !walk(p->pagetable, a, 1)) {
+    if (src && (*src & PTE_V) && !walk(p->mm->root, a, 1)) {
       result = -12; goto fail;
     }
   }
@@ -459,14 +459,14 @@ linux_mmap(struct proc *p, uint64 hint, uint64 len, uint64 prot,
     struct linux_vma *old = &p->mm->vma[i];
     if (!old->end) continue;
     if (old->start < v.end && old->end > base)
-      remove_pages(p->pagetable, old, old->start > base ? old->start : base,
+      remove_pages(p->mm->root, old, old->start > base ? old->start : base,
                                     old->end < v.end ? old->end : v.end);
     drop_file(old);
   }
   for (uint64 a = base; a < v.end; a += PGSIZE) {
     pte_t *src = walk(staged, a, 0);
     if (src && (*src & PTE_V)) {
-      pte_t *dst = walk(p->pagetable, a, 0);
+      pte_t *dst = walk(p->mm->root, a, 0);
       *dst = *src;
       *src = 0;
     }
@@ -483,7 +483,7 @@ linux_mmap(struct proc *p, uint64 hint, uint64 len, uint64 prot,
 fail:
   remove_pages(staged, &v, base, prepared);
   uvmfree(staged, 0);
-  uvmprune(p->pagetable);
+  uvmprune(p->mm->root);
   drop_file(&v);
   return result;
 }
@@ -513,7 +513,7 @@ linux_munmap(struct proc *p, uint64 start, uint64 len)
     if (!v->end || v->start >= end || v->end <= start) continue;
     uint64 lo = v->start > start ? v->start : start;
     uint64 hi = v->end < end ? v->end : end;
-    remove_pages(p->pagetable, v, lo, hi);
+    remove_pages(p->mm->root, v, lo, hi);
     if (lo == v->start && hi == v->end) { drop_file(v); memset(v, 0, sizeof(*v)); }
     else if (lo == v->start) { v->offset += hi - v->start; v->start = hi; }
     else if (hi == v->end) v->end = lo;
@@ -544,7 +544,7 @@ linux_mprotect(struct proc *p, uint64 start, uint64 len, uint64 prot)
   // preflight and any sleeping file operations; do not hold a spinlock here.
   int executable = 0;
   for (uint64 a = start; a < end; a += PGSIZE) {
-    pte_t *pte = walk(p->pagetable, a, 0);
+    pte_t *pte = walk(p->mm->root, a, 0);
     if (!pte || !(*pte & PTE_V)) {
       if (!file_eof_page(find_vma(p, a), a)) return -12;
       continue;
@@ -607,7 +607,7 @@ linux_mprotect(struct proc *p, uint64 start, uint64 len, uint64 prot)
   int perm = ((prot & 1) ? PTE_R : 0) | ((prot & 2) ? PTE_W : 0) |
     ((prot & 4) ? PTE_X : 0);
   for (uint64 a = start; a < end; a += PGSIZE) {
-    pte_t *pte = walk(p->pagetable, a, 0);
+    pte_t *pte = walk(p->mm->root, a, 0);
     if (pte && (*pte & PTE_V)) *pte = pte_reprotect(*pte, perm);
   }
   // Publish a new generation so a later migration also discards old permissions.
@@ -627,7 +627,7 @@ linux_mmap_clear(struct proc *p, int writeback)
   for (int i = 0; i < LINUX_VMAS; i++) {
     struct linux_vma *v = &p->mm->vma[i];
     if (!v->end) continue;
-    remove_pages(p->pagetable, v, v->start, v->end);
+    remove_pages(p->mm->root, v, v->start, v->end);
     drop_file(v);
     memset(v, 0, sizeof(*v));
   }
@@ -644,7 +644,7 @@ linux_mmap_fork(struct proc *src, struct proc *dst)
     hold_file(child);
     child->end = child->start;
     for (uint64 va = v->start; va < v->end; va += PGSIZE) {
-      pte_t *pte = walk(src->pagetable, va, 0);
+      pte_t *pte = walk(src->mm->root, va, 0);
       if (!pte || !(*pte & PTE_V)) {
         if (!file_eof_page(v, va)) panic("mmap fork missing page");
         child->end += PGSIZE;
@@ -659,7 +659,7 @@ linux_mmap_fork(struct proc *src, struct proc *dst)
       } else page = kalloc();
       if (!page) goto fail;
       if (!share) memmove(page, (void *)pa_to_kva(PTE2PA(*pte)), PGSIZE);
-      if (mappages(dst->pagetable, va, PGSIZE, (uint64)page, PTE_FLAGS(*pte))) {
+      if (mappages(dst->mm->root, va, PGSIZE, (uint64)page, PTE_FLAGS(*pte))) {
         if (share) {
           ilock(v->file->ip);
           shared_put(v->file->ip, v->offset + va - v->start);

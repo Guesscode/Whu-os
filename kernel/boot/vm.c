@@ -87,7 +87,7 @@ void arch_tlb_flush(pagetable_t root,uint64 va,uint64 size)
   // 当前 ABI 拒绝 CLONE_VM；同一用户 mm 同时只在一个 CPU 执行。
   // 非当前根每次激活使用 ASID=0 并失效；共享内核根向所有 online CPU 同步。
   struct proc *p=myproc();
-  if(root!=kernel_pagetable && (!p || p->pagetable!=root)){pop_off();return;}
+  if(root!=kernel_pagetable && (!p || p->mm->root!=root)){pop_off();return;}
   io_fence(); // PTE stores must be globally visible before remote invalidation.
 #if defined(__riscv)
   if(size && size<=16*4096 && va<=~0UL-size)

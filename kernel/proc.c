@@ -252,9 +252,9 @@ found:
   }
 
   // An empty user page table.
-  p->pagetable = proc_pagetable(p);
-  aspace_init(p->mm,p->pagetable);
-  if (p->pagetable == 0) {
+  p->mm->root = proc_pagetable(p);
+  aspace_init(p->mm,p->mm->root);
+  if (p->mm->root == 0) {
     freeproc(p);
     release(&p->lock);
     return 0;
@@ -296,9 +296,9 @@ freeproc(struct proc *p)
   if (p->trapframe)
     kfree((void *)p->trapframe);
   p->trapframe = 0;
-  if (p->pagetable)
-    proc_freepagetable(p->pagetable, p->mm->sz);
-  p->pagetable = 0;
+  if (p->mm && p->mm->root)
+    proc_freepagetable(p->mm->root, p->mm->sz);
+  if (p->mm) p->mm->root = 0;
   if (p->mm) kfree(p->mm);
   p->mm = 0;
   p->pid = 0;
@@ -386,11 +386,11 @@ growproc(int n)
     if (sz + n > upper) {
       return -1;
     }
-    if ((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
+    if ((sz = uvmalloc(p->mm->root, sz, sz + n, PTE_W)) == 0) {
       return -1;
     }
   } else if (n < 0) {
-    sz = uvmdealloc(p->pagetable, sz, sz + n);
+    sz = uvmdealloc(p->mm->root, sz, sz + n);
   }
   p->mm->sz = sz;
   return 0;
@@ -418,7 +418,7 @@ kclone(uint64 child_stack, uint64 flags, uint64 child_tid)
   if (p->syscall_abi == ABI_LINUX && ordinary > linux_mmap_base(p))
     ordinary = linux_mmap_base(p);
   np->mm->sz = p->mm->sz;
-  if (uvmcopy(p->pagetable, np->pagetable, ordinary) < 0 ||
+  if (uvmcopy(p->mm->root, np->mm->root, ordinary) < 0 ||
       linux_mmap_fork(p, np) < 0) {
     acquire(&np->lock);
     freeproc(np);
@@ -428,7 +428,7 @@ kclone(uint64 child_stack, uint64 flags, uint64 child_tid)
   np->mm->sz = p->mm->sz;
   np->syscall_abi = p->syscall_abi;
   if(np->syscall_abi==ABI_LINUX &&
-     mappages(np->pagetable,SIGTRAMP,PGSIZE,linux_signal_page(),PTE_R|PTE_X|PTE_U)<0) {
+     mappages(np->mm->root,SIGTRAMP,PGSIZE,linux_signal_page(),PTE_R|PTE_X|PTE_U)<0) {
     linux_mmap_clear(np, 0);
     acquire(&np->lock);freeproc(np);release(&np->lock);return -1;
   }
@@ -639,7 +639,7 @@ wait_common(uint64 addr, int target, int options, int linux_status)
                        pp->signals.fatal_signum : (pp->xstate & 0xff) << 8) : pp->xstate;
           if (!exited) status = stopped ? (pp->signals.stop_signum << 8) | 0x7f : 0xffff;
           if (addr != 0 &&
-              copyout(p->pagetable, p->mm->sz, addr, (char *)&status,
+              copyout(p->mm->root, p->mm->sz, addr, (char *)&status,
                       sizeof(status)) < 0) {
             release(&pp->lock);
             release(&wait_lock);
@@ -900,7 +900,7 @@ forkret(void)
     p->set_child_tid = 0;
     // schedule_tail semantics: write pid_t in the current child's address
     // space and ignore an invalid pointer; Linux holes must remain holes.
-    copyout(p->pagetable, p->mm->sz, address, (char *)&p->pid, sizeof(p->pid));
+    copyout(p->mm->root, p->mm->sz, address, (char *)&p->pid, sizeof(p->pid));
   }
 
   // return to user space, mimicing usertrap()'s return.
@@ -1014,7 +1014,7 @@ either_copyout(int user_dst, uint64 dst, void *src, uint64 len)
 {
   struct proc *p = myproc();
   if (user_dst) {
-    return copyout(p->pagetable, p->mm->sz, dst, src, len);
+    return copyout(p->mm->root, p->mm->sz, dst, src, len);
   } else {
     memmove((char *)dst, src, len);
     return 0;
@@ -1029,7 +1029,7 @@ either_copyin(void *dst, int user_src, uint64 src, uint64 len)
 {
   struct proc *p = myproc();
   if (user_src) {
-    return copyin(p->pagetable, p->mm->sz, dst, src, len);
+    return copyin(p->mm->root, p->mm->sz, dst, src, len);
   } else {
     memmove(dst, (char *)src, len);
     return 0;

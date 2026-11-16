@@ -142,7 +142,7 @@ pipevector(struct pipe *pi, struct file_iovec **pages, int count, int total,
         continue;
       }
       char ch;
-      if (copyin(pr->pagetable, pr->mm->sz, &ch, v->base + position, 1) < 0) {
+      if (copyin(pr->mm->root, pr->mm->sz, &ch, v->base + position, 1) < 0) {
         error = -14;
         break;
       }
@@ -162,7 +162,7 @@ pipevector(struct pipe *pi, struct file_iovec **pages, int count, int total,
         continue;
       }
       char ch = pi->data[pi->nread % PIPESIZE];
-      if (copyout(pr->pagetable, pr->mm->sz, v->base + position, &ch, 1) < 0) {
+      if (copyout(pr->mm->root, pr->mm->sz, v->base + position, &ch, 1) < 0) {
         error = -14;
         break;
       }

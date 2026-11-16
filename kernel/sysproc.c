@@ -48,10 +48,10 @@ sys_linux_brk(void)
       requested - p->mm->linux_brk_min > LINUX_BRK_LIMIT)
     return old;
   if (requested > old) {
-    if (!uvmalloc(p->pagetable, old, requested, PTE_W))
+    if (!uvmalloc(p->mm->root, old, requested, PTE_W))
       return old;
   } else if (requested < old) {
-    uvmdealloc(p->pagetable, old, requested);
+    uvmdealloc(p->mm->root, old, requested);
   }
   p->mm->linux_brk = requested;
   if (p->mm->sz < requested) p->mm->sz = requested;
@@ -119,11 +119,11 @@ sys_linux_gettimeofday(void)
   uint64 ns;int error=boot_realtime_ns(&ns);
   if(error)return error;
   struct linux_time tv = { ns / 1000000000ULL, (ns % 1000000000ULL) / 1000 };
-  if (addr && copyout(p->pagetable, p->mm->sz, addr, (char *)&tv, sizeof(tv)) < 0)
+  if (addr && copyout(p->mm->root, p->mm->sz, addr, (char *)&tv, sizeof(tv)) < 0)
     return -14;
   if (tz) {
     int zone[2] = {0, 0};
-    if (copyout(p->pagetable, p->mm->sz, tz, (char *)zone, sizeof(zone)) < 0)
+    if (copyout(p->mm->root, p->mm->sz, tz, (char *)zone, sizeof(zone)) < 0)
       return -14;
   }
   return 0;
@@ -161,7 +161,7 @@ sys_linux_clock_gettime(void)
   int error = linux_clock_read(clock, &ts);
   if (error) return error;
   struct proc *p = myproc();
-  return copyout(p->pagetable, p->mm->sz, addr, (char *)&ts, sizeof(ts)) < 0 ? -14 : 0;
+  return copyout(p->mm->root, p->mm->sz, addr, (char *)&ts, sizeof(ts)) < 0 ? -14 : 0;
 }
 
 static int
@@ -169,7 +169,7 @@ linux_clock_sleep(int clock, int absolute, uint64 addr, uint64 rem)
 {
   struct linux_time ts;
   struct proc *p = myproc();
-  if (copyin(p->pagetable, p->mm->sz, (char *)&ts, addr, sizeof(ts)) < 0) return -14;
+  if (copyin(p->mm->root, p->mm->sz, (char *)&ts, addr, sizeof(ts)) < 0) return -14;
   if (ts.sec < 0 || ts.subsec < 0 || ts.subsec >= 1000000000L) return -22;
   uint64 start = r_time(), hz = clock_frequency();
   for (;;) {
@@ -191,7 +191,7 @@ linux_clock_sleep(int clock, int absolute, uint64 addr, uint64 rem)
       if (!absolute && rem) {
         struct linux_time rest = {ts.sec - sec, ts.subsec - (long)ns};
         if (rest.subsec < 0) { rest.sec--; rest.subsec += 1000000000L; }
-        if (copyout(p->pagetable, p->mm->sz, rem, (char *)&rest, sizeof(rest)) < 0)
+        if (copyout(p->mm->root, p->mm->sz, rem, (char *)&rest, sizeof(rest)) < 0)
           return -14;
       }
       return -4; // Neither syscall is restarted by a handler's SA_RESTART.
@@ -231,7 +231,7 @@ sys_linux_times(void)
   // Timer interrupts account in 100 ms intervals; Linux CLOCK_TICK is 10 ms.
   long tms[4] = { p->user_ticks * 10, p->system_ticks * 10,
                   p->child_user_ticks * 10, p->child_system_ticks * 10 };
-  if (addr && copyout(p->pagetable, p->mm->sz, addr, (char *)tms, sizeof(tms)) < 0)
+  if (addr && copyout(p->mm->root, p->mm->sz, addr, (char *)tms, sizeof(tms)) < 0)
     return -14;
   return r_time() / (clock_frequency()/100);
 }
@@ -249,7 +249,7 @@ sys_linux_uname(void)
   safestrcpy(u.name[4], ARCH_NAME, 65);
   argaddr(0, &addr);
   struct proc *p = myproc();
-  if (copyout(p->pagetable, p->mm->sz, addr, (char *)&u, sizeof(u)) < 0)
+  if (copyout(p->mm->root, p->mm->sz, addr, (char *)&u, sizeof(u)) < 0)
     return -14;
   return 0;
 }

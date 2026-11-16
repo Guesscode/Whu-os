@@ -338,7 +338,7 @@ uvmprune(pagetable_t root)
   prune_empty_tables(root, &retired);
   if (!retired) return;
   struct proc *p = myproc();
-  if (p && p->pagetable == root) tlb_flush_mm_range(p->mm, 0, MAXVA);
+  if (p && p->mm->root == root) tlb_flush_mm_range(p->mm, 0, MAXVA);
   else arch_tlb_flush(root, 0, MAXVA);
   while (retired) {
     void *next = *(void **)retired;
@@ -535,7 +535,7 @@ vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
   // Linux mappings are eagerly populated; holes, including the gap between
   // brk and mmap, must not acquire xv6's lazy-sbrk permissions.
   struct proc *p = myproc();
-  if (p && p->pagetable == pagetable && p->syscall_abi == ABI_LINUX)
+  if (p && p->mm->root == pagetable && p->syscall_abi == ABI_LINUX)
     return 0;
   va = PGROUNDDOWN(va);
   if (ismapped(pagetable, va)) {
@@ -549,7 +549,7 @@ vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
     kfree((void *)mem);
     return 0;
   }
-  if (p && p->pagetable == pagetable) {
+  if (p && p->mm->root == pagetable) {
     acquire(&p->lock);
     p->resident_pages++;
     release(&p->lock);
@@ -593,7 +593,7 @@ void
 proc_publish_vm(struct proc *p)
 {
   uint64 limit=p->syscall_abi==ABI_LINUX?SIGTRAMP:TRAPFRAME;
-  uint64 pages = user_leaf_pages(p->pagetable, PTLEVELS-1, 0, limit);
+  uint64 pages = user_leaf_pages(p->mm->root, PTLEVELS-1, 0, limit);
   uint64 bytes = p->syscall_abi == ABI_LINUX ?
     (pages + linux_mmap_hole_pages(p))*PGSIZE : PGROUNDUP(p->mm->sz);
   acquire(&p->lock);

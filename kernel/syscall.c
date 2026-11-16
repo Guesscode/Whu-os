@@ -16,7 +16,7 @@ fetchaddr(uint64 addr, uint64 *ip)
   if (addr >= p->mm->sz ||
       addr + sizeof(uint64) > p->mm->sz) // both tests needed, in case of overflow
     return -1;
-  if (copyin(p->pagetable, p->mm->sz, (char *)ip, addr, sizeof(*ip)) != 0)
+  if (copyin(p->mm->root, p->mm->sz, (char *)ip, addr, sizeof(*ip)) != 0)
     return -1;
   return 0;
 }
@@ -27,7 +27,7 @@ int
 fetchstr(uint64 addr, char *buf, int max)
 {
   struct proc *p = myproc();
-  if (copyinstr(p->pagetable, p->mm->sz, buf, addr, max) < 0)
+  if (copyinstr(p->mm->root, p->mm->sz, buf, addr, max) < 0)
     return -1;
   return strlen(buf);
 }

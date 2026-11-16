@@ -586,11 +586,10 @@ kexec(char *path, char **argv, char **envp, char *execfn)
 #if defined(__loongarch__)
   p->trapframe->fcc = 0;
 #endif
-  oldpagetable = p->pagetable;
+  oldpagetable = p->mm->root;
   oldmm = p->mm;
   push_off();
   aspace_leave(oldmm);
-  p->pagetable = pagetable;
   p->mm = newmm;
   aspace_init(p->mm,pagetable);
   aspace_enter(p->mm);

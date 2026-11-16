@@ -187,7 +187,7 @@ filestat(struct file *f, uint64 addr)
     ilock(f->ip);
     stati(f->ip, &st);
     iunlock(f->ip);
-    if (copyout(p->pagetable, p->mm->sz, addr, (char *)&st, sizeof(st)) < 0)
+    if (copyout(p->mm->root, p->mm->sz, addr, (char *)&st, sizeof(st)) < 0)
       return -1;
     return 0;
   }
@@ -212,11 +212,11 @@ static int file_fat_io(struct file *f,uint64 address,int length,int writing)
   if(!error && writing && (filegetflags(f)&LINUX_O_APPEND))f->off=f->fat_node.size;
   while(!error && done<length) {
     uint n=PGSIZE-(address+done)%PGSIZE;if(n>(uint)(length-done))n=length-done;
-    if(writing && copyin(myproc()->pagetable,myproc()->mm->sz,buffer,address+done,n)<0){error=-14;break;}
+    if(writing && copyin(myproc()->mm->root,myproc()->mm->sz,buffer,address+done,n)<0){error=-14;break;}
     uint actual=0;
     error=writing?fat16_pwrite(v,&f->fat_node,f->off,buffer,n,&actual):
                   fat16_pread(v,&f->fat_node,f->off,buffer,n,&actual);
-    if(!writing && actual && copyout(myproc()->pagetable,myproc()->mm->sz,address+done,buffer,actual)<0){error=-14;break;}
+    if(!writing && actual && copyout(myproc()->mm->root,myproc()->mm->sz,address+done,buffer,actual)<0){error=-14;break;}
     f->off+=actual;done+=actual;
     if(actual<n)break;
   }
@@ -276,7 +276,7 @@ file_read_locked(struct file *f, uint64 addr, int n)
         if (!r) r = -5;
         break;
       }
-      if (actual && copyout(myproc()->pagetable, myproc()->mm->sz, addr + r,
+      if (actual && copyout(myproc()->mm->root, myproc()->mm->sz, addr + r,
                             data, actual) < 0) {
         if (!r) r = -14;
         break;
@@ -318,7 +318,7 @@ file_write_locked(struct file *f, uint64 addr, int n)
       // Distinguish an invalid first source page from a backend short write.
       // writei itself splits later source pages and returns the written prefix.
       char first;
-      if (copyin(myproc()->pagetable, myproc()->mm->sz, &first, addr + i, 1) < 0) {
+      if (copyin(myproc()->mm->root, myproc()->mm->sz, &first, addr + i, 1) < 0) {
         error = -14;
         break;
       }

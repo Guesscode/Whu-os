@@ -87,7 +87,7 @@ sys_linux_ppoll(void)
   struct poll_time requested = {0}, left;
   if (timeaddr) {
     if (timeaddr > ~0UL - sizeof(requested) ||
-        copyin(p->pagetable, p->mm->sz, (char *)&requested, timeaddr,
+        copyin(p->mm->root, p->mm->sz, (char *)&requested, timeaddr,
                sizeof(requested)) < 0) return -14;
     if (requested.sec < 0 || requested.nsec < 0 ||
         requested.nsec >= 1000000000L) return -22;
@@ -100,7 +100,7 @@ sys_linux_ppoll(void)
   if (bytes) {
     fds = kalloc();
     if (!fds) { result = -12; goto out; }
-    if (copyin(p->pagetable, p->mm->sz, (char *)fds, address, bytes) < 0) {
+    if (copyin(p->mm->root, p->mm->sz, (char *)fds, address, bytes) < 0) {
       result = -14;
       goto out;
     }
@@ -131,7 +131,7 @@ sys_linux_ppoll(void)
   for (uint i = 0; i < count; i++) {
     uint64 dest = address + i * sizeof(*fds) +
                   __builtin_offsetof(struct linux_pollfd, revents);
-    if (copyout(p->pagetable, p->mm->sz, dest, (char *)&fds[i].revents,
+    if (copyout(p->mm->root, p->mm->sz, dest, (char *)&fds[i].revents,
                 sizeof(fds[i].revents)) < 0) {
       result = -14;
       break;
@@ -145,7 +145,7 @@ out:
   // replacing the syscall result (for example, a read-only timeout object).
   if (timeaddr && (requested.sec || requested.nsec)) {
     poll_time_left(start, &requested, &left);
-    copyout(p->pagetable, p->mm->sz, timeaddr, (char *)&left, sizeof(left));
+    copyout(p->mm->root, p->mm->sz, timeaddr, (char *)&left, sizeof(left));
   }
   // EINTR retains the temporary mask until signal delivery selects a handler.
   // ppoll never returns the internal restart code, regardless of SA_RESTART.
