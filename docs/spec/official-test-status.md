@@ -394,6 +394,7 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E90 | logs/run/smoke-docker-riscv-qemu-ORjrvrrd/ 与 logs/run/smoke-docker-loongarch-qemu-tcaTkDcQ/：当前源码注入关闭的默认构建，双架构四核 `linux_task,linux_signaltest,usertests -q` 回归 |
 | E91 | logs/run/smoke-docker-riscv-qemu-AdGIMGCx/ 与 logs/run/smoke-docker-loongarch-qemu-ewkW3SCQ/：parent-TID标记选择私有调度切点，使THREAD候选在准备完成后遇到exec PREP门闩；断言clone返回EAGAIN且候选未运行/未写child TID，exec共享映射写回注入EIO后peer恢复并保留旧组 |
 | E92 | logs/run/smoke-docker-riscv-qemu-s3V3hBm1/ 与 logs/run/smoke-docker-loongarch-qemu-mOejrRpJ/：当前源码关闭私有fault/hook的默认构建，双架构四核 `linux_task,linux_signaltest,usertests -q` 回归 |
+| E93 | logs/run/smoke-docker-riscv-qemu-f3Jf7M0P/ 与 logs/run/smoke-docker-loongarch-qemu-UIcHMXbh/：当前源码 `XV6_MMAP_FAULT=once` 私有构建重跑 `linux_run /linux_task exec-race`，双架构均输出 `PASS exec_clone_race_rollback` 且guest退出码为0；每份快照含源码SHA256、镜像ID、命令与guest结果 |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。
