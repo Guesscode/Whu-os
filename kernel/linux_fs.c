@@ -189,11 +189,11 @@ linux_resolve_at_flags(int dirfd, const char *input, char *out, int follow_final
   if (input[0] == '/') safestrcpy(cwd, "/", sizeof(cwd));
   else if (dirfd == -100) {
     int removed=0;
-    if(!p->linux_cwd_backend){ilock(p->cwd);removed=!p->cwd->nlink;iunlock(p->cwd);}
+    if(!p->fs->linux_cwd_backend){ilock(p->fs->cwd);removed=!p->fs->cwd->nlink;iunlock(p->fs->cwd);}
     if (removed) return -2;
     acquire(&p->lock);
-    if (!p->linux_cwd_valid) { release(&p->lock); return -36; }
-    safestrcpy(cwd, p->linux_cwd, sizeof(cwd));
+    if (!p->fs->linux_cwd_valid) { release(&p->lock); return -36; }
+    safestrcpy(cwd, p->fs->linux_cwd, sizeof(cwd));
     release(&p->lock);
   } else {
     struct file *f = proc_fdget(p, dirfd);

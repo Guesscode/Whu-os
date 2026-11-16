@@ -213,9 +213,14 @@ found:
   p->files->ref = 1;
   p->files->nofile_cur = p->files->nofile_max = NOFILE;
   p->exe_file = 0;
-  safestrcpy(p->linux_cwd, "/", sizeof(p->linux_cwd));
-  p->linux_cwd_valid = 1;
-  p->linux_cwd_backend = 0;p->cwd_mount = 0;p->cwd_fat_entry=0;
+  p->fs = (struct fs_context *)kalloc();
+  if (!p->fs) { freeproc(p); release(&p->lock); return 0; }
+  memset(p->fs, 0, sizeof(*p->fs));
+  initlock(&p->fs->lock, "fsctx");
+  p->fs->ref = 1;
+  safestrcpy(p->fs->linux_cwd, "/", sizeof(p->fs->linux_cwd));
+  p->fs->linux_cwd_valid = 1;
+  p->fs->linux_cwd_backend = 0;p->fs->cwd_mount = 0;p->fs->cwd_fat_entry=0;
   p->user_ticks = p->system_ticks = 0;
   p->child_user_ticks = p->child_system_ticks = 0;
   p->state = USED;
@@ -263,6 +268,12 @@ freeproc(struct proc *p)
       if (p->files->ofile[i]) panic("freeproc open file");
     kfree(p->files);
     p->files = 0;
+  }
+  if (p->fs) {
+    if (p->fs->ref != 1 || p->fs->cwd || p->fs->cwd_mount)
+      panic("freeproc fs context");
+    kfree(p->fs);
+    p->fs = 0;
   }
   if (p->trapframe)
     kfree((void *)p->trapframe);
@@ -335,7 +346,7 @@ userinit(void)
   p = allocproc();
   initproc = p;
 
-  p->cwd = namei("/");
+  p->fs->cwd = namei("/");
 
   p->state = RUNNABLE;
 
@@ -405,11 +416,11 @@ kclone(uint64 child_stack, uint64 flags, uint64 child_tid)
   np->linux_brk_min = p->linux_brk_min;
   np->linux_brk = p->linux_brk;
   linux_namespace_lock();
-  safestrcpy(np->linux_cwd, p->linux_cwd, sizeof(np->linux_cwd));
-  np->linux_cwd_valid = p->linux_cwd_valid;
-  np->linux_cwd_backend=p->linux_cwd_backend;np->cwd_mount=p->cwd_mount;np->cwd_fat_entry=p->cwd_fat_entry;
-  if(np->cwd_mount)linux_mount_get(np->cwd_mount);
-  np->cwd = idup(p->cwd);
+  safestrcpy(np->fs->linux_cwd, p->fs->linux_cwd, sizeof(np->fs->linux_cwd));
+  np->fs->linux_cwd_valid = p->fs->linux_cwd_valid;
+  np->fs->linux_cwd_backend=p->fs->linux_cwd_backend;np->fs->cwd_mount=p->fs->cwd_mount;np->fs->cwd_fat_entry=p->fs->cwd_fat_entry;
+  if(np->fs->cwd_mount)linux_mount_get(np->fs->cwd_mount);
+  np->fs->cwd = idup(p->fs->cwd);
   linux_namespace_unlock();
   linux_signal_fork(p, np);
   np->set_child_tid = (flags & LINUX_CLONE_CHILD_SETTID) ? child_tid : 0;
@@ -464,13 +475,13 @@ linux_cwd_rebase(const char *old, const char *new, int apply)
   int a = strlen(old), b = strlen(new);
   for (struct proc *p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
-    if (p->state != UNUSED && p->linux_cwd_valid && !strncmp(p->linux_cwd, old, a) &&
-        (!p->linux_cwd[a] || p->linux_cwd[a] == '/')) {
-      int tail = strlen(p->linux_cwd + a);
+    if (p->state != UNUSED && p->fs->linux_cwd_valid && !strncmp(p->fs->linux_cwd, old, a) &&
+        (!p->fs->linux_cwd[a] || p->fs->linux_cwd[a] == '/')) {
+      int tail = strlen(p->fs->linux_cwd + a);
       if (b + tail >= MAXPATH) { release(&p->lock); return -36; }
       if (apply) {
-        memmove(p->linux_cwd + b, p->linux_cwd + a, tail + 1);
-        memmove(p->linux_cwd, new, b);
+        memmove(p->fs->linux_cwd + b, p->fs->linux_cwd + a, tail + 1);
+        memmove(p->fs->linux_cwd, new, b);
       }
     }
     release(&p->lock);
@@ -523,12 +534,12 @@ kexit(int status)
   if (old_exe) fileclose(old_exe); // No proc spinlock spans inode/log release.
 
   begin_op();
-  iput(p->cwd);
+  iput(p->fs->cwd);
   end_op();
-  p->cwd = 0;
+  p->fs->cwd = 0;
   acquire(&p->lock);
-  struct linux_mount *old_mount=p->cwd_mount;
-  p->cwd_mount=0;p->linux_cwd_backend=0;p->linux_cwd_valid=0;
+  struct linux_mount *old_mount=p->fs->cwd_mount;
+  p->fs->cwd_mount=0;p->fs->linux_cwd_backend=0;p->fs->linux_cwd_valid=0;
   release(&p->lock);
   linux_mount_put(old_mount);
 
@@ -1116,7 +1127,7 @@ int linux_mount_cwd_busy(struct linux_mount *m,const struct fat16_node *node)
   int found=0;
   for(struct proc *p=proc;p<proc+NPROC;p++) {
     acquire(&p->lock);
-    if(p->state!=UNUSED && p->cwd_mount==m && p->cwd_fat_entry==node->entry_offset)found=1;
+    if(p->state!=UNUSED && p->fs->cwd_mount==m && p->fs->cwd_fat_entry==node->entry_offset)found=1;
     release(&p->lock);if(found)break;
   }
   return found;
@@ -1126,8 +1137,8 @@ int linux_native_cwd_busy(const char *path)
   uint n=strlen(path);int busy=0;
   for(struct proc *p=proc;p<proc+NPROC;p++) {
     acquire(&p->lock);
-    if(p->state!=UNUSED && p->state!=USED && !p->linux_cwd_backend &&
-       (!p->linux_cwd_valid || (!strncmp(p->linux_cwd,path,n)&&(!p->linux_cwd[n]||p->linux_cwd[n]=='/'))))busy=1;
+    if(p->state!=UNUSED && p->state!=USED && !p->fs->linux_cwd_backend &&
+       (!p->fs->linux_cwd_valid || (!strncmp(p->fs->linux_cwd,path,n)&&(!p->fs->linux_cwd[n]||p->fs->linux_cwd[n]=='/'))))busy=1;
     release(&p->lock);if(busy)break;
   }
   return busy;

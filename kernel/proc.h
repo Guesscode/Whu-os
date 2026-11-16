@@ -44,6 +44,17 @@ struct files_context {
 };
 _Static_assert(sizeof(struct files_context) <= PGSIZE, "files context fits one page");
 
+struct fs_context {
+  struct spinlock lock;
+  int ref;
+  struct inode *cwd;
+  char linux_cwd[MAXPATH];
+  int linux_cwd_valid, linux_cwd_backend;
+  struct linux_mount *cwd_mount;
+  uint64 cwd_fat_entry;
+};
+_Static_assert(sizeof(struct fs_context) <= PGSIZE, "fs context fits one page");
+
 // Per-process state
 struct proc {
   struct spinlock lock;
@@ -67,20 +78,15 @@ struct proc {
   uint64 linux_brk;            // current break, independent of mmap high-water mark
   uint64 set_child_tid, clear_child_tid; // Linux independent-mm clone lifecycle
   struct files_context *files;
+  struct fs_context *fs;
   struct file *exe_file;      // Pinned executed object; independent of its pathname.
   struct linux_signals signals;
-  char linux_cwd[MAXPATH];     // Linux virtual filesystem working directory
-  int linux_cwd_valid;         // native cwd may exceed the Linux path buffer
-  int linux_cwd_backend;       // 0 native, 1 proc, 2 FAT
-  struct linux_mount *cwd_mount;
-  uint64 cwd_fat_entry;
   uint64 user_ticks, system_ticks, child_user_ticks, child_system_ticks;
   struct aspace mm;
   struct linux_vma vma[LINUX_VMAS]; // mmap arena; private to this unshared mm
   pagetable_t pagetable;       // User page table
   struct trapframe *trapframe; // data page for trampoline.S
   struct context context;      // swtch() here to run process
-  struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
 };
 
