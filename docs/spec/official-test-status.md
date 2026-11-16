@@ -205,6 +205,16 @@ LoongArch的`linux_task,usertests -q`均通过。本项沿用E70实现，仅增�
 - RISC-V：`logs/run/smoke-docker-riscv-qemu-CIrRiaWG/`
 - LoongArch：`logs/run/smoke-docker-loongarch-qemu-ZDjYJhL2/`
 
+### E72：clone exit_signal 与 wait 类型
+
+拆分低8位`exit_signal`和clone功能flag；当前仅接受0和SIGCHLD。零信号子进程不生成SIGCHLD，
+普通wait4返回ECHILD，`__WCLONE`与`__WALL`均可回收；其他退出信号保持EINVAL。RISC-V与
+LoongArch的`linux_task,usertests -q`均通过。该结果覆盖零信号等待类别，不代表其他信号或
+`CLONE_THREAD`支持。
+
+- RISC-V：`logs/run/smoke-docker-riscv-qemu-J8LGTiqq/`
+- LoongArch：`logs/run/smoke-docker-loongarch-qemu-KEOa1jFk/`
+
 ## 项目回归与证据入口
 
 本轮E66：双架构4CPU的`linux_task lifecycle`、`linux_fd`、`linux_vm`、`linux_signaltest`与
@@ -250,6 +260,7 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E68 | logs/run/g1-identity-ku9epbmg/verification.json：G1身份/锁/生命周期、单/多核、入口与平台回归；A/B及旧专项失败复现分别绑定 |
 | E70 | logs/run/smoke-docker-riscv-qemu-MiXYwCX4/ 与 logs/run/smoke-docker-loongarch-qemu-79296oVs/：G2首片`linux_task,usertests -q`双架构回归 |
 | E71 | logs/run/smoke-docker-riscv-qemu-CIrRiaWG/ 与 logs/run/smoke-docker-loongarch-qemu-ZDjYJhL2/：parent TID无效地址矩阵及双架构`linux_task,usertests -q` |
+| E72 | logs/run/smoke-docker-riscv-qemu-J8LGTiqq/ 与 logs/run/smoke-docker-loongarch-qemu-KEOa1jFk/：clone exit_signal与wait类型双架构集成回归 |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。

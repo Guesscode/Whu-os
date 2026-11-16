@@ -14,6 +14,8 @@ files/fs/sighand，以及独立 clone 子 task 的 `CLONE_SETTLS` 初步支持�
   PARENT_SETTID、CHILD_SETTID/CLEARTID、SETTLS、VM、FILES、FS、SIGHAND、
   SYSVSEM、DETACHED 的受限组合；SYSVSEM在当前没有sem-undo操作的模型中无额外状态，
   DETACHED为旧式无效果flag。PARENT_SETTID按4字节写父地址空间，写入失败不撤销创建；
+  低8位exit_signal现分开解析，仅接受0或SIGCHLD；0不发送SIGCHLD，只能通过`__WCLONE`
+  或`__WALL`等待。其它非SIGCHLD退出信号暂拒绝，避免与未实现的wait选择/通知语义不符；
   SIGHAND 要求 VM。`THREAD`/多成员组语义尚未实现。每个 task 有独立内核栈、
   trapframe 和 TID；SETTLS 初始化子 task 的 TP。共享 mm、files、fs、sighand
   分别持引用。

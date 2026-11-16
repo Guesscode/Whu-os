@@ -191,7 +191,7 @@ G1不开放CLONE_THREAD，不实现组退出/组exec/futex，不把单成员组�
 槽复用与资源耗尽回归，双架构单/多核及干净源码入口19/19通过。
 QEMU10.0.2/9.2.1平台各692/868、旧PASS逐项零退化，完整libctest仍有176项真实FAIL；
 源码A/B、原评分和失败专项的基线复现分别绑定，见[测试表E68](../spec/official-test-status.md)。
-本片源码及约定验收均完成，P2整体仍未完成。下一步G2准备/发布与合法组合尚未实施，
+本片源码及约定验收均完成，P2整体仍未完成。下一步完成G2剩余clone合法组合、候选创建/发布屏障与OOM回滚，
 不自动推进多成员退出/exec、futex或真正同mm并行。
 
 #### G2首片：parent TID 与旧式兼容flag
@@ -203,6 +203,14 @@ QEMU10.0.2/9.2.1平台各692/868、旧PASS逐项零退化，完整libctest仍有
 RISC-V与LoongArch的`linux_task,usertests -q`通过，见E70与E71。
 两轮RISC-V失败均为新增测试把父进程断言误用于clone子进程，已修正测试分支后重跑通过；
 不属于产品故障。
+
+#### G2第二片：拆分 exit_signal 与 `__WCLONE` 等待
+
+`clone` 低8位现独立解析；当前接受`exit_signal=0`和`SIGCHLD`，其他信号继续返回EINVAL。
+零信号子进程不排队SIGCHLD，仍可由父进程使用`__WCLONE`或`__WALL` wait4回收；普通wait4
+不匹配此类子进程。父进程设置SIGCHLD忽略时也不会因此自动回收零信号子进程。双架构
+`linux_task,usertests -q`通过，见E72。该片只实现无信号与SIGCHLD两种等待类别，不开放
+THREAD，也不声称支持其他clone退出信号。
 
 `CLONE_CHILD_CLEARTID`/`set_tid_address` 的退出清零已接通：task 在释放 mm 前尝试向
 登记地址写入4字节零，坏地址写入失败被忽略；尚不唤醒 futex，成功 exec 仍只重置登记。
