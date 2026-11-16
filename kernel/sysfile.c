@@ -42,38 +42,39 @@ argfd(int n, int *pfd, struct file **pf)
 // Allocate a file descriptor for the given file.
 // Takes over file reference from caller on success.
 static int
-fdalloc_from(struct file *f, int first)
+fdalloc_from(struct file *f, int first, int cloexec)
 {
   int fd;
   struct proc *p = myproc();
 
+  acquire(&p->lock);
   for (fd = first; fd < p->nofile_cur; fd++) {
     if (p->ofile[fd] == 0) {
       p->ofile[fd] = f;
-      p->cloexec[fd] = 0;
+      p->cloexec[fd] = cloexec;
+      release(&p->lock);
       return fd;
     }
   }
+  release(&p->lock);
   return -1;
 }
 
 static int
 fdalloc(struct file *f)
 {
-  return fdalloc_from(f, 0);
+  return fdalloc_from(f, 0, 0);
 }
 
 uint64
 sys_dup(void)
 {
-  struct file *f;
-  int fd;
-
-  if (argfd(0, 0, &f) < 0)
-    return -1;
-  if ((fd = fdalloc(f)) < 0)
-    return -1;
-  filedup(f);
+  int oldfd;
+  argint(0, &oldfd);
+  struct file *f = proc_fdget(myproc(), oldfd);
+  if (!f) return -1;
+  int fd = fdalloc(f);
+  if (fd < 0) { fileclose(f); return -1; }
   return fd;
 }
 
@@ -282,11 +283,12 @@ sys_linux_close(void)
 uint64
 sys_linux_dup(void)
 {
-  struct file *f;
-  if (argfd(0, 0, &f) < 0) return -9;
+  int oldfd;
+  argint(0, &oldfd);
+  struct file *f = proc_fdget(myproc(), oldfd);
+  if (!f) return -9;
   int fd = fdalloc(f);
-  if (fd < 0) return -24;
-  filedup(f);
+  if (fd < 0) { fileclose(f); return -24; }
   return fd;
 }
 
@@ -294,15 +296,20 @@ uint64
 sys_linux_dup3(void)
 {
   int oldfd, newfd, flags;
-  struct file *f;
   argint(0, &oldfd); argint(1, &newfd); argint(2, &flags);
   if (oldfd == newfd || (flags & ~LINUX_O_CLOEXEC)) return -22;
-  if (argfd(0, &oldfd, &f) < 0) return -9;
-  if (newfd < 0 || (uint)newfd >= myproc()->nofile_cur) return -9;
   struct proc *p = myproc();
+  acquire(&p->lock);
+  if (oldfd < 0 || oldfd >= NOFILE || !p->ofile[oldfd] ||
+      newfd < 0 || (uint)newfd >= p->nofile_cur) {
+    release(&p->lock);
+    return -9;
+  }
+  struct file *f = filedup(p->ofile[oldfd]);
   struct file *old = p->ofile[newfd];
-  p->ofile[newfd] = filedup(f);
+  p->ofile[newfd] = f;
   p->cloexec[newfd] = !!(flags & LINUX_O_CLOEXEC);
+  release(&p->lock);
   if (old) fileclose(old);
   return newfd;
 }
@@ -312,26 +319,31 @@ sys_linux_fcntl(void)
 {
   int fd, cmd;
   uint64 arg;
-  struct file *f;
-  if (argfd(0, &fd, &f) < 0) return -9;
-  argint(1, &cmd); argaddr(2, &arg);
+  argint(0, &fd);
   struct proc *p = myproc();
-  if (cmd == 1) return p->cloexec[fd]; // F_GETFD
-  if (cmd == 2) {                     // F_SETFD ignores undefined flag bits
-    p->cloexec[fd] = arg & 1;
-    return 0;
-  }
-  if (cmd == 3) return filegetflags(f); // F_GETFL: open-file-description state
-  if (cmd == 4) return filesetflags(f, arg); // F_SETFL
-  if (cmd == 0 || cmd == 1030) {      // F_DUPFD / F_DUPFD_CLOEXEC
-    if (arg >= myproc()->nofile_cur) return -22; // includes negative/wide arguments
-    int copy = fdalloc_from(f, (int)arg);
-    if (copy < 0) return -24;
-    filedup(f);
-    p->cloexec[copy] = cmd == 1030;
-    return copy;
-  }
-  return -22;
+  struct file *f = proc_fdget(p, fd);
+  if (!f) return -9;
+  argint(1, &cmd); argaddr(2, &arg);
+  long result;
+  if (cmd == 1 || cmd == 2) {
+    acquire(&p->lock);
+    if (!p->ofile[fd]) result = -9;
+    else if (cmd == 1) result = p->cloexec[fd];
+    else { p->cloexec[fd] = arg & 1; result = 0; }
+    release(&p->lock);
+  } else if (cmd == 3) result = filegetflags(f);
+  else if (cmd == 4) result = filesetflags(f, arg);
+  else if (cmd == 0 || cmd == 1030) {
+    if (arg >= p->nofile_cur) result = -22;
+    else {
+      // The pinned reference becomes the new slot's ownership on success.
+      int copy = fdalloc_from(f, (int)arg, cmd == 1030);
+      if (copy < 0) result = -24;
+      else return copy;
+    }
+  } else result = -22;
+  fileclose(f);
+  return result;
 }
 
 uint64
