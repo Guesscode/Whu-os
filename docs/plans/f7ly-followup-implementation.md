@@ -319,6 +319,12 @@ RISC-V/LoongArch私有注入构建通过，见E89。`linux_task exec-race`再断
 信号/停止交错仍需验收。随后以当前源码重新执行该定向`exec-race`专项，双架构均通过，见E93；
 本次仅重验既有受控切点，不替代随机压力或信号/停止交错覆盖。
 
+为增加回滚后资源/组状态复用覆盖，私有回归模式扩为`XV6_MMAP_FAULT=four`：写回失败与下一次成功清理
+交替，`linux_task exec-race-repeat`连续执行四轮完整候选clone/exec门闩/EIO回滚/munmap文件读回。
+首次四次失败预算方案在两架构均于清理时触发EIO，已修正为交替注入；最终四轮专项及默认构建的
+`linux_task,linux_signaltest,usertests -q`均在双架构通过，见E94/E95。此为重复受控时序，不代表随机压力
+或信号/停止交错已覆盖。
+
 
 ### P3：futex、robust 与 pthread 原用例
 
