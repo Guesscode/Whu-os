@@ -289,6 +289,13 @@ G4第二片准备将旧映射写回与销毁拆成两个操作：`linux_mmap_wri
 用户可见行为；事务实现可在QUIESCING阶段先写回，保留失败回滚所需的旧映射。双架构四核
 `linux_task,linux_signaltest,usertests -q`集成回归通过，见E84。de_thread状态机仍未接入。
 
+G4第三片接入PREP发布门闩：exec候选镜像、sighand和files准备完成后，在`wait_lock`下占有组事务，
+`CLONE_THREAD`候选即使早已开始资源准备，也必须在最终发布处重新检查并回滚。有效多成员exec
+仍返回EAGAIN；失败路径释放门闩，成功单成员exec在切换镜像后结束事务；`exit_group`会解除门闩并
+唤醒相关task，避免终止路径遗留事务状态。RISC-V/LoongArch四核`linux_task,linux_signaltest,usertests -q`
+通过，见E85。该兼容性回归未构造exec与clone发布的定向并发竞态；QUIESCING、peer安全停放/退休、
+leader/TGID移交与定向竞态验收仍未实现。
+
 
 ### P3：futex、robust 与 pthread 原用例
 
