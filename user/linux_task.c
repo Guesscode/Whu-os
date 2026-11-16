@@ -164,21 +164,48 @@ static void clone_resource_pressure_tests(void)
   word area=map_pages(66);
   struct clone_pressure_state *state=(void *)area;
   struct clone_pressure_job *jobs=(void *)(area+sizeof(*state));
-  long children[64];int count=0;
+  long children[64];int count=0,failure=0;
   state->release=0;
   for(int i=0;i<64;i++) {
     state->done[i]=0;jobs[i]=(struct clone_pressure_job){state,i};
     word stack=area+(word)(i+2)*PAGE;
     long child=start_worker(17|CLONE_VM,stack,clone_pressure_worker,(word)&jobs[i]);
-    if(child<0)break;
+    if(child<0){failure=child;break;}
     CHECK(child>0);children[count++]=child;
   }
-  CHECK(count>=48 && count<64); // Reach real process-slot pressure before cleanup.
+  CHECK(count>=48 && count<64 && failure==-11); // Process slots fail with EAGAIN.
   state->release=1;
   for(int i=0;i<count;i++){wait_child(children[i]);CHECK(state->done[i]==1);}
   unmap_pages(area,66);
   // Use a separate address space here: clone with CLONE_VM and a zero stack
   // would let this short-lived child overwrite the parent's C call frame.
+  long recovered=clone_tid(17,~0UL);CHECK(recovered>=0);
+  if(!recovered)quit(0);
+  wait_child(recovered);
+}
+
+static void clone_mmap_oom_tests(void)
+{
+#if defined(__loongarch__)
+  const word chunk_pages=1536; // Keep total pressure below the 32 VMA slots.
+#else
+  const word chunk_pages=768;
+#endif
+  const word chunk_bytes=chunk_pages*PAGE;
+  word regions[32];int count=0;
+  for(;count<32;count++) {
+    word address=call(222,0,chunk_bytes,3,0x22,~0UL,0);
+    if(address>(word)-4096)break;
+    regions[count]=address;
+  }
+  CHECK(count>=4);
+  // Free one chunk so allocproc can finish. Cloning the remaining mappings
+  // must then fail after partially copying the large anonymous VMA.
+  CHECK(call(215,regions[count-1],chunk_bytes,0,0,0,0)==0);count--;
+  volatile unsigned char *first=(void *)regions[0];*first=0x5a;
+  CHECK(clone_tid(17,~0UL)==-12);
+  CHECK(*first==0x5a);*first=0xa5;CHECK(*first==0xa5);
+  for(int i=0;i<count;i++)CHECK(call(215,regions[i],chunk_bytes,0,0,0,0)==0);
   long recovered=clone_tid(17,~0UL);CHECK(recovered>=0);
   if(!recovered)quit(0);
   wait_child(recovered);
@@ -259,6 +286,7 @@ static void tid_tests(void)
   }
   CHECK(call(96,0,0,0,0,0,0)==parent);
   clone_resource_pressure_tests();
+  clone_mmap_oom_tests();
 }
 
 static void bad_child_pointer(word address, word hole)
