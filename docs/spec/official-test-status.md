@@ -401,6 +401,9 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E97 | logs/run/smoke-docker-riscv-qemu-ayEf0s04/ 与 logs/run/smoke-docker-loongarch-qemu-Fm3AVl2H/：E96代码后的默认无注入双架构四核`linux_task,linux_signaltest,usertests -q`集成回归 |
 | E98 | logs/run/smoke-docker-riscv-qemu-HGi8EffG/ 与 logs/run/smoke-docker-loongarch-qemu-oGNFyOJA/：多成员子组中exec worker就绪后，外部父进程触发SIGSTOP并收WUNTRACED事件、SIGCONT并收WCONTINUED事件，再放行exec/clone写回失败回滚竞态；双架构guest通过。STOP/CONT不在QUIESCE内部并发注入 |
 | E99 | logs/run/smoke-docker-riscv-qemu-M7kNwPKj/ 与 logs/run/smoke-docker-loongarch-qemu-JR7f7xsK/：E98代码后的默认无注入双架构四核`linux_task,linux_signaltest,usertests -q`集成回归 |
+| E100 | logs/run/smoke-docker-riscv-qemu-VZkWSdes/ 与 logs/run/smoke-docker-loongarch-qemu-TpErIfDe/：私有QUIESCE屏障通知外部父组，父组仅在全部peer静止后发送SIGSTOP并确认；exec继续遇写回EIO、回滚并唤醒peer，随后验证WUNTRACED、SIGCONT/WCONTINUED及子组正常退出。guest日志含`exec_quiesce_reached`和`PASS exec_clone_race_stop_in_quiesce`，退出码0 |
+| E101 | logs/run/smoke-docker-riscv-qemu-ISvjQjv5/ 与 logs/run/smoke-docker-loongarch-qemu-MiuxqVZ4/：E100代码后的默认无注入双架构四核`linux_task,linux_signaltest,usertests -q`集成回归 |
+| E102 | logs/run/smoke-docker-riscv-qemu-x8NS4pTe/ 与 logs/run/smoke-docker-loongarch-qemu-5nFoDDL1/：加入私有QUIESCE barrier后的当前源码重跑16轮固定seed伪随机yield exec/clone回滚压力，两架构均覆盖至少8种延迟档位并以guest退出码0结束 |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。

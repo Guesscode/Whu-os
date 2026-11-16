@@ -336,6 +336,13 @@ TID未发布、映射写回和清理。测试控制区映射在每轮末显式�
 双架构专项及默认`linux_task,linux_signaltest,usertests -q`回归通过，见E98/E99。此证据覆盖
 “多成员组停止/继续后进入exec事务”，不声称STOP/CONT在QUIESCE内部与提交/回滚并发交错；该竞态仍待验收。
 
+随后补齐私有精确屏障：候选clone只在fault构建中把共享控制页地址登记给线程组；exec等待所有peer
+QUIESCE后写入通知并等外部父进程确认。父进程观察到通知才发送SIGSTOP并确认，exec随后继续到写回EIO，
+回滚并唤醒peer；父进程等待组停止事件、SIGCONT/继续事件及子组正常退出。由此覆盖STOP发生在全部peer
+已静止、exec仍处于QUIESCE且尚未写回/提交时的失败回滚。双架构定向场景通过，默认无注入的双架构
+`linux_task,linux_signaltest,usertests -q`也通过，见E100/E101。该测试屏障只存在于私有fault构建。
+同一源码随后重跑16轮伪随机yield的exec/clone回滚压力，双架构通过，见E102。
+
 
 ### P3：futex、robust 与 pthread 原用例
 
