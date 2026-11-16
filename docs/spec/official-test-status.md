@@ -308,6 +308,16 @@ SIGCONT恢复组并报告继续状态，随后SIGKILL能结束全组。双架构
 - RISC-V：`logs/run/smoke-docker-riscv-qemu-BibXKEWk/`
 - LoongArch：`logs/run/smoke-docker-loongarch-qemu-NrzItud0/`
 
+### E82：G3 同组线程等待普通子进程
+
+新增集成场景由一个`CLONE_THREAD`成员创建普通子进程，再由另一个同组成员执行`wait4`并检查退出状态；
+随后等待该线程自身通过clear-TID完成退出。RISC-V与LoongArch四核
+`linux_task lifecycle,linux_signaltest,usertests -q`通过。这验证了共享父组关系的常规路径，
+不覆盖多个同组waiter竞争、leader退出/reparent交错及autoreap组合。
+
+- RISC-V：`logs/run/smoke-docker-riscv-qemu-L1rVLbrD/`
+- LoongArch：`logs/run/smoke-docker-loongarch-qemu-io4i6gO1/`
+
 ## 项目回归与证据入口
 
 本轮E66：双架构4CPU的`linux_task lifecycle`、`linux_fd`、`linux_vm`、`linux_signaltest`与
@@ -363,6 +373,7 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E79 | logs/run/smoke-docker-riscv-qemu-6HlYHvh8/ 与 logs/run/smoke-docker-loongarch-qemu-SIICPMEJ/：多成员THREAD共享TGID、leader先退/末成员wait回收、exit_group唤醒peer及四核集成回归 |
 | E80 | logs/run/smoke-docker-riscv-qemu-CntBD236/ 与 logs/run/smoke-docker-loongarch-qemu-YhNKQGIO/：`kill(tgid,SIGTERM)`唤醒线程组阻塞成员、SIGTERM wait状态及双架构四核集成回归 |
 | E81 | logs/run/smoke-docker-riscv-qemu-BibXKEWk/ 与 logs/run/smoke-docker-loongarch-qemu-NrzItud0/：组pending屏蔽/查询/解除屏蔽、SIGSTOP全组停止/单次wait事件、SIGCONT恢复及SIGKILL回归 |
+| E82 | logs/run/smoke-docker-riscv-qemu-L1rVLbrD/ 与 logs/run/smoke-docker-loongarch-qemu-io4i6gO1/：同组线程等待并回收另一成员创建的普通子进程，双架构四核集成回归 |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。

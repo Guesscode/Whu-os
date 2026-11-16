@@ -275,6 +275,10 @@ G3信号首片补上`kill(tgid, sig)`查找线程组、向一个未屏蔽该信�
 RISC-V与LoongArch四核集成覆盖SIGUSR1全组屏蔽/查询/解除屏蔽投递、SIGSTOP/SIGCONT与SIGKILL，
 结果见E81。退出迁移和clone/stop交叉等窄竞态仍缺直接压力覆盖；futex join和robust仍待P3。
 
+G3补充了同组 wait 的基本路径：由线程创建普通子进程，另一个同组线程通过`wait4`等待并回收，
+依赖共享父组关系而不是把线程TID当成可wait子项。双架构四核完整回归通过，见E82；
+多个同组waiter竞争同一子组、leader退出/reparent交错及autoreap组合还需单独验证。
+
 
 ### P3：futex、robust 与 pthread 原用例
 
