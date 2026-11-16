@@ -277,19 +277,22 @@ sys_linux_sched_yield(void)
 uint64
 sys_linux_clone(void)
 {
-  uint64 flags, stack, child_tid, tls;
+  uint64 flags, stack, parent_tid, child_tid, tls;
   argaddr(0, &flags);
   argaddr(1, &stack);
+  argaddr(2, &parent_tid);
   argaddr(LINUX_CLONE_CHILD_TID_ARG, &child_tid);
   argaddr(LINUX_CLONE_TLS_ARG, &tls);
   // glibc fork also requests child TID lifecycle, without sharing an mm.
   uint64 tid_flags = LINUX_CLONE_CHILD_SETTID | LINUX_CLONE_CHILD_CLEARTID |
                      LINUX_CLONE_SETTLS;
   uint64 sharing = LINUX_CLONE_FS | LINUX_CLONE_FILES | LINUX_CLONE_SIGHAND;
-  if ((flags & ~(tid_flags | sharing | LINUX_CLONE_VM)) != 17 ||
+  uint64 legacy_noop = LINUX_CLONE_PARENT_SETTID | LINUX_CLONE_SYSVSEM |
+                       LINUX_CLONE_DETACHED;
+  if ((flags & ~(tid_flags | sharing | legacy_noop | LINUX_CLONE_VM)) != 17 ||
       ((flags & LINUX_CLONE_SIGHAND) && !(flags & LINUX_CLONE_VM))) return -22;
   if (stack && (stack & 15)) return -22;
-  int pid = kclone(stack, flags, child_tid, tls);
+  int pid = kclone(stack, flags, parent_tid, child_tid, tls);
   return pid < 0 ? -11 : pid;
 }
 

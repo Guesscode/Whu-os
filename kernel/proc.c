@@ -563,7 +563,8 @@ growproc(int n)
 // Create a new process, copying the parent.
 // Sets up child kernel stack to return as if from fork() system call.
 int
-kclone(uint64 child_stack, uint64 flags, uint64 child_tid, uint64 tls)
+kclone(uint64 child_stack, uint64 flags, uint64 parent_tid,
+       uint64 child_tid, uint64 tls)
 {
   int i, pid;
   struct proc *np;
@@ -659,6 +660,8 @@ kclone(uint64 child_stack, uint64 flags, uint64 child_tid, uint64 tls)
   proc_publish_vm(np);
 
   pid = proc_tid(np);
+  if (flags & LINUX_CLONE_PARENT_SETTID)
+    copyout(p->mm->root, p->mm->sz, parent_tid, (char *)&pid, sizeof(pid));
 
   acquire(&wait_lock);
   np->parent = p;
@@ -674,7 +677,7 @@ kclone(uint64 child_stack, uint64 flags, uint64 child_tid, uint64 tls)
 int
 kfork(void)
 {
-  return kclone(0, 0, 0, 0);
+  return kclone(0, 0, 0, 0, 0);
 }
 
 // Namespace lock is held by the rename caller. Include USED children so a
