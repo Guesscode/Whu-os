@@ -296,6 +296,18 @@ G4第三片接入PREP发布门闩：exec候选镜像、sighand和files准备完�
 通过，见E85。该兼容性回归未构造exec与clone发布的定向并发竞态；QUIESCING、peer安全停放/退休、
 leader/TGID移交与定向竞态验收仍未实现。
 
+G4第四片加入QUIESCE/等待原语和用户陷阱返回检查点；可中断睡眠在组请求静止时会先退出当前
+syscall，peer在返回用户态前报告静止并停放。若exec回滚，因静止而退出的syscall在恢复时重启，
+避免把内部协调直接暴露为EINTR。该提交当时尚未接入`kexec`，兼容性证据见E86。
+
+G4第五片把QUIESCE接入`kexec`：候选ELF与参数先准备，阻止新task发布后请求peer静止；在静止
+状态下快照sighand/files并写回旧共享映射，随后进入不可回滚的COMMIT，退休同组peer、迁移
+leader/父子关系并把exec调用者的TID改为TGID，再安装新镜像。`linux_task`新增非leader线程成功
+exec验收，检查exec后`pid==tid==原TGID`且`ppid`不变，并用`linux_run`检查退出码。RISC-V与
+LoongArch四核的`linux_task,linux_signaltest,usertests -q`均通过，见E87。该用例覆盖了单个非leader
+发起的成功路径；并发clone/exec定向竞态、写回失败回滚、leader已退出后由存活线程exec以及
+更复杂的信号/停止交错仍未单独验收。
+
 
 ### P3：futex、robust 与 pthread 原用例
 

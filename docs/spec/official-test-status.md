@@ -387,6 +387,8 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E83 | logs/run/smoke-docker-riscv-qemu-8UvRnHXz/ 与 logs/run/smoke-docker-loongarch-qemu-ZaU8SNiU/：多成员exec错误分类、有效候选准备后回滚与双架构四核集成回归 |
 | E84 | logs/run/smoke-docker-riscv-qemu-k1udvzST/ 与 logs/run/smoke-docker-loongarch-qemu-yMNpRvOS/：映射写回/销毁接口拆分后的双架构四核 `linux_task,linux_signaltest,usertests -q` 兼容性回归 |
 | E85 | logs/run/smoke-docker-riscv-qemu-mVh9VkcF/ 与 logs/run/smoke-docker-loongarch-qemu-IuRPe0YP/：exec PREP发布门闩改动后的双架构四核 `linux_task,linux_signaltest,usertests -q` 兼容性回归；未覆盖定向exec/clone并发竞态 |
+| E86 | logs/run/smoke-docker-riscv-qemu-uV1dpKV8/ 与 logs/run/smoke-docker-loongarch-qemu-xapTqcfZ/：QUIESCE checkpoint/阻塞syscall重启原语后的双架构四核构建及 `linux_task,linux_signaltest,usertests -q` 兼容回归；exec尚未接入该路径 |
+| E87 | logs/run/smoke-docker-riscv-qemu-HUa0urxQ/ 与 logs/run/smoke-docker-loongarch-qemu-0yvgloKM/：非leader线程成功exec并验证TGID/TID与PPID移交，`linux_run`退出码为0；双架构四核 `linux_task,linux_signaltest,usertests -q` 集成回归 |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。
