@@ -243,6 +243,12 @@ LoongArch 多核 guest 均通过 `linux_task,usertests -q`，日志分别为
 共享位置不变。最终日志：`logs/run/smoke-docker-riscv-qemu-GHZhsWgs/`、
 `logs/run/smoke-docker-loongarch-qemu-mSb30DHi/`；两轮均挂载固定官方 ext4 盘只读。
 
+`ad06d4b` 接通 `truncate(45)`/`ftruncate(46)`：native 支持零填充稀疏扩展、缩短回收尾块并清除EOF
+之后的残留字节；FAT 使用真实簇分配/释放，路径和fd形式均覆盖。活跃 inode 映射使两种接口返回
+EBUSY；只读 ext4 仍拒绝路径写入。选装原程序及FAT mount 专项在双架构通过，连同 `linux_task`
+与完整 `usertests -q` 的日志分别为 `logs/run/smoke-docker-riscv-qemu-2WMkcrVm/` 和
+`logs/run/smoke-docker-loongarch-qemu-WXudCE94/`。
+
 ### P5：lwext4 后端与真实辅助盘
 
 主要文件：新增上游 C 源码及专用配置/许可清单、适配模块；

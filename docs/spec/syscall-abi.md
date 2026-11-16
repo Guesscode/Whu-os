@@ -16,7 +16,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 ## Linux 已分派接口
 
-分派表共 **68个入口**（阶段10新增4个固定root身份查询及pread64，后续新增pwrite64；阶段8为62、A+B为61、
+分派表共 **70个入口**（阶段10新增4个固定root身份查询及pread64，后续新增pwrite64与truncate/ftruncate；阶段8为62、A+B为61、
 137轮为60、阶段6G为59、阶段5B为32）。阶段10还在既有mmap/mprotect/prlimit等入口
 补真实语义，不因扩展能力重复计算syscall数量；
 历史小集合和最新全量结果分别见[当前状态](official-test-status.md)。相同函数可承接多个入口，例如 `exit` 与
@@ -31,6 +31,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 56 | `openat` | 支持读 / 写模式、`O_CREAT`、`O_EXCL`、`O_TRUNC`、`O_DIRECTORY`、`O_CLOEXEC`；64 位 ABI 接受 O_LARGEFILE 且不扩大后端文件大小上限；支持 APPEND / NONBLOCK / NOFOLLOW；无通用 copy-up 及完整 flags |
 | 29 | `ioctl` | 真实字符设备RTC_RD_TIME，console/tty未知请求ENOTTY；cmd取低32位，详见设备契约 |
 | 39、40、43、44 | `umount2`、`mount`、`statfs`、`fstatfs` | 真实辅助盘FAT16及挂载引用/统计，见[资源与挂载](mount-resources.md) |
+| 45、46 | `truncate`、`ftruncate` | native与FAT regular file按真实后端截断；拒绝活跃映射，native扩展为稀疏零区；路径截断遵守只读ext4边界 |
 | 57 | `close` | 释放 fd 持有的文件引用 |
 | 59 | `pipe2` | 建立管道，支持 flags=0 / O_CLOEXEC；坏用户数组、fd 耗尽、全局文件对象 / 页分配失败分别保留 EFAULT / EMFILE / ENFILE / ENOMEM，失败回收全部端点 |
 | 61 | `getdents64` | 将已有目录视图转成 Linux 目录记录，受当前文件后端与路径模型限制 |
@@ -263,6 +264,13 @@ pwrite仅接可写native/FAT/实际块设备。pipe、console/RTC/null/zero等�
 dup/fork同OFD的并发操作也不会观察临时位置。错误、EOF与短读均保留原共享位置。
 `O_APPEND`仍由底层写语义选择EOF；native文件不允许创建稀疏洞，越过EOF的位置写返回EINVAL。
 后续线程阶段须重新核对fdget及锁序，不把现有证明直接外推并发close。
+
+`ftruncate(fd, length)` 与 `truncate(path, length)` 支持 native regular inode 与 FAT regular file；
+`ftruncate` 要求可写fd且不改变共享文件位置，路径调用按当前固定root身份解析。长度超过
+有符号64位范围为EINVAL，native超过文件容量为EFBIG；FAT按真实簇余量返回ENOSPC。
+native扩展只更新长度，未分配区读取为零；缩短会清掉保留末块EOF之后的数据并释放尾块。
+FAT扩展实际分配并清零新簇。文件存在映射时两种截断均返回EBUSY，避免映射页与后端长度
+不同步；只读ext4路径截断返回EROFS，ext4没有可写fd。位置写本身仍拒绝在当前EOF之外造洞。
 
 坏用户页返回EFAULT或已复制的真实前缀，锁等待中断保留既有ERESTARTSYS语义。
 `linux_pread`/`linux_preadtest`为选装专项，覆盖位置读写保持、边界、dup/fork并发、

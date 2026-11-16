@@ -212,9 +212,10 @@ G2—G5各自需双架构专项及相应原程序回归，G6保留真正同mm并
 
 ## 3. 文件接口补齐
 
-现有 `pread64(67)`、`readv(65)`、`writev(66)`、原生 rename 保留并回归。
-新增 `pwrite64(68)`、`ftruncate(46)`/`truncate(45)`、`fsync(82)`/
-`fdatasync(83)` 仅在对应后端具备语义时开放：
+现有 `pread64(67)`、`pwrite64(68)`、`ftruncate(46)`/`truncate(45)`、
+`readv(65)`、`writev(66)` 和原生 rename 保留并回归。pwrite 与截断已接 native/FAT
+可写后端；活跃映射时拒绝截断，native 扩展为稀疏零区。尚待实现的
+`fsync(82)`/`fdatasync(83)` 仅在对应后端具备语义时开放：
 
 - 定位写不改变共享 OFD 偏移；append 的 EOF 选择与写入在同一对象锁内完成。
   短写报告真实前缀，坏用户地址不能把未复制的数据写入文件。
