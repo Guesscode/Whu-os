@@ -681,6 +681,7 @@ static word now(void)
 struct exec_rollback_job {
   const char *self;
   int done_fd;
+  word delay;
   volatile long start, result;
   volatile long tid, candidate_tid;
   volatile long candidate_started;
@@ -689,6 +690,7 @@ static void exec_rollback_worker(word argument)
 {
   struct exec_rollback_job *job=(void *)argument;
   while(job->start==0)CHECK(call(124,0,0,0,0,0,0)==0);
+  for(word i=0;i<job->delay;i++)CHECK(call(124,0,0,0,0,0,0)==0);
   char process[24],parent[24];
   number(process,(word)pid());number(parent,(word)ppid());
   char *args[]={(char *)job->self,"thread-rollback-unexpected",process,parent,0};
@@ -705,7 +707,7 @@ static void exec_race_candidate(word argument)
   for(;;)CHECK(call(124,0,0,0,0,0,0)==0);
 }
 
-static void exec_writeback_rollback_test(const char *self,int race)
+static void exec_writeback_rollback_test(const char *self,int race,word delay)
 {
   const char *path="/linux_task_exec_rollback";
   long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
@@ -718,7 +720,7 @@ static void exec_writeback_rollback_test(const char *self,int race)
   long owner_pid=pid(),owner_tid=tid();
   word area=map_pages(4);
   struct exec_rollback_job *job=(void *)area;
-  *job=(struct exec_rollback_job){self,ends[1],0,0,0,0,0};
+  *job=(struct exec_rollback_job){self,ends[1],delay,0,0,0,0,0};
   const word flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|
                    CLONE_THREAD|CHILD_SETTID|CHILD_CLEARTID;
   word *frame=(word *)(area+2*PAGE-2*sizeof(word));
@@ -742,6 +744,7 @@ static void exec_writeback_rollback_test(const char *self,int race)
   char persisted=0;CHECK(call(63,fd,(word)&persisted,1,0,0,0)==1 && persisted=='O');
   close_file(fd);CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
   close_file(ends[0]);close_file(ends[1]);
+  unmap_pages(area,4);
   print(race ? "linux_task: PASS exec_clone_race_rollback\n" :
                 "linux_task: PASS exec_writeback_rollback\n");
 }
@@ -1192,17 +1195,32 @@ void __attribute__((noreturn)) task_entry(word *initial)
   char **arguments=(void *)(initial+1);
 #ifdef XV6_MMAP_FAULT_COUNT
   if(initial[0]==2 && same(arguments[1],"exec-rollback")) {
-    exec_writeback_rollback_test(arguments[0],0);
+    exec_writeback_rollback_test(arguments[0],0,0);
     quit(0);
   }
   if(initial[0]==2 && same(arguments[1],"exec-race")) {
-    exec_writeback_rollback_test(arguments[0],1);
+    exec_writeback_rollback_test(arguments[0],1,0);
     quit(0);
   }
   if(initial[0]==2 && same(arguments[1],"exec-race-repeat")) {
     for(int i=0;i<XV6_MMAP_FAULT_COUNT;i++)
-      exec_writeback_rollback_test(arguments[0],1);
+      exec_writeback_rollback_test(arguments[0],1,(word)i);
     print("linux_task: PASS exec_clone_race_rollback_repeat\n");
+    quit(0);
+  }
+  if(initial[0]==2 && same(arguments[1],"exec-race-stress")) {
+    word state=0xF7A50001UL;
+    uint delay_mask=0;
+    for(int i=0;i<XV6_MMAP_FAULT_COUNT;i++) {
+      state^=state<<13;state^=state>>7;state^=state<<17;
+      word delay=state&15;
+      delay_mask|=1U<<delay;
+      exec_writeback_rollback_test(arguments[0],1,delay);
+    }
+    int buckets=0;
+    for(int i=0;i<16;i++)if(delay_mask&(1U<<i))buckets++;
+    CHECK(buckets>=8);
+    print("linux_task: PASS exec_clone_race_rollback_stress\n");
     quit(0);
   }
   if(initial[0]==4 && same(arguments[1],"thread-rollback-unexpected")) {
