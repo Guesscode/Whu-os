@@ -331,6 +331,11 @@ TID未发布、映射写回和清理。测试控制区映射在每轮末显式�
 `linux_task,linux_signaltest,usertests -q`集成回归通过，见E96/E97。该扰动可复现但仍是用户态yield时序，
 不能代替真正随机调度或信号/停止交错验收。
 
+新增`exec-race-stop`集成场景：exec worker已在多成员子组中等待时，由外部父组发SIGSTOP，等待整个子组
+的WUNTRACED事件，再发SIGCONT并等待WCONTINUED；随后放行worker与候选clone执行写回失败回滚竞态。
+双架构专项及默认`linux_task,linux_signaltest,usertests -q`回归通过，见E98/E99。此证据覆盖
+“多成员组停止/继续后进入exec事务”，不声称STOP/CONT在QUIESCE内部与提交/回滚并发交错；该竞态仍待验收。
+
 
 ### P3：futex、robust 与 pthread 原用例
 

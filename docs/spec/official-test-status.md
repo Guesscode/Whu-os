@@ -399,6 +399,8 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E95 | logs/run/smoke-docker-riscv-qemu-JSzqx4Eh/ 与 logs/run/smoke-docker-loongarch-qemu-ORxrgKYp/：新私有故障模式代码对应的默认无注入双架构四核`linux_task,linux_signaltest,usertests -q`集成回归 |
 | E96 | logs/run/smoke-docker-riscv-qemu-Z8WQQy55/ 与 logs/run/smoke-docker-loongarch-qemu-7qI0u8fu/：固定seed伪随机yield延迟（0—15次、至少8档）下16轮受控exec/clone发布竞态与写回EIO回滚；两架构guest均以0退出，每轮验证候选不发布、旧组恢复、文件读回与映射清理 |
 | E97 | logs/run/smoke-docker-riscv-qemu-ayEf0s04/ 与 logs/run/smoke-docker-loongarch-qemu-Fm3AVl2H/：E96代码后的默认无注入双架构四核`linux_task,linux_signaltest,usertests -q`集成回归 |
+| E98 | logs/run/smoke-docker-riscv-qemu-HGi8EffG/ 与 logs/run/smoke-docker-loongarch-qemu-oGNFyOJA/：多成员子组中exec worker就绪后，外部父进程触发SIGSTOP并收WUNTRACED事件、SIGCONT并收WCONTINUED事件，再放行exec/clone写回失败回滚竞态；双架构guest通过。STOP/CONT不在QUIESCE内部并发注入 |
+| E99 | logs/run/smoke-docker-riscv-qemu-M7kNwPKj/ 与 logs/run/smoke-docker-loongarch-qemu-JR7f7xsK/：E98代码后的默认无注入双架构四核`linux_task,linux_signaltest,usertests -q`集成回归 |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。
