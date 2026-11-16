@@ -347,6 +347,8 @@ QUIESCE后写入通知并等外部父进程确认。父进程观察到通知才�
 随后用仅启用屏障、关闭写回故障注入的`XV6_MMAP_FAULT=barrier`构建覆盖SIGKILL：在所有peer静止后杀死
 线程组，再放行exec；原父进程取得一次signal-9终止状态，第二次wait返回ECHILD。双架构场景与默认四核集成
 回归通过，见E105/E106。
+另在QUIESCE屏障打开时发SIGUSR1，再放行exec并触发共享映射写回EIO；失败返回后旧handler须仍有效且恰好
+执行一次，peer的阻塞read继续完成，子组正常退出。双架构定向场景与默认集成回归通过，见E107/E108。
 
 
 ### P3：futex、robust 与 pthread 原用例
