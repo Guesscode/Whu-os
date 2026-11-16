@@ -410,6 +410,8 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E106 | logs/run/smoke-docker-riscv-qemu-pjrc6XeB/ 与 logs/run/smoke-docker-loongarch-qemu-ALZQBnTw/：E105代码后的默认无注入双架构四核`linux_task,linux_signaltest,usertests -q`集成回归 |
 | E107 | logs/run/smoke-docker-riscv-qemu-GY87J7Lx/ 与 logs/run/smoke-docker-loongarch-qemu-afN6JOwF/：在exec QUIESCE屏障等待外部确认时向线程组发SIGUSR1，再放行并注入exec写回EIO；失败后原自定义handler仍有效且只执行一次，被中断peer恢复，线程组正常退出；双架构guest退出0 |
 | E108 | logs/run/smoke-docker-riscv-qemu-kFhIo4eJ/ 与 logs/run/smoke-docker-loongarch-qemu-EWlJ6P6d/：E107代码后的默认无注入双架构四核`linux_task,linux_signaltest,usertests -q`集成回归 |
+| E109 | logs/run/smoke-docker-riscv-qemu-wn153rIW/ 与 logs/run/smoke-docker-loongarch-qemu-NDikec0v/：仅启用私有QUIESCE屏障的`exec-race-signal-success`；全部peer静止后向旧组leader发送SIGUSR1，非leader exec成功并退休leader，父进程最终观察到signal-10状态。两架构专项通过，guest均输出`PASS exec_clone_race_signal_success`；两份输入清单SHA-256相同，为`267e174ea6c4d57216ed2cdd490b5085fb2d6b63d70a9b60d9da1d9b9cc2c6f1`，Docker镜像ID均为`sha256:85dec949df7cef41fd03d30c6ad69f952204540e18d2c62bced9d2e262fef12d`。 |
+| E110 | logs/run/smoke-docker-riscv-qemu-TakWNZAX/ 与 logs/run/smoke-docker-loongarch-qemu-8NJ6sAPJ/：f29dd93代码后的默认无注入四核`linux_run /linux_task,linux_run /linux_signaltest,usertests -q`回归，两架构三项全部通过；源码清单SHA-256为`267e174ea6c4d57216ed2cdd490b5085fb2d6b63d70a9b60d9da1d9b9cc2c6f1`，Docker镜像ID同E109。 |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。

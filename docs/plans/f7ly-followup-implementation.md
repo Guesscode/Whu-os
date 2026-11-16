@@ -350,6 +350,12 @@ QUIESCE后写入通知并等外部父进程确认。父进程观察到通知才�
 另在QUIESCE屏障打开时发SIGUSR1，再放行exec并触发共享映射写回EIO；失败返回后旧handler须仍有效且恰好
 执行一次，peer的阻塞read继续完成，子组正常退出。双架构定向场景与默认集成回归通过，见E107/E108。
 
+再覆盖成功提交语义：QUIESCE屏障确认所有peer静止后，向旧组leader发送SIGUSR1，再放行非leader exec
+成功提交并退休旧leader；父进程必须观察到新组以signal 10终止，证明进程pending信号在leader退休时迁移且
+不会因exec重置处置而丢失。私有屏障专项与默认无注入的双架构`linux_task,linux_signaltest,usertests -q`
+均通过，见E109/E110。该项覆盖一类普通进程信号；实时信号排队、成功exec时停止/继续及多个同时pending信号
+仍需单独核验，不代表G4已完成。
+
 
 ### P3：futex、robust 与 pthread 原用例
 
