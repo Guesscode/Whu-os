@@ -414,6 +414,11 @@ struct thread_group_job {
   volatile int ready, clear_tid;
   volatile long tid;
 };
+struct thread_wait_job {
+  volatile int done, clear_tid;
+  long child, result;
+  int status;
+};
 static void thread_group_worker(word argument)
 {
   struct thread_group_job *job=(void *)argument;
@@ -429,10 +434,28 @@ static void thread_group_worker(word argument)
   call(93,job->exit_status,0,0,0,0,0);
   for(;;){}
 }
+static void thread_wait_worker(word argument)
+{
+  struct thread_wait_job *job=(void *)argument;
+  long child=clone_tid(17,~0UL);
+  CHECK(child>=0);
+  if(!child){call(93,37,0,0,0,0,0);for(;;){}}
+  int status=-1;
+  long result=call(260,child,(word)&status,0,0,0,0);
+  job->child=child;job->result=result;job->status=status;job->done=1;
+  call(93,0,0,0,0,0,0);for(;;){}
+}
 static long start_thread_worker(word flags, word stack, struct thread_group_job *job)
 {
   word *frame=(word *)(stack-2*sizeof(word));
   frame[0]=(word)thread_group_worker;frame[1]=(word)job;
+  return task_clone_tid_start(flags,(word)frame,(word)&job->clear_tid);
+}
+static long start_thread_wait_worker(word flags, word stack,
+                                     struct thread_wait_job *job)
+{
+  word *frame=(word *)(stack-2*sizeof(word));
+  frame[0]=(word)thread_wait_worker;frame[1]=(word)job;
   return task_clone_tid_start(flags,(word)frame,(word)&job->clear_tid);
 }
 static void thread_group_tests(void)
@@ -440,6 +463,15 @@ static void thread_group_tests(void)
   const word thread_flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|
                           CLONE_THREAD|CHILD_SETTID|CHILD_CLEARTID;
   long owner=pid(), owner_tid=tid(), parent=ppid();
+  word wait_area=map_pages(2);
+  struct thread_wait_job wait_job={0,1,0,0,-1};
+  long waiter=start_thread_wait_worker(thread_flags,wait_area+2*PAGE,&wait_job);
+  CHECK(waiter>0);
+  while(!wait_job.done)CHECK(call(124,0,0,0,0,0,0)==0);
+  CHECK(wait_job.child>0 && wait_job.result==wait_job.child &&
+        wait_job.status==(37<<8));
+  while(wait_job.clear_tid)CHECK(call(124,0,0,0,0,0,0)==0);
+  unmap_pages(wait_area,2);
   int gate[2];make_pipe(gate);
   word area=map_pages(2);
   struct thread_group_job job={gate[0],-1,23,0,0,0};
