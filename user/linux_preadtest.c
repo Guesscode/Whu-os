@@ -32,6 +32,7 @@ static long openfile(const char *p,int flags){return call(56,-100,(word)p,flags,
 static void closefile(long fd){CHECK(call(57,fd,0,0,0,0,0)==0);}
 static long seek(long fd,long at,int whence){return call(62,fd,at,whence,0,0,0);}
 static long preadfile(long fd,void *b,word n,word at){return call(67,fd,(word)b,n,at,0,0);}
+static long pwritefile(long fd,const void *b,word n,word at){return call(68,fd,(word)b,n,at,0,0);}
 static long forkchild(void){return call(220,17,0,0,0,0,0);}
 static void waitfor(long pid){int s=-1;CHECK(pid>0&&call(260,pid,(word)&s,0,0,0,0)==pid&&s==0);}
 struct iovec {word base,len;};
@@ -46,10 +47,21 @@ static void scalar(long fd,const char *path)
   CHECK(seek(fd,0,1)==18);
   CHECK(preadfile(-1,buffer,1,0)==-9);
   long only_write=openfile(path,1);CHECK(only_write>=0&&preadfile(only_write,buffer,1,0)==-9);closefile(only_write);
+  only_write=openfile(path,1);CHECK(only_write>=0&&pwritefile(only_write,data+20,1,20)==1);closefile(only_write);
+  CHECK(preadfile(fd,buffer,1,20)==1&&buffer[0]==pattern(20));
   CHECK(preadfile(fd,(void *)(~0UL-8),16,0)==-14);
   CHECK(preadfile(fd,(void *)TOP,4,0)==-14&&seek(fd,0,1)==18);
   CHECK(preadfile(fd,buffer,0,0)==0&&preadfile(fd,buffer,1,~0UL)==-22);
   CHECK(preadfile(fd,buffer,1,1UL<<63)==-22&&seek(fd,0,1)==18);
+  CHECK(pwritefile(-1,data,1,0)==-9);
+  CHECK(pwritefile(fd,"changed",7,64)==7&&seek(fd,0,1)==18);
+  CHECK(preadfile(fd,buffer,7,64)==7&&seek(fd,0,1)==18);
+  for(int i=0;i<7;i++)CHECK(buffer[i]=="changed"[i]);
+  CHECK(pwritefile(fd,data+64,7,64)==7&&seek(fd,0,1)==18);
+  CHECK(pwritefile(fd,(void *)TOP,4,0)==-14&&seek(fd,0,1)==18);
+  CHECK(pwritefile(fd,data,1,~0UL)==-22&&seek(fd,0,1)==18);
+  CHECK(pwritefile(fd,data,1,3*PAGE+1)==-22&&seek(fd,0,1)==18);
+  CHECK(pwritefile(fd,data,0,0)==0&&seek(fd,0,1)==18);
   CHECK(preadfile(fd,buffer,~0UL,0)==3*PAGE&&seek(fd,0,1)==18);
   CHECK(preadfile(fd,buffer,10,3*PAGE-3)==3);
   for(int i=0;i<3;i++)CHECK(buffer[i]==pattern(3*PAGE-3+i));
@@ -132,5 +144,5 @@ void __attribute__((noreturn)) pread_entry(word *stack)
   CHECK(call(64,fd,(word)data,sizeof(data),0,0,0)==sizeof(data));
   scalar(fd,path);large_positions(fd);concurrent_position(fd);backend_edges(directory);
   closefile(fd);CHECK(call(35,-100,(word)path,0,0,0,0)==0);
-  print("linux_preadtest: offsets/dup/fork/EOF/short/EFAULT/limits/backends PASS\n");quit(0);
+  print("linux_preadtest: pread/pwrite/offsets/dup/fork/EOF/short/EFAULT/limits/backends PASS\n");quit(0);
 }

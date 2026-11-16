@@ -261,6 +261,24 @@ sys_linux_pread64(void)
 }
 
 uint64
+sys_linux_pwrite64(void)
+{
+  struct file *f;
+  uint64 address, count, position;
+  int fd;
+  argint(0, &fd);
+  argaddr(1, &address); argaddr(2, &count); argaddr(3, &position);
+  if ((f = proc_fdget(myproc(), fd)) == 0) return -9;
+  if (!f->writable) { fileclose(f); return -9; }
+  if (position > 0x7fffffffffffffffUL) { fileclose(f); return -22; }
+  if (count > 0x7ffff000UL) count = 0x7ffff000UL;
+  if (address > ~0UL - count) { fileclose(f); return -14; }
+  int result = filepwrite(f, address, (int)count, position);
+  fileclose(f);
+  return result;
+}
+
+uint64
 sys_linux_close(void)
 {
   int fd;

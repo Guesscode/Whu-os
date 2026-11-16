@@ -45,6 +45,7 @@
 #define LINUX_SYS_readv       65
 #define LINUX_SYS_writev      66
 #define LINUX_SYS_pread64     67
+#define LINUX_SYS_pwrite64    68
 #define LINUX_SYS_ppoll       73
 #define LINUX_SYS_readlinkat  78
 #define LINUX_SYS_newfstatat  79
