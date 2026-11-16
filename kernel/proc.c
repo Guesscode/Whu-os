@@ -103,10 +103,10 @@ struct file *
 proc_fdget(struct proc *p, int fd)
 {
   if (fd < 0 || fd >= NOFILE) return 0;
-  acquire(&p->lock);
-  struct file *f = p->ofile[fd];
+  acquire(&p->files->lock);
+  struct file *f = p->files->ofile[fd];
   if (f) filedup(f);
-  release(&p->lock);
+  release(&p->files->lock);
   return f;
 }
 
@@ -114,11 +114,11 @@ struct file *
 proc_fdtake(struct proc *p, int fd)
 {
   if (fd < 0 || fd >= NOFILE) return 0;
-  acquire(&p->lock);
-  struct file *f = p->ofile[fd];
-  p->ofile[fd] = 0;
-  p->cloexec[fd] = 0;
-  release(&p->lock);
+  acquire(&p->files->lock);
+  struct file *f = p->files->ofile[fd];
+  p->files->ofile[fd] = 0;
+  p->files->cloexec[fd] = 0;
+  release(&p->files->lock);
   return f;
 }
 
@@ -126,15 +126,34 @@ struct file *
 proc_fdtake_cloexec(struct proc *p, int fd)
 {
   if (fd < 0 || fd >= NOFILE) return 0;
-  acquire(&p->lock);
+  acquire(&p->files->lock);
   struct file *f = 0;
-  if (p->cloexec[fd] && p->ofile[fd]) {
-    f = p->ofile[fd];
-    p->ofile[fd] = 0;
-    p->cloexec[fd] = 0;
+  if (p->files->cloexec[fd] && p->files->ofile[fd]) {
+    f = p->files->ofile[fd];
+    p->files->ofile[fd] = 0;
+    p->files->cloexec[fd] = 0;
   }
-  release(&p->lock);
+  release(&p->files->lock);
   return f;
+}
+
+// The last task owning a table closes its slots. File teardown may sleep, so
+// neither the table lock nor a proc lock can span fileclose().
+static void
+files_put(struct files_context *files)
+{
+  acquire(&files->lock);
+  if (--files->ref > 0) {
+    release(&files->lock);
+    return;
+  }
+  release(&files->lock);
+  for (int fd = 0; fd < NOFILE; fd++) {
+    struct file *f = files->ofile[fd];
+    files->ofile[fd] = 0;
+    if (f) fileclose(f);
+  }
+  kfree(files);
 }
 
 int
@@ -179,9 +198,17 @@ found:
   p->set_child_tid = p->clear_child_tid = 0;
   linux_signal_proc_init(p);
   memset(p->vma, 0, sizeof(p->vma));
-  p->nofile_cur = p->nofile_max = NOFILE;
+  p->files = (struct files_context *)kalloc();
+  if (!p->files) {
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+  memset(p->files, 0, sizeof(*p->files));
+  initlock(&p->files->lock, "files");
+  p->files->ref = 1;
+  p->files->nofile_cur = p->files->nofile_max = NOFILE;
   p->exe_file = 0;
-  memset(p->cloexec, 0, sizeof(p->cloexec));
   safestrcpy(p->linux_cwd, "/", sizeof(p->linux_cwd));
   p->linux_cwd_valid = 1;
   p->linux_cwd_backend = 0;p->cwd_mount = 0;p->cwd_fat_entry=0;
@@ -225,6 +252,13 @@ freeproc(struct proc *p)
   // failed fork installs the executable reference only after fallible work.
   if (p->exe_file)
     panic("freeproc executable reference");
+  if (p->files) {
+    if (p->files->ref != 1) panic("freeproc shared files");
+    for (int i = 0; i < NOFILE; i++)
+      if (p->files->ofile[i]) panic("freeproc open file");
+    kfree(p->files);
+    p->files = 0;
+  }
   if (p->trapframe)
     kfree((void *)p->trapframe);
   p->trapframe = 0;
@@ -384,15 +418,15 @@ kclone(uint64 child_stack, uint64 flags, uint64 child_tid)
   if (child_stack) np->trapframe->sp = child_stack;
 
   // A parent slot cannot be removed between observing it and pinning its OFD.
-  acquire(&p->lock);
-  np->nofile_cur = p->nofile_cur;
-  np->nofile_max = p->nofile_max;
+  acquire(&p->files->lock);
+  np->files->nofile_cur = p->files->nofile_cur;
+  np->files->nofile_max = p->files->nofile_max;
   for (i = 0; i < NOFILE; i++)
-    if (p->ofile[i]) {
-      np->ofile[i] = filedup(p->ofile[i]);
-      np->cloexec[i] = p->cloexec[i];
+    if (p->files->ofile[i]) {
+      np->files->ofile[i] = filedup(p->files->ofile[i]);
+      np->files->cloexec[i] = p->files->cloexec[i];
     }
-  release(&p->lock);
+  release(&p->files->lock);
 
   safestrcpy(np->name, p->name, sizeof(p->name));
   if (p->exe_file) np->exe_file = filedup(p->exe_file);
@@ -475,11 +509,9 @@ kexit(int status)
     linux_mmap_clear(p, 0);
   }
 
-  // Close all open files.
-  for (int fd = 0; fd < NOFILE; fd++) {
-    struct file *f = proc_fdtake(p, fd);
-    if (f) fileclose(f);
-  }
+  struct files_context *files = p->files;
+  p->files = 0;
+  files_put(files);
 
   struct file *old_exe = p->exe_file;
   p->exe_file = 0;

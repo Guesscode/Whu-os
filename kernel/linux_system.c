@@ -475,9 +475,9 @@ sys_linux_prlimit64(void)
   uint64 cap = (uint64)LINUX_USERSTACK * PGSIZE;
   struct linux_rlimit64 limit = {cap, cap};
   if (resource == 7) {
-    acquire(&p->lock);
-    limit = (struct linux_rlimit64){p->nofile_cur, p->nofile_max};
-    release(&p->lock);
+    acquire(&p->files->lock);
+    limit = (struct linux_rlimit64){p->files->nofile_cur, p->files->nofile_max};
+    release(&p->files->lock);
   }
   struct linux_rlimit64 requested;
   if (newaddr) {
@@ -492,14 +492,14 @@ sys_linux_prlimit64(void)
   if (oldaddr && copyout(p->pagetable, p->sz, oldaddr,
                          (char *)&limit, sizeof(limit)) < 0) return -14;
   if (newaddr) {
-    acquire(&p->lock);
-    if (requested.maximum > p->nofile_max) {
-      release(&p->lock);
+    acquire(&p->files->lock);
+    if (requested.maximum > p->files->nofile_max) {
+      release(&p->files->lock);
       return -1;
     }
-    p->nofile_cur = requested.current;
-    p->nofile_max = requested.maximum;
-    release(&p->lock);
+    p->files->nofile_cur = requested.current;
+    p->files->nofile_max = requested.maximum;
+    release(&p->files->lock);
   }
   return 0;
 }

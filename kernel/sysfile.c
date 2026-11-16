@@ -29,16 +29,16 @@ fdalloc_from(struct file *f, int first, int cloexec)
   int fd;
   struct proc *p = myproc();
 
-  acquire(&p->lock);
-  for (fd = first; fd < p->nofile_cur; fd++) {
-    if (p->ofile[fd] == 0) {
-      p->ofile[fd] = f;
-      p->cloexec[fd] = cloexec;
-      release(&p->lock);
+  acquire(&p->files->lock);
+  for (fd = first; fd < p->files->nofile_cur; fd++) {
+    if (p->files->ofile[fd] == 0) {
+      p->files->ofile[fd] = f;
+      p->files->cloexec[fd] = cloexec;
+      release(&p->files->lock);
       return fd;
     }
   }
-  release(&p->lock);
+  release(&p->files->lock);
   return -1;
 }
 
@@ -290,17 +290,17 @@ sys_linux_dup3(void)
   argint(0, &oldfd); argint(1, &newfd); argint(2, &flags);
   if (oldfd == newfd || (flags & ~LINUX_O_CLOEXEC)) return -22;
   struct proc *p = myproc();
-  acquire(&p->lock);
-  if (oldfd < 0 || oldfd >= NOFILE || !p->ofile[oldfd] ||
-      newfd < 0 || (uint)newfd >= p->nofile_cur) {
-    release(&p->lock);
+  acquire(&p->files->lock);
+  if (oldfd < 0 || oldfd >= NOFILE || !p->files->ofile[oldfd] ||
+      newfd < 0 || (uint)newfd >= p->files->nofile_cur) {
+    release(&p->files->lock);
     return -9;
   }
-  struct file *f = filedup(p->ofile[oldfd]);
-  struct file *old = p->ofile[newfd];
-  p->ofile[newfd] = f;
-  p->cloexec[newfd] = !!(flags & LINUX_O_CLOEXEC);
-  release(&p->lock);
+  struct file *f = filedup(p->files->ofile[oldfd]);
+  struct file *old = p->files->ofile[newfd];
+  p->files->ofile[newfd] = f;
+  p->files->cloexec[newfd] = !!(flags & LINUX_O_CLOEXEC);
+  release(&p->files->lock);
   if (old) fileclose(old);
   return newfd;
 }
@@ -317,17 +317,17 @@ sys_linux_fcntl(void)
   argint(1, &cmd); argaddr(2, &arg);
   long result;
   if (cmd == 1 || cmd == 2) {
-    acquire(&p->lock);
-    if (p->ofile[fd] != f) result = -9;
-    else if (cmd == 1) result = p->cloexec[fd];
-    else { p->cloexec[fd] = arg & 1; result = 0; }
-    release(&p->lock);
+    acquire(&p->files->lock);
+    if (p->files->ofile[fd] != f) result = -9;
+    else if (cmd == 1) result = p->files->cloexec[fd];
+    else { p->files->cloexec[fd] = arg & 1; result = 0; }
+    release(&p->files->lock);
   } else if (cmd == 3) result = filegetflags(f);
   else if (cmd == 4) result = filesetflags(f, arg);
   else if (cmd == 0 || cmd == 1030) {
-    acquire(&p->lock);
-    int valid = arg < p->nofile_cur;
-    release(&p->lock);
+    acquire(&p->files->lock);
+    int valid = arg < p->files->nofile_cur;
+    release(&p->files->lock);
     if (!valid) result = -22;
     else {
       // The pinned reference becomes the new slot's ownership on success.

@@ -24,6 +24,17 @@ extern struct cpu cpus[NCPU];
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE, STOPPED };
 enum syscall_abi { ABI_XV6, ABI_LINUX };
 
+// Descriptor table lifetime is separate from a task. Fork copies it; clone
+// may later share it after the shared-task lifetime rules are in place.
+struct files_context {
+  struct spinlock lock;
+  int ref;
+  uint64 nofile_cur, nofile_max;
+  struct file *ofile[NOFILE];
+  uchar cloexec[NOFILE];
+};
+_Static_assert(sizeof(struct files_context) <= PGSIZE, "files context fits one page");
+
 // Per-process state
 struct proc {
   struct spinlock lock;
@@ -46,7 +57,7 @@ struct proc {
   uint64 linux_brk_min;        // Linux 堆下界；不允许 brk 收缩到栈或镜像
   uint64 linux_brk;            // current break, independent of mmap high-water mark
   uint64 set_child_tid, clear_child_tid; // Linux independent-mm clone lifecycle
-  uint64 nofile_cur, nofile_max; // p->lock protects limits and fd slots.
+  struct files_context *files;
   struct file *exe_file;      // Pinned executed object; independent of its pathname.
   struct linux_signals signals;
   char linux_cwd[MAXPATH];     // Linux virtual filesystem working directory
@@ -60,8 +71,6 @@ struct proc {
   pagetable_t pagetable;       // User page table
   struct trapframe *trapframe; // data page for trampoline.S
   struct context context;      // swtch() here to run process
-  struct file *ofile[NOFILE];  // p->lock protects slots; each owns one file ref.
-  uchar cloexec[NOFILE];      // p->lock protects flags, independent across dup/fork.
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
 };
@@ -69,8 +78,8 @@ struct proc {
 // A descriptor lookup pins the open file while the caller may sleep.
 // The caller releases the returned reference with fileclose(). Closing a
 // descriptor removes its slot first and returns that slot's reference.
-// Lock order: p->lock -> ftable.lock for filedup only. Never fileclose while
-// holding p->lock: last close may sleep in pipe or inode teardown.
+// Lock order: files->lock -> ftable.lock for filedup only. Never fileclose
+// while holding files->lock: last close may sleep in pipe or inode teardown.
 struct file *proc_fdget(struct proc *, int);
 struct file *proc_fdtake(struct proc *, int);
 struct file *proc_fdtake_cloexec(struct proc *, int);
