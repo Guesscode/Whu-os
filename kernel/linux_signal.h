@@ -38,9 +38,11 @@ struct linux_signal_info {
   uint64 address, utime, stime;
 };
 
-// 跨进程可访问的字段由 proc.lock 保护。普通信号合并，尚不提供实时队列。
+struct linux_sighand;
+
+// 跨进程可访问的任务状态由 proc.lock 保护。普通信号合并，尚不提供实时队列。
 struct linux_signals {
-  struct linux_sigaction action[LINUX_NSIG];
+  struct linux_sighand *sighand;
   struct linux_signal_info info[LINUX_NSIG];
   uint64 blocked, pending;
   int legacy32;
@@ -56,9 +58,11 @@ struct proc;
 
 void linux_signal_init(void);
 uint64 linux_signal_page(void);
-void linux_signal_proc_init(struct proc *);
+int linux_signal_proc_init(struct proc *);
+void linux_signal_proc_destroy(struct proc *);
 void linux_signal_fork(struct proc *, struct proc *);
 void linux_signal_exec(struct proc *, int new_linux_abi);
+struct linux_sigaction linux_signal_disposition(struct proc *, int);
 
 // queue 持目标 proc.lock；CONT 的恢复/父通知调用者还须持 wait_lock。
 // 返回 0 或负 errno；CONT 实际恢复时设置 continued_pending。

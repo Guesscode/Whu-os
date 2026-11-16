@@ -24,6 +24,15 @@ extern struct cpu cpus[NCPU];
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE, STOPPED };
 enum syscall_abi { ABI_XV6, ABI_LINUX };
 
+// Signal dispositions have their own lifetime and lock. Fork copies them;
+// future CLONE_SIGHAND tasks may share this object.
+struct linux_sighand {
+  struct spinlock lock;
+  int ref;
+  struct linux_sigaction action[LINUX_NSIG];
+};
+_Static_assert(sizeof(struct linux_sighand) <= PGSIZE, "sighand fits one page");
+
 // Descriptor table lifetime is separate from a task. Fork copies it; clone
 // may later share it after the shared-task lifetime rules are in place.
 struct files_context {

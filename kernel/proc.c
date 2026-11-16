@@ -196,7 +196,11 @@ found:
   p->linux_brk_min = 0;
   p->linux_brk = 0;
   p->set_child_tid = p->clear_child_tid = 0;
-  linux_signal_proc_init(p);
+  if (linux_signal_proc_init(p) < 0) {
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
   memset(p->vma, 0, sizeof(p->vma));
   p->files = (struct files_context *)kalloc();
   if (!p->files) {
@@ -252,6 +256,7 @@ freeproc(struct proc *p)
   // failed fork installs the executable reference only after fallible work.
   if (p->exe_file)
     panic("freeproc executable reference");
+  linux_signal_proc_destroy(p);
   if (p->files) {
     if (p->files->ref != 1) panic("freeproc shared files");
     for (int i = 0; i < NOFILE; i++)
@@ -656,7 +661,7 @@ linux_reap_ignored_children(struct proc *parent)
 {
   acquire(&wait_lock);
   acquire(&parent->lock);
-  struct linux_sigaction action = parent->signals.action[LINUX_SIGCHLD - 1];
+  struct linux_sigaction action = linux_signal_disposition(parent, LINUX_SIGCHLD);
   int reap = action.handler == LINUX_SIG_IGN || (action.flags & LINUX_SA_NOCLDWAIT);
   release(&parent->lock);
   if (reap) {

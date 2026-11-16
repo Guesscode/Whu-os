@@ -146,8 +146,20 @@ default_ignored(int sig)
 static int
 ignored(struct linux_signals *s, int sig)
 {
-  uint64 handler = s->action[sig - 1].handler;
+  acquire(&s->sighand->lock);
+  uint64 handler = s->sighand->action[sig - 1].handler;
+  release(&s->sighand->lock);
   return handler == LINUX_SIG_IGN || (handler == LINUX_SIG_DFL && default_ignored(sig));
+}
+
+struct linux_sigaction
+linux_signal_disposition(struct proc *p, int sig)
+{
+  struct linux_sighand *h = p->signals.sighand;
+  acquire(&h->lock);
+  struct linux_sigaction action = h->action[sig - 1];
+  release(&h->lock);
+  return action;
 }
 
 // p.lock 已持；只报告会触发 handler/default 动作的未屏蔽普通信号。
@@ -161,18 +173,39 @@ pending_locked(struct proc *p)
   return 0;
 }
 
-void
+int
 linux_signal_proc_init(struct proc *p)
 {
   memset(&p->signals, 0, sizeof(p->signals));
+  struct linux_sighand *h = (struct linux_sighand *)kalloc();
+  if (!h) return -1;
+  memset(h, 0, sizeof(*h));
+  initlock(&h->lock, "sighand");
+  h->ref = 1;
+  p->signals.sighand = h;
+  return 0;
+}
+
+void
+linux_signal_proc_destroy(struct proc *p)
+{
+  struct linux_sighand *h = p->signals.sighand;
+  if (!h) return;
+  p->signals.sighand = 0;
+  acquire(&h->lock);
+  int last = --h->ref == 0;
+  release(&h->lock);
+  if (last) kfree(h);
 }
 
 void
 linux_signal_fork(struct proc *parent, struct proc *child)
 {
-  linux_signal_proc_init(child);
   acquire(&parent->lock);
-  memmove(child->signals.action, parent->signals.action, sizeof(child->signals.action));
+  acquire(&parent->signals.sighand->lock);
+  memmove(child->signals.sighand->action, parent->signals.sighand->action,
+          sizeof(child->signals.sighand->action));
+  release(&parent->signals.sighand->lock);
   child->signals.blocked = parent->signals.blocked;
   child->signals.legacy32 = parent->signals.legacy32;
   release(&parent->lock);
@@ -184,11 +217,13 @@ linux_signal_exec(struct proc *p, int new_linux_abi)
   // 原生/私有/标准 ELF 都重置旧 handler；忽略处置和 mask/pending 继续继承。
   (void)new_linux_abi;
   acquire(&p->lock);
+  acquire(&p->signals.sighand->lock);
   for (int i = 0; i < LINUX_NSIG; i++) {
-    uint64 handler = p->signals.action[i].handler == LINUX_SIG_IGN ? LINUX_SIG_IGN : LINUX_SIG_DFL;
-    memset(&p->signals.action[i], 0, sizeof(p->signals.action[i]));
-    p->signals.action[i].handler = handler;
+    uint64 handler = p->signals.sighand->action[i].handler == LINUX_SIG_IGN ? LINUX_SIG_IGN : LINUX_SIG_DFL;
+    memset(&p->signals.sighand->action[i], 0, sizeof(p->signals.sighand->action[i]));
+    p->signals.sighand->action[i].handler = handler;
   }
+  release(&p->signals.sighand->lock);
   p->signals.legacy32 = 0;
   p->signals.syscall_active = 0;
   p->signals.mask_active = p->signals.restore_mask = 0;
@@ -216,7 +251,7 @@ linux_signal_queue_locked(struct proc *p, int sig, int sender, int code, int sta
     return 0;
   struct linux_signals *s = &p->signals;
   if (p->pid == 1 && (sig == LINUX_SIGKILL || sig == LINUX_SIGSTOP ||
-                      s->action[sig - 1].handler == LINUX_SIG_DFL))
+                      linux_signal_disposition(p, sig).handler == LINUX_SIG_DFL))
     return -1;
   if (sig == LINUX_SIGCONT) {
     s->pending &= ~STOP_SIGNALS;
@@ -250,7 +285,7 @@ linux_signal_notify_parent(struct proc *child, int code, int status)
   if (!parent)
     return 0;
   acquire(&parent->lock);
-  struct linux_sigaction action = parent->signals.action[LINUX_SIGCHLD - 1];
+  struct linux_sigaction action = linux_signal_disposition(parent, LINUX_SIGCHLD);
   int exiting = code == LINUX_CLD_EXITED || code == LINUX_CLD_KILLED || code == LINUX_CLD_DUMPED;
   int autoreap = exiting && (action.handler == LINUX_SIG_IGN || (action.flags & LINUX_SA_NOCLDWAIT));
   // wait 的状态事件不依赖 SIGCHLD 是否被忽略或设置 NOCLDSTOP。
@@ -275,8 +310,13 @@ linux_signal_force(struct proc *p, int sig, int code, uint64 address)
     return;
   acquire(&p->lock);
   uint64 bit = SIGNAL_BIT(sig);
-  if ((p->signals.blocked & bit) || p->signals.action[sig - 1].handler == LINUX_SIG_IGN)
-    memset(&p->signals.action[sig - 1], 0, sizeof(p->signals.action[sig - 1]));
+  if ((p->signals.blocked & bit) ||
+      linux_signal_disposition(p, sig).handler == LINUX_SIG_IGN) {
+    acquire(&p->signals.sighand->lock);
+    memset(&p->signals.sighand->action[sig - 1], 0,
+           sizeof(p->signals.sighand->action[sig - 1]));
+    release(&p->signals.sighand->lock);
+  }
   p->signals.blocked &= ~bit;
   p->signals.pending &= ~bit;
   if (linux_signal_queue_locked(p, sig, 0, code, 0) == 0)
@@ -628,7 +668,7 @@ linux_signal_deliver(struct proc *p)
       release(&p->lock);
       return;
     }
-    struct linux_sigaction action = s->action[sig - 1];
+    struct linux_sigaction action = linux_signal_disposition(p, sig);
     if (ignored(s, sig)) {
       s->pending &= ~SIGNAL_BIT(sig);
       release(&p->lock);
@@ -648,8 +688,11 @@ linux_signal_deliver(struct proc *p)
     struct linux_signal_info info = s->info[sig - 1];
     uint64 old_mask = s->restore_mask ? s->saved_mask : s->blocked;
     syscall_restart(p, &action);
-    if (action.flags & LINUX_SA_RESETHAND)
-      s->action[sig - 1].handler = LINUX_SIG_DFL;
+    if (action.flags & LINUX_SA_RESETHAND) {
+      acquire(&s->sighand->lock);
+      s->sighand->action[sig - 1].handler = LINUX_SIG_DFL;
+      release(&s->sighand->lock);
+    }
     release(&p->lock);
 
     uint64 restorer = (action.flags & LINUX_SA_RESTORER) ? action.restorer : SIGNAL_USER_TOP;
@@ -762,7 +805,7 @@ sys_linux_rt_sigaction(void)
     }
   }
   acquire(&p->lock);
-  old = p->signals.action[sig - 1];
+  old = linux_signal_disposition(p, sig);
   int oldlegacy = newaddr ? legacy : p->signals.legacy32;
   release(&p->lock);
   if (oldaddr) {
@@ -779,7 +822,9 @@ sys_linux_rt_sigaction(void)
   }
   if (newaddr) {
     acquire(&p->lock);
-    p->signals.action[sig - 1] = action;
+    acquire(&p->signals.sighand->lock);
+    p->signals.sighand->action[sig - 1] = action;
+    release(&p->signals.sighand->lock);
     if (legacy)
       p->signals.legacy32 = 1;
     if (ignored(&p->signals, sig))
