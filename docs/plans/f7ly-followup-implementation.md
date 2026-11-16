@@ -303,10 +303,10 @@ syscall，peer在返回用户态前报告静止并停放。若exec回滚，因�
 G4第五片把QUIESCE接入`kexec`：候选ELF与参数先准备，阻止新task发布后请求peer静止；在静止
 状态下快照sighand/files并写回旧共享映射，随后进入不可回滚的COMMIT，退休同组peer、迁移
 leader/父子关系并把exec调用者的TID改为TGID，再安装新镜像。`linux_task`新增非leader线程成功
-exec验收，检查exec后`pid==tid==原TGID`且`ppid`不变，并用`linux_run`检查退出码。RISC-V与
-LoongArch四核的`linux_task,linux_signaltest,usertests -q`均通过，见E87。该用例覆盖了单个非leader
-发起的成功路径；并发clone/exec定向竞态、写回失败回滚、leader已退出后由存活线程exec以及
-更复杂的信号/停止交错仍未单独验收。
+exec验收，检查exec后`pid==tid==原TGID`且`ppid`不变，并用`linux_run`检查退出码；另覆盖leader
+先退出、余下线程exec后由原父进程wait并取得成功状态。RISC-V与LoongArch四核的
+`linux_task,linux_signaltest,usertests -q`通过，见E87；新增leader退出场景的双架构`linux_task`
+证据见E88。并发clone/exec定向竞态、写回失败回滚及更复杂的信号/停止交错仍未单独验收。
 
 
 ### P3：futex、robust 与 pthread 原用例

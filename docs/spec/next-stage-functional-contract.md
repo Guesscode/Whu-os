@@ -4,11 +4,12 @@
 当前行为仍以[ABI](syscall-abi.md)、[映射](linux-memory-mapping.md)、
 [挂载](mount-resources.md)和[状态表](official-test-status.md)为准。
 目标以真实 libc/官方程序的调用参数核对。当前已有基础 `CLONE_VM`、共享
-files/fs/sighand，以及独立 clone 子 task 的 `CLONE_SETTLS` 初步支持；G3已接通受限
+files/fs/sighand，以及独立 clone 子 task 的 `CLONE_SETTLS` 支持；G3已接通受限
 `CLONE_THREAD` 的共享TGID、单task退出、组退出与末成员等待/回收。进程定向普通信号有独立组pending，
-并在成员可接收时转入task队列；SIGKILL终止整个组，默认STOP/CONT按组更新状态；futex/robust仍未实现，
-多成员exec尚不支持成功de_thread：路径、argv和镜像准备错误先返回原错误，有效候选镜像准备后才返回EAGAIN，旧组保持不变。
-非leader即使成为唯一live task也继续拒绝成功exec，直到身份移交实现。G1已接入普通进程的单成员组及稳定task身份，
+并在成员可接收时转入task队列；SIGKILL终止整个组，默认STOP/CONT按组更新状态；futex/robust仍未实现。
+G4已接通非leader成功exec的de_thread，包括存活leader接管和leader已退出后的接管；双架构
+`linux_task`覆盖身份及父wait结果，完整状态见[实现计划](../plans/f7ly-followup-implementation.md)。
+exec/clone定向并发、写回失败回滚及信号/停止交错仍需单独验收。G1已接入普通进程的单成员组及稳定task身份，
 已完成本片约定回归，结果见[状态表E68](official-test-status.md)；不支持的组合保持明确错误。
 
 ## 1. 共享资源、线程组与 clone
@@ -23,7 +24,7 @@ files/fs/sighand，以及独立 clone 子 task 的 `CLONE_SETTLS` 初步支持�
   进程槽/ID耗尽返回EAGAIN，候选进程或mm分配失败返回ENOMEM；
   SIGHAND 要求 VM。`THREAD`现要求VM+SIGHAND，低8位0/17/10均不作为每线程父通知；成员共享TGID、
   独立TID/内核栈/trapframe/TLS，wait4不单独回收线程，外部父wait等线程组最后成员退出。
-  多成员exec的de_thread仍在G4；组pending迁移、屏蔽与STOP/CONT部分竞态还需更强并发覆盖，线程等待/同步还需P3 futex。
+  多成员exec的de_thread基础路径已接入G4，但exec/clone发布竞态、写回失败回滚和更复杂的并发场景仍需验收；线程等待/同步还需P3 futex。
   SETTLS初始化子task的TP。共享 mm、files、fs、sighand
   分别持引用。
   G1中`getpid`读取组TGID、`gettid`读取task TID；当前单成员组两者数值相同，
@@ -148,7 +149,7 @@ G2 首批目标接受1.1节的原 flags；DETACHED按旧式无效果flag处理�
 
 ### 1.3 task/group 所有权与锁序（G1 起实施）
 
-G1当前实现见本节正文；表中的多成员、父组关系及延后回收仍为G2—G4目标。
+G1当前实现见本节正文；表中的USED候选屏障、父组竞态与延后回收仍有G2—G4未验收部分。
 
 | 对象 / 身份 | 所有权与存活合同 | 当前消费者 / 后续改动位置 |
 | --- | --- | --- |
