@@ -188,13 +188,19 @@ linux_resolve_at_flags(int dirfd, const char *input, char *out, int follow_final
   struct proc *p = myproc();
   if (input[0] == '/') safestrcpy(cwd, "/", sizeof(cwd));
   else if (dirfd == -100) {
-    int removed=0;
-    if(!p->fs->linux_cwd_backend){ilock(p->fs->cwd);removed=!p->fs->cwd->nlink;iunlock(p->fs->cwd);}
-    if (removed) return -2;
-    acquire(&p->lock);
-    if (!p->fs->linux_cwd_valid) { release(&p->lock); return -36; }
+    struct inode *cwd_ip;
+    int backend, valid;
+    acquire(&p->fs->lock);
+    cwd_ip=idup(p->fs->cwd);
+    backend=p->fs->linux_cwd_backend;
+    valid=p->fs->linux_cwd_valid;
     safestrcpy(cwd, p->fs->linux_cwd, sizeof(cwd));
-    release(&p->lock);
+    release(&p->fs->lock);
+    int removed=0;
+    if(!backend){ilock(cwd_ip);removed=!cwd_ip->nlink;iunlock(cwd_ip);}
+    begin_op(); iput(cwd_ip); end_op();
+    if (removed) return -2;
+    if (!valid) return -36;
   } else {
     struct file *f = proc_fdget(p, dirfd);
     if (!f) return -9;

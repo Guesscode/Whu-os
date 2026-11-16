@@ -7,6 +7,8 @@ typedef unsigned long word;
 #define PAGE 4096UL
 #define CHILD_SETTID (1UL << 24)
 #define CHILD_CLEARTID (1UL << 21)
+#define CLONE_FS (1UL << 9)
+#define CLONE_FILES (1UL << 10)
 
 #if defined(__loongarch__)
 __asm__(".global _start\n_start:\n move $a0, $sp\n b task_entry\n");
@@ -298,6 +300,29 @@ static void poll_time_tests(void)
   print("linux_task: ppoll observation_ns=");print(digits);print("\n");
 }
 
+static int same(const char *a, const char *b)
+{ while(*a && *a==*b){a++;b++;}return *a==*b; }
+
+static void shared_context_tests(void)
+{
+  int ends[2];make_pipe(ends);
+  long child=clone_tid(17|CLONE_FILES,~0UL);CHECK(child>=0);
+  if(!child){close_file(ends[0]);quit(0);}
+  wait_child(child);
+  CHECK(call(25,ends[0],1,0,0,0,0)==-9); // F_GETFD sees the shared close.
+  close_file(ends[1]);
+
+  const char *dir="/linux_task_fs_share";
+  CHECK(call(34,(word)-100,(word)dir,0755,0,0,0)==0);
+  child=clone_tid(17|CLONE_FS,~0UL);CHECK(child>=0);
+  if(!child){CHECK(call(49,(word)dir,0,0,0,0,0)==0);quit(0);}
+  wait_child(child);
+  char cwd[128];CHECK(call(17,(word)cwd,sizeof(cwd),0,0,0,0)>0);
+  CHECK(same(cwd,dir));
+  CHECK(call(49,(word)"/",0,0,0,0,0)==0);
+  CHECK(call(35,(word)-100,(word)dir,0x200,0,0,0)==0);
+}
+
 void __attribute__((noreturn)) task_entry(word *initial)
 {
   if(initial[0]==3) {
@@ -316,5 +341,6 @@ void __attribute__((noreturn)) task_entry(word *initial)
   tid_tests();tid_pointer_tests();exec_tests(self);
   print("linux_task: clone/TID PASS\n");
   poll_pipe_tests();poll_pointer_tests();poll_time_tests();
-  print("linux_task: PASS clone/TID/ppoll\n");quit(0);
+  shared_context_tests();
+  print("linux_task: PASS clone/TID/ppoll/shared-context\n");quit(0);
 }

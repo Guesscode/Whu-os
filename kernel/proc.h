@@ -10,6 +10,8 @@
 
 #define LINUX_CLONE_CHILD_SETTID  0x01000000UL
 #define LINUX_CLONE_CHILD_CLEARTID 0x00200000UL
+#define LINUX_CLONE_FS             0x00000200UL
+#define LINUX_CLONE_FILES          0x00000400UL
 
 // Per-CPU state.
 struct cpu {

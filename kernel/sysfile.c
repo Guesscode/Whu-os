@@ -786,7 +786,11 @@ sys_fstat(void)
 // than using a stale native cwd or creating invisible files behind a mount.
 static int native_path_hidden(const char *input)
 {
-  if(myproc()->fs->linux_cwd_backend && input[0]!='/')return 1;
+  struct proc *p=myproc();
+  acquire(&p->fs->lock);
+  int virtual_cwd=p->fs->linux_cwd_backend;
+  release(&p->fs->lock);
+  if(virtual_cwd && input[0]!='/')return 1;
   char path[MAXPATH];
   if(linux_abspath(input,path)<0)return 0; // native lookup checks its own errors
   if(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/'))return 1;
@@ -1152,11 +1156,11 @@ linux_chdir_impl(void)
     backend=1;
   }
   if(backend) {
-    struct proc *p=myproc();acquire(&p->lock);
+    struct proc *p=myproc();acquire(&p->fs->lock);
     struct linux_mount *old=p->fs->cwd_mount;p->fs->cwd_mount=mount;
     p->fs->cwd_fat_entry=backend==2?node.entry_offset:0;
     p->fs->linux_cwd_backend=backend;p->fs->linux_cwd_valid=1;
-    safestrcpy(p->fs->linux_cwd,path,MAXPATH);release(&p->lock);
+    safestrcpy(p->fs->linux_cwd,path,MAXPATH);release(&p->fs->lock);
     linux_mount_put(old);return 0;
   }
   if (!linux_overlay_compatible(path)) return -36;
@@ -1176,14 +1180,15 @@ linux_chdir_impl(void)
   if (ip->type != T_DIR) { iunlockput(ip); end_op(); return -20; }
   iunlock(ip);
   struct proc *p = myproc();
-  iput(p->fs->cwd);
+  acquire(&p->fs->lock);
+  struct inode *old_cwd=p->fs->cwd;
   p->fs->cwd = ip;
-  acquire(&p->lock);
   struct linux_mount *old_mount=p->fs->cwd_mount;
   p->fs->cwd_mount=0;p->fs->linux_cwd_backend=0;p->fs->cwd_fat_entry=0;
   safestrcpy(p->fs->linux_cwd, path, MAXPATH);
   p->fs->linux_cwd_valid = 1;
-  release(&p->lock);
+  release(&p->fs->lock);
+  iput(old_cwd);
   linux_mount_put(old_mount);
   end_op();
   return 0;
@@ -1226,12 +1231,15 @@ sys_linux_getcwd(void)
   struct proc *p = myproc();
   char path[MAXPATH];
   linux_namespace_lock();
-  int removed=0;
-  if(!p->fs->linux_cwd_backend){ilock(p->fs->cwd);removed=!p->fs->cwd->nlink;iunlock(p->fs->cwd);}
-  acquire(&p->lock);
+  acquire(&p->fs->lock);
+  struct inode *cwd=idup(p->fs->cwd);
+  int backend=p->fs->linux_cwd_backend;
   safestrcpy(path, p->fs->linux_cwd, sizeof(path));
   int representable = p->fs->linux_cwd_valid;
-  release(&p->lock);
+  release(&p->fs->lock);
+  int removed=0;
+  if(!backend){ilock(cwd);removed=!cwd->nlink;iunlock(cwd);}
+  begin_op(); iput(cwd); end_op();
   linux_namespace_unlock();
   if (removed) return -2;
   if (!representable) return -36;
@@ -1838,14 +1846,15 @@ native_chdir_impl(void)
   if (ip->type != T_DIR) { iunlockput(ip); end_op(); return -1; }
   iunlock(ip);
   int cached = native_cwd_path(ip, path) == 0;
-  iput(p->fs->cwd);
+  acquire(&p->fs->lock);
+  struct inode *old_cwd=p->fs->cwd;
   p->fs->cwd = ip;
-  acquire(&p->lock);
   struct linux_mount *old_mount=p->fs->cwd_mount;
   p->fs->cwd_mount=0;p->fs->linux_cwd_backend=0;p->fs->cwd_fat_entry=0;
   p->fs->linux_cwd_valid = cached;
   if (cached) safestrcpy(p->fs->linux_cwd, path, MAXPATH);
-  release(&p->lock);
+  release(&p->fs->lock);
+  iput(old_cwd);
   linux_mount_put(old_mount);
   end_op();
   return 0;
