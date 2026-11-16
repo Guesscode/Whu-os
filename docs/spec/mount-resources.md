@@ -61,6 +61,25 @@ proc无持久block空间，FAT统计实际data cluster；不把官方ext4容量�
 单独启动首次mount也必须成功，不能依赖先运行openat后物化目录。官方脚本、设备数量/顺序和源盘
 不改。验证原程序输出/退出与参考评分行序，不用umount程序最后exit0代替前置mount成功。
 
+这两个用例的源设备不是官方评测盘：官方盘无分区表、文件系统是ext4，既没有`vda2`也不是
+vfat，程序里的`mount(40)`只能由辅助盘的FAT slice或内核侧等价实现满足。官方盘本身仍以
+只读ext4后端挂到根下，作用只是让`basic_run`能够exec盘内的`basic/mount`、`basic/umount`，
+与用例内部的这次挂载是两件独立的事。
+
+`scripts/xv6-mount-umount-test.sh <官方 ext4 镜像> [画像]`是这两项的专项入口。它按lower盘
+`run-all.sh`的身份只取musl/glibc的`mount`、`umount`四行，默认在同一台单核客体、同一个
+原生盘快照里按mount→umount→mount→umount顺序执行，因此第二次mount仍返回0也说明上一次
+卸载没有留下挂载路由或引用；`MOUNT_ISOLATED=1`改为每例独立VM，只核对单例证据。判定面
+固定为评分需要的最小集合：用例退出0，本项START/END区间内出现`mount return: 0`，mount
+用例另需`umount return: 0`，umount用例另需`umount success.`与`return: 0`。它不要求挂载后
+访问`./mnt`内的任何文件，也不区分设备来自真实p2 FAT16还是内核侧对`/dev/vda2`的模拟——
+两种实现只要让官方程序打印出同样的成功行，评分证据就成立。脚本先确认镜像内
+`/<libc>/basic/mnt`目录与四行清单齐全，失败时把负返回值翻成排查方向（-38 syscall未接线、
+-2缺节点或挂点、-19 type非vfat、-22设备参数不符、-16引用/路由未释放、-30只读设备、
+-28无法建立覆盖目录），运行前后比对官方盘SHA-256并在不一致时失败。该脚本是单项回归，
+不替代`docker-basic.sh`的完整32项，也不替代`linux_mounttest`对忙卸载、引用和FAT边界
+的真实诊断。
+
 `linux_mounttest`在独立诊断盘安装，覆盖块边界、RW/readdir/补零/append、fd/cwd/fork refs、
 RO与重挂持久性、covered恢复、准确错误与FAT mmap拒绝；`linux_devtest`验证节点的实际语义。
 用`SMOKE_TEST_PROGRAMS='linux_devtest linux_mounttest' scripts/boot/docker-smoke.sh ...`选择，

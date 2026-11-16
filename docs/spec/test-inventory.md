@@ -90,6 +90,9 @@ bash scripts/boot/docker-smoke.sh loongarch-qemu --cpus 4 --bootargs boot.selfte
 bash scripts/boot/docker-basic.sh riscv-qemu images/oscomp-preliminary-riscv64.img
 bash scripts/boot/docker-basic.sh loongarch-qemu images/oscomp-preliminary-loongarch64.img
 
+# basic 的 mount/umount 四例专项；只看评分面证据，不要求挂载后访问挂点内文件
+bash scripts/xv6-mount-umount-test.sh images/oscomp-preliminary-riscv64.img
+
 # 原 BusyBox/Lua 脚本；另一架构使用对应 profile 和官方盘
 bash scripts/boot/docker-busybox.sh riscv-qemu images/oscomp-preliminary-riscv64.img
 bash scripts/boot/docker-lua.sh riscv-qemu images/oscomp-preliminary-riscv64.img
