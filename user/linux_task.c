@@ -934,6 +934,70 @@ static void exec_race_signal_quiesce_test(const char *self)
   CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
   print("linux_task: PASS exec_clone_race_signal_in_quiesce\n");
 }
+
+static void exec_signal_success_worker(word argument)
+{
+  struct exec_rollback_job *job=(void *)argument;
+  while(job->start==0)CHECK(call(124,0,0,0,0,0,0)==0);
+  char process[24],parent[24];
+  number(process,(word)pid());number(parent,(word)ppid());
+  char *args[]={(char *)job->self,"thread-after-exec",process,parent,0};
+  call(221,(word)job->self,(word)args,0,0,0,0);
+  CHECK(0); // Successful exec never returns; pending SIGUSR1 should terminate it.
+}
+
+static void exec_race_signal_success_test(const char *self)
+{
+  const char *path="/linux_task_exec_signal_success_ctl";
+  long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
+  char zero[PAGE];for(int i=0;i<PAGE;i++)zero[i]=0;
+  CHECK(call(64,fd,(word)zero,PAGE,0,0,0)==PAGE);
+  word control_address=call(222,0,PAGE,3,1,fd,0);
+  CHECK(control_address<(word)-4095);
+  close_file(fd);
+  struct exec_race_control *control=(void *)control_address;
+  control->quiesced=control->acknowledge=0;
+
+  int ready[2];make_pipe(ready);
+  long child=clone_tid(17,~0UL);CHECK(child>=0);
+  if(!child) {
+    close_file(ready[0]);
+    word area=map_pages(4);
+    struct exec_rollback_job *job=(void *)area;
+    *job=(struct exec_rollback_job){self,ready[1],0,0,0,0,0,0};
+    const word flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|
+                     CLONE_THREAD|CHILD_SETTID|CHILD_CLEARTID;
+    word *frame=(word *)(area+2*PAGE-2*sizeof(word));
+    frame[0]=(word)exec_signal_success_worker;frame[1]=(word)job;
+    CHECK(task_clone_tid_start(flags,(word)frame,(word)&job->tid)>0);
+    char started='r';
+    CHECK(call(64,ready[1],(word)&started,1,0,0,0)==1);
+    word *candidate_frame=(word *)(area+4*PAGE-2*sizeof(word));
+    candidate_frame[0]=(word)exec_race_candidate;
+    candidate_frame[1]=(word)job;
+    long candidate=clone_parent_tid(flags|CLONE_PARENT_SETTID,
+        (word)candidate_frame,(word)&job->start,
+        control_address+__builtin_offsetof(struct exec_race_control,quiesced),~0UL);
+    CHECK(candidate==-11 && job->candidate_tid==0 && !job->candidate_started);
+    job->start=1;
+    for(;;)CHECK(call(124,0,0,0,0,0,0)==0);
+  }
+  close_file(ready[1]);
+  char token=0;
+  CHECK(call(63,ready[0],(word)&token,1,0,0,0)==1 && token=='r');
+  word deadline=now()+5000000000UL;
+  while(!control->quiesced && now()<deadline)
+    CHECK(call(124,0,0,0,0,0,0)==0);
+  CHECK(control->quiesced==1);
+  CHECK(call(129,child,10,0,0,0,0)==0); // Signal the old group leader while parked.
+  control->acknowledge=1;
+  int status=-1;
+  CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==10);
+  close_file(ready[0]);
+  unmap_pages(control_address,1);
+  CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
+  print("linux_task: PASS exec_clone_race_signal_success\n");
+}
 #endif
 
 static void poll_pipe_tests(void)
@@ -1427,6 +1491,10 @@ void __attribute__((noreturn)) task_entry(word *initial)
   }
   if(initial[0]==2 && same(arguments[1],"exec-race-signal-quiesce")) {
     exec_race_signal_quiesce_test(arguments[0]);
+    quit(0);
+  }
+  if(initial[0]==2 && same(arguments[1],"exec-race-signal-success")) {
+    exec_race_signal_success_test(arguments[0]);
     quit(0);
   }
   if(initial[0]==4 && same(arguments[1],"thread-rollback-unexpected")) {
