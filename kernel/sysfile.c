@@ -318,14 +318,17 @@ sys_linux_fcntl(void)
   long result;
   if (cmd == 1 || cmd == 2) {
     acquire(&p->lock);
-    if (!p->ofile[fd]) result = -9;
+    if (p->ofile[fd] != f) result = -9;
     else if (cmd == 1) result = p->cloexec[fd];
     else { p->cloexec[fd] = arg & 1; result = 0; }
     release(&p->lock);
   } else if (cmd == 3) result = filegetflags(f);
   else if (cmd == 4) result = filesetflags(f, arg);
   else if (cmd == 0 || cmd == 1030) {
-    if (arg >= p->nofile_cur) result = -22;
+    acquire(&p->lock);
+    int valid = arg < p->nofile_cur;
+    release(&p->lock);
+    if (!valid) result = -22;
     else {
       // The pinned reference becomes the new slot's ownership on success.
       int copy = fdalloc_from(f, (int)arg, cmd == 1030);

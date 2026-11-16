@@ -365,8 +365,6 @@ kclone(uint64 child_stack, uint64 flags, uint64 child_tid)
   }
   np->linux_brk_min = p->linux_brk_min;
   np->linux_brk = p->linux_brk;
-  np->nofile_cur = p->nofile_cur;
-  np->nofile_max = p->nofile_max;
   linux_namespace_lock();
   safestrcpy(np->linux_cwd, p->linux_cwd, sizeof(np->linux_cwd));
   np->linux_cwd_valid = p->linux_cwd_valid;
@@ -387,6 +385,8 @@ kclone(uint64 child_stack, uint64 flags, uint64 child_tid)
 
   // A parent slot cannot be removed between observing it and pinning its OFD.
   acquire(&p->lock);
+  np->nofile_cur = p->nofile_cur;
+  np->nofile_max = p->nofile_max;
   for (i = 0; i < NOFILE; i++)
     if (p->ofile[i]) {
       np->ofile[i] = filedup(p->ofile[i]);

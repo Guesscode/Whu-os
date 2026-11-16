@@ -46,7 +46,7 @@ struct proc {
   uint64 linux_brk_min;        // Linux 堆下界；不允许 brk 收缩到栈或镜像
   uint64 linux_brk;            // current break, independent of mmap high-water mark
   uint64 set_child_tid, clear_child_tid; // Linux independent-mm clone lifecycle
-  uint64 nofile_cur, nofile_max; // Descriptor allocation limit; fork copies, exec preserves.
+  uint64 nofile_cur, nofile_max; // p->lock protects limits and fd slots.
   struct file *exe_file;      // Pinned executed object; independent of its pathname.
   struct linux_signals signals;
   char linux_cwd[MAXPATH];     // Linux virtual filesystem working directory
@@ -60,8 +60,8 @@ struct proc {
   pagetable_t pagetable;       // User page table
   struct trapframe *trapframe; // data page for trampoline.S
   struct context context;      // swtch() here to run process
-  struct file *ofile[NOFILE];  // Open files
-  uchar cloexec[NOFILE];      // Descriptor flags, independent across dup/fork
+  struct file *ofile[NOFILE];  // p->lock protects slots; each owns one file ref.
+  uchar cloexec[NOFILE];      // p->lock protects flags, independent across dup/fork.
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
 };
@@ -69,6 +69,8 @@ struct proc {
 // A descriptor lookup pins the open file while the caller may sleep.
 // The caller releases the returned reference with fileclose(). Closing a
 // descriptor removes its slot first and returns that slot's reference.
+// Lock order: p->lock -> ftable.lock for filedup only. Never fileclose while
+// holding p->lock: last close may sleep in pipe or inode teardown.
 struct file *proc_fdget(struct proc *, int);
 struct file *proc_fdtake(struct proc *, int);
 struct file *proc_fdtake_cloexec(struct proc *, int);
