@@ -27,6 +27,12 @@ __asm__(".global task_clone_start\ntask_clone_start:\n"
         " ld.d $t0, $sp, 0\n ld.d $a0, $sp, 8\n addi.d $sp, $sp, 16\n"
         " jirl $ra, $t0, 0\n li.d $a0, 125\n li.d $a7, 94\n syscall 0\n"
         "2: b 2b\n1: jirl $zero, $ra, 0\n");
+__asm__(".global task_clone_tid_start\ntask_clone_tid_start:\n"
+        " move $a3, $a2\n move $a2, $zero\n move $a4, $zero\n"
+        " li.d $a7, 220\n syscall 0\n bnez $a0, 1f\n"
+        " ld.d $t0, $sp, 0\n ld.d $a0, $sp, 8\n addi.d $sp, $sp, 16\n"
+        " jirl $ra, $t0, 0\n li.d $a0, 125\n li.d $a7, 94\n syscall 0\n"
+        "2: b 2b\n1: jirl $zero, $ra, 0\n");
 #else
 __asm__(".global _start\n_start:\n .option push\n .option norelax\n"
         " lla gp, __global_pointer$\n .option pop\n mv a0, sp\n tail task_entry\n");
@@ -35,11 +41,17 @@ __asm__(".global task_clone_start\ntask_clone_start:\n"
         " bnez a0, 1f\n ld t0, 0(sp)\n ld a0, 8(sp)\n addi sp, sp, 16\n"
         " jalr t0\n li a0, 125\n li a7, 94\n ecall\n"
         "2: j 2b\n1: ret\n");
+__asm__(".global task_clone_tid_start\ntask_clone_tid_start:\n"
+        " mv a4, a2\n li a2, 0\n li a3, 0\n li a7, 220\n ecall\n"
+        " bnez a0, 1f\n ld t0, 0(sp)\n ld a0, 8(sp)\n addi sp, sp, 16\n"
+        " jalr t0\n li a0, 125\n li a7, 94\n ecall\n"
+        "2: j 2b\n1: ret\n");
 #endif
 
 // Only the parent returns through its old C frame. The child starts a fresh
 // function on the new stack; it never restores parent-frame locals after clone.
 long task_clone_start(word flags, word stack);
+long task_clone_tid_start(word flags, word stack, word child_tid);
 static void close_file(int fd);
 static long start_worker(word flags, word stack, void (*entry)(word), word argument)
 {
@@ -397,6 +409,97 @@ static void make_pipe(int ends[2])
 { CHECK(call(59,(word)ends,0,0,0,0,0)==0); }
 static void close_file(int fd)
 { CHECK(call(57,fd,0,0,0,0,0)==0); }
+struct thread_group_job {
+  int gate_fd, ready_fd, exit_status;
+  volatile int ready, clear_tid;
+  volatile long tid;
+};
+static void thread_group_worker(word argument)
+{
+  struct thread_group_job *job=(void *)argument;
+  job->tid=tid();
+  job->ready=1;
+  if(job->ready_fd>=0) {
+    char ready='r';
+    CHECK(call(64,job->ready_fd,(word)&ready,1,0,0,0)==1);
+  }
+  char token;
+  long n=call(63,job->gate_fd,(word)&token,1,0,0,0);
+  if(n==1)CHECK(token=='x');
+  call(93,job->exit_status,0,0,0,0,0);
+  for(;;){}
+}
+static long start_thread_worker(word flags, word stack, struct thread_group_job *job)
+{
+  word *frame=(word *)(stack-2*sizeof(word));
+  frame[0]=(word)thread_group_worker;frame[1]=(word)job;
+  return task_clone_tid_start(flags,(word)frame,(word)&job->clear_tid);
+}
+static void thread_group_tests(void)
+{
+  const word thread_flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|
+                          CLONE_THREAD|CHILD_SETTID|CHILD_CLEARTID;
+  long owner=pid(), owner_tid=tid(), parent=ppid();
+  int gate[2];make_pipe(gate);
+  word area=map_pages(2);
+  struct thread_group_job job={gate[0],-1,23,0,0,0};
+  long tid_value=start_thread_worker(thread_flags|10,area+2*PAGE,&job);
+  if(tid_value<=0) {
+    char digits[24];number(digits,(word)(-tid_value));
+    print("linux_task: thread clone errno=");print(digits);print("\n");quit(1);
+  }
+  CHECK(tid_value>0 && tid_value!=owner);
+  while(!job.ready)CHECK(call(124,0,0,0,0,0,0)==0);
+  CHECK(job.tid==tid_value && pid()==owner && tid()==owner_tid && ppid()==parent);
+  CHECK(call(260,tid_value,0,1,0,0,0)==-10); // Threads are not wait4 children.
+  char *unavailable_argv[]={"/no-such-thread-exec",0};
+  CHECK(call(221,(word)unavailable_argv[0],(word)unavailable_argv,0,0,0,0)==-11);
+  char token='x';CHECK(call(64,gate[1],(word)&token,1,0,0,0)==1);
+  while(job.clear_tid)CHECK(call(124,0,0,0,0,0,0)==0);
+  CHECK(job.clear_tid==0 && pid()==owner && tid()==owner_tid);
+  CHECK(call(260,tid_value,0,1,0,0,0)==-10);
+  close_file(gate[0]);close_file(gate[1]);unmap_pages(area,2);
+
+  // The process event waits for the last member and reports its exit status,
+  // even when the leader exits first.
+  int block[2], ready[2];make_pipe(block);make_pipe(ready);
+  long child=clone_tid(17,~0UL);CHECK(child>=0);
+  if(!child) {
+    word child_area=map_pages(2);
+    struct thread_group_job child_job={block[0],ready[1],47,0,0,0};
+    long worker=start_thread_worker(thread_flags,child_area+2*PAGE,&child_job);
+    CHECK(worker>0);
+    while(!child_job.ready)CHECK(call(124,0,0,0,0,0,0)==0);
+    call(93,31,0,0,0,0,0);
+    CHECK(0);
+  }
+  close_file(block[0]);close_file(ready[1]);
+  char ready_byte=0;CHECK(call(63,ready[0],(word)&ready_byte,1,0,0,0)==1 && ready_byte=='r');
+  struct timespec64 grace={0,100000000};
+  CHECK(call(101,(word)&grace,0,0,0,0,0)==0);
+  int status=-1;
+  CHECK(call(260,child,(word)&status,1,0,0,0)==0); // WNOHANG while peer remains.
+  token='x';CHECK(call(64,block[1],(word)&token,1,0,0,0)==1);
+  CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==(47<<8));
+  close_file(block[1]);close_file(ready[0]);
+
+  // Group exit must wake a member blocked in the kernel and publish once.
+  int held[2];make_pipe(held);
+  child=clone_tid(17,~0UL);CHECK(child>=0);
+  if(!child) {
+    word child_area=map_pages(2);
+    struct thread_group_job child_job={held[0],-1,47,0,0,0};
+    long worker=start_thread_worker(thread_flags,child_area+2*PAGE,&child_job);
+    CHECK(worker>0);
+    while(!child_job.ready)CHECK(call(124,0,0,0,0,0,0)==0);
+    call(94,41,0,0,0,0,0);
+    CHECK(0);
+  }
+  int group_status=-1;
+  CHECK(call(260,child,(word)&group_status,0,0,0,0)==child &&
+        group_status==(41<<8));
+  close_file(held[0]);close_file(held[1]);
+}
 static long poll_fds(struct pollfd64 *fds, word count, struct timespec64 *timeout)
 { return call(73,(word)fds,count,(word)timeout,0,0,0); }
 static word now(void)
@@ -651,7 +754,8 @@ static void identity_tests(const char *self)
     }
   }
   unmap_pages(area,3);
-  CHECK(clone_tid(17|CLONE_VM|CLONE_SIGHAND|CLONE_THREAD,0)==-22);
+  CHECK(clone_tid(17|CLONE_VM|CLONE_THREAD,0)==-22);
+  CHECK(clone_tid(17|CLONE_SIGHAND|CLONE_THREAD,0)==-22);
   long legacy=clone_tid(17|CLONE_SYSVSEM|CLONE_DETACHED,0);CHECK(legacy>=0);
   if(!legacy)quit(0);
   wait_child(legacy);
@@ -830,6 +934,7 @@ static void mm_lifetime_tests(const char *self)
 
 static void lifecycle_tests(const char *self, const char *selected)
 {
+  if(!selected || same(selected,"lifecycle")) thread_group_tests();
   if(!selected || same(selected,"lifecycle") || same(selected,"lifecycle-files")) {
     shared_files_exec_tests(self);print("linux_task: lifecycle files-exec PASS\n");
   }
