@@ -338,7 +338,7 @@ uvmprune(pagetable_t root)
   prune_empty_tables(root, &retired);
   if (!retired) return;
   struct proc *p = myproc();
-  if (p && p->pagetable == root) tlb_flush_mm_range(&p->mm, 0, MAXVA);
+  if (p && p->pagetable == root) tlb_flush_mm_range(p->mm, 0, MAXVA);
   else arch_tlb_flush(root, 0, MAXVA);
   while (retired) {
     void *next = *(void **)retired;

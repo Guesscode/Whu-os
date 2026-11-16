@@ -7,10 +7,10 @@
 #include "boot/boot.h"
 
 void aspace_init(struct aspace *mm,pagetable_t root)
-{ memset(mm,0,sizeof(*mm));mm->root=root;mm->generation=1; }
+{ memset(mm,0,sizeof(*mm));mm->ref=1;mm->root=root;mm->generation=1; }
 void aspace_enter(struct aspace *mm)
 {
-  // xv6 不支持 CLONE_VM；调度器持 p->lock，确保同一 mm 无并行执行者。
+  // CLONE_VM remains disabled; each current task owns a distinct aspace.
   push_off();
   uint slot=cpuid();
   uint64 previous=__atomic_fetch_or(&mm->active,1UL<<slot,__ATOMIC_SEQ_CST);
@@ -35,7 +35,7 @@ void tlb_gather_finish(struct tlb_gather *g)
 {
   if(g->first==~0UL)return;
   struct proc *p=myproc();
-  if(p && p->pagetable==g->root)tlb_flush_mm_range(&p->mm,g->first,g->end-g->first);
+  if(p && p->pagetable==g->root)tlb_flush_mm_range(p->mm,g->first,g->end-g->first);
   else arch_tlb_flush(g->root,g->first,g->end-g->first);
   // 所有相关 CPU 确认后才能归还页面。
   for(uint i=0;i<g->count;i++)kfree(g->retired[i]);

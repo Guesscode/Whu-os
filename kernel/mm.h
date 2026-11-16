@@ -2,6 +2,7 @@
 #define WHU_MM_H
 // ASID=0；仅保留当前地址空间同步和批量回收所需接口。
 struct aspace {
+  int ref; // One owning process until shared-mm clone is enabled.
   pagetable_t root;
   uint64 active, generation, seen[NCPU];
 };

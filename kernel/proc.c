@@ -247,9 +247,16 @@ found:
   }
   memset(p->trapframe,0,sizeof(*p->trapframe));
 
+  p->mm = (struct aspace *)kalloc();
+  if (p->mm == 0) {
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+
   // An empty user page table.
   p->pagetable = proc_pagetable(p);
-  aspace_init(&p->mm,p->pagetable);
+  aspace_init(p->mm,p->pagetable);
   if (p->pagetable == 0) {
     freeproc(p);
     release(&p->lock);
@@ -295,6 +302,8 @@ freeproc(struct proc *p)
   if (p->pagetable)
     proc_freepagetable(p->pagetable, p->sz);
   p->pagetable = 0;
+  if (p->mm) kfree(p->mm);
+  p->mm = 0;
   p->sz = 0;
   p->pid = 0;
   p->name[0] = 0;
@@ -800,7 +809,7 @@ scheduler(void)
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
-        aspace_enter(&p->mm);
+        aspace_enter(p->mm);
         swtch(&c->context, &p->context);
 
         // Don't re-enable interrupts on release.
@@ -808,7 +817,7 @@ scheduler(void)
 
         // Process is done running for now.
         // It should have changed its p->state before coming back.
-        aspace_leave(&p->mm);
+        aspace_leave(p->mm);
         c->proc = 0;
         found = 1;
       }

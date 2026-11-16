@@ -253,6 +253,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   struct execfile file = {0};
   struct proghdr ph;
   pagetable_t pagetable = 0, oldpagetable;
+  struct aspace *newmm = 0, *oldmm;
   struct proc *p = myproc();
   struct exec_scripts *scripts = 0;
   struct file *new_exe = 0;
@@ -555,6 +556,8 @@ kexec(char *path, char **argv, char **envp, char *execfn)
 
   // All fallible image construction is complete. A failed mapping writeback
   // leaves the old address space intact, and the new image is discarded.
+  newmm = (struct aspace *)kalloc();
+  if (!newmm) { error = -12; goto bad; }
   if (linux_mmap_clear(p, 1) < 0) { error = -5; goto bad; }
 
   p->set_child_tid = p->clear_child_tid = 0;
@@ -584,11 +587,14 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   p->trapframe->fcc = 0;
 #endif
   oldpagetable = p->pagetable;
+  oldmm = p->mm;
   push_off();
-  aspace_leave(&p->mm);
+  aspace_leave(oldmm);
   p->pagetable = pagetable;
-  aspace_init(&p->mm,pagetable);
-  aspace_enter(&p->mm);
+  p->mm = newmm;
+  aspace_init(p->mm,pagetable);
+  aspace_enter(p->mm);
+  newmm = 0;
   pop_off();
   // 只有新镜像提交成功时才切换 ABI。
   p->syscall_abi = new_abi;
@@ -598,6 +604,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   p->trapframe->epc = entry;     // 动态程序先进入解释器
   p->trapframe->sp = sp;         // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);
+  kfree(oldmm);
   struct file *old_exe = p->exe_file;
   p->exe_file = new_exe;
   new_exe = 0;
@@ -613,6 +620,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
 bad:
   if (pagetable)
     proc_freepagetable(pagetable, sz);
+  if (newmm) kfree(newmm);
   execclose(&file);
   if (in_op)
     end_op();

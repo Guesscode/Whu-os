@@ -84,7 +84,7 @@ struct proc {
   struct file *exe_file;      // Pinned executed object; independent of its pathname.
   struct linux_signals signals;
   uint64 user_ticks, system_ticks, child_user_ticks, child_system_ticks;
-  struct aspace mm;
+  struct aspace *mm;
   struct linux_vma vma[LINUX_VMAS]; // mmap arena; private to this unshared mm
   pagetable_t pagetable;       // User page table
   struct trapframe *trapframe; // data page for trampoline.S

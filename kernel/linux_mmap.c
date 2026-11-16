@@ -477,7 +477,7 @@ linux_mmap(struct proc *p, uint64 hint, uint64 len, uint64 prot,
   if (p->sz < base + size) p->sz = base + size;
   merge_anonymous(p);
   // Also flush cached invalid translations for newly installed/EOF pages.
-  tlb_flush_mm_range(&p->mm, base, size);
+  tlb_flush_mm_range(p->mm, base, size);
   if (prot & 4) arch_icache_sync();
   return base;
 fail:
@@ -611,7 +611,7 @@ linux_mprotect(struct proc *p, uint64 start, uint64 len, uint64 prot)
     if (pte && (*pte & PTE_V)) *pte = pte_reprotect(*pte, perm);
   }
   // Publish a new generation so a later migration also discards old permissions.
-  tlb_flush_mm_range(&p->mm, start, end - start);
+  tlb_flush_mm_range(p->mm, start, end - start);
   if (executable) arch_icache_sync();
   return 0;
 }
