@@ -367,6 +367,7 @@ found:
   p->start_clock = r_time();
   p->vm_bytes = p->resident_pages = 0;
   p->syscall_abi = ABI_XV6;
+  p->exit_signal = 17;
   p->set_child_tid = p->clear_child_tid = 0;
   if (linux_signal_proc_init(p) < 0) {
     freeproc(p);
@@ -470,6 +471,7 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+  p->exit_signal = 0;
   p->state = UNUSED;
 }
 
@@ -563,7 +565,7 @@ growproc(int n)
 // Create a new process, copying the parent.
 // Sets up child kernel stack to return as if from fork() system call.
 int
-kclone(uint64 child_stack, uint64 flags, uint64 parent_tid,
+kclone(uint64 child_stack, uint64 flags, int exit_signal, uint64 parent_tid,
        uint64 child_tid, uint64 tls)
 {
   int i, pid;
@@ -600,6 +602,7 @@ kclone(uint64 child_stack, uint64 flags, uint64 parent_tid,
     np->mm->sz = p->mm->sz;
   }
   np->syscall_abi = p->syscall_abi;
+  np->exit_signal = exit_signal;
   if(!(flags & LINUX_CLONE_VM) && np->syscall_abi==ABI_LINUX &&
      mappages(np->mm->root,SIGTRAMP,PGSIZE,linux_signal_page(),PTE_R|PTE_X|PTE_U)<0) {
     linux_mmap_clear(np, 0);
@@ -677,7 +680,7 @@ kclone(uint64 child_stack, uint64 flags, uint64 parent_tid,
 int
 kfork(void)
 {
-  return kclone(0, 0, 0, 0, 0);
+  return kclone(0, 0, 17, 0, 0, 0);
 }
 
 // Namespace lock is held by the rename caller. Include USED children so a
@@ -777,8 +780,10 @@ kexit(int status)
   reparent(p);
 
   int cause = p->signals.fatal_signum;
-  int autoreap = linux_signal_notify_parent(p,
-      cause ? LINUX_CLD_KILLED : LINUX_CLD_EXITED, cause ? cause : status & 255);
+  int autoreap = 0;
+  if (p->exit_signal)
+    autoreap = linux_signal_notify_parent(p,
+        cause ? LINUX_CLD_KILLED : LINUX_CLD_EXITED, cause ? cause : status & 255);
   if (autoreap) {
     // Explicit SIG_IGN/NOCLDWAIT has no waitable child for the old parent.
     // The existing init reaper owns the real zombie and releases its resources.
@@ -818,6 +823,14 @@ wait_common(uint64 addr, int target, int options, int linux_status)
       if (pp->parent == p) {
         // make sure the child isn't still in exit() or swtch().
         acquire(&pp->lock);
+        if (linux_status) {
+          int wants_clone = (options & LINUX_WAIT_WCLONE) != 0;
+          int wants_all = (options & LINUX_WAIT_WALL) != 0;
+          if (!wants_all && ((pp->exit_signal != 17) != wants_clone)) {
+            release(&pp->lock);
+            continue;
+          }
+        }
         int child_id = linux_status ? proc_tgid(pp) : proc_tid(pp);
         if (target != -1 && child_id != target) {
           release(&pp->lock);
@@ -894,7 +907,8 @@ int
 linux_wait4(int pid, uint64 addr, int options)
 {
   if (pid != -1 && pid <= 0) return -38;
-  if (options & ~(1 | 2 | 8)) return -22;
+  if (((uint)options & ~(1U | 2U | 8U | LINUX_WAIT_WCLONE | LINUX_WAIT_WALL)) != 0)
+    return -22;
   return wait_common(addr, pid, options, 1);
 }
 
@@ -910,7 +924,7 @@ linux_reap_ignored_children(struct proc *parent)
   release(&parent->lock);
   if (reap) {
     for (struct proc *p = proc; p < &proc[NPROC]; p++) {
-      if (p->parent != parent) continue;
+      if (p->parent != parent || p->exit_signal != 17) continue;
       acquire(&p->lock);
       if (p->state == ZOMBIE) p->parent = initproc;
       release(&p->lock);

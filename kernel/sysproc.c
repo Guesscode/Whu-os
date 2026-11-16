@@ -289,10 +289,13 @@ sys_linux_clone(void)
   uint64 sharing = LINUX_CLONE_FS | LINUX_CLONE_FILES | LINUX_CLONE_SIGHAND;
   uint64 legacy_noop = LINUX_CLONE_PARENT_SETTID | LINUX_CLONE_SYSVSEM |
                        LINUX_CLONE_DETACHED;
-  if ((flags & ~(tid_flags | sharing | legacy_noop | LINUX_CLONE_VM)) != 17 ||
+  int exit_signal = flags & LINUX_CLONE_EXIT_SIGNAL_MASK;
+  flags &= ~LINUX_CLONE_EXIT_SIGNAL_MASK;
+  if ((exit_signal != 0 && exit_signal != 17) ||
+      (flags & ~(tid_flags | sharing | legacy_noop | LINUX_CLONE_VM)) != 0 ||
       ((flags & LINUX_CLONE_SIGHAND) && !(flags & LINUX_CLONE_VM))) return -22;
   if (stack && (stack & 15)) return -22;
-  int pid = kclone(stack, flags, parent_tid, child_tid, tls);
+  int pid = kclone(stack, flags, exit_signal, parent_tid, child_tid, tls);
   return pid < 0 ? -11 : pid;
 }
 

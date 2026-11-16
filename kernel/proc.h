@@ -14,6 +14,9 @@
 #define LINUX_CLONE_DETACHED      0x00400000UL
 #define LINUX_CLONE_SYSVSEM       0x00040000UL
 #define LINUX_CLONE_THREAD        0x00010000UL
+#define LINUX_CLONE_EXIT_SIGNAL_MASK 0x000000ffUL
+#define LINUX_WAIT_WCLONE         0x80000000U
+#define LINUX_WAIT_WALL            0x40000000U
 #define LINUX_CLONE_VM             0x00000100UL
 #define LINUX_CLONE_FS             0x00000200UL
 #define LINUX_CLONE_FILES          0x00000400UL
@@ -83,6 +86,7 @@ struct proc {
   void *chan;           // If non-zero, sleeping on chan
   int killed;           // If non-zero, have been killed
   int xstate;           // Exit status to be returned to parent's wait
+  int exit_signal;      // Linux clone child notification; zero means no signal
   int pid;              // User-visible task ID, independent of task_cookie.
   uint64 task_cookie;   // Allocation identity; never changes across exec/yield.
   struct task_group *group;
