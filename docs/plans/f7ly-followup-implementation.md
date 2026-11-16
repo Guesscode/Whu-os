@@ -244,6 +244,13 @@ LoongArch 多核 guest 均通过 `linux_task,usertests -q`，日志分别为
 `logs/run/smoke-docker-riscv-qemu-FXqbEkXQ/` 与
 `logs/run/smoke-docker-loongarch-qemu-sznnH8cX/`。
 
+#### G3首片：分开 `exit` 与 `exit_group` 入口
+
+syscall 93 `exit` 保持当前task退出，94 `exit_group` 进入组退出路径：在 `wait_lock` 下固定组退出标记/状态，
+并请求、唤醒同组非僵尸task；task最终退出时采用已固定的组状态。当前 `CLONE_THREAD` 仍被拒绝，
+所以同组只有一个成员；本片只验证两个 syscall 的独立分派和各自低8位退出状态可由父进程 wait 回收，
+不构成多成员组退出、leader先退或组级wait通知的验收。双架构 `linux_task,usertests -q` 通过，见E76。
+
 
 ### P3：futex、robust 与 pthread 原用例
 

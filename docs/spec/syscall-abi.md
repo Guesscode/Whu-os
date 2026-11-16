@@ -43,7 +43,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 48、79、88 | `faccessat`、`newfstatat`、`utimensat` | raw faccessat 旧三参 ABI；root 单用户检查、持久 mode/time、NOFOLLOW / EMPTY_PATH，见下节 |
 | 80、291 | `fstat`、`statx` | 转换原生 / ext4 元数据；`statx` 支持限定 path / fd / flags，不能外推完整身份、时间戳或文件系统能力 |
 | 82、83 | `fsync`、`fdatasync` | native 等待日志提交并发送 virtio flush；FAT 在挂载锁内发送设备 flush；设备未协商 flush 时返回 EOPNOTSUPP。只读 ext4 无脏数据时成功；管道等不支持对象返回 EINVAL |
-| 93、94 | `exit`、`exit_group` | 仅开放单成员组，均结束当前task并截取低8位退出状态；尚无多成员组退出 |
+| 93、94 | `exit`、`exit_group` | `exit`结束当前task；`exit_group`设置组退出状态并请求同组task退出。当前仅有单成员组，两者最终都回收当前task并截取低8位状态；多成员效果尚未开放 |
 | 96、178 | `set_tid_address`、`gettid` | 尚无线程组：set_tid_address登记退出清理地址并返回TID；task退出时在释放mm前尝试向该地址写4字节零，坏地址忽略；不提供futex唤醒。gettid读取task TID |
 | 101、115 | `nanosleep`、`clock_nanosleep` | 真实硬件时钟已逝时间判定，tick调度等待；不提前到期，信号返回EINTR与剩余时间，不随SA_RESTART重启 |
 | 113、169 | `clock_gettime`、`gettimeofday` | 使用启动时钟服务；`clock_gettime` 支持 realtime(0)、monotonic(1)、realtime_coarse(5)；5读取同一真实realtime源，睡眠仍仅0/1 |

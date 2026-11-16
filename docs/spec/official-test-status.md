@@ -245,6 +245,16 @@ RISC-V与LoongArch的`linux_task,usertests -q`均通过。它验证进程槽高�
 - RISC-V：`logs/run/smoke-docker-riscv-qemu-Hrg8EFYw/`
 - LoongArch：`logs/run/smoke-docker-loongarch-qemu-s5pqKapi/`
 
+### E76：G3 exit / exit_group syscall 分流首片
+
+`linux_task` 通过 raw syscall 分别让子进程以 syscall 93 `exit(37)` 与 syscall 94
+`exit_group(41)` 退出，父进程 wait4 检查状态分别为 `37<<8` 与 `41<<8`。RISC-V 与
+LoongArch 的 `linux_task,usertests -q` 均通过。当前仍拒绝 `CLONE_THREAD`，因此这只证明
+入口分流和单成员组状态，不证明同组 peer 终止、leader先退、最后成员状态或组级父事件。
+
+- RISC-V：`logs/run/smoke-docker-riscv-qemu-mYP2coWw/`
+- LoongArch：`logs/run/smoke-docker-loongarch-qemu-EGbIsNtg/`
+
 ## 项目回归与证据入口
 
 本轮E66：双架构4CPU的`linux_task lifecycle`、`linux_fd`、`linux_vm`、`linux_signaltest`与
@@ -294,6 +304,7 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E73 | logs/run/smoke-docker-riscv-qemu-hFU7ThEZ/ 与 logs/run/smoke-docker-loongarch-qemu-fpbEir6i/：clone进程槽高水位、wait/reap与槽位复用回归 |
 | E74 | logs/run/smoke-docker-riscv-qemu-YrQIlYqx/ 与 logs/run/smoke-docker-loongarch-qemu-FKainYNh/：clone错误分级及匿名VMA OOM回滚双架构回归 |
 | E75 | logs/run/smoke-docker-riscv-qemu-Hrg8EFYw/ 与 logs/run/smoke-docker-loongarch-qemu-s5pqKapi/：候选clone在匿名VMA OOM后的native文件VMA引用释放与双架构回归 |
+| E76 | logs/run/smoke-docker-riscv-qemu-mYP2coWw/ 与 logs/run/smoke-docker-loongarch-qemu-EGbIsNtg/：G3 syscall 93/94分流、单成员退出状态及双架构`linux_task,usertests -q` |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。
