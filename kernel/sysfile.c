@@ -21,24 +21,6 @@
 #include "linux_mount.h"
 #include "disk.h"
 
-// Fetch the nth word-sized system call argument as a file descriptor
-// and return both the descriptor and the corresponding struct file.
-static int
-argfd(int n, int *pfd, struct file **pf)
-{
-  int fd;
-  struct file *f;
-
-  argint(n, &fd);
-  if (fd < 0 || fd >= NOFILE || (f = myproc()->ofile[fd]) == 0)
-    return -1;
-  if (pfd)
-    *pfd = fd;
-  if (pf)
-    *pf = f;
-  return 0;
-}
-
 // Allocate a file descriptor for the given file.
 // Takes over file reference from caller on success.
 static int
@@ -127,13 +109,9 @@ struct linux_dirent64 {
   char name[256];
 };
 
-uint64
-sys_linux_getdents64(void)
+static long
+linux_getdents64_file(struct file *f, uint64 addr, uint64 count)
 {
-  struct file *f;
-  uint64 addr, count;
-  argaddr(1, &addr); argaddr(2, &count);
-  if (argfd(0, 0, &f) < 0) return -9;
   if(f->type==FD_FAT) {
     if(!(f->fat_node.attr&FAT16_ATTR_DIRECTORY))return -20;
     if(count>0x7ffff000ULL)count=0x7ffff000ULL;
@@ -231,6 +209,19 @@ sys_linux_getdents64(void)
   releasesleep(&f->ext4_lock);
   kfree(scratch);
   return written ? written : error;
+}
+
+uint64
+sys_linux_getdents64(void)
+{
+  int fd;
+  uint64 addr, count;
+  argint(0, &fd); argaddr(1, &addr); argaddr(2, &count);
+  struct file *f = proc_fdget(myproc(), fd);
+  if (!f) return -9;
+  long rc = linux_getdents64_file(f, addr, count);
+  fileclose(f);
+  return rc;
 }
 
 uint64
@@ -498,9 +489,8 @@ linux_metadata_at(int dirfd, const char *input, int flags, struct file *metadata
   if (!input[0]) {
     if (!(flags & LINUX_AT_EMPTY_PATH)) return -2;
     if (dirfd != LINUX_AT_FDCWD) {
-      struct proc *p = myproc();
-      if (dirfd < 0 || dirfd >= NOFILE || !p->ofile[dirfd]) return -9;
-      struct file *f = p->ofile[dirfd];
+      struct file *f = proc_fdget(myproc(), dirfd);
+      if (!f) return -9;
       metadata->type = f->type;
       if (f->type == FD_INODE || f->type == FD_DEVICE) metadata->ip = idup(f->ip);
       else if (f->type == FD_EXT4) {
@@ -511,7 +501,8 @@ linux_metadata_at(int dirfd, const char *input, int flags, struct file *metadata
       } else if (f->type == FD_PROC) {
         metadata->special_kind=f->special_kind;metadata->special_pid=f->special_pid;
         metadata->special_size=f->special_size;
-      } else if (f->type != FD_PIPE) return -9;
+      } else if (f->type != FD_PIPE) { fileclose(f); return -9; }
+      fileclose(f);
       return 0;
     }
     input = ".";
@@ -616,9 +607,9 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
 }
 uint64 sys_linux_fstat(void)
 {
-  struct file *f;uint64 addr;argaddr(1,&addr);
-  if(argfd(0,0,&f)<0)return -9;
-  struct linux_stat st;int rc=linux_file_stat(f,&st,0);if(rc)return rc;
+  int fd;uint64 addr;argint(0,&fd);argaddr(1,&addr);
+  struct file *f=proc_fdget(myproc(),fd);if(!f)return -9;
+  struct linux_stat st;int rc=linux_file_stat(f,&st,0);fileclose(f);if(rc)return rc;
   struct proc *p=myproc();
   return copyout(p->pagetable,p->sz,addr,(char *)&st,sizeof(st))<0?-14:0;
 }
@@ -779,9 +770,13 @@ sys_fstat(void)
   uint64 st; // user pointer to struct stat
 
   argaddr(1, &st);
-  if (argfd(0, 0, &f) < 0)
+  int fd;
+  argint(0, &fd);
+  if ((f = proc_fdget(myproc(), fd)) == 0)
     return -1;
-  return filestat(f, st);
+  int rc = filestat(f, st);
+  fileclose(f);
+  return rc;
 }
 
 // Native ABI remains an inode filesystem. Refuse virtual covered paths rather
@@ -2071,12 +2066,14 @@ uint64 sys_linux_unlinkat(void) {
 uint64 sys_linux_ioctl(void)
 {
   struct file *f;
-  int request;
+  int fd, request;
   uint64 address;
-  argint(1,&request);argaddr(2,&address);
-  if (argfd(0,0,&f) < 0) return -9;
-  if (f->type != FD_DEVICE) return -25;
-  return linux_device_ioctl(f->major,f->ip->minor,(uint)request,address);
+  argint(0,&fd);argint(1,&request);argaddr(2,&address);
+  if ((f=proc_fdget(myproc(),fd))==0) return -9;
+  int rc=f->type==FD_DEVICE ?
+    linux_device_ioctl(f->major,f->ip->minor,(uint)request,address) : -25;
+  fileclose(f);
+  return rc;
 }
 
 struct linux_statfs {
@@ -2125,7 +2122,8 @@ uint64 sys_linux_statfs(void)
 }
 uint64 sys_linux_fstatfs(void)
 {
-  struct file *f;uint64 address;argaddr(1,&address);if(argfd(0,0,&f)<0)return -9;
-  struct linux_statfs out;int rc=linux_file_statfs(f,&out);if(rc)return rc;
+  int fd;uint64 address;argint(0,&fd);argaddr(1,&address);
+  struct file *f=proc_fdget(myproc(),fd);if(!f)return -9;
+  struct linux_statfs out;int rc=linux_file_statfs(f,&out);fileclose(f);if(rc)return rc;
   return copyout(myproc()->pagetable,myproc()->sz,address,(char *)&out,sizeof(out))<0?-14:0;
 }
