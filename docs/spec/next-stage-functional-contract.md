@@ -3,7 +3,8 @@
 本文定义[ADR 0007](../adr/0007-follow-f7ly-sequence.md)选定路线的验收契约。
 当前行为仍以[ABI](syscall-abi.md)、[映射](linux-memory-mapping.md)、
 [挂载](mount-resources.md)和[状态表](official-test-status.md)为准。
-目标以真实 libc/官方程序的调用参数核对；不支持的组合保持明确错误，不提前开放。
+目标以真实 libc/官方程序的调用参数核对；当前 `CLONE_VM` 有基础共享实现，
+完整线程组、sighand、TLS、futex 与 robust 仍未实现；不支持的组合保持明确错误。
 
 ## 1. 共享资源、线程组与 clone
 

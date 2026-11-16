@@ -1,6 +1,6 @@
 # 参照 F7LY 节奏的后续代码编写计划
 
-状态：实施中（P1 的 fd 引用迁移与 `CLONE_FS`/`CLONE_FILES` 共享已提交；P2 共享 mm 尚未开始）。决策见[ADR 0007](../adr/0007-follow-f7ly-sequence.md)，
+状态：实施中（P1 的 fd 引用与文件上下文共享已提交；P2 已完成 mm 所有权迁移及基础 `CLONE_VM` 共享，完整线程组仍未完成）。决策见[ADR 0007](../adr/0007-follow-f7ly-sequence.md)，
 目标行为见[下一阶段规格](../spec/next-stage-functional-contract.md)。
 本计划以当前 `xv6-test` 源码为起点；每批开始先核对 HEAD、差异、官方盘与
 固定 Docker/QEMU 画像。F7LY 提交只提示推进顺序，不作为可复用测试结果。
@@ -63,7 +63,7 @@ fork 拷贝，最后引用在 exit 关闭槽位。双架构 `usertests -q` 通�
 和完整 `usertests -q` 通过，收据分别在
 `logs/run/smoke-docker-riscv-qemu-fShlnGvM/` 与
 `logs/run/smoke-docker-loongarch-qemu-FMnZ1bhi/`。目前未共享 sighand，且
-`CLONE_VM` 仍明确拒绝；故这是 P1 的共享文件上下文切片，不代表 P2 已完成。
+该提交当时仍拒绝 `CLONE_VM`；这是 P1 共享文件上下文切片的历史状态，不代表当前行为。
 
 ### P2：共享 mm、独立 task 与 clone
 
@@ -80,6 +80,18 @@ fork 拷贝，最后引用在 exit 关闭槽位。双架构 `usertests -q` 通�
 
 通过门槛：两架构单核及多核共享数据/TLS、坏地址、OOM、fork/exec/exit
 交错、映射拆分与回收；既有内存和 ELF 回归不退。P2 稳定后开放 P3。
+
+实施记录：`7f32391`、`d5099a4` 与 `e42f27f` 将 TLB 状态、页表根、`sz`、brk
+和 VMA 集中到引用对象 `mm_context`。`11aa971` 开放独立 task 之间的
+`CLONE_VM`，保留普通 fork 独立地址空间；共享 mm 的用户执行通过公平 ticket
+入口串行化，并在切换时重绑固定地址 TRAPFRAME。`linux_task` 四轮父子共享写入
+让父子同时 runnable 并显式 yield；随后 RV 与 LoongArch 的 `usertests -q`
+均通过，日志为 `logs/run/smoke-docker-riscv-qemu-s6tT0RZl/` 与
+`logs/run/smoke-docker-loongarch-qemu-cUtpG6dM/`。
+
+目前仍缺 `CLONE_THREAD`/TGID、共享 sighand/TLS、exec/exit_group 对同组 task
+的语义、并行执行同一 mm（当前以 ticket 串行化）、坏指针与 OOM 交错的原始
+pthread 负载门槛；P2 尚未完成，P3 暂不开放。
 
 ### P3：futex、robust 与 pthread 原用例
 
