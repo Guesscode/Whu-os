@@ -204,6 +204,15 @@ RISC-V与LoongArch的`linux_task,usertests -q`通过，见E70与E71。
 两轮RISC-V失败均为新增测试把父进程断言误用于clone子进程，已修正测试分支后重跑通过；
 不属于产品故障。
 
+#### G2第三片：进程槽高水位与回收
+
+`linux_task`以不同用户栈创建至少48个共享mm、独立组的live子task（NPROC=64），直到clone
+资源分配失败；释放共享门闩后逐个wait并核对共享完成标记，随后确认普通fork型clone可重新创建。
+RISC-V与LoongArch的`linux_task,usertests -q`通过，见E73。首次迭代的测试恢复步骤曾误用
+CLONE_VM且不提供独立栈，产生用户指令页故障；改为独立mm恢复clone后通过。这是测试缺陷，
+没有据此认定内核回归。此证据覆盖并发进程槽高水位及回收，不等同于分配器故障注入，
+也未覆盖候选已部分取得VMA/文件/sighand引用后的OOM回滚；这些仍是G2待办。
+
 #### G2第二片：拆分 exit_signal 与 `__WCLONE` 等待
 
 `clone` 低8位现独立解析；当前接受`exit_signal=0`和`SIGCHLD`，其他信号继续返回EINVAL。

@@ -215,6 +215,16 @@ LoongArch的`linux_task,usertests -q`均通过。该结果覆盖零信号等待�
 - RISC-V：`logs/run/smoke-docker-riscv-qemu-J8LGTiqq/`
 - LoongArch：`logs/run/smoke-docker-loongarch-qemu-KEOa1jFk/`
 
+### E73：clone 进程槽高水位回收
+
+`linux_task`使用独立栈与共享mm创建至少48个并发子task（NPROC=64），持续到clone不能再创建；
+通过共享门闩让子task退出，逐一wait并核对完成标记，最后再成功创建/回收普通fork型子进程。
+RISC-V与LoongArch的`linux_task,usertests -q`均通过。它验证进程槽高水位、共享mm task退出和
+槽位复用，不是分配器故障注入；部分构造候选中的OOM引用回滚仍未验证。
+
+- RISC-V：`logs/run/smoke-docker-riscv-qemu-hFU7ThEZ/`
+- LoongArch：`logs/run/smoke-docker-loongarch-qemu-fpbEir6i/`
+
 ## 项目回归与证据入口
 
 本轮E66：双架构4CPU的`linux_task lifecycle`、`linux_fd`、`linux_vm`、`linux_signaltest`与
@@ -261,6 +271,7 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E70 | logs/run/smoke-docker-riscv-qemu-MiXYwCX4/ 与 logs/run/smoke-docker-loongarch-qemu-79296oVs/：G2首片`linux_task,usertests -q`双架构回归 |
 | E71 | logs/run/smoke-docker-riscv-qemu-CIrRiaWG/ 与 logs/run/smoke-docker-loongarch-qemu-ZDjYJhL2/：parent TID无效地址矩阵及双架构`linux_task,usertests -q` |
 | E72 | logs/run/smoke-docker-riscv-qemu-J8LGTiqq/ 与 logs/run/smoke-docker-loongarch-qemu-KEOa1jFk/：clone exit_signal与wait类型双架构集成回归 |
+| E73 | logs/run/smoke-docker-riscv-qemu-hFU7ThEZ/ 与 logs/run/smoke-docker-loongarch-qemu-fpbEir6i/：clone进程槽高水位、wait/reap与槽位复用回归 |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。
