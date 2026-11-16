@@ -257,7 +257,14 @@ G3后续状态机检查修正了组退出状态的覆盖问题：并发 `exit_gr
 
 Linux 默认致命信号和 trap 中的 killed task 现也经 `kexit_group` 收口，并记录首个退出请求携带的致命信号，
 使当前单成员进程的 wait 仍报告 signal termination。RISC-V/LoongArch 四核 `linux_task,linux_signaltest,usertests -q`
-通过，见E78。THREAD仍关闭，此证据不覆盖组级pending信号、多成员致命信号传播或同组wait通知。
+通过，见E78。该证据只覆盖当时的单成员组行为，不覆盖后续线程组证据E79。
+
+G3线程退出/等待首片已开放满足 VM+SIGHAND 的 `CLONE_THREAD`（线程 `exit_signal` 0/17/10均作为不发每线程通知处理）。
+task共享TGID但有独立TID；wait只识别组leader，leader先退时保留zombie锚点，最后成员状态触发唯一父事件，
+非leader在scheduler确认离开CPU后自动回收。`exit_group` 会清除并唤醒同组 SLEEPING/STOPPED task，
+并阻止EXITING组发布新成员。多成员exec暂返回EAGAIN，避免破坏尚未实现的de_thread事务；
+进程级信号广播/组pending、同组wait普通子组的完整竞态及futex join仍待完成。RISC-V与LoongArch四核
+`linux_task,linux_signaltest,usertests -q`通过，见E79。
 
 
 ### P3：futex、robust 与 pthread 原用例

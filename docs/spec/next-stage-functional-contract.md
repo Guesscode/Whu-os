@@ -4,8 +4,9 @@
 当前行为仍以[ABI](syscall-abi.md)、[映射](linux-memory-mapping.md)、
 [挂载](mount-resources.md)和[状态表](official-test-status.md)为准。
 目标以真实 libc/官方程序的调用参数核对。当前已有基础 `CLONE_VM`、共享
-files/fs/sighand，以及独立 clone 子 task 的 `CLONE_SETTLS` 初步支持；完整
-多成员线程组、futex 与 robust 仍未实现。G1已接入普通进程的单成员组及稳定task身份，
+files/fs/sighand，以及独立 clone 子 task 的 `CLONE_SETTLS` 初步支持；G3已接通受限
+`CLONE_THREAD` 的共享TGID、单task退出、组退出与末成员等待/回收。组级信号分发、futex与robust仍未实现，
+多成员exec在G4事务完成前明确返回EAGAIN。G1已接入普通进程的单成员组及稳定task身份，
 已完成本片约定回归，结果见[状态表E68](official-test-status.md)；不支持的组合保持明确错误。
 
 ## 1. 共享资源、线程组与 clone
@@ -14,11 +15,14 @@ files/fs/sighand，以及独立 clone 子 task 的 `CLONE_SETTLS` 初步支持�
   PARENT_SETTID、CHILD_SETTID/CLEARTID、SETTLS、VM、FILES、FS、SIGHAND、
   SYSVSEM、DETACHED 的受限组合；SYSVSEM在当前没有sem-undo操作的模型中无额外状态，
   DETACHED为旧式无效果flag。PARENT_SETTID按4字节写父地址空间，写入失败不撤销创建；
-  低8位exit_signal现分开解析，仅接受0或SIGCHLD；0不发送SIGCHLD，只能通过`__WCLONE`
-  或`__WALL`等待。其它非SIGCHLD退出信号暂拒绝，避免与未实现的wait选择/通知语义不符；
+  非THREAD clone的低8位exit_signal现分开解析，仅接受0或SIGCHLD；0不发送SIGCHLD，只能通过`__WCLONE`
+  或`__WALL`等待。THREAD成员的0/17/10均不产生每线程父通知。其它非THREAD非SIGCHLD退出信号暂拒绝，
+  避免与未实现的wait选择/通知语义不符；
   进程槽/ID耗尽返回EAGAIN，候选进程或mm分配失败返回ENOMEM；
-  SIGHAND 要求 VM。`THREAD`/多成员组语义尚未实现。每个 task 有独立内核栈、
-  trapframe 和 TID；SETTLS 初始化子 task 的 TP。共享 mm、files、fs、sighand
+  SIGHAND 要求 VM。`THREAD`现要求VM+SIGHAND，低8位0/17/10均不作为每线程父通知；成员共享TGID、
+  独立TID/内核栈/trapframe/TLS，wait4不单独回收线程，外部父wait等线程组最后成员退出。
+  多成员exec在G4实现前返回EAGAIN；进程级信号尚未按组pending/可接收成员分发，线程等待/同步还需P3 futex。
+  SETTLS初始化子task的TP。共享 mm、files、fs、sighand
   分别持引用。
   G1中`getpid`读取组TGID、`gettid`读取task TID；当前单成员组两者数值相同，
   普通fork及无THREAD的共享mm子task仍各建独立组。

@@ -274,6 +274,17 @@ Linux signal 默认终止与 Linux trap 中的 `killed` 路径现在调用 `kexi
 - RISC-V：`logs/run/smoke-docker-riscv-qemu-cESkeXig/`
 - LoongArch：`logs/run/smoke-docker-loongarch-qemu-VAHuBQB7/`
 
+### E79：G3 首片多成员线程组退出、wait 与内部回收
+
+新增集成覆盖受限 `CLONE_THREAD` 创建：线程共享TGID、TID独立、exit_signal=10接受且不单独wait4；
+线程clear-TID退出清零。leader先以31退出时父进程WNOHANG仍为0，阻塞peer最后以47退出后父wait一次回收TGID且状态为`47<<8`。
+另验证leader调用`exit_group(41)`可唤醒阻塞读的peer，并只向父进程发布`41<<8`；多成员中exec返回EAGAIN保护旧组。
+四核guest的`linux_task,linux_signaltest,usertests -q`在双架构通过。该证据不覆盖进程级信号组pending/广播、
+robust/futex join、组级wait普通子进程的所有竞态或多成员exec。
+
+- RISC-V：`logs/run/smoke-docker-riscv-qemu-6HlYHvh8/`
+- LoongArch：`logs/run/smoke-docker-loongarch-qemu-SIICPMEJ/`
+
 ## 项目回归与证据入口
 
 本轮E66：双架构4CPU的`linux_task lifecycle`、`linux_fd`、`linux_vm`、`linux_signaltest`与
@@ -326,6 +337,7 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E76 | logs/run/smoke-docker-riscv-qemu-mYP2coWw/ 与 logs/run/smoke-docker-loongarch-qemu-EGbIsNtg/：G3 syscall 93/94分流、单成员退出状态及双架构`linux_task,usertests -q` |
 | E77 | logs/run/smoke-docker-riscv-qemu-4l5egy1F/ 与 logs/run/smoke-docker-loongarch-qemu-GJM8MPAh/：G3组退出状态首次请求固定改动的四核兼容性回归；不覆盖多成员竞态 |
 | E78 | logs/run/smoke-docker-riscv-qemu-cESkeXig/ 与 logs/run/smoke-docker-loongarch-qemu-VAHuBQB7/：Linux致命task退出接入`kexit_group`及四核`linux_task,linux_signaltest,usertests -q` |
+| E79 | logs/run/smoke-docker-riscv-qemu-6HlYHvh8/ 与 logs/run/smoke-docker-loongarch-qemu-SIICPMEJ/：多成员THREAD共享TGID、leader先退/末成员wait回收、exit_group唤醒peer及四核集成回归 |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。
