@@ -73,7 +73,8 @@ VMA 是进程记录的一段虚拟地址区间，包含权限、文件映射和�
 `mm_context` 中。普通 fork 复制地址空间；已实现的 `CLONE_VM` 让两个 task
 **共用同一张页表和 VMA 集合**。由于 TRAPFRAME 仍位于固定虚拟地址，当前用
 公平 ticket 让共享 mm 的 task 轮流进入用户态，并在切换时重绑 TRAPFRAME；
-这提供共享语义，但还不是并行线程执行。
+调度器等待 ticket 时会先释放候选 task 的 `p->lock`，取得轮次后再检查其状态，
+避免正在运行的 task 在 wait4 中检查子 task 时形成锁依赖。这提供共享语义，但还不是并行线程执行。
 
 ```mermaid
 flowchart LR

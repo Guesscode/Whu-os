@@ -103,6 +103,15 @@ RV/LA 各自 syscall 参数槽读取 TLS，并只为带 flag 的子 task 初始�
 同一 mm（当前以 ticket 串行化）、坏指针与 OOM 交错的原始 pthread 负载门槛；
 P2 尚未完成，P3 暂不开放。
 
+后续集成复核定位到共享 mm ticket 等待与 wait4 的锁依赖：调度器原先持有排队 task
+的 `p->lock` 等 ticket，正在运行的父 task 若检查该 child 会阻塞，无法离开当前 mm。
+现已改为先释放 task 锁再等 ticket，获得轮次后重新检查 task 状态；取消失效预留时
+推进队列。task 返回调度器时按当前 `p->mm` 释放轮次，兼容运行期间成功 exec 换 mm。
+两架构多核 guest 均连续运行两次 `linux_task` 和完整 `usertests -q` 通过，收据：
+`logs/run/smoke-docker-riscv-qemu-kudkuvUZ/`、
+`logs/run/smoke-docker-loongarch-qemu-axM7PKBq/`。初次重构验证曾捕获 `panic: mm leave`，
+修正 exec 换 mm 后离场对象后，最终双架构回归通过。
+
 ### P3：futex、robust 与 pthread 原用例
 
 主要文件：新增有实际调用者的 futex 模块，`kernel/syscall.*`、`sysproc.c`、
