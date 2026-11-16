@@ -148,6 +148,184 @@ proc_group_exec_begin(struct proc *p)
   return 0;
 }
 
+int
+proc_group_exec_quiesce(struct proc *p)
+{
+  acquire(&wait_lock);
+  struct task_group *group = p->group;
+  if (group->exiting || group->exec_owner != p ||
+      group->exec_state != GROUP_EXEC_PREP || group->stopped_tasks) {
+    release(&wait_lock);
+    return -11;
+  }
+  group->exec_state = GROUP_EXEC_QUIESCE;
+  for (struct proc *peer = proc; peer < &proc[NPROC]; peer++) {
+    if (peer == p || peer->group != group || !peer->group_member) continue;
+    acquire(&peer->lock);
+    peer->exec_quiesce_requested = 1;
+    // Cancel the sleep-channel registration even if the task has not switched
+    // to SLEEPING yet; sleep() will then return instead of missing this wake.
+    peer->chan = 0;
+    if (peer->state == SLEEPING) {
+      peer->state = RUNNABLE;
+    }
+    release(&peer->lock);
+  }
+  release(&wait_lock);
+  return 0;
+}
+
+int
+proc_group_exec_wait_quiesced(struct proc *p)
+{
+  struct task_group *group = p->group;
+  for (;;) {
+    acquire(&wait_lock);
+    if (group->exiting || group->exec_owner != p ||
+        group->exec_state != GROUP_EXEC_QUIESCE) {
+      release(&wait_lock);
+      return -11;
+    }
+    int ready = group->exec_quiesced >= group->live_tasks - 1;
+    release(&wait_lock);
+    if (ready) return 0;
+    yield();
+  }
+}
+
+int
+proc_group_exec_validate(struct proc *p)
+{
+  acquire(&wait_lock);
+  struct task_group *group = p->group;
+  int valid = !group->exiting && group->exec_owner == p &&
+      group->exec_state == GROUP_EXEC_QUIESCE &&
+      group->exec_quiesced >= group->live_tasks - 1 &&
+      __atomic_load_n(&p->mm->live, __ATOMIC_ACQUIRE) == group->live_tasks;
+  release(&wait_lock);
+  return valid ? 0 : -11;
+}
+
+int
+proc_group_exec_commit(struct proc *p)
+{
+  acquire(&wait_lock);
+  struct task_group *group = p->group;
+  if (group->exiting || group->exec_owner != p ||
+      group->exec_state != GROUP_EXEC_QUIESCE ||
+      group->exec_quiesced < group->live_tasks - 1 ||
+      __atomic_load_n(&p->mm->live, __ATOMIC_ACQUIRE) != group->live_tasks) {
+    release(&wait_lock);
+    return -11;
+  }
+
+  // Move the process anchor before retiring its former leader. The TID itself
+  // is transferred only after the scheduler has released that proc slot.
+  struct proc *oldleader = group->leader;
+  if (oldleader != p) {
+    acquire(&oldleader->lock);
+    p->parent = oldleader->parent;
+    p->exit_signal = oldleader->exit_signal;
+    int oldleader_zombie = oldleader->state == ZOMBIE;
+    if (oldleader_zombie && !oldleader->autoreap) {
+      oldleader->exec_retiring = 1;
+      oldleader->autoreap = 1;
+      group->exec_retiring++;
+    }
+    release(&oldleader->lock);
+    group->leader = p;
+    for (struct proc *child = proc; child < &proc[NPROC]; child++)
+      if (child->parent == oldleader) child->parent = p;
+  }
+
+  group->stop_signum = 0;
+  group->stopped_tasks = 0;
+  group->stop_event_sent = 0;
+  group->exec_state = GROUP_EXEC_COMMIT;
+  for (struct proc *peer = proc; peer < &proc[NPROC]; peer++) {
+    if (peer == p || peer->group != group || !peer->group_member) continue;
+    acquire(&peer->lock);
+    peer->exec_retiring = 1;
+    peer->exec_quiesce_requested = 0;
+    peer->exec_interrupted_syscall = 0;
+    group->exec_retiring++;
+    if (peer->state == SLEEPING && peer->chan == group) {
+      peer->chan = 0;
+      peer->state = RUNNABLE;
+    }
+    release(&peer->lock);
+  }
+  release(&wait_lock);
+  return 0;
+}
+
+int
+proc_group_exec_wait_retired(struct proc *p)
+{
+  struct task_group *group = p->group;
+  for (;;) {
+    acquire(&wait_lock);
+    if (group->exiting || group->exec_owner != p ||
+        group->exec_state != GROUP_EXEC_COMMIT) {
+      release(&wait_lock);
+      return -11;
+    }
+    int ready = group->exec_retiring == 0;
+    release(&wait_lock);
+    if (ready) break;
+    yield();
+  }
+
+  acquire(&wait_lock);
+  acquire(&p->lock);
+  if (group->exiting || group->exec_owner != p ||
+      group->exec_state != GROUP_EXEC_COMMIT) {
+    release(&p->lock);
+    release(&wait_lock);
+    return -11;
+  }
+  p->pid = group->tgid;
+  release(&p->lock);
+  release(&wait_lock);
+  return 0;
+}
+
+void
+proc_exec_checkpoint(struct proc *p)
+{
+  for (;;) {
+    acquire(&wait_lock);
+    acquire(&p->lock);
+    struct task_group *group = p->group;
+    if (p->exec_retiring && group->exec_state == GROUP_EXEC_COMMIT &&
+        group->exec_owner != p) {
+      release(&p->lock);
+      release(&wait_lock);
+      kexit(0);
+    }
+    if (!p->exec_quiesce_requested || group->exec_owner == p ||
+        group->exec_state != GROUP_EXEC_QUIESCE || group->exiting) {
+      if (group->exec_state == GROUP_EXEC_IDLE &&
+          p->exec_interrupted_syscall) {
+        p->exec_interrupted_syscall = 0;
+        p->trapframe->a0 = (uint64)-LINUX_ERESTARTSYS;
+      }
+      release(&p->lock);
+      release(&wait_lock);
+      return;
+    }
+    if (!p->exec_quiesced) {
+      p->exec_quiesced = 1;
+      group->exec_quiesced++;
+    }
+    p->chan = group;
+    p->state = SLEEPING;
+    release(&wait_lock);
+    sched();
+    release(&p->lock);
+  }
+}
+
 static void
 group_exec_end(struct proc *p)
 {
@@ -542,6 +720,7 @@ found:
   p->autoreap = 0;
   p->exec_quiesce_requested = p->exec_quiesced = 0;
   p->exec_retiring = p->exec_was_stopped = 0;
+  p->exec_interrupted_syscall = 0;
   p->vm_bytes = p->resident_pages = 0;
   p->syscall_abi = ABI_XV6;
   p->exit_signal = 17;
@@ -653,6 +832,7 @@ freeproc(struct proc *p)
   p->autoreap = 0;
   p->exec_quiesce_requested = p->exec_quiesced = 0;
   p->exec_retiring = p->exec_was_stopped = 0;
+  p->exec_interrupted_syscall = 0;
   p->state = UNUSED;
 }
 
@@ -847,8 +1027,7 @@ kclone(uint64 child_stack, uint64 flags, int exit_signal, uint64 parent_tid,
   pid = proc_tid(np);
 
   acquire(&wait_lock);
-  if (p->group->exiting ||
-      (thread && p->group->exec_state != GROUP_EXEC_IDLE)) {
+  if (p->group->exiting || p->group->exec_state != GROUP_EXEC_IDLE) {
     release(&wait_lock);
     // This late failure follows all fallible preparation. Drop the candidate's
     // private references outside task/group locks before releasing its slot.
@@ -1023,6 +1202,21 @@ kexit(int status)
     release(&p->lock);
   }
 
+  if (p->exec_retiring && p->group->exec_state == GROUP_EXEC_COMMIT &&
+      p->group->exec_owner != p) {
+    if (!p->group_member || p->group->live_tasks <= 1)
+      panic("exec retire live count");
+    p->group_member = 0;
+    p->group->live_tasks--;
+    acquire(&p->lock);
+    p->xstate = 0;
+    p->autoreap = 1;
+    p->state = ZOMBIE;
+    release(&wait_lock);
+    sched();
+    panic("exec-retired task resumed");
+  }
+
   if (!p->group_member || p->group->live_tasks <= 0)
     panic("task group live count");
   p->group_member = 0;
@@ -1099,7 +1293,6 @@ kexit_group(int status)
   group->exec_state = GROUP_EXEC_IDLE;
   group->exec_owner = 0;
   group->exec_quiesced = 0;
-  group->exec_retiring = 0;
   for (struct proc *p = proc; p < &proc[NPROC]; p++) {
     if (p == current) continue;
     acquire(&p->lock);
@@ -1107,6 +1300,7 @@ kexit_group(int status)
       p->killed = 1;
       p->exec_quiesce_requested = 0;
       p->exec_quiesced = 0;
+      p->exec_interrupted_syscall = 0;
       if (p->state == SLEEPING || p->state == STOPPED) {
         p->chan = 0;
         p->state = RUNNABLE;
@@ -1550,11 +1744,19 @@ scheduler(void)
       }
       if (p->autoreap && p->state == ZOMBIE) {
         uint64 cookie = proc_task_cookie(p);
+        struct task_group *retire_group = p->group;
+        int exec_retiring = p->exec_retiring;
         release(&p->lock);
         acquire(&wait_lock);
         acquire(&p->lock);
-        if (p->task_cookie == cookie && p->autoreap && p->state == ZOMBIE)
+        if (p->task_cookie == cookie && p->autoreap && p->state == ZOMBIE) {
           freeproc(p);
+          if (exec_retiring) {
+            if (!retire_group || retire_group->exec_retiring <= 0)
+              panic("exec retire count");
+            retire_group->exec_retiring--;
+          }
+        }
         release(&p->lock);
         release(&wait_lock);
       } else release(&p->lock);

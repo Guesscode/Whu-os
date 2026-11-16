@@ -395,6 +395,13 @@ sleep_prepare_interruptible(void *chan)
     release(&p->lock);
     return -4;
   }
+  if (p->exec_quiesce_requested) {
+    p->exec_interrupted_syscall = 1;
+    p->chan = 0;
+    int error = p->syscall_abi == ABI_LINUX ? -LINUX_ERESTARTSYS : -1;
+    release(&p->lock);
+    return error;
+  }
   p->chan = chan;
   release(&p->lock);
   return 0;

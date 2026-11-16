@@ -220,7 +220,8 @@ linux_clock_sleep(int clock, int absolute, uint64 addr, uint64 rem)
     acquire(&tickslock);
     int error = sleep_prepare_interruptible(&ticks);
     release(&tickslock);
-    if (!error) sleep();
+    if (error < 0) return error;
+    sleep();
   }
 }
 

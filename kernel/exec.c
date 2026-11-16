@@ -248,6 +248,8 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   int error = -8;
   int in_op = 1;
   int group_exec = 0;
+  int group_quiesced = 0;
+  int group_committed = 0;
   char interp[MAXPATH];
   struct elfhdr elf;
   enum syscall_abi new_abi;
@@ -561,10 +563,6 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   // leaves the old address space intact, and the new image is discarded.
   newmm = (struct mm_context *)kalloc();
   if (!newmm) { error = -12; goto bad; }
-  if (linux_signal_exec_prepare(p,&new_sighand) < 0) { error = -12; goto bad; }
-  // Snapshot a shared descriptor table without changing its slots or flags.
-  // Until all preparation succeeds, a failed exec still uses the old table.
-  if (proc_files_exec_prepare(p, &new_files) < 0) { error = -12; goto bad; }
 
   // Hold the group publication gate while validating and committing exec.
   // A concurrent CLONE_THREAD candidate may prepare in parallel, but its
@@ -573,22 +571,49 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   if (gate_error) { error = gate_error; goto bad; }
   group_exec = 1;
 
-  // A successful multi-member exec still needs the G4 de_thread transaction,
-  // but let ordinary path/ELF/argv preparation errors retain their Linux errno.
-  // This check also catches a nonleader left alone after its peers exited.
-  if (p->syscall_abi == ABI_LINUX && proc_group_exec_requires_dethread(p)) {
-    error = -11;
+  int dethread = p->syscall_abi == ABI_LINUX &&
+                 proc_group_exec_requires_dethread(p);
+  if (dethread) {
+    if (proc_group_exec_quiesce(p) < 0) { error = -11; goto bad; }
+    group_quiesced = 1;
+    if (proc_group_exec_wait_quiesced(p) < 0) { error = -11; goto bad; }
+  }
+
+  // Shared tables are snapshotted only after every peer is parked, so close,
+  // dup, and signal disposition changes cannot race the candidate state.
+  if (linux_signal_exec_prepare(p, &new_sighand) < 0) {
+    error = -12;
+    goto bad;
+  }
+  if (proc_files_exec_prepare(p, &new_files) < 0) {
+    error = -12;
     goto bad;
   }
 
   // Preparation may sleep while another task exits the old mm. Sample its
   // live count only now, holding our mm turn without timer-driven scheduling.
   oldmm = p->mm;
+  if (group_quiesced) {
+    if (proc_group_exec_validate(p) < 0) { error = -11; goto bad; }
+    // Peers are parked, so flush shared mappings before the irreversible
+    // de_thread point. A failure leaves the old mm and all peers recoverable.
+    if (linux_mmap_writeback(p) < 0) { error = -5; goto bad; }
+    if (proc_group_exec_validate(p) < 0 ||
+        proc_group_exec_commit(p) < 0) {
+      error = -11;
+      goto bad;
+    }
+    group_committed = 1;
+    if (proc_group_exec_wait_retired(p) < 0) { error = -11; goto bad; }
+  }
   push_off();
   if (__atomic_load_n(&oldmm->live, __ATOMIC_ACQUIRE) == 1) {
     // With no other live owner, nobody can clone this mm while writeback sleeps.
     pop_off();
-    if (linux_mmap_writeback(p) < 0) { error = -5; goto bad; }
+    if (!group_quiesced && linux_mmap_writeback(p) < 0) {
+      error = -5;
+      goto bad;
+    }
     linux_mmap_clear(p, 0);
     push_off();
   }
@@ -647,6 +672,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   if (old_exe) fileclose(old_exe);
   proc_group_exec_finish(p);
   group_exec = 0;
+  group_committed = 0;
 
   // syscall() writes this into the new image's a0. Standard ELF takes argc
   // from its stack; a0 is the optional rtld finalizer and must start null.
@@ -656,7 +682,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   return linux_stack ? 0 : argc;
 
 bad:
-  if (group_exec) proc_group_exec_abort(p);
+  if (group_exec && !group_committed) proc_group_exec_abort(p);
   if (pagetable)
     proc_freepagetable(pagetable, sz);
   if (newmm) kfree(newmm);

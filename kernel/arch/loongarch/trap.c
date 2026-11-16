@@ -99,6 +99,10 @@ uint64 usertrap(void)
     else setkilled(p);
   }
   if(killed(p)){if(p->syscall_abi==ABI_LINUX)kexit_group(-1);else kexit(-1);}
+  // Match the RISC-V safe point used by thread-group exec: peers leave their
+  // syscall/trap before parking, and committed peers retire before user return.
+  proc_exec_checkpoint(p);
+  if(killed(p)){if(p->syscall_abi==ABI_LINUX)kexit_group(-1);else kexit(-1);}
   if(device==2)yield();
   prepare_return();
   return kva_to_pa((uint64)p->mm->root);

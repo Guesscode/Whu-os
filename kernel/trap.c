@@ -97,6 +97,16 @@ usertrap(void)
     else kexit(-1);
   }
 
+  // A thread-group exec parks peers only after their current syscall/trap has
+  // unwound. A syscall interrupted solely to reach this boundary is restarted
+  // if exec aborts; a committed exec retires the peer before user return.
+  proc_exec_checkpoint(p);
+
+  if (killed(p)) {
+    if (p->syscall_abi == ABI_LINUX) kexit_group(-1);
+    else kexit(-1);
+  }
+
   // give up the CPU if this is a timer interrupt.
   if (which_dev == 2)
     yield();

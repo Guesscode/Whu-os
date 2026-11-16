@@ -445,11 +445,37 @@ static void thread_wait_worker(word argument)
   job->child=child;job->result=result;job->status=status;job->done=1;
   call(93,0,0,0,0,0,0);for(;;){}
 }
+struct thread_exec_job {
+  int gate_fd;
+  long process_id, parent_id;
+  const char *self;
+  volatile int ready;
+  volatile long tid;
+};
+static void thread_exec_worker(word argument)
+{
+  struct thread_exec_job *job=(void *)argument;
+  job->ready=1;
+  char token;
+  CHECK(call(63,job->gate_fd,(word)&token,1,0,0,0)==1 && token=='x');
+  char process[24],parent[24];
+  number(process,(word)job->process_id);number(parent,(word)job->parent_id);
+  char *args[]={(char *)job->self,"thread-after-exec",process,parent,0};
+  call(221,(word)job->self,(word)args,0,0,0,0);
+  CHECK(0);
+}
 static long start_thread_worker(word flags, word stack, struct thread_group_job *job)
 {
   word *frame=(word *)(stack-2*sizeof(word));
   frame[0]=(word)thread_group_worker;frame[1]=(word)job;
   return task_clone_tid_start(flags,(word)frame,(word)&job->clear_tid);
+}
+static long start_thread_exec_worker(word flags, word stack,
+                                     struct thread_exec_job *job)
+{
+  word *frame=(word *)(stack-2*sizeof(word));
+  frame[0]=(word)thread_exec_worker;frame[1]=(word)job;
+  return task_clone_tid_start(flags,(word)frame,(word)&job->tid);
 }
 static long start_thread_wait_worker(word flags, word stack,
                                      struct thread_wait_job *job)
@@ -487,8 +513,6 @@ static void thread_group_tests(const char *self)
   char *unavailable_argv[]={"/no-such-thread-exec",0};
   CHECK(call(221,(word)unavailable_argv[0],(word)unavailable_argv,0,0,0,0)==-2);
   CHECK(call(221,(word)self,~0UL,0,0,0,0)==-14);
-  char *valid_argv[]={(char *)self,0};
-  CHECK(call(221,(word)self,(word)valid_argv,0,0,0,0)==-11);
   CHECK(pid()==owner && tid()==owner_tid && job.tid==tid_value);
   char token='x';CHECK(call(64,gate[1],(word)&token,1,0,0,0)==1);
   while(job.clear_tid)CHECK(call(124,0,0,0,0,0,0)==0);
@@ -592,6 +616,24 @@ static void thread_group_tests(const char *self)
   CHECK(call(260,child,(word)&group_status,0,0,0,0)==child &&
         group_status==10);
   close_file(pending_gate[1]);close_file(pending_ready[0]);close_file(control[1]);
+
+}
+
+static void thread_exec_test(const char *self)
+{
+  const word thread_flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|
+                          CLONE_THREAD|CHILD_SETTID|CHILD_CLEARTID;
+  long owner=pid(),owner_tid=tid(),parent=ppid();
+  int exec_gate[2];make_pipe(exec_gate);
+  word exec_area=map_pages(2);
+  struct thread_exec_job *exec_job=(void *)exec_area;
+  *exec_job=(struct thread_exec_job){exec_gate[0],owner,parent,self,0,0};
+  long exec_tid=start_thread_exec_worker(thread_flags,exec_area+2*PAGE,exec_job);
+  CHECK(exec_tid>0 && exec_tid!=owner_tid);
+  while(!exec_job->ready)CHECK(call(124,0,0,0,0,0,0)==0);
+  CHECK(exec_job->tid==exec_tid);
+  char token='x';CHECK(call(64,exec_gate[1],(word)&token,1,0,0,0)==1);
+  for(;;)CHECK(call(124,0,0,0,0,0,0)==0);
 }
 static long poll_fds(struct pollfd64 *fds, word count, struct timespec64 *timeout)
 { return call(73,(word)fds,count,(word)timeout,0,0,0); }
@@ -1037,11 +1079,19 @@ static void lifecycle_tests(const char *self, const char *selected)
   if(!selected || same(selected,"lifecycle") || same(selected,"lifecycle-mm")) {
     mm_lifetime_tests(self);print("linux_task: lifecycle mm-reap PASS\n");
   }
+  if(!selected || same(selected,"lifecycle")) thread_exec_test(self);
 }
 
 void __attribute__((noreturn)) task_entry(word *initial)
 {
   char **arguments=(void *)(initial+1);
+  if(initial[0]==4 && same(arguments[1],"thread-after-exec")) {
+    long expected=argument_number(arguments[2]);
+    long parent=argument_number(arguments[3]);
+    CHECK(expected>0 && pid()==expected && tid()==expected && ppid()==parent);
+    print("linux_task: PASS de_thread\n");
+    quit(0);
+  }
   if(initial[0]==4 && same(arguments[1],"identity-after-exec")) {
     long expected=argument_number(arguments[2]),parent=argument_number(arguments[3]);
     check_identity(expected,parent);

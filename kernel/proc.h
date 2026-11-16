@@ -110,6 +110,7 @@ struct proc {
   int exit_signal;      // Linux clone child notification; zero means no signal
   int group_member;     // live_tasks membership, protected by wait_lock
   int exec_quiesce_requested, exec_quiesced, exec_retiring, exec_was_stopped;
+  int exec_interrupted_syscall;
   int autoreap;         // nonleader zombie, consumed by scheduler after switch
   int pid;              // User-visible task ID, independent of task_cookie.
   uint64 task_cookie;   // Allocation identity; never changes across exec/yield.
@@ -142,8 +143,14 @@ uint64 proc_task_cookie(const struct proc *);
 int proc_group_live_tasks(struct proc *);
 int proc_group_exec_requires_dethread(struct proc *);
 int proc_group_exec_begin(struct proc *);
+int proc_group_exec_quiesce(struct proc *);
+int proc_group_exec_wait_quiesced(struct proc *);
+int proc_group_exec_validate(struct proc *);
+int proc_group_exec_commit(struct proc *);
+int proc_group_exec_wait_retired(struct proc *);
 void proc_group_exec_abort(struct proc *);
 void proc_group_exec_finish(struct proc *);
+void proc_exec_checkpoint(struct proc *);
 void proc_group_signal_promote(struct proc *);
 uint64 proc_group_signal_pending_mask(struct proc *);
 int proc_group_signal_take(struct proc *, uint64, struct linux_signal_info *);
