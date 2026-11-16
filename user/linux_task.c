@@ -681,12 +681,14 @@ static word now(void)
 struct exec_rollback_job {
   const char *self;
   int done_fd;
-  volatile long result;
-  volatile long tid;
+  volatile long start, result;
+  volatile long tid, candidate_tid;
+  volatile long candidate_started;
 };
 static void exec_rollback_worker(word argument)
 {
   struct exec_rollback_job *job=(void *)argument;
+  while(job->start==0)CHECK(call(124,0,0,0,0,0,0)==0);
   char process[24],parent[24];
   number(process,(word)pid());number(parent,(word)ppid());
   char *args[]={(char *)job->self,"thread-rollback-unexpected",process,parent,0};
@@ -696,7 +698,14 @@ static void exec_rollback_worker(word argument)
   call(93,0,0,0,0,0,0);for(;;){}
 }
 
-static void exec_writeback_rollback_test(const char *self)
+static void exec_race_candidate(word argument)
+{
+  struct exec_rollback_job *job=(void *)argument;
+  job->candidate_started=1;
+  for(;;)CHECK(call(124,0,0,0,0,0,0)==0);
+}
+
+static void exec_writeback_rollback_test(const char *self,int race)
 {
   const char *path="/linux_task_exec_rollback";
   long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
@@ -707,14 +716,22 @@ static void exec_writeback_rollback_test(const char *self)
 
   int ends[2];make_pipe(ends);
   long owner_pid=pid(),owner_tid=tid();
-  word area=map_pages(1);
+  word area=map_pages(4);
   struct exec_rollback_job *job=(void *)area;
-  *job=(struct exec_rollback_job){self,ends[1],0,0};
+  *job=(struct exec_rollback_job){self,ends[1],0,0,0,0,0};
   const word flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|
                    CLONE_THREAD|CHILD_SETTID|CHILD_CLEARTID;
-  word *frame=(word *)(area+PAGE-2*sizeof(word));
+  word *frame=(word *)(area+2*PAGE-2*sizeof(word));
   frame[0]=(word)exec_rollback_worker;frame[1]=(word)job;
   CHECK(task_clone_tid_start(flags,(word)frame,(word)&job->tid)>0);
+  if(race) {
+    word *candidate_frame=(word *)(area+4*PAGE-2*sizeof(word));
+    candidate_frame[0]=(word)exec_race_candidate;
+    candidate_frame[1]=(word)job;
+    long candidate=clone_parent_tid(flags|CLONE_PARENT_SETTID,
+        (word)candidate_frame,(word)&job->start,(word)&job->candidate_tid,~0UL);
+    CHECK(candidate==-11 && job->candidate_tid==0 && !job->candidate_started);
+  } else job->start=1;
   char done=0;
   CHECK(call(63,ends[0],(word)&done,1,0,0,0)==1 && done=='d');
   CHECK(job->result==-5 && pid()==owner_pid && tid()==owner_tid);
@@ -725,7 +742,8 @@ static void exec_writeback_rollback_test(const char *self)
   char persisted=0;CHECK(call(63,fd,(word)&persisted,1,0,0,0)==1 && persisted=='O');
   close_file(fd);CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
   close_file(ends[0]);close_file(ends[1]);
-  print("linux_task: PASS exec_writeback_rollback\n");
+  print(race ? "linux_task: PASS exec_clone_race_rollback\n" :
+                "linux_task: PASS exec_writeback_rollback\n");
 }
 #endif
 
@@ -1174,7 +1192,11 @@ void __attribute__((noreturn)) task_entry(word *initial)
   char **arguments=(void *)(initial+1);
 #ifdef XV6_MMAP_FAULT_ONCE
   if(initial[0]==2 && same(arguments[1],"exec-rollback")) {
-    exec_writeback_rollback_test(arguments[0]);
+    exec_writeback_rollback_test(arguments[0],0);
+    quit(0);
+  }
+  if(initial[0]==2 && same(arguments[1],"exec-race")) {
+    exec_writeback_rollback_test(arguments[0],1);
     quit(0);
   }
   if(initial[0]==4 && same(arguments[1],"thread-rollback-unexpected")) {
