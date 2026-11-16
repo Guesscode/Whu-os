@@ -195,7 +195,7 @@ proc_group_exec_wait_quiesced(struct proc *p)
 
 #ifdef XV6_MMAP_FAULT_COUNT
 int
-proc_group_exec_test_barrier(struct proc *p)
+proc_group_exec_test_barrier(struct proc *p, int after_commit)
 {
   uint64 address;
   acquire(&wait_lock);
@@ -203,13 +203,25 @@ proc_group_exec_test_barrier(struct proc *p)
   release(&wait_lock);
   if (!address) return 0;
 
-  uint64 ready = 1, acknowledged = 0;
-  if (copyout(p->mm->root, p->mm->sz, address,
+  // The optional post-commit barrier uses words 2..4 of the private control
+  // page: enable, reached, acknowledge. Existing pre-commit tests leave the
+  // enable word zero and never pause after the irreversible point.
+  uint64 offset = after_commit ? 3 * sizeof(uint64) : 0;
+  uint64 acknowledged = 0;
+  if (after_commit) {
+    uint64 enabled = 0;
+    if (copyin(p->mm->root, p->mm->sz, (char *)&enabled,
+               address + 2 * sizeof(uint64), sizeof(enabled)) < 0)
+      return -14;
+    if (!enabled) return 0;
+  }
+  uint64 ready = after_commit ? 2 : 1;
+  if (copyout(p->mm->root, p->mm->sz, address + offset,
               (char *)&ready, sizeof(ready)) < 0)
     return -14;
   for (;;) {
     if (copyin(p->mm->root, p->mm->sz, (char *)&acknowledged,
-               address + sizeof(ready), sizeof(acknowledged)) < 0)
+               address + offset + sizeof(ready), sizeof(acknowledged)) < 0)
       return -14;
     if (acknowledged) return 0;
     yield();

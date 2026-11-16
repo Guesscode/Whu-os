@@ -149,7 +149,7 @@ int proc_group_exec_begin(struct proc *);
 int proc_group_exec_quiesce(struct proc *);
 int proc_group_exec_wait_quiesced(struct proc *);
 #ifdef XV6_MMAP_FAULT_COUNT
-int proc_group_exec_test_barrier(struct proc *);
+int proc_group_exec_test_barrier(struct proc *, int);
 #endif
 int proc_group_exec_validate(struct proc *);
 int proc_group_exec_commit(struct proc *);

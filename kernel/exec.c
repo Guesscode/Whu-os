@@ -578,7 +578,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
     group_quiesced = 1;
     if (proc_group_exec_wait_quiesced(p) < 0) { error = -11; goto bad; }
 #ifdef XV6_MMAP_FAULT_COUNT
-    if (proc_group_exec_test_barrier(p) < 0) { error = -14; goto bad; }
+    if (proc_group_exec_test_barrier(p, 0) < 0) { error = -14; goto bad; }
 #endif
   }
 
@@ -607,6 +607,9 @@ kexec(char *path, char **argv, char **envp, char *execfn)
       goto bad;
     }
     group_committed = 1;
+#ifdef XV6_MMAP_FAULT_COUNT
+    if (proc_group_exec_test_barrier(p, 1) < 0) { error = -14; goto bad; }
+#endif
     if (proc_group_exec_wait_retired(p) < 0) { error = -11; goto bad; }
   }
   push_off();
