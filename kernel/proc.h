@@ -56,6 +56,9 @@ struct task_group {
   struct proc *exec_owner;
   int exec_quiesced;
   int exec_retiring;
+#ifdef XV6_MMAP_FAULT_COUNT
+  uint64 exec_test_barrier;
+#endif
   // Protected by wait_lock. Process-directed pending signals stay here until
   // a member can accept them; stop state is accounted across live members.
   uint64 signal_pending;
@@ -145,6 +148,9 @@ int proc_group_exec_requires_dethread(struct proc *);
 int proc_group_exec_begin(struct proc *);
 int proc_group_exec_quiesce(struct proc *);
 int proc_group_exec_wait_quiesced(struct proc *);
+#ifdef XV6_MMAP_FAULT_COUNT
+int proc_group_exec_test_barrier(struct proc *);
+#endif
 int proc_group_exec_validate(struct proc *);
 int proc_group_exec_commit(struct proc *);
 int proc_group_exec_wait_retired(struct proc *);

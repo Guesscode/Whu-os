@@ -577,6 +577,9 @@ kexec(char *path, char **argv, char **envp, char *execfn)
     if (proc_group_exec_quiesce(p) < 0) { error = -11; goto bad; }
     group_quiesced = 1;
     if (proc_group_exec_wait_quiesced(p) < 0) { error = -11; goto bad; }
+#ifdef XV6_MMAP_FAULT_COUNT
+    if (proc_group_exec_test_barrier(p) < 0) { error = -14; goto bad; }
+#endif
   }
 
   // Shared tables are snapshotted only after every peer is parked, so close,

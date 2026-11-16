@@ -193,6 +193,30 @@ proc_group_exec_wait_quiesced(struct proc *p)
   }
 }
 
+#ifdef XV6_MMAP_FAULT_COUNT
+int
+proc_group_exec_test_barrier(struct proc *p)
+{
+  uint64 address;
+  acquire(&wait_lock);
+  address = p->group->exec_test_barrier;
+  release(&wait_lock);
+  if (!address) return 0;
+
+  uint64 ready = 1, acknowledged = 0;
+  if (copyout(p->mm->root, p->mm->sz, address,
+              (char *)&ready, sizeof(ready)) < 0)
+    return -14;
+  for (;;) {
+    if (copyin(p->mm->root, p->mm->sz, (char *)&acknowledged,
+               address + sizeof(ready), sizeof(acknowledged)) < 0)
+      return -14;
+    if (acknowledged) return 0;
+    yield();
+  }
+}
+#endif
+
 int
 proc_group_exec_validate(struct proc *p)
 {
@@ -336,6 +360,9 @@ group_exec_end(struct proc *p)
     group->exec_owner = 0;
     group->exec_quiesced = 0;
     group->exec_retiring = 0;
+#ifdef XV6_MMAP_FAULT_COUNT
+    group->exec_test_barrier = 0;
+#endif
     for (struct proc *peer = proc; peer < &proc[NPROC]; peer++) {
       if (peer == p || peer->group != group) continue;
       acquire(&peer->lock);
@@ -476,6 +503,9 @@ group_alloc_single(int tgid, struct proc *leader)
     group->exec_owner = 0;
     group->exec_quiesced = 0;
     group->exec_retiring = 0;
+#ifdef XV6_MMAP_FAULT_COUNT
+    group->exec_test_barrier = 0;
+#endif
     group->signal_pending = 0;
     memset(group->signal_info, 0, sizeof(group->signal_info));
     group->stopped_tasks = 0;
@@ -1032,6 +1062,12 @@ kclone(uint64 child_stack, uint64 flags, int exit_signal, uint64 parent_tid,
     if (parent_tid != ~0UL &&
         copyout(p->mm->root, p->mm->sz, parent_tid, (char *)&ready,
                 sizeof(ready)) == 0) {
+      if (child_tid != ~0UL && child_tid < p->mm->sz &&
+          p->mm->sz - child_tid >= 2 * sizeof(uint64)) {
+        acquire(&wait_lock);
+        p->group->exec_test_barrier = child_tid;
+        release(&wait_lock);
+      }
       for (;;) {
         acquire(&wait_lock);
         int exec_started = p->group->exec_state != GROUP_EXEC_IDLE;

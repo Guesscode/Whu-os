@@ -708,7 +708,8 @@ static void exec_race_candidate(word argument)
 }
 
 static void exec_writeback_rollback_test(const char *self,int race,word delay,
-                                        int stop_ready,int continue_gate)
+                                        int stop_ready,int continue_gate,
+                                        word quiesce_notify)
 {
   const char *path="/linux_task_exec_rollback";
   long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
@@ -728,16 +729,19 @@ static void exec_writeback_rollback_test(const char *self,int race,word delay,
   frame[0]=(word)exec_rollback_worker;frame[1]=(word)job;
   CHECK(task_clone_tid_start(flags,(word)frame,(word)&job->tid)>0);
   if(stop_ready>=0) {
-    char ready='r',go=0;
+    char ready='r';
     CHECK(call(64,stop_ready,(word)&ready,1,0,0,0)==1);
-    CHECK(call(63,continue_gate,(word)&go,1,0,0,0)==1 && go=='g');
+    if(continue_gate>=0) {
+      char go=0;
+      CHECK(call(63,continue_gate,(word)&go,1,0,0,0)==1 && go=='g');
+    }
   }
   if(race) {
     word *candidate_frame=(word *)(area+4*PAGE-2*sizeof(word));
     candidate_frame[0]=(word)exec_race_candidate;
     candidate_frame[1]=(word)job;
     long candidate=clone_parent_tid(flags|CLONE_PARENT_SETTID,
-        (word)candidate_frame,(word)&job->start,(word)&job->candidate_tid,~0UL);
+        (word)candidate_frame,(word)&job->start,quiesce_notify,~0UL);
     CHECK(candidate==-11 && job->candidate_tid==0 && !job->candidate_started);
   } else job->start=1;
   char done=0;
@@ -761,7 +765,7 @@ static void exec_race_stop_resume_test(const char *self)
   long child=clone_tid(17,~0UL);CHECK(child>=0);
   if(!child) {
     close_file(ready[0]);close_file(gate[1]);
-    exec_writeback_rollback_test(self,1,0,ready[1],gate[0]);
+    exec_writeback_rollback_test(self,1,0,ready[1],gate[0],~0UL);
     close_file(ready[1]);close_file(gate[0]);
     quit(0);
   }
@@ -778,6 +782,52 @@ static void exec_race_stop_resume_test(const char *self)
   CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0);
   close_file(ready[0]);close_file(gate[1]);
   print("linux_task: PASS exec_clone_race_stop_continue\n");
+}
+
+struct exec_race_control { volatile word quiesced, acknowledge; };
+
+static void exec_race_stop_quiesce_test(const char *self)
+{
+  const char *path="/linux_task_exec_quiesce_ctl";
+  long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
+  char zero[PAGE];for(int i=0;i<PAGE;i++)zero[i]=0;
+  CHECK(call(64,fd,(word)zero,PAGE,0,0,0)==PAGE);
+  word control_address=call(222,0,PAGE,3,1,fd,0);
+  CHECK(control_address<(word)-4095);
+  close_file(fd);
+  struct exec_race_control *control=(void *)control_address;
+  control->quiesced=control->acknowledge=0;
+
+  int ready[2];make_pipe(ready);
+  long child=clone_tid(17,~0UL);CHECK(child>=0);
+  if(!child) {
+    close_file(ready[0]);
+    exec_writeback_rollback_test(self,1,0,ready[1],-1,
+        control_address+__builtin_offsetof(struct exec_race_control,quiesced));
+    close_file(ready[1]);
+    quit(0);
+  }
+  close_file(ready[1]);
+  char token=0;
+  CHECK(call(63,ready[0],(word)&token,1,0,0,0)==1 && token=='r');
+  print("linux_task: exec_quiesce_wait\n");
+  word deadline=now()+5000000000UL;
+  while(!control->quiesced && now()<deadline)
+    CHECK(call(124,0,0,0,0,0,0)==0);
+  CHECK(control->quiesced==1);
+  print("linux_task: exec_quiesce_reached\n");
+  CHECK(call(129,child,19,0,0,0,0)==0); // The private hook confirms QUIESCE.
+  control->acknowledge=1;
+  int status=-1;
+  CHECK(call(260,child,(word)&status,2,0,0,0)==child &&
+        status==((19<<8)|0x7f));
+  CHECK(call(129,child,18,0,0,0,0)==0);
+  CHECK(call(260,child,(word)&status,8,0,0,0)==child && status==0xffff);
+  CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0);
+  close_file(ready[0]);
+  unmap_pages(control_address,1);
+  CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
+  print("linux_task: PASS exec_clone_race_stop_in_quiesce\n");
 }
 #endif
 
@@ -1226,16 +1276,16 @@ void __attribute__((noreturn)) task_entry(word *initial)
   char **arguments=(void *)(initial+1);
 #ifdef XV6_MMAP_FAULT_COUNT
   if(initial[0]==2 && same(arguments[1],"exec-rollback")) {
-    exec_writeback_rollback_test(arguments[0],0,0,-1,-1);
+    exec_writeback_rollback_test(arguments[0],0,0,-1,-1,~0UL);
     quit(0);
   }
   if(initial[0]==2 && same(arguments[1],"exec-race")) {
-    exec_writeback_rollback_test(arguments[0],1,0,-1,-1);
+    exec_writeback_rollback_test(arguments[0],1,0,-1,-1,~0UL);
     quit(0);
   }
   if(initial[0]==2 && same(arguments[1],"exec-race-repeat")) {
     for(int i=0;i<XV6_MMAP_FAULT_COUNT;i++)
-      exec_writeback_rollback_test(arguments[0],1,(word)i,-1,-1);
+      exec_writeback_rollback_test(arguments[0],1,(word)i,-1,-1,~0UL);
     print("linux_task: PASS exec_clone_race_rollback_repeat\n");
     quit(0);
   }
@@ -1246,7 +1296,7 @@ void __attribute__((noreturn)) task_entry(word *initial)
       state^=state<<13;state^=state>>7;state^=state<<17;
       word delay=state&15;
       delay_mask|=1U<<delay;
-      exec_writeback_rollback_test(arguments[0],1,delay,-1,-1);
+      exec_writeback_rollback_test(arguments[0],1,delay,-1,-1,~0UL);
     }
     int buckets=0;
     for(int i=0;i<16;i++)if(delay_mask&(1U<<i))buckets++;
@@ -1256,6 +1306,10 @@ void __attribute__((noreturn)) task_entry(word *initial)
   }
   if(initial[0]==2 && same(arguments[1],"exec-race-stop")) {
     exec_race_stop_resume_test(arguments[0]);
+    quit(0);
+  }
+  if(initial[0]==2 && same(arguments[1],"exec-race-stop-quiesce")) {
+    exec_race_stop_quiesce_test(arguments[0]);
     quit(0);
   }
   if(initial[0]==4 && same(arguments[1],"thread-rollback-unexpected")) {
