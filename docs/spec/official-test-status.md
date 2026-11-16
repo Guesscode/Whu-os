@@ -1,8 +1,10 @@
 # 官方测试集最新通过情况
 
-维护日期：2026-11-16（Asia/Shanghai）；最近内核实测：2026-11-15。
+维护日期：2026-11-16（Asia/Shanghai）；最近内核实测：2026-11-16。
 用户确认服务器与本地使用相同测试集；环境、源码绑定和原评分器仍需分别核对。
-**当前完整libctest未全通过，线上最新回执仍为587分。** 本轮文档整理/发布不算新实测。
+**当前完整libctest未全通过，线上最新回执仍为587分。**
+最近内核实测为`0af6cd3`基点上的生命周期修复候选，证据E66；
+后续G0合同取证已完成（E67），线程组实现尚未开始，未新增WHU成绩。
 
 ## 最新本地结果
 
@@ -10,12 +12,11 @@ RV=RISC-V，LA=LoongArch。每个组合为一架构×一libc，各套件单位�
 
 | 测试集 / 单位 | RV musl | RV glibc | LA musl | LA glibc | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| basic / 32程序、102原断言 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | 两版平台，E56 |
-| BusyBox / 55条原记录 | 完整55条+语义通过 | 同左 | 同左 | 同左 | E56；参考评分各54/55，见下文 |
-| Lua / 9脚本 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | E56 |
-| libctest独立 / static107+dynamic110 | 96+96=192/217 | 77+77=154/217 | 96+96=192/217 | 77+76=153/217 | E55；691通过/177失败/0未运行 |
-| libctest平台10.0.2 / 同上 | 192/217 | 154/217 | 192/217 | 154/217 | E56；692通过/176失败/0未运行 |
-| libctest平台9.2.1 / 同上 | 192/217 | 153/217 | 192/217 | 154/217 | E56；691通过/177失败/0未运行 |
+| basic / 32程序、102原断言 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | 两版平台及原评分重放，E66 |
+| BusyBox / 55条原记录 | 完整55条+语义通过 | 同左 | 同左 | 同左 | E66；本轮原评分各54/55，见下文 |
+| Lua / 9脚本 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | 两版平台，E66 |
+| libctest平台10.0.2 / static107+dynamic110 | 192/217 | 154/217 | 192/217 | 154/217 | E66；692通过/176失败/0未运行 |
+| libctest平台9.2.1 / 同上 | 192/217 | 154/217 | 192/217 | 154/217 | E66；692通过/176失败/0未运行 |
 | libcbench / 1次多项基准 | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | iozone / 8次工具调用 | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | lmbench / 24次顶层调用 | 未运行 | 未运行 | 未运行 | 未运行 | — |
@@ -25,9 +26,11 @@ RV=RISC-V，LA=LoongArch。每个组合为一架构×一libc，各套件单位�
 | cyclictest / 4场景+hackbench | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | LTP / musl2820、glibc2840候选普通文件 | 未运行 | 未运行 | 未运行 | 未运行 | 候选含辅助程序，非有效用例分母 |
 
-独立full为QEMU10.0.2、1CPU、RV128MiB/LA256MiB；两版平台均1CPU/1GiB，
+本轮两版平台均1CPU/1GiB，
 官方盘x0/原生辅助盘x1、无输入执行后关机。不同轮不拼成最好成绩。
-原shell/launcher0及harness通过不等于功能通过；独立两driver、两版平台严格CLI均保留1。
+原shell/launcher0及harness通过不等于功能通过；两版平台严格CLI均保留1。
+旧独立full（E55）为QEMU10.0.2、1CPU、RV128MiB/LA256MiB，四组合为192/154/192/153，
+合691/868；本轮未重跑该独立配置，不把平台成绩回填为新独立full结果。
 
 ### 剩余失败与评分差异
 
@@ -35,8 +38,9 @@ musl每组合25失败=23线程/futex+2socket；glibc通常63失败=25线程/fute
 消费者、2socket、24libc契约差异、6locale资源/libc、2会话模型。用户将线程/futex/robust/
 取消与socket留到下一阶段；仍执行原清单并计真实失败，未跳过。
 
-独立LA glibc dynamic printf_fmt_g_zeros、平台9.2.1 RV glibc dynamic setvbuf_unget
-各有一次原5秒timeout。LA两RAM冷暖窄复核4次Pass（E64）仍不改原整轮；RV串行8次
+历史独立LA glibc dynamic printf_fmt_g_zeros、旧平台9.2.1 RV glibc dynamic setvbuf_unget
+各有一次原5秒timeout。本轮平台9.2.1的后者通过，因此比旧轮多1个PASS；未证明偶发超时根因已消除。
+LA两RAM冷暖窄复核4次Pass（E64）仍不改原整轮；RV历史串行8次
 7Pass/1次9.2.1 dynamic暖启动5.165秒timeout（E63），根因未证明。原setvbuf反复ungetc
 到EOF、无循环次数上限；未profile前不能定性并发、QEMU或某个分配路径。
 窄复核的私有launcher/生命周期与full环境差异保留；启动观察预算不是case5秒预算。
@@ -48,8 +52,8 @@ gconv数据与真实futex98缺口分开；daemon_failure同时涉及setsid157和
 参考libctest每组合220身份，盘仅217，缺static crypt/pleval、dynamic crypt；不补造。
 BusyBox55记录含提示及重复命令，原wrapper未记录的逐命令exit仍未知；参考评分期待盘中
 没有的busybox kill 10，故各54/55。补充false/追加/后台/回收语义另计。
-本地原参考重放：10.0.2总1352、9.2.1总1351，分别为basic408+BusyBox216+Lua36+
-libctest692/691。它们不是新线上得分。
+本轮原参考评分器从完整原字节日志重放，两版均1352：basic408+BusyBox216+Lua36+libctest692。
+旧平台重放为10.0.2总1352、9.2.1总1351；两者与本轮结果分别记录，均不是新线上得分。
 
 ## 最新线上回执
 
@@ -68,6 +72,44 @@ LA与当时本地一致。服务器未提供源码/产物/盘SHA及完整QEMU构
 线上二进制与某一本地冻结逐字节相同。阶段9锁优化和阶段10接入的线上结果仍待用户复测。
 
 ## 源码与环境绑定
+
+### 本轮生命周期修复候选（E66）
+
+基点`0af6cd338e1156ba1a23958af1a637d22446a446`加本轮修复，产品源码240项。
+实际源码归档SHA-256为
+`d536a2d720ab1fc30b43a96ca9c4070eb1367c6451f161bd966e04ef30e4cffe`；
+产品补丁SHA-256为`96b06f32078dfc97d4cbbb61f2ccc31205a19bdd7128d2f307ba102e29fd05ed`。
+两版平台与四组专项的容器源码清单均逐文件匹配该候选；未以单一HEAD代替未提交源码身份。
+两版的官方源盘前后SHA不变，容器内官方/辅助盘前后SHA也相同，辅助盘使用独立snapshot；
+增量`make all`与首次构建导出产物逐字节相同。
+
+Docker仍为下文固定镜像/ID；专项为RV128MiB、LA256MiB，单核和4CPU；
+平台为两架构1CPU/1GiB、QEMU10.0.2及9.2.1，原libctest每项5秒保持。
+实际运行现有`docker-smoke.sh`、`firmware-entry-test.sh`及`docker-submission.sh`，
+使用可用Docker客户端，官方盘只读挂载；客户端路径适配、完整命令/参数、源码与输入散列均存E66。
+没有把QEMU10的结果当QEMU9结果，也没有重写官方盘或断言。
+
+与各自旧平台逐身份、顺序及输入清单对照：10.0.2零退化、零状态变化；
+9.2.1零退化，仅上述setvbuf_unget从旧timeout转PASS。原评分器源码及输入/输出散列保留。
+两轮共1736次libctest调用均实际执行；每轮仍有176个真实FAIL，未计成通过。
+
+### G0合同取证（E67，不是WHU测试成绩）
+
+产品240项逐文件仍匹配E66候选；本批只维护现有plan/spec/ADR，没有构建或重跑guest。
+从两份只读官方盘核对四组合8份entry ELF、原runner/脚本及真实libc/解释器，保存SHA和
+反汇编。固定Docker镜像/ID沿用E66，Linux原生raw SYS_clone参考为x86_64 Linux6.6.87.2，
+容器256MiB/2CPU/96pid，35秒上限；43条记录的16项一致性检查成立。
+原ELF的Linux-user参考使用另记的QEMU8.2.2：RV56次，48次exit0、5次exit1、3次SIGABRT；
+LA12次，2次exit0、2次exit1、6次超时、1次SIGSEGV、1次SIGABRT。
+这些是合同观察，均不计上方WHU通过率，亦不替代原runner的5秒验收。
+
+robust参考受工具99/100返回ENOSYS限制；glibc动态取消在已核对的原盘默认库布局缺
+libgcc_s.so.1时中止，未补工具链库。解释器别名只为参考运行建立在抽取目录，官方源盘
+只读且SHA保持不变。原指令、动态到达、未触达、工具/资源阻塞均在矩阵中分开。
+结论见[目标规格§1.1—1.4](next-stage-functional-contract.md#11-g0-原调用矩阵与证据边界)，
+G1—G6尚未实施；本地692/868、原评分重放1352与线上587的状态不变。
+
+### 阶段10历史绑定（不代表本轮重新运行）
 
 阶段10实测产品共240项，B archive SHA为
 `83716eebf7467188852c6c222d0b41c930769b5d88c2a32be1933c111428f922`；
@@ -95,6 +137,18 @@ Docker：zhouzhouyi/os-contest:20260510，ID
 
 ## 项目回归与证据入口
 
+本轮E66：双架构4CPU的`linux_task lifecycle`、`linux_fd`、`linux_vm`、`linux_signaltest`与
+完整`usertests -q`通过；单核完整`linux_task`（含既有断言及新增压力）均通过。
+新增用例覆盖共享files成功/失败exec、两阶段各6000次pipe失败/槽复用、24轮共享mm与
+匿名/文件VMA的exec/exit/reap和写回。旧基点仅替换同一回归程序后，单核RV确定性在
+父CLOEXEC保留断言失败，修复版通过；竞态压力不宣称旧版每轮必失败。
+完整入口19/19通过，含最高RV8/LA12核、原生测试及负向/电源。入口脚本的源码收据记录239项，
+遗漏的仅是未修改的`mkfs/mkfs.c`；专项和平台完整240项清单另外核验，不伪称入口脚本自身记录了240项。
+初稿曾有诊断PASS标记不匹配、选错VM测试入口及RV诊断程序隐式库调用的失败；均保留原记录，
+不计为最终通过。最终候选重新构建并完成上述验收，没有改原测试断言或延长libctest时间。
+
+以下为阶段10历史项目回归：
+
 B240入口19/19、FDT37/37、负向27/27，RV8CPU/LA12CPU默认usertests -q及writebig
 通过。双架构4CPU各12项专项通过；RV完整linux_protect含NX/icache通过，空闲页31714
 前后一致，normal仅用native盘，ext4由mapping专项覆盖。LA完整NX固定环境限制仍未记通过。
@@ -121,6 +175,8 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E63 | logs/run/stage10-platform-5ojzndt6/serial-setvbuf-verification.json：8有效身份7Pass/1timeout，误构建4static另存不计 |
 | E64 | logs/run/stage10-libctest-execution-2y2qu5za/printf-g-zeros-recheck/verification.json：4窄复核Pass，原full timeout不改 |
 | E65 | logs/run/stage10-libctest-execution-2y2qu5za/host-parser/verification.json：115host原stdout/真实退出/SHA |
+| E66 | logs/run/lifecycle-evidence-o4tk4dtc/verification.json：本轮源码/补丁绑定、单/多核生命周期、入口19/19、双QEMU平台、逐身份比较及原评分器重放 |
+| E67 | logs/run/g0-contract-82sj6y4o/verification.json：四组合原ELF/库ABI矩阵、Linux参考、当前消费者、状态/引用/锁序合同；非WHU成绩 |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。

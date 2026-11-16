@@ -31,7 +31,7 @@ fdalloc_from(struct file *f, int first, int cloexec)
 
   acquire(&p->files->lock);
   for (fd = first; fd < p->files->nofile_cur; fd++) {
-    if (p->files->ofile[fd] == 0) {
+    if (p->files->ofile[fd] == 0 && !p->files->reserved[fd]) {
       p->files->ofile[fd] = f;
       p->files->cloexec[fd] = cloexec;
       release(&p->files->lock);
@@ -295,6 +295,10 @@ sys_linux_dup3(void)
       newfd < 0 || (uint)newfd >= p->files->nofile_cur) {
     release(&p->files->lock);
     return -9;
+  }
+  if (p->files->reserved[newfd]) {
+    release(&p->files->lock);
+    return -16; // Another allocation owns this slot until it publishes.
   }
   struct file *f = filedup(p->files->ofile[oldfd]);
   struct file *old = p->files->ofile[newfd];
@@ -1994,29 +1998,28 @@ pipe_common(int cloexec)
 {
   uint64 fdarray; // user pointer to array of two integers
   struct file *rf, *wf;
-  int fd0, fd1;
+  int fd[2];
   struct proc *p = myproc();
 
   argaddr(0, &fdarray);
   int error = pipealloc(&rf, &wf);
   if (error < 0)
     return error;
-  fd0 = fdalloc_from(rf, 0, cloexec);
-  if (fd0 < 0) { fileclose(rf); fileclose(wf); return -24; }
-  fd1 = fdalloc_from(wf, 0, cloexec);
-  if (fd1 < 0) {
-    fileclose(proc_fdtake(p, fd0));
-    fileclose(wf);
-    return -24;
+  error = proc_fdreserve_pair(p, fd);
+  if (error < 0) goto failed;
+  // Keep both OFDs private while copying the descriptor numbers. No close or
+  // dup can reuse reserved slots, so an EFAULT never rolls back a newer binding.
+  if (copyout(p->mm->root, p->mm->sz, fdarray, (char *)fd, sizeof(fd)) < 0) {
+    proc_fdrelease_pair(p, fd);
+    error = -14;
+    goto failed;
   }
-  if (copyout(p->mm->root, p->mm->sz, fdarray, (char *)&fd0, sizeof(fd0)) < 0 ||
-      copyout(p->mm->root, p->mm->sz, fdarray + sizeof(fd0), (char *)&fd1,
-              sizeof(fd1)) < 0) {
-    fileclose(proc_fdtake(p, fd0));
-    fileclose(proc_fdtake(p, fd1));
-    return -14;
-  }
+  proc_fdpublish_pair(p, fd, rf, wf, cloexec);
   return 0;
+failed:
+  fileclose(rf);
+  fileclose(wf);
+  return error;
 }
 
 uint64

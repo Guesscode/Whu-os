@@ -46,6 +46,7 @@ struct files_context {
   uint64 nofile_cur, nofile_max;
   struct file *ofile[NOFILE];
   uchar cloexec[NOFILE];
+  uchar reserved[NOFILE]; // Unpublished pipe slots; allocators must skip them.
 };
 _Static_assert(sizeof(struct files_context) <= PGSIZE, "files context fits one page");
 
@@ -98,3 +99,10 @@ struct proc {
 struct file *proc_fdget(struct proc *, int);
 struct file *proc_fdtake(struct proc *, int);
 struct file *proc_fdtake_cloexec(struct proc *, int);
+int proc_fdreserve_pair(struct proc *, int[2]);
+void proc_fdrelease_pair(struct proc *, const int[2]);
+void proc_fdpublish_pair(struct proc *, const int[2], struct file *, struct file *, int);
+int proc_files_exec_prepare(struct proc *, struct files_context **);
+// Commit does not sleep; caller releases the returned old table after switching mm.
+struct files_context *proc_files_exec_commit(struct proc *, struct files_context *);
+void proc_files_exec_discard(struct files_context *);

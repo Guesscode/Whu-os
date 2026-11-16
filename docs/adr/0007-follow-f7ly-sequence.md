@@ -45,5 +45,28 @@ F7LY 的 C++/EASTL、内存分配、VFS、网络模型和可疑的早期 futex �
 
 ## 被保留的边界
 
+P1/P2生命周期收口采用以下实现约束：exec准备files副本，只有成功提交才脱离共享表；
+pipe在用户结果复制完成前仅预留槽位，避免发布后按fd回滚与并发复用发生ABA。
+调度预留持有mm引用，最后live task负责可睡眠的映射清理，最后引用仅做不可睡眠析构。
+exec最后live判断与换mm在不可调度区衔接，OFD/旧files释放延后；等ticket时服务既有远端fence应答。
+这些修复保留同mm串行模型，不提前开放线程组、futex或新文件后端。当前验证结果以状态表为准。
+
+G0取证后冻结线程组路线的进一步约束，详见[目标规格§1](../spec/next-stage-functional-contract.md#1-共享资源线程组与-clone)：
+
+- 先让单成员普通进程消费group身份与内部稳定cookie，再开放THREAD；用户TID可因
+  de_thread变为原TGID，不能兼任sleeplock拥有者或scheduler槽复用身份。
+- group只管理组身份、成员/父子关系与组状态，不替代各task持有的mm/files/fs/sighand引用。
+  复用wait_lock→p.lock，保留可睡眠释放在锁外与无睡眠纯内存析构的既有边界；
+  非leader的延后摘除/防槽复用在G3交付，不为G1引入无人消费的task引用框架。
+- clone遵循原ELF和legacy Linux参考，不能套用clone3的退出信号限制，
+  或照搬F7LY对坏parent-TID目标的EFAULT回滚。组exec保留可返回失败前不终止peer的合同，
+  非leader身份移交单独验收；可恢复静止/写回协议在G4实施前必须闭合。
+- 原消费者证明WAIT/WAKE不足：musl需要REQUEUE，glibc需要WAIT_BITSET；
+  robust还需要查询100，取消需要定向调用与SI_TKILL/发送者TGID。
+  据此细化P3批次，仍不提前开放P3或降低P2真正同mm并行门槛。
+
+这份决策增加后续必须验证的错误/生命周期路径，没有改变当前ABI。Linux-user工具限制与
+原盘默认布局缺libgcc_s的资源问题单列，参考运行不计WHU成绩，也不借工具链库补官方盘。
+
 旧[ADR 0006](0006-linux-compatibility.md)描述阶段 0—10 的实际行为；本 ADR
-只决定下一阶段路线。未验收能力在 spec 中均标为目标，不写入当前 ABI 能力表。
+记录后续路线、P1/P2生命周期与G0合同决策。未验收能力在spec中均标为目标，不写入当前ABI能力表。

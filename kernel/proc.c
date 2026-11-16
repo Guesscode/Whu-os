@@ -137,6 +137,54 @@ proc_fdtake_cloexec(struct proc *p, int fd)
   return f;
 }
 
+// Reserve both slots before exposing either file. A failed user copy releases
+// only unpublished reservations, never a descriptor another task has reused.
+int
+proc_fdreserve_pair(struct proc *p, int fd[2])
+{
+  struct files_context *files = p->files;
+  int count = 0;
+  acquire(&files->lock);
+  for (int i = 0; i < NOFILE && i < files->nofile_cur && count < 2; i++)
+    if (!files->ofile[i] && !files->reserved[i]) fd[count++] = i;
+  if (count == 2) files->reserved[fd[0]] = files->reserved[fd[1]] = 1;
+  release(&files->lock);
+  return count == 2 ? 0 : -24;
+}
+
+static void
+check_fd_pair(struct files_context *files, const int fd[2])
+{
+  for (int i = 0; i < 2; i++)
+    if (fd[i] < 0 || fd[i] >= NOFILE || !files->reserved[fd[i]] || files->ofile[fd[i]])
+      panic("pipe fd reservation");
+  if (fd[0] == fd[1]) panic("pipe duplicate reservation");
+}
+
+void
+proc_fdrelease_pair(struct proc *p, const int fd[2])
+{
+  struct files_context *files = p->files;
+  acquire(&files->lock);
+  check_fd_pair(files, fd);
+  files->reserved[fd[0]] = files->reserved[fd[1]] = 0;
+  release(&files->lock);
+}
+
+void
+proc_fdpublish_pair(struct proc *p, const int fd[2], struct file *rf, struct file *wf,
+                    int cloexec)
+{
+  struct files_context *files = p->files;
+  acquire(&files->lock);
+  check_fd_pair(files, fd);
+  files->ofile[fd[0]] = rf;
+  files->ofile[fd[1]] = wf;
+  files->cloexec[fd[0]] = files->cloexec[fd[1]] = !!cloexec;
+  files->reserved[fd[0]] = files->reserved[fd[1]] = 0;
+  release(&files->lock);
+}
+
 // The last task owning a table closes its slots. File teardown may sleep, so
 // neither the table lock nor a proc lock can span fileclose().
 static void
@@ -149,11 +197,55 @@ files_put(struct files_context *files)
   }
   release(&files->lock);
   for (int fd = 0; fd < NOFILE; fd++) {
+    if (files->reserved[fd]) panic("free reserved fd");
     struct file *f = files->ofile[fd];
     files->ofile[fd] = 0;
     if (f) fileclose(f);
   }
   kfree(files);
+}
+
+int
+proc_files_exec_prepare(struct proc *p, struct files_context **prepared)
+{
+  *prepared = 0;
+  struct files_context *old = p->files;
+  acquire(&old->lock);
+  int shared = old->ref > 1;
+  release(&old->lock);
+  if (!shared) return 0;
+  struct files_context *copy = (struct files_context *)kalloc();
+  if (!copy) return -12;
+  memset(copy, 0, sizeof(*copy));
+  initlock(&copy->lock, "files");
+  copy->ref = 1;
+  acquire(&old->lock);
+  copy->nofile_cur = old->nofile_cur;
+  copy->nofile_max = old->nofile_max;
+  for (int fd = 0; fd < NOFILE; fd++)
+    if (old->ofile[fd]) {
+      copy->ofile[fd] = filedup(old->ofile[fd]);
+      copy->cloexec[fd] = old->cloexec[fd];
+    }
+  // Other tasks' in-progress reservations are not inherited by exec.
+  release(&old->lock);
+  *prepared = copy;
+  return 0;
+}
+
+struct files_context *
+proc_files_exec_commit(struct proc *p, struct files_context *prepared)
+{
+  if (!prepared) return 0;
+  struct files_context *old = p->files;
+  p->files = prepared;
+  return old;
+}
+
+void
+proc_files_exec_discard(struct files_context *prepared)
+{
+  if (prepared) files_put(prepared);
 }
 
 static void
@@ -296,9 +388,10 @@ freeproc(struct proc *p)
   if (p->trapframe)
     kfree((void *)p->trapframe);
   p->trapframe = 0;
-  if (p->mm && mm_put(p->mm)) {
-    if (p->mm->root) proc_freepagetable(p->mm->root, p->mm->sz);
-    kfree(p->mm);
+  if (p->mm) {
+    // Failed construction has not gone through kexit's live-task release.
+    if (p->state == USED) mm_live_put(p->mm);
+    mm_put(p->mm);
   }
   p->mm = 0;
   p->pid = 0;
@@ -415,8 +508,8 @@ kclone(uint64 child_stack, uint64 flags, uint64 child_tid, uint64 tls)
 
   // Fork copies an mm; CLONE_VM pins the already complete mm object.
   if (flags & LINUX_CLONE_VM) {
-    proc_freepagetable(np->mm->root, 0);
-    kfree(np->mm);
+    mm_live_put(np->mm);
+    mm_put(np->mm);
     np->mm = p->mm;
     mm_get(np->mm);
     mm_live_get(np->mm);
@@ -813,16 +906,24 @@ scheduler(void)
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
         struct mm_context *mm = p->mm;
+        int pid = p->pid;
+        // Reaping or exec can replace this task/mm while the lock is dropped.
+        // A ticket reservation owns a reference until validation/cancellation.
+        mm_get(mm);
         // Do not hold p->lock while waiting for a shared-mm turn. An active
         // task may need this lock to inspect or reap the queued task.
         release(&p->lock);
         aspace_wait_turn(mm);
         acquire(&p->lock);
-        if (p->state != RUNNABLE || p->mm != mm) {
+        if (p->state != RUNNABLE || p->mm != mm || p->pid != pid) {
           aspace_cancel_turn(mm);
           release(&p->lock);
+          mm_put(mm);
           continue;
         }
+        // The still-locked task owns its own reference. Do not retain this
+        // temporary pin across swtch: a successful exec may change p->mm.
+        mm_put(mm);
         // Switch to chosen process.  It is the process's job
         // to release its lock and then reacquire it
         // before jumping back to us.

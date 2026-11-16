@@ -11,11 +11,19 @@ void aspace_init(struct mm_context *mm,pagetable_t root)
 { memset(mm,0,sizeof(*mm));mm->ref=mm->live=1;mm->root=root;mm->generation=1; }
 void mm_get(struct mm_context *mm)
 { __atomic_add_fetch(&mm->ref,1,__ATOMIC_RELAXED); }
-int mm_put(struct mm_context *mm)
+void mm_put(struct mm_context *mm)
 {
   int previous=__atomic_fetch_sub(&mm->ref,1,__ATOMIC_ACQ_REL);
   if(previous<=0)panic("mm reference underflow");
-  return previous==1;
+  if(previous!=1)return;
+  // Last live task clears VMAs in sleepable context. A cancelled scheduler
+  // reservation may be the final reference, so destruction here cannot sleep.
+  if(mm->live || mm->active || mm->next_ticket!=mm->serving_ticket)
+    panic("free active mm");
+  for(int i=0;i<LINUX_VMAS;i++)
+    if(mm->vma[i].end || mm->vma[i].file)panic("free mapped mm");
+  if(mm->root)proc_freepagetable(mm->root,mm->sz);
+  kfree(mm);
 }
 void mm_live_get(struct mm_context *mm)
 { __atomic_add_fetch(&mm->live,1,__ATOMIC_RELAXED); }
@@ -29,7 +37,9 @@ void aspace_wait_turn(struct mm_context *mm)
 {
   push_off();
   uint64 ticket=__atomic_fetch_add(&mm->next_ticket,1,__ATOMIC_RELAXED);
-  while(__atomic_load_n(&mm->serving_ticket,__ATOMIC_ACQUIRE)!=ticket){}
+  // A task holding the turn may need a remote TLB/icache acknowledgement.
+  // Waiting CPUs have IRQs off, so they must service the existing mailbox.
+  while(__atomic_load_n(&mm->serving_ticket,__ATOMIC_ACQUIRE)!=ticket)arch_tlb_poll();
   pop_off();
 }
 void aspace_cancel_turn(struct mm_context *mm)

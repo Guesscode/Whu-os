@@ -20,7 +20,7 @@ struct tlb_gather {
 };
 void aspace_init(struct mm_context *,pagetable_t);
 void mm_get(struct mm_context *);
-int mm_put(struct mm_context *);
+void mm_put(struct mm_context *);
 void mm_live_get(struct mm_context *);
 int mm_live_put(struct mm_context *);
 void aspace_wait_turn(struct mm_context *);

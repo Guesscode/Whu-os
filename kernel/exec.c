@@ -239,7 +239,7 @@ int
 kexec(char *path, char **argv, char **envp, char *execfn)
 {
   char *s, *last;
-  int i;
+  int i, nclosing = 0;
   uint64 argc, envc, sz = 0, sp, ustack[MAXARG], envstack[MAXARG];
   uint64 stackbase, off, phdr = 0, bias = 0, interp_base = 0, entry, new_a1 = 0;
   uint64 load_end = 0;
@@ -252,10 +252,11 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   enum syscall_abi new_abi;
   struct execfile file = {0};
   struct proghdr ph;
-  pagetable_t pagetable = 0, oldpagetable;
+  pagetable_t pagetable = 0;
   struct mm_context *newmm = 0, *oldmm;
   struct linux_sighand *new_sighand = 0;
-  int oldmm_last_live = 0;
+  struct files_context *new_files = 0, *old_files;
+  struct file *closing[NOFILE];
   struct proc *p = myproc();
   struct exec_scripts *scripts = 0;
   struct file *new_exe = 0;
@@ -467,8 +468,6 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   in_op = 0;
 
   p = myproc();
-  uint64 oldsz = p->mm->sz;
-  oldmm_last_live = __atomic_load_n(&p->mm->live,__ATOMIC_ACQUIRE) == 1;
 
   // Allocate some pages at the next page boundary.
   // Make the first inaccessible as a stack guard.
@@ -562,17 +561,32 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   newmm = (struct mm_context *)kalloc();
   if (!newmm) { error = -12; goto bad; }
   if (linux_signal_exec_prepare(p,&new_sighand) < 0) { error = -12; goto bad; }
-  if (oldmm_last_live && linux_mmap_clear(p, 1) < 0) { error = -5; goto bad; }
+  // Snapshot a shared descriptor table without changing its slots or flags.
+  // Until all preparation succeeds, a failed exec still uses the old table.
+  if (proc_files_exec_prepare(p, &new_files) < 0) { error = -12; goto bad; }
 
+  // Preparation may sleep while another task exits the old mm. Sample its
+  // live count only now, holding our mm turn without timer-driven scheduling.
+  oldmm = p->mm;
+  push_off();
+  if (__atomic_load_n(&oldmm->live, __ATOMIC_ACQUIRE) == 1) {
+    // With no other live owner, nobody can clone this mm while writeback sleeps.
+    pop_off();
+    if (linux_mmap_clear(p, 1) < 0) { error = -5; goto bad; }
+    push_off();
+  }
+
+  old_files = proc_files_exec_commit(p, new_files);
+  new_files = 0;
   p->set_child_tid = p->clear_child_tid = 0;
   linux_signal_exec(p, new_abi == ABI_LINUX, new_sighand);
   new_sighand = 0;
 
-  // No fallible image work remains. Failed exec must preserve these fds;
-  // successful exec closes them for native, private and standard ELF alike.
+  // No fallible image work remains. Only detach slots here: last OFD release
+  // may sleep, so defer it until the mm switch and live-count update finish.
   for (i = 0; i < NOFILE; i++) {
     struct file *f = proc_fdtake_cloexec(p, i);
-    if (f) fileclose(f);
+    if (f) closing[nclosing++] = f;
   }
 
   // Save program name for debugging.
@@ -591,15 +605,14 @@ kexec(char *path, char **argv, char **envp, char *execfn)
 #if defined(__loongarch__)
   p->trapframe->fcc = 0;
 #endif
-  oldpagetable = p->mm->root;
-  oldmm = p->mm;
-  push_off();
+  // Drop live ownership before releasing the old turn, so its next task sees
+  // the right count when deciding whether it must flush the last mappings.
+  mm_live_put(oldmm);
   aspace_leave(oldmm);
   p->mm = newmm;
   aspace_init(p->mm,pagetable);
   aspace_enter(p->mm,p);
   newmm = 0;
-  pop_off();
   // 只有新镜像提交成功时才切换 ABI。
   p->syscall_abi = new_abi;
   p->mm->sz = sz;
@@ -607,11 +620,10 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   p->mm->linux_brk = sz;
   p->trapframe->epc = entry;     // 动态程序先进入解释器
   p->trapframe->sp = sp;         // initial stack pointer
-  mm_live_put(oldmm);
-  if (mm_put(oldmm)) {
-    proc_freepagetable(oldpagetable, oldsz);
-    kfree(oldmm);
-  }
+  pop_off();
+  mm_put(oldmm);
+  for (i = 0; i < nclosing; i++) fileclose(closing[i]);
+  proc_files_exec_discard(old_files);
   struct file *old_exe = p->exe_file;
   p->exe_file = new_exe;
   new_exe = 0;
@@ -632,6 +644,8 @@ bad:
   execclose(&file);
   if (in_op)
     end_op();
+  // Dropping the snapshot's last OFD references may sleep in inode teardown.
+  proc_files_exec_discard(new_files);
   if (new_exe) fileclose(new_exe);
   if (scripts) kfree(scripts);
   return error;

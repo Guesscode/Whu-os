@@ -41,7 +41,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 36、38、78、276 | `symlinkat`、`renameat`、`readlinkat`、`renameat2` | 通用链接与原生目录 / 文件原子 rename；renameat2 仅 0 / NOREPLACE，跨后端 EXDEV、下层迁移不支持 |
 | 48、79、88 | `faccessat`、`newfstatat`、`utimensat` | raw faccessat 旧三参 ABI；root 单用户检查、持久 mode/time、NOFOLLOW / EMPTY_PATH，见下节 |
 | 80、291 | `fstat`、`statx` | 转换原生 / ext4 元数据；`statx` 支持限定 path / fd / flags，不能外推完整身份、时间戳或文件系统能力 |
-| 93、94 | `exit`、`exit_group` | 结束当前唯一线程并截取低 8 位退出状态，无 Linux 线程组 |
+| 93、94 | `exit`、`exit_group` | 均结束当前task并截取低8位退出状态；无线程组，尚无真正组退出 |
 | 96、178 | `set_tid_address`、`gettid` | 尚无线程组：set_tid_address仅登记地址；gettid返回真实task TID。当前退出不清零登记地址、不提供futex唤醒 |
 | 101、115 | `nanosleep`、`clock_nanosleep` | 真实硬件时钟已逝时间判定，tick调度等待；不提前到期，信号返回EINTR与剩余时间，不随SA_RESTART重启 |
 | 113、169 | `clock_gettime`、`gettimeofday` | 使用启动时钟服务；`clock_gettime` 支持 realtime(0)、monotonic(1)、realtime_coarse(5)；5读取同一真实realtime源，睡眠仍仅0/1 |
@@ -88,7 +88,9 @@ rlimit设置/权限模型。Linux完整261会先读new并按其进程查找规�
 ### 描述符数量限制（阶段10）
 
 resource=7（RLIMIT_NOFILE）支持查询和设置本进程的soft/hard limit，初值均为NOFILE=128。
-fork复制两值，成功/失败exec保留；降低上限不关闭已有高编号fd，现有fd仍可读写/关闭。
+两值当前归files上下文：fork复制，CLONE_FILES连同fd表共享，尚非完整Linux进程级rlimit模型。
+成功/失败exec保留数值；成功exec解除files共享后独立持有副本。
+降低上限不关闭已有高编号fd，现有fd仍可读写/关闭。
 open/pipe/dup通过共同分配入口只选择小于soft的fd，耗尽返回EMFILE；dup3目标达到soft
 返回EBADF，F_DUPFD/F_DUPFD_CLOEXEC的起点达到soft返回EINVAL。正常原生分配也遵守该进程限制。
 
@@ -118,12 +120,16 @@ flags合法后，length0不访问buffer/不消费状态；其他请求最多真�
 启动路径不再新产生errno38，原clock调用及原断言保持。依据及限制见
 [兼容性决策](../adr/0006-linux-compatibility.md)，源码/实测绑定见[测试表](official-test-status.md)。
 
-`proc.cloexec[]` 是描述符独立的标志，fork 复制，普通 dup / F_DUPFD 清新描述符标志；
+`files_context.cloexec[]` 是描述符独立的标志，fork复制、CLONE_FILES共享整表；
+普通 dup / F_DUPFD 清新描述符标志；
 F_DUPFD_CLOEXEC、dup3(O_CLOEXEC)、pipe2(O_CLOEXEC) 设置新标志。
 F_SETFD 按 Linux 语义只保存低 FD_CLOEXEC 位，忽略未定义位；最低 fd 按完整参数检查，
 负数或越过 NOFILE 返回 EINVAL，合法范围无空槽返回 EMFILE。
-任何成功 exec（包括原生 / 私有目标）在全部可失败工作完成后关闭 CLOEXEC 描述符；
-失败 exec 保留 fd 和标志，关闭及槽重用清除标志。共享 file offset 不存放在此数组中。
+成功exec先提交私有files候选，再仅关闭自身CLOEXEC，普通fd仍引用原OFD；失败exec保留原共享表及标志。
+候选引用、旧表及被摘OFD的最终释放均避开mm不可调度提交区。该规则包括原生/私有目标。
+pipe先在表锁内预留两个空槽，用户结果复制成功后一次发布；失败仅撤销未发布预留，
+不按可能已被复用的fd号回收。普通分配跳过预留，dup3目标与预留冲突返回EBUSY。
+关闭及槽重用清除CLOEXEC标志。共享file offset不存放在此数组中。
 GETFL / SETFL 操作共享 open file description 的 status_flags；APPEND / NONBLOCK 对 dup / fork 可见。
 普通文件追加在每个现有日志分块的 inode 锁内重新取 EOF，大 write 不承诺整次原子。
 NONBLOCK 管道无数据 / 空间返回 EAGAIN，至多512字节 pipe writev 作为一次原子写；
@@ -132,9 +138,15 @@ NONBLOCK 管道无数据 / 空间返回 EAGAIN，至多512字节 pipe writev 作
 ## 信号、进程与可中断等待
 
 信号定点、旧回归与完整shell均有双架构实测；逐轮快照及最终候选结果见[阶段计划](../plans/README.md)。
-canonical action、mask和pending由proc.lock保护，fork继承action/mask、pending从空开始；
+action由引用sighand及其锁保护，mask/pending归task并由proc.lock保护；
+普通fork复制action/mask、pending从空开始，CLONE_SIGHAND仅在VM组合下共享action；
 成功exec重置caught处置、保留ignore/mask/pending、重置方言/临时状态，失败exec不改变它们。
 原生/私有ELF转入时同样清除旧Linux handler，不能按原调用者ABI跳入旧地址。
+
+共享mm仍以ticket串行执行。调度器放开task锁等票前持有mm引用，取得轮次后复核task身份、
+状态和mm；失效预留退票并释放引用。最后live task在可睡眠上下文清理VMA，最后mm引用
+仅释放普通用户页、页表与对象。exec在不可调度区更新最后live判断与mm切换，
+旧表/OFD的可睡眠释放延后；ticket等待继续服务现有远端TLB/icache应答。
 
 raw rt_sigaction标准为24字节handler/flags/mask，size=8；实际官方RV musl以SA_RESTORER
 明确声明32字节handler/flags/restorer/mask。默认standard24，已声明的RV进程仅查询时

@@ -1,4 +1,4 @@
-// Independent-mm Linux clone/TID and real ppoll readiness, without libc.
+// Linux clone/TID, shared-context lifetime and real ppoll readiness, without libc.
 #include "syscall_arch.h"
 #include "kernel/param.h"
 #include "kernel/linux_poll.h"
@@ -15,10 +15,31 @@ typedef unsigned long word;
 
 #if defined(__loongarch__)
 __asm__(".global _start\n_start:\n move $a0, $sp\n b task_entry\n");
+__asm__(".global task_clone_start\ntask_clone_start:\n"
+        " move $a2, $zero\n move $a3, $zero\n move $a4, $zero\n"
+        " li.d $a7, 220\n syscall 0\n bnez $a0, 1f\n"
+        " ld.d $t0, $sp, 0\n ld.d $a0, $sp, 8\n addi.d $sp, $sp, 16\n"
+        " jirl $ra, $t0, 0\n li.d $a0, 125\n li.d $a7, 94\n syscall 0\n"
+        "2: b 2b\n1: jirl $zero, $ra, 0\n");
 #else
 __asm__(".global _start\n_start:\n .option push\n .option norelax\n"
         " lla gp, __global_pointer$\n .option pop\n mv a0, sp\n tail task_entry\n");
+__asm__(".global task_clone_start\ntask_clone_start:\n"
+        " li a2, 0\n li a3, 0\n li a4, 0\n li a7, 220\n ecall\n"
+        " bnez a0, 1f\n ld t0, 0(sp)\n ld a0, 8(sp)\n addi sp, sp, 16\n"
+        " jalr t0\n li a0, 125\n li a7, 94\n ecall\n"
+        "2: j 2b\n1: ret\n");
 #endif
+
+// Only the parent returns through its old C frame. The child starts a fresh
+// function on the new stack; it never restores parent-frame locals after clone.
+long task_clone_start(word flags, word stack);
+static long start_worker(word flags, word stack, void (*entry)(word), word argument)
+{
+  word *frame=(word *)(stack-2*sizeof(word));
+  frame[0]=(word)entry;frame[1]=argument;
+  return task_clone_start(flags,(word)frame);
+}
 
 struct timespec64 { long sec, nsec; };
 struct pollfd64 { int fd; short events, revents; };
@@ -210,8 +231,8 @@ static void exec_tests(const char *self)
   }
   wait_child(child);CHECK(marker==0x1234abcd);
   CHECK(call(96,0,0,0,0,0,0)==parent);
-  // No shared mm/futex exists: these observations do not claim to inspect the
-  // internal clear_child_tid record, its exec reset, or an exit-time wakeup.
+  // These independent-mm observations do not inspect the internal clear_child_tid
+  // record, its exec reset, or an exit-time futex wakeup.
 }
 
 static void make_pipe(int ends[2])
@@ -398,8 +419,225 @@ static void shared_sighand_tests(const char *self)
   unmap_pages(stack,1);
 }
 
+static word argument_number(const char *s)
+{
+  word value=0;CHECK(*s);
+  for(;*s;s++) {
+    CHECK(*s>='0' && *s<='9' && value<=(~0UL-(*s-'0'))/10);
+    value=value*10+*s-'0';
+  }
+  return value;
+}
+
+static void shared_files_exec_tests(const char *self)
+{
+  int ends[2];make_pipe(ends);
+  CHECK(call(25,ends[0],2,1,0,0,0)==0); // F_SETFD(FD_CLOEXEC).
+  long child=clone_tid(17|CLONE_FILES,~0UL);CHECK(child>=0);
+  if(!child) {
+    char closed[24],retained[24];number(closed,ends[0]);number(retained,ends[1]);
+    char *args[]={(char *)self,"files-after-exec",closed,retained,0};
+    call(221,(word)self,(word)args,0,0,0,0);CHECK(0);
+  }
+  wait_child(child);
+  // The child closed CLOEXEC during exec and explicitly closed its retained
+  // writer afterwards. Neither action may remove either parent's shared slot.
+  CHECK(call(25,ends[0],1,0,0,0,0)==1);
+  CHECK(call(25,ends[1],1,0,0,0,0)==0);
+  CHECK(call(64,ends[1],(word)"E",1,0,0,0)==1);
+  char byte=0;CHECK(call(63,ends[0],(word)&byte,1,0,0,0)==1 && byte=='E');
+  close_file(ends[0]);close_file(ends[1]);
+
+  make_pipe(ends);CHECK(call(25,ends[0],2,1,0,0,0)==0);
+  child=clone_tid(17|CLONE_FILES,~0UL);CHECK(child>=0);
+  if(!child) {
+    char *bad[]={"/linux_task_missing_exec",0};
+    CHECK(call(221,(word)bad[0],(word)bad,0,0,0,0)==-2);
+    CHECK(call(25,ends[0],1,0,0,0,0)==1);
+    CHECK(call(25,ends[1],1,0,0,0,0)==0);
+    close_file(ends[1]);quit(0);
+  }
+  wait_child(child);
+  // Failed exec must keep the shared table: the child's later close is visible.
+  CHECK(call(25,ends[0],1,0,0,0,0)==1);
+  CHECK(call(25,ends[1],1,0,0,0,0)==-9);
+  CHECK(call(63,ends[0],(word)&byte,1,0,0,0)==0);close_file(ends[0]);
+}
+
+struct pipe_reuse_job { int fd, gate, rounds; };
+static void pipe_reuse_worker(word argument)
+{
+  const struct pipe_reuse_job *job=(void *)argument;
+  char byte;CHECK(call(63,job->gate,(word)&byte,1,0,0,0)==1);
+  for(int round=0;round<job->rounds;round++) {
+    long result;
+    do {
+      result=call(24,1,job->fd,0,0,0,0);
+      if(result==-16)CHECK(call(124,0,0,0,0,0,0)==0);
+    } while(result==-16); // A pipe2 reservation can legitimately win the slot.
+    CHECK(result==job->fd);
+    // A failed pipe2 may undo its own reservation, never this replacement.
+    CHECK(call(25,job->fd,1,0,0,0,0)==0);
+    close_file(job->fd);
+  }
+  quit(0);
+}
+
+static void pipe_rollback_round(int bad_pointer)
+{
+  int gate[2];make_pipe(gate);
+  word stack=map_pages(2);
+  int held[NOFILE],count=0;long fd;
+  while((fd=call(23,1,0,0,0,0,0))>=0) {
+    CHECK(count<NOFILE);held[count++]=fd;
+  }
+  CHECK(fd==-24 && count>=2 && held[count-1]==NOFILE-1 &&
+        held[count-2]==NOFILE-2);
+  const int reused=NOFILE-2;
+  close_file(reused);
+  if(bad_pointer)close_file(NOFILE-1);
+  struct pipe_reuse_job job={reused,gate[0],6000};
+  long child=start_worker(17|CLONE_FILES,stack+2*PAGE,pipe_reuse_worker,(word)&job);
+  CHECK(child>=0);
+  CHECK(call(64,gate[1],(word)"G",1,0,0,0)==1);
+  for(int round=0;round<job.rounds;round++) {
+    int output[2]={-101,-102};
+    long result=call(59,bad_pointer?~0UL:(word)output,0x80000,0,0,0,0);
+    if(bad_pointer)CHECK(result==-14 || result==-24);
+    else CHECK(result==-24 && output[0]==-101 && output[1]==-102);
+  }
+  wait_child(child);
+  // Refill exactly the vacated slots: no pipe fd may leak after either error.
+  CHECK(call(23,1,0,0,0,0,0)==reused);
+  if(bad_pointer)CHECK(call(23,1,0,0,0,0,0)==NOFILE-1);
+  CHECK(call(23,1,0,0,0,0,0)==-24);
+  for(int i=0;i<count;i++)close_file(held[i]);
+  close_file(gate[0]);close_file(gate[1]);unmap_pages(stack,2);
+  // Real data/EOF also checks pipe endpoints and allocation after the pressure.
+  int ends[2];make_pipe(ends);
+  CHECK(call(64,ends[1],(word)"R",1,0,0,0)==1);
+  char byte=0;CHECK(call(63,ends[0],(word)&byte,1,0,0,0)==1 && byte=='R');
+  close_file(ends[1]);CHECK(call(63,ends[0],(word)&byte,1,0,0,0)==0);
+  close_file(ends[0]);
+}
+
+static void pipe_rollback_tests(void)
+{
+  for(int bad_pointer=0;bad_pointer<2;bad_pointer++) {
+    // The controller owns a private table, while its worker shares that table
+    // in a different mm. They can enter the fd paths on different CPUs.
+    long child=clone_tid(17,~0UL);CHECK(child>=0);
+    if(!child){pipe_rollback_round(bad_pointer);quit(0);}
+    wait_child(child);
+  }
+}
+
+#define MM_LIFETIME_WORKERS 3
+struct mm_lifetime_job {
+  const char *self;word expected;volatile word seen;word file_marker;int exec;
+};
+static void mm_lifetime_worker(word argument)
+{
+  struct mm_lifetime_job *job=(void *)argument;
+  volatile word *file_marker=(void *)job->file_marker;
+  word ready=job->expected^1;
+  CHECK(job->seen==job->expected && *file_marker==job->expected);
+  *file_marker=ready;job->seen=ready;
+  for(int turn=0;turn<4;turn++) {
+    CHECK(job->seen==ready && *file_marker==ready);
+    CHECK(call(124,0,0,0,0,0,0)==0);
+  }
+  *file_marker=~job->expected;job->seen=~job->expected;
+  if(job->exec) {
+    char digits[24];number(digits,pid());
+    char *args[]={(char *)job->self,"after-exec",digits,0};
+    call(221,(word)job->self,(word)args,0,0,0,0);CHECK(0);
+  }
+  quit(0);
+}
+
+static void mm_lifetime_controller(const char *self, int round)
+{
+  word area=map_pages(1+2*MM_LIFETIME_WORKERS);
+  struct mm_lifetime_job *jobs=(void *)area;
+  char path[64];const char *prefix="/linux_task_mm_";
+  volatile char *path_bytes=path;
+  for(int i=0;prefix[i];i++)path_bytes[i]=prefix[i];
+  number(path+sizeof("/linux_task_mm_")-1,pid());
+  long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
+  word initial[MM_LIFETIME_WORKERS];
+  for(int i=0;i<MM_LIFETIME_WORKERS;i++)initial[i]=0x71640000UL+(word)round*MM_LIFETIME_WORKERS+i;
+  CHECK(call(64,fd,(word)initial,sizeof(initial),0,0,0)==sizeof(initial));
+  word file_page=call(222,0,PAGE,3,1,fd,0);CHECK(file_page<(word)-4095);
+  close_file(fd); // Only VMA references now keep the writable file open.
+  char digits[MM_LIFETIME_WORKERS][24],round_text[24];number(round_text,round);
+  char *args[]={(char *)self,"mm-after-exec",digits[0],digits[1],digits[2],path,round_text,0};
+  for(int i=0;i<MM_LIFETIME_WORKERS;i++) {
+    word marker=initial[i];
+    jobs[i].self=self;
+    jobs[i].expected=marker;
+    jobs[i].seen=marker;
+    jobs[i].file_marker=file_page+i*sizeof(word);
+    jobs[i].exec=i==MM_LIFETIME_WORKERS-1;
+    word stack=area+(1+2*(i+1))*PAGE;
+    long child=start_worker(17|CLONE_VM|CLONE_FILES|CLONE_FS|CLONE_SIGHAND,
+                            stack,mm_lifetime_worker,(word)&jobs[i]);
+    CHECK(child>=0);number(digits[i],child);
+  }
+  while(jobs[0].seen==jobs[0].expected)CHECK(call(124,0,0,0,0,0,0)==0);
+  CHECK(jobs[0].seen==(jobs[0].expected^1) || jobs[0].seen==~jobs[0].expected);
+  // This task leaves the shared mm. One sibling also execs, the others exit;
+  // the new image reaps every sibling before its controller can be reaped.
+  call(221,(word)self,(word)args,0,0,0,0);CHECK(0);
+}
+
+static void mm_lifetime_tests(const char *self)
+{
+  for(int round=0;round<24;round++) {
+    long child=clone_tid(17,~0UL);CHECK(child>=0);
+    if(!child)mm_lifetime_controller(self,round);
+    wait_child(child);
+  }
+}
+
+static void lifecycle_tests(const char *self, const char *selected)
+{
+  if(!selected || same(selected,"lifecycle") || same(selected,"lifecycle-files")) {
+    shared_files_exec_tests(self);print("linux_task: lifecycle files-exec PASS\n");
+  }
+  if(!selected || same(selected,"lifecycle") || same(selected,"lifecycle-pipe")) {
+    pipe_rollback_tests();print("linux_task: lifecycle pipe-rollback PASS\n");
+  }
+  if(!selected || same(selected,"lifecycle") || same(selected,"lifecycle-mm")) {
+    mm_lifetime_tests(self);print("linux_task: lifecycle mm-reap PASS\n");
+  }
+}
+
 void __attribute__((noreturn)) task_entry(word *initial)
 {
+  char **arguments=(void *)(initial+1);
+  if(initial[0]==4 && same(arguments[1],"files-after-exec")) {
+    int closed=argument_number(arguments[2]),retained=argument_number(arguments[3]);
+    CHECK(closed>=0 && closed<NOFILE && retained>=0 && retained<NOFILE && closed!=retained);
+    CHECK(call(25,closed,1,0,0,0,0)==-9);
+    CHECK(call(25,retained,1,0,0,0,0)==0);
+    close_file(retained);quit(0);
+  }
+  if(initial[0]==4+MM_LIFETIME_WORKERS && same(arguments[1],"mm-after-exec")) {
+    for(int i=0;i<MM_LIFETIME_WORKERS;i++)wait_child(argument_number(arguments[i+2]));
+    const char *path=arguments[2+MM_LIFETIME_WORKERS];
+    word round=argument_number(arguments[3+MM_LIFETIME_WORKERS]);
+    long fd=call(56,(word)-100,(word)path,0,0,0,0);CHECK(fd>=0);
+    word contents[MM_LIFETIME_WORKERS];
+    CHECK(call(63,fd,(word)contents,sizeof(contents),0,0,0)==sizeof(contents));
+    close_file(fd);
+    for(int i=0;i<MM_LIFETIME_WORKERS;i++)
+      CHECK(contents[i]==~(0x71640000UL+round*MM_LIFETIME_WORKERS+i));
+    // A stale last-live decision can leave the old VMA's mmap_refs behind.
+    fd=call(56,(word)-100,(word)path,0x202,0,0,0);CHECK(fd>=0);
+    close_file(fd);CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
+    quit(0);
+  }
   if(initial[0]==3) {
     const char *mode=(void *)initial[2], expected[]="after-exec";
     for(int i=0;i<sizeof(expected);i++)CHECK(mode[i]==expected[i]);
@@ -410,13 +648,19 @@ void __attribute__((noreturn)) task_entry(word *initial)
     CHECK(call(96,(word)&marker,0,0,0,0,0)==pid() && marker==0xabcdef01);
     CHECK(call(96,0,0,0,0,0,0)==pid());quit(0);
   }
-  CHECK(initial[0]==1);const char *argument=(void *)initial[1];char self[128];int n=0;
+  const char *selected=initial[0]==2?arguments[1]:0;
+  CHECK(initial[0]==1 || (initial[0]==2 &&
+        (same(selected,"lifecycle") || same(selected,"lifecycle-files") ||
+         same(selected,"lifecycle-pipe") || same(selected,"lifecycle-mm"))));
+  const char *argument=(void *)initial[1];char self[128];int n=0;
   if(argument[0]!='/')self[n++]='/';
   for(int i=0;;i++){CHECK(n<sizeof(self));self[n++]=argument[i];if(!argument[i])break;}
+  if(selected){lifecycle_tests(self,selected);print("linux_task: PASS lifecycle\n");quit(0);}
   tid_tests();tid_pointer_tests();exec_tests(self);
   print("linux_task: clone/TID PASS\n");
   poll_pipe_tests();poll_pointer_tests();poll_time_tests();
   shared_context_tests();
   shared_sighand_tests(self);
-  print("linux_task: PASS clone/TID/ppoll/shared-context/sighand\n");quit(0);
+  lifecycle_tests(self,0);
+  print("linux_task: PASS clone/TID/ppoll/shared-context/sighand/lifecycle\n");quit(0);
 }

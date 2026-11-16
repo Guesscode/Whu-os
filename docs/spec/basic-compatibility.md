@@ -49,8 +49,9 @@ basic 主要覆盖成功路径。映射读出字符串不证明全部 SHARED 写
 
 ## 实现范围与限制
 
-- Linux ABI、结构布局、fd/信号/错误码以[ABI 契约](syscall-abi.md)为准；当前 clone
-  仍是独立地址空间的 fork 形式，不提供共享 mm 线程或 futex。
+- Linux ABI、结构布局、fd/信号/错误码以[ABI 契约](syscall-abi.md)为准；普通fork仍复制地址空间，
+  clone已有受限共享mm/files/fs/sighand与TLS初始化。同mm的task仍串行执行，
+  CLONE_THREAD/TGID与futex尚未实现，不能当作完整pthread支持。
 - ELF/auxv/AT_RANDOM、解释器与执行文件身份见[装载契约](linux-dynamic-elf.md)；
   PRIVATE/SHARED、ext4 PRIVATE、FIXED、NONE 和 EOF 故障见[映射契约](linux-memory-mapping.md)。
 - 原生名称分量上限 62 字节、路径缓冲 128 字节及磁盘格式见[名称契约](native-filenames.md)。
