@@ -677,7 +677,7 @@ static word now(void)
   return (word)time.sec*1000000000UL+time.nsec;
 }
 
-#ifdef XV6_MMAP_FAULT_ONCE
+#ifdef XV6_MMAP_FAULT_COUNT
 struct exec_rollback_job {
   const char *self;
   int done_fd;
@@ -1190,13 +1190,19 @@ static void lifecycle_tests(const char *self, const char *selected)
 void __attribute__((noreturn)) task_entry(word *initial)
 {
   char **arguments=(void *)(initial+1);
-#ifdef XV6_MMAP_FAULT_ONCE
+#ifdef XV6_MMAP_FAULT_COUNT
   if(initial[0]==2 && same(arguments[1],"exec-rollback")) {
     exec_writeback_rollback_test(arguments[0],0);
     quit(0);
   }
   if(initial[0]==2 && same(arguments[1],"exec-race")) {
     exec_writeback_rollback_test(arguments[0],1);
+    quit(0);
+  }
+  if(initial[0]==2 && same(arguments[1],"exec-race-repeat")) {
+    for(int i=0;i<XV6_MMAP_FAULT_COUNT;i++)
+      exec_writeback_rollback_test(arguments[0],1);
+    print("linux_task: PASS exec_clone_race_rollback_repeat\n");
     quit(0);
   }
   if(initial[0]==4 && same(arguments[1],"thread-rollback-unexpected")) {

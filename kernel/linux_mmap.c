@@ -12,10 +12,31 @@
 #include "stat.h"
 
 #define SHARED_PAGES 128
-#ifdef XV6_MMAP_FAULT_ONCE
-// Private integration builds may fail the first shared-file flush to verify
-// rollback. This state and behavior do not exist in product builds.
-static int fail_first_shared_flush = 1;
+#ifdef XV6_MMAP_FAULT_COUNT
+// Private integration builds may fail a bounded number of shared-file flushes
+// to verify rollback and reuse. This behavior does not exist in product builds.
+#ifdef XV6_MMAP_FAULT_REPEAT
+static int shared_flush_attempt;
+#else
+static int shared_flush_failures_left = XV6_MMAP_FAULT_COUNT;
+#endif
+static int
+inject_shared_flush_failure(void)
+{
+#ifdef XV6_MMAP_FAULT_REPEAT
+  // Pair one injected exec failure with one successful cleanup writeback.
+  return (__atomic_fetch_add(&shared_flush_attempt, 1, __ATOMIC_ACQ_REL) & 1) == 0;
+#else
+  int remaining = __atomic_load_n(&shared_flush_failures_left, __ATOMIC_ACQUIRE);
+  while (remaining > 0) {
+    if (__atomic_compare_exchange_n(&shared_flush_failures_left, &remaining,
+                                    remaining - 1, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE))
+      return 1;
+  }
+  return 0;
+#endif
+}
 #endif
 static struct {
   struct spinlock lock; // index/slot reservation only; never held over I/O
@@ -151,8 +172,8 @@ static int
 flush_range(struct linux_vma *v, uint64 start, uint64 end)
 {
   if (!v->file || v->flags != LINUX_MAP_SHARED || !(v->prot & 2)) return 0;
-#ifdef XV6_MMAP_FAULT_ONCE
-  if (__atomic_exchange_n(&fail_first_shared_flush, 0, __ATOMIC_ACQ_REL))
+#ifdef XV6_MMAP_FAULT_COUNT
+  if (inject_shared_flush_failure())
     return -5;
 #endif
   struct inode *ip = v->file->ip;

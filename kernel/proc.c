@@ -1024,7 +1024,7 @@ kclone(uint64 child_stack, uint64 flags, int exit_signal, uint64 parent_tid,
   if (p->exe_file) np->exe_file = filedup(p->exe_file);
   proc_publish_vm(np);
 
-#ifdef XV6_MMAP_FAULT_ONCE
+#ifdef XV6_MMAP_FAULT_COUNT
   if (thread && parent_tid && parent_tid != ~0UL) {
     // The race probe passes a valid PARENT_SETTID slot as a private start
     // signal, ensuring the exec peer cannot begin before this exact point.
