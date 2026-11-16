@@ -118,6 +118,7 @@ static void concurrent_position(long fd)
 static void backend_edges(const char *directory)
 {
   int pipefd[2];CHECK(call(59,(word)pipefd,0,0,0,0,0)==0);
+  CHECK(call(82,pipefd[0],0,0,0,0,0)==-22&&call(83,pipefd[1],0,0,0,0,0)==-22);
   CHECK(preadfile(pipefd[0],buffer,1,0)==-29&&preadfile(pipefd[0],buffer,0,0)==-29);
   CHECK(preadfile(pipefd[1],buffer,1,0)==-9);closefile(pipefd[0]);closefile(pipefd[1]);
   long fd=openfile(directory,0x10000);CHECK(fd>=0);
