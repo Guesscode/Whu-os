@@ -342,6 +342,8 @@ QUIESCE后写入通知并等外部父进程确认。父进程观察到通知才�
 已静止、exec仍处于QUIESCE且尚未写回/提交时的失败回滚。双架构定向场景通过，默认无注入的双架构
 `linux_task,linux_signaltest,usertests -q`也通过，见E100/E101。该测试屏障只存在于私有fault构建。
 同一源码随后重跑16轮伪随机yield的exec/clone回滚压力，双架构通过，见E102。
+再增加`exec-race-cont-quiesce`：父进程在屏障确认QUIESCE后先发SIGSTOP，立即SIGCONT，再确认并放行exec；
+子组应在写回失败回滚后正常退出，不产生WUNTRACED停止事件。双架构场景及默认四核集成回归通过，见E103/E104。
 
 
 ### P3：futex、robust 与 pthread 原用例
