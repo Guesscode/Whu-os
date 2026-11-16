@@ -74,6 +74,7 @@ int linux_signal_notify_parent(struct proc *, int, int);
 void linux_signal_force(struct proc *, int, int, uint64);
 void linux_signal_deliver(struct proc *);
 int linux_signal_pending(struct proc *);
+int linux_signal_ignored(struct proc *, int);
 // 成功登记返回 0；可交付信号/原生 killed 返回 -EINTR，尚未登记 chan。
 int sleep_prepare_interruptible(void *);
 

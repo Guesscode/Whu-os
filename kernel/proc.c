@@ -1097,20 +1097,92 @@ linux_kill(int pid, int sig)
   if (pid <= 0) return -38;  // no process-group namespace yet
   int sender = proc_tgid(myproc());
   acquire(&wait_lock);
+  struct task_group *group = 0;
   for (struct proc *p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
-    if (p->state != UNUSED && p->state != USED && proc_tgid(p) == pid) {
-      int resumed = sig == LINUX_SIGCONT && p->state == STOPPED;
-      int result = sig ? linux_signal_queue_locked(p, sig, sender, 0, 0) : 0;
+    if (p->state != UNUSED && p->state != USED && p->group &&
+        p->group->tgid == pid) {
+      group = p->group;
       release(&p->lock);
-      if (!result && resumed) linux_signal_notify_parent(p, LINUX_CLD_CONTINUED, LINUX_SIGCONT);
-      release(&wait_lock);
-      return result;
+      break;
+    }
+    release(&p->lock);
+  }
+  if (!group) {
+    release(&wait_lock);
+    return -3;
+  }
+  if (!sig) {
+    release(&wait_lock);
+    return 0;
+  }
+  if (group->exiting) {
+    release(&wait_lock);
+    return 0;
+  }
+  if (group->tgid == 1 &&
+      (sig == LINUX_SIGKILL || sig == LINUX_SIGSTOP ||
+       linux_signal_disposition(group->leader, sig).handler == LINUX_SIG_DFL)) {
+    release(&wait_lock);
+    return -1;
+  }
+  if (sig == LINUX_SIGKILL) {
+    group->exiting = 1;
+    group->exit_status = 128 + sig;
+    group->exit_signum = sig;
+    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->group == group && p->state != UNUSED && p->state != USED &&
+          p->state != ZOMBIE) {
+        p->killed = 1;
+        p->signals.fatal_signum = sig;
+        p->chan = 0;
+        if (p->state == SLEEPING || p->state == STOPPED)
+          p->state = RUNNABLE;
+      }
+      release(&p->lock);
+    }
+    release(&wait_lock);
+    return 0;
+  }
+  int queued = 0;
+  struct proc *fallback = 0;
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->group == group && p->state != UNUSED && p->state != USED &&
+        p->state != ZOMBIE) {
+      if (!fallback) fallback = p;
+      if (!(p->signals.blocked & (1UL << (sig - 1)))) {
+        int result = linux_signal_queue_locked(p, sig, sender, 0, 0);
+        if (result < 0) {
+          release(&p->lock);
+          release(&wait_lock);
+          return result;
+        }
+        queued = 1;
+        release(&p->lock);
+        break;
+      }
+    }
+    release(&p->lock);
+  }
+  if (!queued && fallback) {
+    acquire(&fallback->lock);
+    if (!linux_signal_ignored(fallback, sig))
+      linux_signal_queue_locked(fallback, sig, sender, 0, 0);
+    release(&fallback->lock);
+  }
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->group == group && p->state != UNUSED && p->state != USED &&
+        p->state != ZOMBIE) {
+      p->chan = 0;
+      if (p->state == SLEEPING) p->state = RUNNABLE;
     }
     release(&p->lock);
   }
   release(&wait_lock);
-  return -3;
+  return 0;
 }
 
 // Per-CPU process scheduler.

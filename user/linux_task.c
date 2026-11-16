@@ -483,7 +483,8 @@ static void thread_group_tests(void)
   CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==(47<<8));
   close_file(block[1]);close_file(ready[0]);
 
-  // Group exit must wake a member blocked in the kernel and publish once.
+  // A process-directed fatal signal must reach the group and wake a member
+  // blocked in the kernel, then publish one process exit event.
   int held[2];make_pipe(held);
   child=clone_tid(17,~0UL);CHECK(child>=0);
   if(!child) {
@@ -492,12 +493,15 @@ static void thread_group_tests(void)
     long worker=start_thread_worker(thread_flags,child_area+2*PAGE,&child_job);
     CHECK(worker>0);
     while(!child_job.ready)CHECK(call(124,0,0,0,0,0,0)==0);
-    call(94,41,0,0,0,0,0);
-    CHECK(0);
+    for(;;)CHECK(call(124,0,0,0,0,0,0)==0);
   }
+  // Wait until the peer has entered its blocking read before signaling.
+  grace=(struct timespec64){0,100000000};
+  CHECK(call(101,(word)&grace,0,0,0,0,0)==0);
+  CHECK(call(129,child,15,0,0,0,0)==0); // kill(tgid, SIGTERM)
   int group_status=-1;
   CHECK(call(260,child,(word)&group_status,0,0,0,0)==child &&
-        group_status==(41<<8));
+        group_status==15); // Linux wait status reports the terminating signal.
   close_file(held[0]);close_file(held[1]);
 }
 static long poll_fds(struct pollfd64 *fds, word count, struct timespec64 *timeout)

@@ -152,6 +152,12 @@ ignored(struct linux_signals *s, int sig)
   return handler == LINUX_SIG_IGN || (handler == LINUX_SIG_DFL && default_ignored(sig));
 }
 
+int
+linux_signal_ignored(struct proc *p, int sig)
+{
+  return ignored(&p->signals, sig);
+}
+
 struct linux_sigaction
 linux_signal_disposition(struct proc *p, int sig)
 {
