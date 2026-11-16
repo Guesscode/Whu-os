@@ -446,7 +446,7 @@ static void thread_wait_worker(word argument)
   call(93,0,0,0,0,0,0);for(;;){}
 }
 struct thread_exec_job {
-  int gate_fd;
+  int gate_fd, ready_fd;
   long process_id, parent_id;
   const char *self;
   volatile int ready;
@@ -456,6 +456,10 @@ static void thread_exec_worker(word argument)
 {
   struct thread_exec_job *job=(void *)argument;
   job->ready=1;
+  if(job->ready_fd>=0) {
+    char started='r';
+    CHECK(call(64,job->ready_fd,(word)&started,1,0,0,0)==1);
+  }
   char token;
   CHECK(call(63,job->gate_fd,(word)&token,1,0,0,0)==1 && token=='x');
   char process[24],parent[24];
@@ -627,13 +631,41 @@ static void thread_exec_test(const char *self)
   int exec_gate[2];make_pipe(exec_gate);
   word exec_area=map_pages(2);
   struct thread_exec_job *exec_job=(void *)exec_area;
-  *exec_job=(struct thread_exec_job){exec_gate[0],owner,parent,self,0,0};
+  *exec_job=(struct thread_exec_job){exec_gate[0],-1,owner,parent,self,0,0};
   long exec_tid=start_thread_exec_worker(thread_flags,exec_area+2*PAGE,exec_job);
   CHECK(exec_tid>0 && exec_tid!=owner_tid);
   while(!exec_job->ready)CHECK(call(124,0,0,0,0,0,0)==0);
   CHECK(exec_job->tid==exec_tid);
   char token='x';CHECK(call(64,exec_gate[1],(word)&token,1,0,0,0)==1);
   for(;;)CHECK(call(124,0,0,0,0,0,0)==0);
+}
+
+static void thread_exec_dead_leader_test(const char *self)
+{
+  const word thread_flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|
+                          CLONE_THREAD|CHILD_SETTID|CHILD_CLEARTID;
+  int gate[2],ready[2];make_pipe(gate);make_pipe(ready);
+  long child=clone_tid(17,~0UL);CHECK(child>=0);
+  if(!child) {
+    close_file(gate[1]);close_file(ready[0]);
+    word exec_area=map_pages(2);
+    struct thread_exec_job *job=(void *)exec_area;
+    *job=(struct thread_exec_job){gate[0],ready[1],pid(),ppid(),self,0,0};
+    CHECK(start_thread_exec_worker(thread_flags,exec_area+2*PAGE,job)>0);
+    while(!job->ready)CHECK(call(124,0,0,0,0,0,0)==0);
+    call(93,31,0,0,0,0,0); // Leave the worker as the group's sole live task.
+    CHECK(0);
+  }
+  close_file(gate[0]);close_file(ready[1]);
+  char started=0;
+  CHECK(call(63,ready[0],(word)&started,1,0,0,0)==1 && started=='r');
+  struct timespec64 grace={0,50000000};
+  CHECK(call(101,(word)&grace,0,0,0,0,0)==0);
+  char token='x';CHECK(call(64,gate[1],(word)&token,1,0,0,0)==1);
+  int status=-1;
+  CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0);
+  print("linux_task: PASS de_thread_dead_leader\n");
+  close_file(gate[1]);close_file(ready[0]);
 }
 static long poll_fds(struct pollfd64 *fds, word count, struct timespec64 *timeout)
 { return call(73,(word)fds,count,(word)timeout,0,0,0); }
@@ -1079,7 +1111,10 @@ static void lifecycle_tests(const char *self, const char *selected)
   if(!selected || same(selected,"lifecycle") || same(selected,"lifecycle-mm")) {
     mm_lifetime_tests(self);print("linux_task: lifecycle mm-reap PASS\n");
   }
-  if(!selected || same(selected,"lifecycle")) thread_exec_test(self);
+  if(!selected || same(selected,"lifecycle")) {
+    thread_exec_dead_leader_test(self);
+    thread_exec_test(self);
+  }
 }
 
 void __attribute__((noreturn)) task_entry(word *initial)
