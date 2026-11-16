@@ -42,7 +42,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 48、79、88 | `faccessat`、`newfstatat`、`utimensat` | raw faccessat 旧三参 ABI；root 单用户检查、持久 mode/time、NOFOLLOW / EMPTY_PATH，见下节 |
 | 80、291 | `fstat`、`statx` | 转换原生 / ext4 元数据；`statx` 支持限定 path / fd / flags，不能外推完整身份、时间戳或文件系统能力 |
 | 93、94 | `exit`、`exit_group` | 结束当前唯一线程并截取低 8 位退出状态，无 Linux 线程组 |
-| 96、178 | `set_tid_address`、`gettid` | 独立mm / 单线程：登记clear_child_tid并返回真实pid，gettid等于pid；不提供共享线程或futex |
+| 96、178 | `set_tid_address`、`gettid` | 尚无线程组：set_tid_address仅登记地址；gettid返回真实task TID。当前退出不清零登记地址、不提供futex唤醒 |
 | 101、115 | `nanosleep`、`clock_nanosleep` | 真实硬件时钟已逝时间判定，tick调度等待；不提前到期，信号返回EINTR与剩余时间，不随SA_RESTART重启 |
 | 113、169 | `clock_gettime`、`gettimeofday` | 使用启动时钟服务；`clock_gettime` 支持 realtime(0)、monotonic(1)、realtime_coarse(5)；5读取同一真实realtime源，睡眠仍仅0/1 |
 | 116、179 | `syslog`、`sysinfo` | 真实printk ring、进程/内存/时钟/负载；syslog仅READ_ALL3与SIZE_BUFFER10 |
@@ -55,7 +55,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 174—177 | `getuid`、`geteuid`、`getgid`、`getegid` | 暴露既有单用户模型的真实固定root身份0；无身份setter、set-id exec或能力切换，不宣称多用户凭据 |
 | 214 | `brk` | 堆位于镜像 / 解释器 / 栈之后，增长上限 32 MiB；失败返回原 break |
 | 215 | `munmap` | 解除 mmap 区域，支持部分解除及区间拆分；不解除 ELF / 堆 / 栈 |
-| 220 | `clone` | 接受SIGCHLD及CHILD_SETTID/CLEARTID组合，复制独立地址空间；16字节对齐新栈，无CLONE_VM/线程；child_tid槽RV=a4、LA=a3 |
+| 220 | `clone` | 接受SIGCHLD及CHILD_SETTID/CLEARTID、SETTLS、VM、FILES、FS、SIGHAND的受限组合；SIGHAND要求VM，THREAD/TGID未实现；16字节对齐新栈；RV child_tid=a4/TLS=a3，LA child_tid=a3/TLS=a4 |
 | 221 | `execve` | 支持 path / argv / envp、ELF及最多4层有界shebang；保留路径/格式/权限/I/O/分配/参数错误，详见[ELF契约](linux-dynamic-elf.md#脚本与错误返回) |
 | 222 | `mmap` | 匿名PRIVATE、原生PRIVATE/SHARED、ext4 PRIVATE；支持受限MAP_FIXED、NONE及EOF洞，详见下节 |
 | 226 | `mprotect` | 真实修改已有用户页的NONE/R/RW/RX/RWX，预检、共享写回、VMA拆分及架构同步；契约见[页保护](elf-and-page-protection.md) |
@@ -158,8 +158,9 @@ STOPPED与continued事件在copyout成功后消费，原生wait仍返回原xstat
 正PID kill检查真实进程，signal0只探测；无进程返回ESRCH，PID1受保护，进程组尚不支持。
 
 独立mm clone在子forkret回用户前写4字节child_tid，忽略坏地址错误且保持Linux洞未映射。
-没有对应flag时忽略额外指针。clear_child_tid不从普通fork继承；set_tid_address仅登记，
-独立mm下Linux mm_release没有共享线程清零/唤醒，成功exec/exit重置登记，失败exec保留。
+没有对应flag时忽略额外指针。`CLONE_CHILD_CLEARTID` 与 `set_tid_address` 当前只记录
+退出清理地址；`exit` 会丢弃登记，但尚未将用户地址清零或唤醒 futex。成功exec重置登记，
+失败exec保留。完整清零、唤醒与共享线程生命周期仍是后续目标。
 
 wait、pipe、console、nanosleep和ppoll的用户等待原子检查pending再登记channel；
 信号在proc.lock下清channel并唤醒，内核FS/log等内部锁保持原有不可中断等待。

@@ -179,10 +179,10 @@ order0和batch作为基线，每CPU缓存是另一个候选，不能归因于“
 
 ### 9.1 先分清功能前提
 
-WHU的[sys_linux_clone](../../kernel/sysproc.c)只接受独立mm的fork形式及child-TID生命周期标志，
-[kclone/scheduler](../../kernel/proc.c)不提供CLONE_VM/THREAD。
-[mm.c](../../kernel/mm.c)明确基于同一用户mm无并行执行者，generation/迁移失效不是
-共享mm跨CPU并发的完整保证。当前没有pthread/futex功能基线。
+WHU的[sys_linux_clone](../../kernel/sysproc.c)当前接受受限的 `CLONE_VM/FILES/FS/SIGHAND`
+与 `CLONE_SETTLS` 子集，`kclone/scheduler` 允许共享 mm task，但通过 ticket 串行化用户态执行。
+`CLONE_THREAD`/TGID 与 futex 尚未实现；generation/迁移失效也不是共享 mm 并行执行的完整保证。
+当前没有完整 pthread/futex 功能基线。
 
 F7LY的`proc_manager.cc:2560`中clone经fork（`:2690`起）共享mm、fd/sighand等资源，
 在`:2599—2601`设置TLS；

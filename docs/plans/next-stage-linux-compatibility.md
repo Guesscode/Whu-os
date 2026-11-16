@@ -1,19 +1,21 @@
 # 下一步合作计划：共享mm线程与可写ext4
 
-状态：**原两线合作草案，尚未实施**。更新：2026-11-16。
+状态：**原两线合作草案，部分已实施**。更新：2026-11-16。
 后续实施顺序已由[ADR 0007](../adr/0007-follow-f7ly-sequence.md)与
 [代码编写计划](f7ly-followup-implementation.md)确定；本页保留接口、分工和资源细节，
 其中“并行”描述不再决定公共代码接线的先后。
 前置成果及当前代码见[阶段总结](README.md)；当前成绩只维护在[测试表](../spec/official-test-status.md)。
 阶段11的线程/futex与lwext4后端按第6节分工并行设计，公共接口统一整合；
-本机socket继续保留为阶段12的独立后续方案。以下契约均待实现，不能作为已有能力或测试成绩。
+本机socket继续保留为阶段12的独立后续方案。下文是原拟议接口与分工；部分前置已落地，
+准确实现范围和测试证据以[当前代码计划](f7ly-followup-implementation.md)为准。
 
 ## 1. 已有能力与剩余缺口
 
-当前仍是每task独立地址空间、单线程进程。clone只支持既有fork形态，gettid等于pid；
-set_tid_address登记地址但没有futex消费者，exit_group没有真正线程组。不能只放宽CLONE_VM
-标志就声称线程可用。真实文件、匿名/文件映射、普通信号、阻塞等待和双架构TLB服务已存在，
-但不能假定它们已经支持多个task同时访问同一mm或fd表。
+当前普通 fork 仍有独立地址空间；clone 已有基础 `CLONE_VM`、共享 files/fs/sighand、
+child-TID 生命周期及 `CLONE_SETTLS`。共享 mm 的用户执行以 ticket 串行化，`gettid` 是
+task TID，但 `CLONE_THREAD`/TGID、futex消费者及真正线程组 `exit_group` 尚未实现。
+不能只据共享地址空间或 TLS 初始化就声称完整 pthread 可用。真实文件、匿名/文件映射、
+普通信号、阻塞等待和双架构TLB服务已存在，但其并发语义仍按当前实现边界判断。
 
 musl每组合剩25个失败为23线程/futex与2socket。glibc另有额外futex消费者、libc契约/
 locale资源与会话模型差异。完整清单原5秒超时及细分身份保留；不能按名字跳过或加时取得PASS。

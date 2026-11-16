@@ -3,14 +3,17 @@
 本文定义[ADR 0007](../adr/0007-follow-f7ly-sequence.md)选定路线的验收契约。
 当前行为仍以[ABI](syscall-abi.md)、[映射](linux-memory-mapping.md)、
 [挂载](mount-resources.md)和[状态表](official-test-status.md)为准。
-目标以真实 libc/官方程序的调用参数核对；当前 `CLONE_VM` 有基础共享实现，
-完整线程组、sighand、TLS、futex 与 robust 仍未实现；不支持的组合保持明确错误。
+目标以真实 libc/官方程序的调用参数核对。当前已有基础 `CLONE_VM`、共享
+files/fs/sighand，以及独立 clone 子 task 的 `CLONE_SETTLS` 初步支持；完整
+线程组、futex 与 robust 仍未实现。不支持的组合保持明确错误。
 
 ## 1. 共享资源、线程组与 clone
 
-- `clone(220)` 由当前独立 mm 的 fork 子集扩展为已声明的
-  `CLONE_VM/FILES/FS/SIGHAND/THREAD` 组合。每个 task 有独立内核栈、
-  trapframe、TID 与 TLS；共享 mm、files、fs、sighand 分别持引用。
+- `clone(220)` 逐步从独立 mm 的 fork 子集扩展。当前接受 SIGCHLD、
+  CHILD_SETTID/CLEARTID、SETTLS、VM、FILES、FS、SIGHAND 的受限组合；
+  SIGHAND 要求 VM。`THREAD`/TGID 语义尚未实现。每个 task 有独立内核栈、
+  trapframe 和 TID；SETTLS 初始化子 task 的 TP。共享 mm、files、fs、sighand
+  分别持引用。
   `getpid` 返回 TGID，`gettid` 返回 TID；睡眠锁仍以唯一 task 身份判定拥有者。
 - fd 表内获取 OFD 引用后才解锁；close 先摘槽再释放，最后 put 可睡眠。
   CLOEXEC 属于 fd 槽，偏移与状态属于 OFD。cwd、exe、VMA 和后端对象各持有
@@ -22,7 +25,7 @@
   任一 CPU 撤销映射后，相关 CPU 确认 TLB 失效才释放物理页。
   用户拷贝、权限变更、fork 与文件映射不能看到已释放对象。
 
-验收：同组两个 task 共享内存与 fd，独立 TID/TLS 正确；并发 close/dup/read、
+验收：两个 task 共享内存与 fd，独立 TID/TLS 正确；并发 close/dup/read、
 fork/exec/exit、坏指针、OOM 和失败回滚无悬挂引用；RV/LA 多核反复运行。
 
 ## 2. futex、robust 与取消

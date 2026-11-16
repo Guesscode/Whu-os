@@ -1,6 +1,6 @@
 # 参照 F7LY 节奏的后续代码编写计划
 
-状态：实施中（P1 的 fd 引用与文件上下文共享已提交；P2 已完成 mm 所有权迁移及基础 `CLONE_VM` 共享，完整线程组仍未完成）。决策见[ADR 0007](../adr/0007-follow-f7ly-sequence.md)，
+状态：实施中（P1 的 fd 引用与文件上下文共享已提交；P2 已完成 mm 所有权迁移、基础 `CLONE_VM`、共享 sighand 与 `CLONE_SETTLS` 初步接线，完整线程组仍未完成）。决策见[ADR 0007](../adr/0007-follow-f7ly-sequence.md)，
 目标行为见[下一阶段规格](../spec/next-stage-functional-contract.md)。
 本计划以当前 `xv6-test` 源码为起点；每批开始先核对 HEAD、差异、官方盘与
 固定 Docker/QEMU 画像。F7LY 提交只提示推进顺序，不作为可复用测试结果。
@@ -89,9 +89,19 @@ fork 拷贝，最后引用在 exit 关闭槽位。双架构 `usertests -q` 通�
 均通过，日志为 `logs/run/smoke-docker-riscv-qemu-s6tT0RZl/` 与
 `logs/run/smoke-docker-loongarch-qemu-cUtpG6dM/`。
 
-目前仍缺 `CLONE_THREAD`/TGID、共享 sighand/TLS、exec/exit_group 对同组 task
-的语义、并行执行同一 mm（当前以 ticket 串行化）、坏指针与 OOM 交错的原始
-pthread 负载门槛；P2 尚未完成，P3 暂不开放。
+实施记录：`13cae64` 为共享 mm 的 clone 增加引用计数 sighand，并在 exec 前准备
+私有副本，只有 exec 成功才替换；`linux_task` 覆盖 handler 跨 task 可见，以及
+共享 sighand 的子 task exec 不改父 task handler。随后接通 `CLONE_SETTLS`：按
+RV/LA 各自 syscall 参数槽读取 TLS，并只为带 flag 的子 task 初始化 trapframe TP。
+`linux_task` 检查子 task 看到指定 TP、父 task TP 保持不变。最终无诊断输出源码快照
+双架构执行 `linux_task,usertests -q` 均通过，收据为
+`logs/run/smoke-docker-riscv-qemu-I07p0nGB/` 与
+`logs/run/smoke-docker-loongarch-qemu-aXakpc1X/`。调试迭代中曾出现等候
+`linux_task: PASS` 的超时；移除阶段诊断输出后，两架构最终整合回归通过。
+
+目前仍缺 `CLONE_THREAD`/TGID、`exec`/`exit_group` 对同组 task 的语义、并行执行
+同一 mm（当前以 ticket 串行化）、坏指针与 OOM 交错的原始 pthread 负载门槛；
+P2 尚未完成，P3 暂不开放。
 
 ### P3：futex、robust 与 pthread 原用例
 

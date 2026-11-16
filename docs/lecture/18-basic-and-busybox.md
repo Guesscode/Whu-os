@@ -87,20 +87,23 @@ fork 继承槽位标志；成功 exec 才关闭标记的槽，失败 exec 仍要
 
 ## 5. clone 可以支持 fork，却还不是线程
 
-当前[sys_linux_clone](../../kernel/sysproc.c)接受 SIGCHLD 退出通知及有限 child-TID 标志，
-进入[proc.c 的 kclone](../../kernel/proc.c)建立独立页表。普通私有内存被复制，fd 引用仍共享。
-教学例子：fork 前变量 x 为1，子进程将自己的 x 改成9，父进程的 x 仍为1；
-但两者通过继承的 fd 读取文件，会共同推进那份打开状态的偏移。
+当前[sys_linux_clone](../../kernel/sysproc.c)接受 SIGCHLD、有限 child-TID 标志、
+`CLONE_SETTLS` 及受限的 `CLONE_VM/FILES/FS/SIGHAND` 组合，进入
+[proc.c 的 kclone](../../kernel/proc.c)。普通 fork 仍复制私有地址空间；共享 fd 表时，
+close 对另一 task 可见，普通 read 仍按共享 OFD 推进偏移。共享 mm task 则看到同一用户内存，
+但其用户态通过 ticket 串行进入，尚不是完整并行线程。
 
 glibc 的 fork 可能请求 `CLONE_CHILD_SETTID`。这里写入的是4字节 PID，位置在子进程地址空间；
 子进程进入用户态前，`forkret()` 才执行该写入。坏指针按当前契约忽略写入错误，
 不能为了写 TID 擅自把原本未映射的洞补成内存。
-`set_tid_address` 和 `CLONE_CHILD_CLEARTID` 的登记也不能当成完整线程退出协议：
-当前没有共享 mm 线程和 futex，因此没有共享线程模型下的清零/唤醒能力。
+`set_tid_address` 和 `CLONE_CHILD_CLEARTID` 当前只记录清理地址；`exit` 丢弃登记，
+尚未把用户地址清零。`CLONE_SETTLS` 为子 task 设置架构 TP。它们仍不是完整线程退出
+协议：没有 `CLONE_THREAD`/TGID，也没有 futex 等待队列，因此 clear-child-TID 尚不能
+清零并唤醒 pthread_join 的等待者。
 
-`CLONE_VM`、`CLONE_FILES` 等共享模型尚未接入；文件映射的 `MAP_SHARED` 可以共享物理页，
-但不代表两个任务共享整张页表。相关边界见[ABI契约](../spec/syscall-abi.md)，
-复制与失败回收可结合[linux_task](../../user/linux_task.c)阅读。
+`CLONE_VM` 与文件映射 `MAP_SHARED` 是不同机制：前者共享整张页表和 VMA 元数据，后者只
+让独立地址空间中的映射共享后端物理页。相关边界见[ABI契约](../spec/syscall-abi.md)，
+clone、TID、TLS 与共享上下文场景可结合[linux_task](../../user/linux_task.c)阅读。
 wait4 也有自己的编码：正常退出7得到原始状态 `7 << 8`，信号终止则在低位记录信号号。
 shell 常把 SIGTERM 显示成143，那是 `128+15` 的 shell 表示，不能当成内核所有 wait 的返回值。
 

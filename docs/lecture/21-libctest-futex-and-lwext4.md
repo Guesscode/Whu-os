@@ -3,8 +3,8 @@
 [讲义目录](README.md) · [上一篇：libctest 与完整提交](20-libctest-and-online-feedback.md)
 
 本讲解释[ADR 0007](../adr/0007-follow-f7ly-sequence.md)为什么选择当前的后续顺序。
-前半部分解释已有的 `pread`、rename 和 libctest；后半部分的共享线程、futex 与
-lwext4 是**目标设计，尚未实现**。最新成绩只查[状态表](../spec/official-test-status.md)。
+`pread`、rename、基础共享 mm、clone、sighand 与 TLS 已有实现；futex、完整线程组
+及 lwext4 可写后端仍是目标设计。最新官方成绩只查[状态表](../spec/official-test-status.md)。
 
 ## 1. libctest 是什么，为什么适合当路标
 
@@ -38,9 +38,11 @@ A 可能永远睡下去。这叫丢失唤醒。地址本身也不足以标识等
 可能使用相同虚拟地址，但各自映射不同内存；key 还要包含相应 mm 或共享对象身份。
 超时、信号、退出和 unmap 会同时触碰队列，所以每一条路径都必须释放引用。
 
-当前源码在[sysproc.c](../../kernel/sysproc.c)的 `clone` 仍只接受 fork 形态，
-`set_tid_address` 只登记地址；futex 98 尚无分派。后续先形成共享 task，
-再按[目标规格](../spec/next-stage-functional-contract.md)实现等待与唤醒。
+当前 [sysproc.c](../../kernel/sysproc.c) 的 `clone` 接受受限的
+`CLONE_VM/FILES/FS/SIGHAND`、child-TID 生命周期 flag 和 `CLONE_SETTLS`。
+`set_tid_address` 登记清理地址，但退出尚无 futex 唤醒；futex 98 尚无分派。
+因此它们还不能支撑 glibc pthread 的 join/mutex 等完整同步路径。后续按
+[目标规格](../spec/next-stage-functional-contract.md)实现等待与唤醒。
 
 ## 3. pread 和 rename 解决的是两种不同问题
 
@@ -67,10 +69,11 @@ WHU-OS 已有原生 rename 与真实 exe pin；[sysfile.c](../../kernel/sysfile.
 ## 4. 为什么共享 VMA 和 clone 必须一起设计
 
 VMA 是进程记录的一段虚拟地址区间，包含权限、文件映射和偏移。
-现在 [linux_mmap.c](../../kernel/linux_mmap.c)按“一个进程独占自己的 mm”
-管理这些区间。普通 fork 复制地址空间；未来 `CLONE_VM` 则让两个 task
-**共用同一张页表和 VMA 集合**。只接受新 flag、却继续复制或分别修改 VMA，
-就会出现一边解除映射、另一边仍使用已释放物理页的情况。
+现在 [linux_mmap.c](../../kernel/linux_mmap.c)把页表、VMA 与 brk 放在引用计数的
+`mm_context` 中。普通 fork 复制地址空间；已实现的 `CLONE_VM` 让两个 task
+**共用同一张页表和 VMA 集合**。由于 TRAPFRAME 仍位于固定虚拟地址，当前用
+公平 ticket 让共享 mm 的 task 轮流进入用户态，并在切换时重绑 TRAPFRAME；
+这提供共享语义，但还不是并行线程执行。
 
 ```mermaid
 flowchart LR
@@ -79,10 +82,13 @@ flowchart LR
     M --> P["物理页和文件映射引用"]
 ```
 
-因此先让 mm 有明确的锁与引用，再为每个 task 建独立 trapframe、内核栈和
-TLS，最后开放合法 clone 组合。`munmap` 或 `mprotect` 改 PTE 后，还要让
+因此先让 mm 有明确的引用和同步，再为每个 task 建独立 trapframe 与内核栈；
+`CLONE_SETTLS` 会为子 task 设置架构 TP，但这不等同于实现 `CLONE_THREAD`、
+TGID、完整 libc TLS 生命周期或并行用户态执行。当前共享 sighand 也只在
+`CLONE_VM` 组合下开放，signal mask 仍属于每个 task。`munmap` 或 `mprotect` 改 PTE 后，还要让
 另一 CPU 确认 TLB 失效，才能回收旧物理页；只在本 CPU 刷新不够。
-共享 files/fs/sighand 又带来 fd、cwd 与信号对象的最后引用问题。
+共享 files/fs/sighand 又带来 fd、cwd 与信号对象的最后引用问题；这些上下文现已
+有引用生命周期，exec 的 sighand 替换也只在成功提交时生效。
 这些稳定后，futex 才能安全地把等待者绑定到正确的 task/mm。
 
 F7LY 的历史中先出现 futex 初稿，随后调整文件表、共享 VMA 和 clone；
