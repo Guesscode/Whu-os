@@ -371,22 +371,27 @@ static long
 linux_vector_io(int writing)
 {
   struct proc *p = myproc();
-  struct file *f;
   struct file_iovec *pages[FILE_IOV_MAX / FILE_IOV_PER_PAGE] = {0};
   uint64 addr, count_arg, sum = 0;
+  int fd;
   int count, allocated = 0;
   long result = 0;
+  argint(0, &fd);
   argaddr(1, &addr);
   argaddr(2, &count_arg);
-  if (argfd(0, 0, &f) < 0 || (writing ? !f->writable : !f->readable))
-    return -9; // EBADF
-  if (count_arg > FILE_IOV_MAX)
-    return -22; // EINVAL
+  struct file *f = proc_fdget(p, fd);
+  if (!f) return -9;
+  if (writing ? !f->writable : !f->readable) {
+    result = -9; goto out;
+  }
+  if (count_arg > FILE_IOV_MAX) {
+    result = -22; goto out;
+  }
   count = count_arg;
-  if (count == 0)
-    return 0;
-  if (addr > ~(uint64)0 - (uint64)count * sizeof(struct file_iovec))
-    return -14; // EFAULT
+  if (count == 0) goto out;
+  if (addr > ~(uint64)0 - (uint64)count * sizeof(struct file_iovec)) {
+    result = -14; goto out;
+  }
   for (int i = 0; i < count; i++) {
     int page = i / FILE_IOV_PER_PAGE;
     if (!pages[page]) {
@@ -412,6 +417,7 @@ linux_vector_io(int writing)
 out:
   for (int i = 0; i < allocated; i++)
     kfree(pages[i]);
+  fileclose(f);
   return result;
 }
 
@@ -430,13 +436,16 @@ sys_linux_writev(void)
 uint64
 sys_linux_lseek(void)
 {
-  struct file *f;
   uint64 delta;
-  int whence;
-  if (argfd(0, 0, &f) < 0) return -9;
+  int fd, whence;
+  argint(0, &fd);
+  struct file *f = proc_fdget(myproc(), fd);
+  if (!f) return -9;
   argaddr(1, &delta);
   argint(2, &whence);
-  return fileseek(f, (long)delta, whence);
+  long result = fileseek(f, (long)delta, whence);
+  fileclose(f);
+  return result;
 }
 
 uint64

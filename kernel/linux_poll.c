@@ -56,14 +56,16 @@ poll_scan(struct proc *p, struct linux_pollfd *fds, uint nfds)
     int fd = fds[i].fd;
     fds[i].revents = 0;
     if (fd < 0) continue;
-    if (fd >= NOFILE || !p->ofile[fd]) {
+    struct file *f = proc_fdget(p, fd);
+    if (!f) {
       fds[i].revents = LINUX_POLLNVAL;
     } else {
-      // No CLONE_FILES or shared-mm threads exist: this process's fd slots
-      // cannot change while its syscall sleeps. Backend state can change.
+      // A close may remove the slot while readiness is sampled. Keep the
+      // open file alive without holding a spinlock across backend probes.
       int mask = (ushort)fds[i].events |
                  LINUX_POLLERR | LINUX_POLLHUP | LINUX_POLLNVAL;
-      fds[i].revents = filepoll(p->ofile[fd]) & mask;
+      fds[i].revents = filepoll(f) & mask;
+      fileclose(f);
     }
     if (fds[i].revents) ready++;
   }
