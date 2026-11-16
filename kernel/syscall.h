@@ -31,6 +31,8 @@
 #define LINUX_SYS_fcntl       25
 #define LINUX_SYS_mkdirat     34
 #define LINUX_SYS_unlinkat    35
+#define LINUX_SYS_truncate    45
+#define LINUX_SYS_ftruncate   46
 #define LINUX_SYS_symlinkat    36
 #define LINUX_SYS_renameat     38
 #define LINUX_SYS_faccessat    48

@@ -504,6 +504,20 @@ bmap(struct inode *ip, uint bn)
   panic("bmap: out of range");
 }
 
+// Read-side lookup never allocates. This also makes zero-filled sparse ranges
+// created by ftruncate behave like regular file contents.
+static uint
+bmap_read(struct inode *ip, uint bn)
+{
+  if (bn < NDIRECT) return ip->addrs[bn];
+  bn -= NDIRECT;
+  if (bn >= NINDIRECT || !ip->addrs[NDIRECT]) return 0;
+  struct buf *bp = bread(ip->dev, ip->addrs[NDIRECT]);
+  uint addr = ((uint *)bp->data)[bn];
+  brelse(bp);
+  return addr;
+}
+
 // Truncate inode (discard contents).
 // Caller must hold ip->lock.
 void
@@ -535,6 +549,62 @@ itrunc(struct inode *ip)
   ip->size = 0;
   inode_time_now(ip, INODE_TIME_MTIME);
   iupdate(ip);
+}
+
+// Set a regular inode's size while inside a log operation and with ip->lock
+// held. Extension stays sparse. Shrinking releases blocks past EOF and clears
+// the retained block tail so a later extension cannot reveal old bytes.
+int
+itrunc_size(struct inode *ip, uint size)
+{
+  if (size > MAXFILE * BSIZE) return -27;
+  if (size == ip->size) return 0;
+  if (size < ip->size && size % BSIZE) {
+    uint addr = bmap_read(ip, size / BSIZE);
+    if (addr) {
+      struct buf *bp = bread(ip->dev, addr);
+      memset(bp->data + size % BSIZE, 0, BSIZE - size % BSIZE);
+      log_write(bp);
+      brelse(bp);
+    }
+  }
+
+  if (size < ip->size) {
+    uint keep = (size + BSIZE - 1) / BSIZE;
+    for (uint i = keep; i < NDIRECT; i++) {
+      if (ip->addrs[i]) {
+        bfree(ip->dev, ip->addrs[i]);
+        ip->addrs[i] = 0;
+      }
+    }
+    if (ip->addrs[NDIRECT]) {
+      struct buf *bp = bread(ip->dev, ip->addrs[NDIRECT]);
+      uint *addresses = (uint *)bp->data;
+      uint first_keep = keep > NDIRECT ? keep - NDIRECT : 0;
+      int changed = 0, any = 0;
+      for (uint i = 0; i < NINDIRECT; i++) {
+        if (i >= first_keep && addresses[i]) {
+          bfree(ip->dev, addresses[i]);
+          addresses[i] = 0;
+          changed = 1;
+        }
+        if (addresses[i]) any = 1;
+      }
+      if (any) {
+        if (changed) log_write(bp);
+        brelse(bp);
+      } else {
+        brelse(bp);
+        bfree(ip->dev, ip->addrs[NDIRECT]);
+        ip->addrs[NDIRECT] = 0;
+      }
+    }
+  }
+
+  ip->size = size;
+  inode_time_now(ip, INODE_TIME_MTIME);
+  iupdate(ip);
+  return 0;
 }
 
 // Actual allocation in stat's 512-byte units, including the indirect block.
@@ -588,9 +658,15 @@ readi(struct inode *ip, int user_dst, uint64 dst, uint off, uint n)
     int cached = linux_mmap_cached_read(ip, user_dst, dst, off, m);
     if (cached < 0) { tot = -1; break; }
     if (cached) continue;
-    uint addr = bmap(ip, off / BSIZE);
-    if (addr == 0)
-      break;
+    uint addr = bmap_read(ip, off / BSIZE);
+    if (addr == 0) {
+      static const char zero[BSIZE];
+      if (either_copyout(user_dst, dst, (char *)zero, m) < 0) {
+        tot = -1;
+        break;
+      }
+      continue;
+    }
     bp = bread(ip->dev, addr);
     m = min(n - tot, BSIZE - off % BSIZE);
     if (either_copyout(user_dst, dst, bp->data + (off % BSIZE), m) == -1) {

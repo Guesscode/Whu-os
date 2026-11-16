@@ -279,6 +279,19 @@ sys_linux_pwrite64(void)
 }
 
 uint64
+sys_linux_ftruncate(void)
+{
+  int fd;
+  uint64 size;
+  argint(0, &fd); argaddr(1, &size);
+  struct file *f = proc_fdget(myproc(), fd);
+  if (!f) return -9;
+  int result = filetruncate(f, size);
+  fileclose(f);
+  return result;
+}
+
+uint64
 sys_linux_close(void)
 {
   int fd;
@@ -575,6 +588,24 @@ linux_metadata_put(struct file *metadata)
     iput(metadata->ip);
     end_op();
   }
+}
+
+uint64
+sys_linux_truncate(void)
+{
+  char path[MAXPATH];
+  uint64 size;
+  if (argstr(0, path, sizeof(path)) < 0) return -14;
+  argaddr(1, &size);
+
+  struct file metadata;
+  int result = linux_metadata_at(LINUX_AT_FDCWD, path, 0, &metadata);
+  if (result) return result;
+  initsleeplock(&metadata.ext4_lock, "truncate path");
+  metadata.writable = 1; // Path operations run as the fixed root identity.
+  result = filetruncate(&metadata, size);
+  linux_metadata_put(&metadata);
+  return result;
 }
 
 static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid)

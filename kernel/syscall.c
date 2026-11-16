@@ -139,6 +139,8 @@ extern uint64 sys_linux_set_tid_address(void);
 extern uint64 sys_linux_root_id(void);
 extern uint64 sys_linux_pread64(void);
 extern uint64 sys_linux_pwrite64(void);
+extern uint64 sys_linux_truncate(void);
+extern uint64 sys_linux_ftruncate(void);
 extern uint64 sys_linux_gettimeofday(void);
 extern uint64 sys_linux_clock_gettime(void);
 extern uint64 sys_linux_nanosleep(void);
@@ -254,6 +256,8 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_getuid] = sys_linux_root_id,
   [LINUX_SYS_pread64] = sys_linux_pread64,
   [LINUX_SYS_pwrite64] = sys_linux_pwrite64,
+  [LINUX_SYS_truncate] = sys_linux_truncate,
+  [LINUX_SYS_ftruncate] = sys_linux_ftruncate,
   [LINUX_SYS_geteuid] = sys_linux_root_id,
   [LINUX_SYS_getgid] = sys_linux_root_id,
   [LINUX_SYS_getegid] = sys_linux_root_id,

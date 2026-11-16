@@ -51,6 +51,7 @@ long            filevector(struct file*, struct file_iovec**, int, int, int);
 int             fileread(struct file*, uint64, int n);
 int             filepread(struct file*, uint64, int, uint64);
 int             filepwrite(struct file*, uint64, int, uint64);
+int             filetruncate(struct file*, uint64);
 int             filestat(struct file*, uint64 addr);
 int             filewrite(struct file*, uint64, int n);
 
@@ -74,6 +75,7 @@ int             readi(struct inode*, int, uint64, uint, uint);
 void            stati(struct inode*, struct stat*);
 int             writei(struct inode*, int, uint64, uint, uint);
 void            itrunc(struct inode*);
+int             itrunc_size(struct inode*, uint);
 void            ireclaim(int);
 
 // kalloc.c

@@ -448,6 +448,37 @@ filepwrite(struct file *f, uint64 addr, int n, uint64 position)
 }
 
 int
+filetruncate(struct file *f, uint64 size)
+{
+  if (!f->writable) return -9;
+  if (size > 0x7fffffffffffffffUL) return -22;
+  if (acquiresleep_interruptible(&f->ext4_lock) < 0) return -LINUX_ERESTARTSYS;
+
+  int result;
+  if (f->type == FD_INODE) {
+    begin_op();
+    ilock(f->ip);
+    if (f->ip->type != T_FILE) result = -22;
+    else if (f->ip->mmap_refs) result = -16;
+    else if (size > MAXFILE * BSIZE) result = -27;
+    else result = itrunc_size(f->ip, (uint)size);
+    iunlock(f->ip);
+    end_op();
+  } else if (f->type == FD_FAT) {
+    linux_mount_lock(f->mount);
+    result = fat16_truncate(linux_mount_volume(f->mount), &f->fat_node, size);
+    linux_mount_unlock(f->mount);
+  } else if (f->type == FD_EXT4) {
+    result = -30;
+  } else {
+    result = -22;
+  }
+
+  releasesleep(&f->ext4_lock);
+  return result;
+}
+
+int
 filewrite(struct file *f, uint64 addr, int n)
 {
   if (n < 0) return -1;
