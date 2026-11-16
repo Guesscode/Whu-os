@@ -392,8 +392,8 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E88 | logs/run/smoke-docker-riscv-qemu-ixJgbn6k/ 与 logs/run/smoke-docker-loongarch-qemu-PlqldOdB/：线程组leader已退出后，存活非leader成功exec；验证 `de_thread_dead_leader` 标记、原父进程wait状态为0及 `linux_run` 退出码为0 |
 | E89 | logs/run/smoke-docker-riscv-qemu-xVGxOnEy/ 与 logs/run/smoke-docker-loongarch-qemu-K60lviTN/：`XV6_MMAP_FAULT=once` 私有构建注入首次共享映射写回EIO；`linux_task exec-rollback`验证exec返回EIO、peer从阻塞read恢复、旧映射可用、后续munmap写回和文件读回成功。不是产品构建测试 |
 | E90 | logs/run/smoke-docker-riscv-qemu-ORjrvrrd/ 与 logs/run/smoke-docker-loongarch-qemu-tcaTkDcQ/：当前源码注入关闭的默认构建，双架构四核 `linux_task,linux_signaltest,usertests -q` 回归 |
-| E91 | logs/run/smoke-docker-riscv-qemu-DsmYtvZP/ 与 logs/run/smoke-docker-loongarch-qemu-T3rS7KuU/：私有调度切点使THREAD候选在准备完成后遇到exec PREP门闩；断言clone返回EAGAIN且候选未运行/未写child TID，exec共享映射写回注入EIO后peer恢复并保留旧组 |
-| E92 | logs/run/smoke-docker-riscv-qemu-ODkA48uI/ 与 logs/run/smoke-docker-loongarch-qemu-hmktTQh6/：当前源码关闭私有fault/hook的默认构建，双架构四核 `linux_task,linux_signaltest,usertests -q` 回归 |
+| E91 | logs/run/smoke-docker-riscv-qemu-AdGIMGCx/ 与 logs/run/smoke-docker-loongarch-qemu-ewkW3SCQ/：parent-TID标记选择私有调度切点，使THREAD候选在准备完成后遇到exec PREP门闩；断言clone返回EAGAIN且候选未运行/未写child TID，exec共享映射写回注入EIO后peer恢复并保留旧组 |
+| E92 | logs/run/smoke-docker-riscv-qemu-s3V3hBm1/ 与 logs/run/smoke-docker-loongarch-qemu-mOejrRpJ/：当前源码关闭私有fault/hook的默认构建，双架构四核 `linux_task,linux_signaltest,usertests -q` 回归 |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。

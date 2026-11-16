@@ -309,8 +309,8 @@ exec验收，检查exec后`pid==tid==原TGID`且`ppid`不变，并用`linux_run`
 证据见E88。该批成功路径证据未覆盖写回失败回滚、并发clone/exec定向竞态及更复杂的信号/停止交错；写回失败回滚随后由第六片单独验收。
 
 G4第六片增加仅用于私有回归构建的`XV6_MMAP_FAULT=once`编译期开关：第一个共享文件映射写回
-返回EIO；`exec-race`模式还在第二个THREAD候选完成准备后停在发布前，直到exec peer取得PREP门闩，
-再让候选走真实拒绝/回收路径。没有guest syscall，默认产品构建不含注入或调度逻辑。
+返回EIO；`exec-race`模式由测试专用的parent-TID标记选择切点，在THREAD候选完成准备后停在发布前，
+直到exec peer取得PREP门闩，再让候选走真实拒绝/回收路径。没有guest syscall，默认产品构建不含注入或调度逻辑。
 `linux_task exec-rollback`令非leader在peer阻塞于pipe read时exec；断言返回`-EIO`、组身份和旧映射
 保留、被协调中断的peer恢复后完成read、线程正常退出，随后第二次写回成功且文件读回更新字节。
 RISC-V/LoongArch私有注入构建通过，见E89。`linux_task exec-race`再断言候选返回`EAGAIN`且
