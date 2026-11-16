@@ -50,6 +50,12 @@
 通过门槛：受控 fdget/close/dup 交错，fork/exec 失败回收，原 fd/文件专项、
 双架构 basic/BusyBox 无回退。P1 是 P2/P3 与新后端公共接线的前置。
 
+实施记录：`524627f` 已把 fd 槽和 NOFILE 限额移入独立 files 对象；普通
+fork 拷贝，最后引用在 exit 关闭槽位。双架构 `usertests -q` 通过；RISC-V
+官方盘的原 basic 清单 64/64、限定的 BusyBox 消费者 8/8 通过，收据在
+`logs/run/files-original-GxKqjMkx/`。这 8 项不是完整 BusyBox 套件。
+共享 files、fs/cwd、sighand 仍未开放，P1 门槛尚未满足。
+
 ### P2：共享 mm、独立 task 与 clone
 
 主要文件：`kernel/proc.*`、`vm.c`、`linux_mmap.*`、`exec.c`、`trap.c`、
