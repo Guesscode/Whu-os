@@ -356,6 +356,11 @@ QUIESCE后写入通知并等外部父进程确认。父进程观察到通知才�
 均通过，见E109/E110。该项覆盖一类普通进程信号；实时信号排队、成功exec时停止/继续及多个同时pending信号
 仍需单独核验，不代表G4已完成。
 
+随后增加成功exec中的停止/继续交错：在同一精确QUIESCE屏障发送SIGSTOP，exec提交后父进程观察WUNTRACED，
+发送SIGCONT并观察WCONTINUED，最终检查新镜像的TGID/TID/父关系并正常退出。线程父PID由组leader预先记录，
+避免把线程自身`getppid()`返回的线程组ID误当进程父ID。与SIGUSR1成功提交场景一起双架构通过，默认四核
+`linux_task,linux_signaltest,usertests -q`也通过，见E111/E112。SIGTERM/致命信号和多路pending组合仍需验收。
+
 
 ### P3：futex、robust 与 pthread 原用例
 
