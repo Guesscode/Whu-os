@@ -284,6 +284,11 @@ EFAULT、ENOEXEC等错误；有效镜像候选仍返回EAGAIN并走统一回滚�
 “leader已退、非leader成为唯一live成员”直接exec，因为它仍需de_thread身份移交。双架构四核集成证据见E83；
 可恢复QUIESCING、peer离场与成功提交尚未实现，不能据此宣称G4完成。
 
+G4第二片准备将旧映射写回与销毁拆成两个操作：`linux_mmap_writeback`只执行所有共享VMA的写回，
+`linux_mmap_clear(p, 0)`单独撤销映射。现有单线程exec仍在写回成功后立即清理，故本片不改变
+用户可见行为；事务实现可在QUIESCING阶段先写回，保留失败回滚所需的旧映射。双架构四核
+`linux_task,linux_signaltest,usertests -q`集成回归通过，见E84。de_thread状态机仍未接入。
+
 
 ### P3：futex、robust 与 pthread 原用例
 
