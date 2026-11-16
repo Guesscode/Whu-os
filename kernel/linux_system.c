@@ -473,9 +473,12 @@ sys_linux_prlimit64(void)
   // automatic growth. Legacy private ELF stacks can be smaller. This query
   // reports the policy, not allocated bytes or arbitrary mmap-backed stacks.
   uint64 cap = (uint64)LINUX_USERSTACK * PGSIZE;
-  struct linux_rlimit64 limit = resource == 3 ?
-    (struct linux_rlimit64){cap, cap} :
-    (struct linux_rlimit64){p->nofile_cur, p->nofile_max};
+  struct linux_rlimit64 limit = {cap, cap};
+  if (resource == 7) {
+    acquire(&p->lock);
+    limit = (struct linux_rlimit64){p->nofile_cur, p->nofile_max};
+    release(&p->lock);
+  }
   struct linux_rlimit64 requested;
   if (newaddr) {
     // Snapshot before output, including aliased input/output buffers. Validate
@@ -484,13 +487,19 @@ sys_linux_prlimit64(void)
                sizeof(requested)) < 0) return -14;
     if (requested.current > requested.maximum) return -22;
     // No CAP_SYS_RESOURCE support: a lowered hard limit cannot be raised.
-    if (requested.maximum > NOFILE || requested.maximum > p->nofile_max) return -1;
+    if (requested.maximum > NOFILE || requested.maximum > limit.maximum) return -1;
   }
   if (oldaddr && copyout(p->pagetable, p->sz, oldaddr,
                          (char *)&limit, sizeof(limit)) < 0) return -14;
   if (newaddr) {
+    acquire(&p->lock);
+    if (requested.maximum > p->nofile_max) {
+      release(&p->lock);
+      return -1;
+    }
     p->nofile_cur = requested.current;
     p->nofile_max = requested.maximum;
+    release(&p->lock);
   }
   return 0;
 }
