@@ -190,6 +190,11 @@ anonymous_tests(void)
   CHECK(call(222,0,PAGE,3,0x32,-1,0)==-22);
   word a=anon(3*PAGE,3); CHECK(valid(a));
   volatile char *p=(void *)a;
+  word discard=anon(2*PAGE,3); CHECK(valid(discard));
+  volatile char *d=(void *)discard; d[0]='X'; d[PAGE]='Y';
+  CHECK(call(233,discard,2*PAGE,4,0,0,0)==0 && d[0]==0 && d[PAGE]==0);
+  CHECK(call(233,discard,2*PAGE,0,0,0,0)==-22);
+  CHECK(unmap(discard,2*PAGE)==0);
   p[0]='A'; p[PAGE]='B'; p[2*PAGE]='C';
   CHECK(unmap(a+1,PAGE)==-22 && unmap(a,0)==-22);
   CHECK(unmap(a+PAGE,1)==0);
