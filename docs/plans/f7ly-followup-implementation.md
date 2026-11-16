@@ -1,6 +1,6 @@
 # 参照 F7LY 节奏的后续代码编写计划
 
-状态：实施中（P1 的 fd 引用迁移已提交；共享上下文尚未完成）。决策见[ADR 0007](../adr/0007-follow-f7ly-sequence.md)，
+状态：实施中（P1 的 fd 引用迁移与 `CLONE_FS`/`CLONE_FILES` 共享已提交；P2 共享 mm 尚未开始）。决策见[ADR 0007](../adr/0007-follow-f7ly-sequence.md)，
 目标行为见[下一阶段规格](../spec/next-stage-functional-contract.md)。
 本计划以当前 `xv6-test` 源码为起点；每批开始先核对 HEAD、差异、官方盘与
 固定 Docker/QEMU 画像。F7LY 提交只提示推进顺序，不作为可复用测试结果。
@@ -48,13 +48,22 @@
    CLOEXEC 维持原语义。
 
 通过门槛：受控 fdget/close/dup 交错，fork/exec 失败回收，原 fd/文件专项、
-双架构 basic/BusyBox 无回退。P1 是 P2/P3 与新后端公共接线的前置。
+双架构 basic/BusyBox 无回退。共享 FS/FILES 的 clone 语义须由真实父子生命周期
+验证；P1 是 P2/P3 与新后端公共接线的前置。
 
 实施记录：`524627f` 已把 fd 槽和 NOFILE 限额移入独立 files 对象；普通
 fork 拷贝，最后引用在 exit 关闭槽位。双架构 `usertests -q` 通过；RISC-V
 官方盘的原 basic 清单 64/64、限定的 BusyBox 消费者 8/8 通过，收据在
-`logs/run/files-original-GxKqjMkx/`。这 8 项不是完整 BusyBox 套件。
-共享 files、fs/cwd、sighand 仍未开放，P1 门槛尚未满足。
+`logs/run/files-original-GxKqjMkx/`。这 8 项不是完整 BusyBox 套件；这些结果
+记录的是 `524627f` 时的状态，不覆盖后续共享语义。
+
+实施记录：`9c88215` 接通 `CLONE_FILES` 与 `CLONE_FS` 的引用共享，并把 cwd
+状态访问移到 `fs_context` 锁下；`user/linux_task` 用子进程关闭父表 fd、子进程
+切换 cwd 后由父进程观察的场景验证共享语义。RV 与 LoongArch 的 `linux_task`
+和完整 `usertests -q` 通过，收据分别在
+`logs/run/smoke-docker-riscv-qemu-fShlnGvM/` 与
+`logs/run/smoke-docker-loongarch-qemu-FMnZ1bhi/`。目前未共享 sighand，且
+`CLONE_VM` 仍明确拒绝；故这是 P1 的共享文件上下文切片，不代表 P2 已完成。
 
 ### P2：共享 mm、独立 task 与 clone
 
