@@ -221,6 +221,14 @@ static void bad_child_pointer(word address, word hole)
   wait_child(child);
 }
 
+static void bad_parent_pointer(word address)
+{
+  long child=clone_parent_tid(17|CLONE_PARENT_SETTID,0,address,~0UL,~0UL);
+  CHECK(child>=0);
+  if(!child)quit(0);
+  wait_child(child);
+}
+
 static void tid_pointer_tests(void)
 {
   word base=map_pages(3);
@@ -244,6 +252,12 @@ static void tid_pointer_tests(void)
     quit(0);
   }
   wait_child(child);CHECK(read_bytes(cross,4)==0x5a5a5a5a);
+  bad_parent_pointer(0);bad_parent_pointer(1);bad_parent_pointer(~0UL);
+  bad_parent_pointer(base+PAGE+32); // The destination page is read-only.
+  CHECK(read_bytes(base+PAGE+32,4)==0x5a5a5a5a);
+  CHECK(protect(base+2*PAGE,PAGE,0)==0);
+  bad_parent_pointer(base+2*PAGE-2); // Copy crosses into PROT_NONE.
+  CHECK(protect(base+2*PAGE,PAGE,3)==0);
   CHECK(call(96,base+PAGE+32,0,0,0,0,0)==pid());
   CHECK(read_bytes(base+PAGE+32,4)==0x5a5a5a5a);
   unmap_pages(base+PAGE,1);
