@@ -296,6 +296,18 @@ robust/futex join、组级wait普通子进程的所有竞态或多成员exec。
 - RISC-V：`logs/run/smoke-docker-riscv-qemu-CntBD236/`
 - LoongArch：`logs/run/smoke-docker-loongarch-qemu-YhNKQGIO/`
 
+### E81：G3 组 pending 与 STOP/CONT 状态
+
+新增全组屏蔽SIGUSR1场景：父进程以TGID发送信号，子组通过`rt_sigpending`观察组pending，
+解除屏蔽后按预期以SIGUSR1终止；新增多成员SIGSTOP场景，wait只在全组停止后收到一个停止状态，
+SIGCONT恢复组并报告继续状态，随后SIGKILL能结束全组。双架构四核
+`linux_task lifecycle,linux_signaltest,usertests -q`通过。task退出迁移逻辑已实现，
+但没有专门制造“已选task在交付前退出”的竞态；clone与组停止交错、SIGTSTP/TTIN/TTOU handler组合及
+组级`rt_sigtimedwait`专门用例也未覆盖。
+
+- RISC-V：`logs/run/smoke-docker-riscv-qemu-BibXKEWk/`
+- LoongArch：`logs/run/smoke-docker-loongarch-qemu-NrzItud0/`
+
 ## 项目回归与证据入口
 
 本轮E66：双架构4CPU的`linux_task lifecycle`、`linux_fd`、`linux_vm`、`linux_signaltest`与
@@ -350,6 +362,7 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E78 | logs/run/smoke-docker-riscv-qemu-cESkeXig/ 与 logs/run/smoke-docker-loongarch-qemu-VAHuBQB7/：Linux致命task退出接入`kexit_group`及四核`linux_task,linux_signaltest,usertests -q` |
 | E79 | logs/run/smoke-docker-riscv-qemu-6HlYHvh8/ 与 logs/run/smoke-docker-loongarch-qemu-SIICPMEJ/：多成员THREAD共享TGID、leader先退/末成员wait回收、exit_group唤醒peer及四核集成回归 |
 | E80 | logs/run/smoke-docker-riscv-qemu-CntBD236/ 与 logs/run/smoke-docker-loongarch-qemu-YhNKQGIO/：`kill(tgid,SIGTERM)`唤醒线程组阻塞成员、SIGTERM wait状态及双架构四核集成回归 |
+| E81 | logs/run/smoke-docker-riscv-qemu-BibXKEWk/ 与 logs/run/smoke-docker-loongarch-qemu-NrzItud0/：组pending屏蔽/查询/解除屏蔽、SIGSTOP全组停止/单次wait事件、SIGCONT恢复及SIGKILL回归 |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。

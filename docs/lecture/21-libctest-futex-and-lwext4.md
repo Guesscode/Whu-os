@@ -96,6 +96,12 @@ TGID、完整 libc TLS 生命周期或并行用户态执行。当前共享 sigha
 有引用生命周期，exec 的 sighand 替换也只在成功提交时生效。
 这些稳定后，futex 才能安全地把等待者绑定到正确的 task/mm。
 
+线程组的信号也分两个层次：`kill(tgid, sig)`面对整个进程，内核先选择一个未屏蔽信号的成员；
+如果大家都屏蔽它，信号留在组pending里，之后由解除屏蔽的成员接收。task退出前会把尚未交付的
+进程来源信号迁回组pending，避免线程退出吞掉进程信号。SIGKILL终止全组；默认停止信号要等所有
+成员停止后才向父进程报告一次，SIGCONT再恢复全组。这里不能把“共用 sighand”误解为“所有信号状态
+都共用”：mask仍是task私有，futex等待与pthread join还没有实现。
+
 F7LY 的历史中先出现 futex 初稿，随后调整文件表、共享 VMA 和 clone；
 其早期 clone 提交明确写着 untest。我们参考其发现的问题与推进方向，
 不把提交顺序当成可直接照抄的正确实现。批次见[代码计划](../plans/f7ly-followup-implementation.md)。
