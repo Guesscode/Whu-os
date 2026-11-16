@@ -677,6 +677,58 @@ static word now(void)
   return (word)time.sec*1000000000UL+time.nsec;
 }
 
+#ifdef XV6_MMAP_FAULT_ONCE
+struct exec_rollback_job {
+  const char *self;
+  int done_fd;
+  volatile long result;
+  volatile long tid;
+};
+static void exec_rollback_worker(word argument)
+{
+  struct exec_rollback_job *job=(void *)argument;
+  char process[24],parent[24];
+  number(process,(word)pid());number(parent,(word)ppid());
+  char *args[]={(char *)job->self,"thread-rollback-unexpected",process,parent,0};
+  job->result=call(221,(word)job->self,(word)args,0,0,0,0);
+  char done='d';
+  CHECK(call(64,job->done_fd,(word)&done,1,0,0,0)==1);
+  call(93,0,0,0,0,0,0);for(;;){}
+}
+
+static void exec_writeback_rollback_test(const char *self)
+{
+  const char *path="/linux_task_exec_rollback";
+  long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
+  char original='A';CHECK(call(64,fd,(word)&original,1,0,0,0)==1);
+  word file=call(222,0,PAGE,3,1,fd,0);CHECK(file<(word)-4095);
+  close_file(fd);
+  *(volatile char *)file='O';
+
+  int ends[2];make_pipe(ends);
+  long owner_pid=pid(),owner_tid=tid();
+  word area=map_pages(1);
+  struct exec_rollback_job *job=(void *)area;
+  *job=(struct exec_rollback_job){self,ends[1],0,0};
+  const word flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|
+                   CLONE_THREAD|CHILD_SETTID|CHILD_CLEARTID;
+  word *frame=(word *)(area+PAGE-2*sizeof(word));
+  frame[0]=(word)exec_rollback_worker;frame[1]=(word)job;
+  CHECK(task_clone_tid_start(flags,(word)frame,(word)&job->tid)>0);
+  char done=0;
+  CHECK(call(63,ends[0],(word)&done,1,0,0,0)==1 && done=='d');
+  CHECK(job->result==-5 && pid()==owner_pid && tid()==owner_tid);
+  while(job->tid)CHECK(call(124,0,0,0,0,0,0)==0);
+  CHECK(*(volatile char *)file=='O');
+  unmap_pages(file,1); // A second writeback must succeed after the injected EIO.
+  fd=call(56,(word)-100,(word)path,0,0,0,0);CHECK(fd>=0);
+  char persisted=0;CHECK(call(63,fd,(word)&persisted,1,0,0,0)==1 && persisted=='O');
+  close_file(fd);CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
+  close_file(ends[0]);close_file(ends[1]);
+  print("linux_task: PASS exec_writeback_rollback\n");
+}
+#endif
+
 static void poll_pipe_tests(void)
 {
   int ends[2];make_pipe(ends);struct timespec64 zero={0,0};
@@ -1120,6 +1172,16 @@ static void lifecycle_tests(const char *self, const char *selected)
 void __attribute__((noreturn)) task_entry(word *initial)
 {
   char **arguments=(void *)(initial+1);
+#ifdef XV6_MMAP_FAULT_ONCE
+  if(initial[0]==2 && same(arguments[1],"exec-rollback")) {
+    exec_writeback_rollback_test(arguments[0]);
+    quit(0);
+  }
+  if(initial[0]==4 && same(arguments[1],"thread-rollback-unexpected")) {
+    print("linux_task: FAIL exec_writeback_rollback exec unexpectedly succeeded\n");
+    quit(1);
+  }
+#endif
   if(initial[0]==4 && same(arguments[1],"thread-after-exec")) {
     long expected=argument_number(arguments[2]);
     long parent=argument_number(arguments[3]);
