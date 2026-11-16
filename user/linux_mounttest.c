@@ -184,6 +184,18 @@ static void file_operations(void)
   memset(contents,99,2194);read_bytes(fd,contents,2194);
   for(int i=0;i<2193;i++)CHECK(contents[i]==0);
   CHECK(contents[2193]=='Z');
+  CHECK(seek(fd,0,1)==8194&&call(46,fd,64,0,0,0,0)==0&&seek(fd,0,1)==8194);
+  CHECK(call(67,fd,(word)contents,1,63,0,0)==1&&contents[0]==pattern[63]);
+  CHECK(call(67,fd,(word)contents,1,64,0,0)==0);
+  CHECK(call(46,fd,128,0,0,0,0)==0);
+  CHECK(call(67,fd,(word)contents,64,64,0,0)==64);
+  for(int i=0;i<64;i++)CHECK(contents[i]==0);
+  CHECK(call(68,fd,(word)"Q",1,100,0,0)==1);
+  CHECK(call(45,(word)data_path,80,0,0,0,0)==0);
+  CHECK(call(67,fd,(word)contents,1,79,0,0)==1&&contents[0]==0);
+  CHECK(call(67,fd,(word)contents,1,80,0,0)==0);
+  CHECK(seek(fd,0,0)==0);write_bytes(fd,pattern,sizeof(pattern));
+  CHECK(seek(fd,8193,0)==8193);write_bytes(fd,"Z",1);
   CHECK(call(222,0,4096,1,2,fd,0)==-95);
   CHECK(unmount()==-16);CHECK(unlink_path(data_path,0)==-16);close_fd(fd);
 
