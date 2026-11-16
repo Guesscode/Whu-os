@@ -366,6 +366,10 @@ QUIESCE后写入通知并等外部父进程确认。父进程观察到通知才�
 停止/继续事件场景同批双架构通过，默认四核集成回归也通过，见E113/E114。组终止信号与exec的提交竞争仍需
 分别核对优先级/返回合同，G4仍未完成。
 
+另覆盖QUIESCE中排队SIGTERM后成功exec：两架构父进程均观察到signal-15终止状态，和SIGUSR1迁移、停止/继续
+成功路径一起在同一源码快照通过；默认无注入四核`linux_task,linux_signaltest,usertests -q`回归通过，见E115/E116。
+SIGKILL与PREP/QUIESCE/COMMIT竞争的胜出边界及进程级多信号同时pending仍需继续核验。
+
 
 ### P3：futex、robust 与 pthread 原用例
 
