@@ -20,6 +20,7 @@ uint64 linux_mmap(struct proc *, uint64, uint64, uint64, uint64, uint64, uint64)
 int linux_munmap(struct proc *, uint64, uint64);
 int linux_mprotect(struct proc *, uint64, uint64, uint64);
 int linux_madvise(struct proc *, uint64, uint64, int);
+int linux_mmap_writeback(struct proc *);
 int linux_mmap_clear(struct proc *, int);
 int linux_mmap_fork(struct proc *, struct proc *);
 // Fault classification only; Linux mappings are still populated eagerly.

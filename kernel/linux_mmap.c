@@ -642,13 +642,19 @@ linux_mprotect(struct proc *p, uint64 start, uint64 len, uint64 prot)
 }
 
 int
+linux_mmap_writeback(struct proc *p)
+{
+  for (int i = 0; i < LINUX_VMAS; i++) {
+    struct linux_vma *v = &p->mm->vma[i];
+    if (v->end && flush_range(v, v->start, v->end)) return -5;
+  }
+  return 0;
+}
+
+int
 linux_mmap_clear(struct proc *p, int writeback)
 {
-  if (writeback)
-    for (int i = 0; i < LINUX_VMAS; i++) {
-      struct linux_vma *v = &p->mm->vma[i];
-      if (v->end && flush_range(v, v->start, v->end)) return -5;
-    }
+  if (writeback && linux_mmap_writeback(p) < 0) return -5;
   for (int i = 0; i < LINUX_VMAS; i++) {
     struct linux_vma *v = &p->mm->vma[i];
     if (!v->end) continue;

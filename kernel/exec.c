@@ -580,7 +580,8 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   if (__atomic_load_n(&oldmm->live, __ATOMIC_ACQUIRE) == 1) {
     // With no other live owner, nobody can clone this mm while writeback sleeps.
     pop_off();
-    if (linux_mmap_clear(p, 1) < 0) { error = -5; goto bad; }
+    if (linux_mmap_writeback(p) < 0) { error = -5; goto bad; }
+    linux_mmap_clear(p, 0);
     push_off();
   }
 
