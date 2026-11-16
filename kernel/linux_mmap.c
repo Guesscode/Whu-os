@@ -189,6 +189,31 @@ find_vma(struct proc *p, uint64 va)
   return 0;
 }
 
+// Implement the observable MADV_DONTNEED contract for private anonymous
+// mappings. This VM currently populates mappings eagerly, so retain each PTE
+// but discard its contents; future reads observe zero-filled anonymous memory.
+int
+linux_madvise(struct proc *p, uint64 addr, uint64 len, int advice)
+{
+  if (advice != 4 || !len || addr >= SIGTRAMP || len > SIGTRAMP - addr)
+    return -22;
+  uint64 lo = PGROUNDDOWN(addr), end = PGROUNDUP(addr + len);
+  if (end < addr || end > SIGTRAMP) return -22;
+  for (uint64 va = lo; va < end; va += PGSIZE) {
+    struct linux_vma *v = find_vma(p, va);
+    if (!v || v->flags != (LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS))
+      return -12;
+    pte_t *pte = walk(p->mm->root, va, 0);
+    if (!pte || !(*pte & PTE_V) || !(*pte & PTE_U) || !pte_is_leaf(*pte))
+      return -12;
+  }
+  for (uint64 va = lo; va < end; va += PGSIZE) {
+    pte_t *pte = walk(p->mm->root, va, 0);
+    memset((void *)pa_to_kva(PTE2PA(*pte)), 0, PGSIZE);
+  }
+  return 0;
+}
+
 // ext4 is immutable in this kernel. Whole pages after its EOF are a virtual
 // mapping without a resident page; the partial final page is zero-filled.
 static int

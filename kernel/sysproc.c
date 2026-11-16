@@ -7,6 +7,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "vm.h"
+#include "linux_mmap.h"
 
 // Native init's completion path; this is not a Linux reboot implementation.
 uint64
@@ -82,6 +83,15 @@ sys_linux_mprotect(void)
   uint64 addr, len, prot;
   argaddr(0, &addr); argaddr(1, &len); argaddr(2, &prot);
   return linux_mprotect(myproc(), addr, len, prot);
+}
+
+uint64
+sys_linux_madvise(void)
+{
+  uint64 addr, len;
+  int advice;
+  argaddr(0, &addr); argaddr(1, &len); argint(2, &advice);
+  return linux_madvise(myproc(), addr, len, advice);
 }
 
 uint64
