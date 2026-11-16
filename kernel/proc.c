@@ -122,6 +122,81 @@ proc_group_live_tasks(struct proc *p)
   return live;
 }
 
+void
+proc_group_signal_promote(struct proc *p)
+{
+  acquire(&wait_lock);
+  acquire(&p->lock);
+  struct task_group *group = p->group;
+  if (group && !group->exiting) {
+    for (int sig = 1; sig <= 31; sig++) {
+      uint64 bit = 1UL << (sig - 1);
+      if (!(group->signal_pending & bit) || (p->signals.blocked & bit))
+        continue;
+      if (!(p->signals.pending & bit)) {
+        p->signals.pending |= bit;
+        p->signals.info[sig - 1] = group->signal_info[sig - 1];
+      }
+      p->signals.process_pending |= bit;
+      group->signal_pending &= ~bit;
+      memset(&group->signal_info[sig - 1], 0,
+             sizeof(group->signal_info[sig - 1]));
+    }
+  }
+  release(&p->lock);
+  release(&wait_lock);
+}
+
+uint64
+proc_group_signal_pending_mask(struct proc *p)
+{
+  acquire(&wait_lock);
+  uint64 pending = p->group ? p->group->signal_pending : 0;
+  release(&wait_lock);
+  return pending;
+}
+
+int
+proc_group_signal_take(struct proc *p, uint64 wanted,
+                       struct linux_signal_info *info)
+{
+  int selected = 0;
+  acquire(&wait_lock);
+  struct task_group *group = p->group;
+  if (group) {
+    uint64 ready = group->signal_pending & wanted;
+    for (int sig = 1; sig <= 31; sig++) {
+      uint64 bit = 1UL << (sig - 1);
+      if (!(ready & bit)) continue;
+      selected = sig;
+      *info = group->signal_info[sig - 1];
+      group->signal_pending &= ~bit;
+      memset(&group->signal_info[sig - 1], 0,
+             sizeof(group->signal_info[sig - 1]));
+      break;
+    }
+  }
+  release(&wait_lock);
+  return selected;
+}
+
+int
+proc_group_signal_wait_prepare(struct proc *p, uint64 wanted, void *chan)
+{
+  int retry;
+  acquire(&wait_lock);
+  acquire(&p->lock);
+  struct task_group *group = p->group;
+  retry = p->killed || (p->signals.pending & wanted) ||
+          linux_signal_pending_locked(p) ||
+          (group && (group->signal_pending & wanted));
+  if (!retry)
+    p->chan = chan;
+  release(&p->lock);
+  release(&wait_lock);
+  return retry;
+}
+
 uint64
 proc_task_cookie(const struct proc *p)
 {
@@ -156,6 +231,11 @@ group_alloc_single(int tgid, struct proc *leader)
     group->exiting = 0;
     group->exit_status = 0;
     group->exit_signum = 0;
+    group->signal_pending = 0;
+    memset(group->signal_info, 0, sizeof(group->signal_info));
+    group->stopped_tasks = 0;
+    group->stop_signum = 0;
+    group->stop_event_sent = 0;
   }
   return group;
 }
@@ -721,6 +801,14 @@ kclone(uint64 child_stack, uint64 flags, int exit_signal, uint64 parent_tid,
     np->group = p->group;
     group_put(private_group);
     p->group->live_tasks++;
+    if (p->group->stop_signum && !p->group->stop_event_sent) {
+      int sig = p->group->stop_signum;
+      uint64 bit = 1UL << (sig - 1);
+      np->signals.pending |= bit;
+      np->signals.info[sig - 1] = (struct linux_signal_info){
+        .sender = proc_tgid(p), .code = 0
+      };
+    }
     np->exit_signal = 0;
   }
   np->parent = p->group->leader;
@@ -845,6 +933,22 @@ kexit(int status)
   if (p->group->exiting) {
     status = p->group->exit_status;
     cause = p->group->exit_signum;
+  } else {
+    acquire(&p->lock);
+    uint64 migrate = p->signals.process_pending & p->signals.pending;
+    for (int sig = 1; sig <= 31; sig++) {
+      uint64 bit = 1UL << (sig - 1);
+      if (!(migrate & bit)) continue;
+      if (!(p->group->signal_pending & bit)) {
+        p->group->signal_pending |= bit;
+        p->group->signal_info[sig - 1] = p->signals.info[sig - 1];
+      }
+      p->signals.pending &= ~bit;
+      p->signals.process_pending &= ~bit;
+      memset(&p->signals.info[sig - 1], 0,
+             sizeof(p->signals.info[sig - 1]));
+    }
+    release(&p->lock);
   }
 
   if (!p->group_member || p->group->live_tasks <= 0)
@@ -911,6 +1015,11 @@ kexit_group(int status)
     group->exiting = 1;
     group->exit_status = status;
     group->exit_signum = cause;
+    group->signal_pending = 0;
+    memset(group->signal_info, 0, sizeof(group->signal_info));
+    group->stopped_tasks = 0;
+    group->stop_signum = 0;
+    group->stop_event_sent = 0;
   }
   status = group->exit_status;
   for (struct proc *p = proc; p < &proc[NPROC]; p++) {
@@ -1078,12 +1187,31 @@ linux_proc_stop(struct proc *p, int sig)
   }
   p->signals.pending &= ~bit;
   p->signals.stop_signum = sig;
-  p->signals.stop_pending = 1;
+  p->signals.stop_pending = 0;
   p->signals.continued_pending = 0;
   p->state = STOPPED;
-  // wait_lock serialises these child->parent notifications. Retain the child
-  // lock until sched, so CONT cannot make it run on a second CPU too early.
-  linux_signal_notify_parent(p, LINUX_CLD_STOPPED, sig);
+  struct task_group *group = p->group;
+  if (group->stopped_tasks < group->live_tasks)
+    group->stopped_tasks++;
+  int notify = group->stopped_tasks == group->live_tasks &&
+               !group->stop_event_sent;
+  if (notify) {
+    group->stop_event_sent = 1;
+    group->stop_signum = sig;
+    struct proc *leader = group->leader;
+    if (leader != p) {
+      release(&p->lock);
+      acquire(&leader->lock);
+      leader->signals.stop_signum = sig;
+      leader->signals.stop_pending = 1;
+      release(&leader->lock);
+      acquire(&p->lock);
+    } else {
+      p->signals.stop_pending = 1;
+    }
+    linux_signal_notify_parent(leader, LINUX_CLD_STOPPED, sig);
+  }
+  // wait_lock serialises group membership and the one group stop event.
   release(&wait_lock);
   sched();
   release(&p->lock);
@@ -1130,6 +1258,11 @@ linux_kill(int pid, int sig)
     group->exiting = 1;
     group->exit_status = 128 + sig;
     group->exit_signum = sig;
+    group->signal_pending = 0;
+    memset(group->signal_info, 0, sizeof(group->signal_info));
+    group->stopped_tasks = 0;
+    group->stop_signum = 0;
+    group->stop_event_sent = 0;
     for (struct proc *p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
       if (p->group == group && p->state != UNUSED && p->state != USED &&
@@ -1139,6 +1272,84 @@ linux_kill(int pid, int sig)
         p->chan = 0;
         if (p->state == SLEEPING || p->state == STOPPED)
           p->state = RUNNABLE;
+      }
+      release(&p->lock);
+    }
+    release(&wait_lock);
+    return 0;
+  }
+  uint64 stop_mask = (1UL << (LINUX_SIGSTOP - 1)) |
+                     (1UL << (20 - 1)) | (1UL << (21 - 1)) |
+                     (1UL << (22 - 1));
+  if (sig == LINUX_SIGCONT) {
+    int resumed = 0;
+    int queued = 0;
+    struct proc *fallback = 0;
+    group->signal_pending &= ~stop_mask;
+    group->stop_signum = 0;
+    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->group == group && p->state != UNUSED && p->state != USED &&
+          p->state != ZOMBIE) {
+        if (!fallback) fallback = p;
+        p->signals.pending &= ~stop_mask;
+        if (p->state == STOPPED) {
+          p->state = RUNNABLE;
+          p->chan = 0;
+          p->signals.stop_pending = 0;
+          resumed = 1;
+        }
+        if (!queued && !(p->signals.blocked & (1UL << (sig - 1)))) {
+          int result = linux_signal_queue_locked(p, sig, sender, 0, 0);
+          if (result < 0) {
+            release(&p->lock);
+            release(&wait_lock);
+            return result;
+          }
+          if (p->signals.pending & (1UL << (sig - 1)))
+            p->signals.process_pending |= 1UL << (sig - 1);
+          queued = 1;
+        }
+      }
+      release(&p->lock);
+    }
+    if (!queued && fallback && !linux_signal_ignored(fallback, sig)) {
+      uint64 bit = 1UL << (sig - 1);
+      if (!(group->signal_pending & bit)) {
+        group->signal_pending |= bit;
+        group->signal_info[sig - 1] = (struct linux_signal_info){
+          .sender = sender, .code = 0
+        };
+      }
+    }
+    group->stopped_tasks = 0;
+    group->stop_event_sent = 0;
+    if (resumed) {
+      struct proc *leader = group->leader;
+      acquire(&leader->lock);
+      leader->signals.continued_pending = 1;
+      release(&leader->lock);
+      linux_signal_notify_parent(leader, LINUX_CLD_CONTINUED, sig);
+    }
+    release(&wait_lock);
+    return 0;
+  }
+  if ((stop_mask & (1UL << (sig - 1))) &&
+      (sig == LINUX_SIGSTOP ||
+       linux_signal_disposition(group->leader, sig).handler == LINUX_SIG_DFL)) {
+    group->stop_signum = sig;
+    group->stop_event_sent = 0;
+    group->signal_pending &= ~(1UL << (LINUX_SIGCONT - 1));
+    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->group == group && p->state != UNUSED && p->state != USED &&
+          p->state != ZOMBIE) {
+        int result = linux_signal_queue_locked(p, sig, sender, 0, 0);
+        if (result < 0) {
+          release(&p->lock);
+          release(&wait_lock);
+          return result;
+        }
       }
       release(&p->lock);
     }
@@ -1159,6 +1370,8 @@ linux_kill(int pid, int sig)
           release(&wait_lock);
           return result;
         }
+        if (p->signals.pending & (1UL << (sig - 1)))
+          p->signals.process_pending |= 1UL << (sig - 1);
         queued = 1;
         release(&p->lock);
         break;
@@ -1167,10 +1380,15 @@ linux_kill(int pid, int sig)
     release(&p->lock);
   }
   if (!queued && fallback) {
-    acquire(&fallback->lock);
-    if (!linux_signal_ignored(fallback, sig))
-      linux_signal_queue_locked(fallback, sig, sender, 0, 0);
-    release(&fallback->lock);
+    if (!linux_signal_ignored(fallback, sig)) {
+      uint64 bit = 1UL << (sig - 1);
+      if (!(group->signal_pending & bit)) {
+        group->signal_pending |= bit;
+        group->signal_info[sig - 1] = (struct linux_signal_info){
+          .sender = sender, .code = 0
+        };
+      }
+    }
   }
   for (struct proc *p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);

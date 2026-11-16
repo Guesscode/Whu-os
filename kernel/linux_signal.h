@@ -44,7 +44,7 @@ struct linux_sighand;
 struct linux_signals {
   struct linux_sighand *sighand;
   struct linux_signal_info info[LINUX_NSIG];
-  uint64 blocked, pending;
+  uint64 blocked, pending, process_pending;
   int legacy32;
   int fatal_signum;
   int stop_signum, stop_pending, continued_pending;
@@ -74,6 +74,8 @@ int linux_signal_notify_parent(struct proc *, int, int);
 void linux_signal_force(struct proc *, int, int, uint64);
 void linux_signal_deliver(struct proc *);
 int linux_signal_pending(struct proc *);
+// Caller holds p->lock.
+int linux_signal_pending_locked(struct proc *);
 int linux_signal_ignored(struct proc *, int);
 // 成功登记返回 0；可交付信号/原生 killed 返回 -EINTR，尚未登记 chan。
 int sleep_prepare_interruptible(void *);

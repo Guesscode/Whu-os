@@ -503,6 +503,59 @@ static void thread_group_tests(void)
   CHECK(call(260,child,(word)&group_status,0,0,0,0)==child &&
         group_status==15); // Linux wait status reports the terminating signal.
   close_file(held[0]);close_file(held[1]);
+
+  int stopped_pipe[2], started_pipe[2];
+  make_pipe(stopped_pipe);make_pipe(started_pipe);
+  child=clone_tid(17,~0UL);CHECK(child>=0);
+  if(!child) {
+    word child_area=map_pages(2);
+    struct thread_group_job stop_job={stopped_pipe[0],started_pipe[1],47,0,0,0};
+    CHECK(start_thread_worker(thread_flags,child_area+2*PAGE,&stop_job)>0);
+    while(!stop_job.ready)CHECK(call(124,0,0,0,0,0,0)==0);
+    for(;;)CHECK(call(124,0,0,0,0,0,0)==0);
+  }
+  close_file(stopped_pipe[0]);close_file(started_pipe[1]);
+  ready_byte=0;
+  CHECK(call(63,started_pipe[0],(word)&ready_byte,1,0,0,0)==1 && ready_byte=='r');
+  grace=(struct timespec64){0,100000000};
+  CHECK(call(101,(word)&grace,0,0,0,0,0)==0);
+  CHECK(call(129,child,19,0,0,0,0)==0); // SIGSTOP is group-wide.
+  group_status=-1;
+  CHECK(call(260,child,(word)&group_status,2,0,0,0)==child &&
+        group_status==((19<<8)|0x7f));
+  CHECK(call(129,child,18,0,0,0,0)==0);
+  CHECK(call(260,child,(word)&group_status,8,0,0,0)==child &&
+        group_status==0xffff);
+  CHECK(call(129,child,9,0,0,0,0)==0);
+  CHECK(call(260,child,(word)&group_status,0,0,0,0)==child &&
+        group_status==9);
+  close_file(started_pipe[0]);close_file(stopped_pipe[1]);
+
+  int pending_gate[2], pending_ready[2], control[2];
+  make_pipe(pending_gate);make_pipe(pending_ready);make_pipe(control);
+  child=clone_tid(17,~0UL);CHECK(child>=0);
+  if(!child) {
+    word child_area=map_pages(2);
+    word blocked=1UL<<(10-1), pending=0;
+    CHECK(call(135,0,(word)&blocked,0,8,0,0)==0); // Block SIGUSR1 before clone.
+    struct thread_group_job pending_job={pending_gate[0],pending_ready[1],47,0,0,0};
+    CHECK(start_thread_worker(thread_flags,child_area+2*PAGE,&pending_job)>0);
+    while(!pending_job.ready)CHECK(call(124,0,0,0,0,0,0)==0);
+    char token;
+    CHECK(call(63,control[0],(word)&token,1,0,0,0)==1 && token=='u');
+    CHECK(call(136,(word)&pending,8,0,0,0,0)==0 && (pending&blocked));
+    CHECK(call(135,1,(word)&blocked,0,8,0,0)==0); // Unblock and take group pending.
+    for(;;)CHECK(call(124,0,0,0,0,0,0)==0);
+  }
+  close_file(pending_gate[0]);close_file(pending_ready[1]);close_file(control[0]);
+  ready_byte=0;
+  CHECK(call(63,pending_ready[0],(word)&ready_byte,1,0,0,0)==1 && ready_byte=='r');
+  CHECK(call(129,child,10,0,0,0,0)==0);
+  token='u';CHECK(call(64,control[1],(word)&token,1,0,0,0)==1);
+  group_status=-1;
+  CHECK(call(260,child,(word)&group_status,0,0,0,0)==child &&
+        group_status==10);
+  close_file(pending_gate[1]);close_file(pending_ready[0]);close_file(control[1]);
 }
 static long poll_fds(struct pollfd64 *fds, word count, struct timespec64 *timeout)
 { return call(73,(word)fds,count,(word)timeout,0,0,0); }

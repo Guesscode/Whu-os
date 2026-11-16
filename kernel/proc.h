@@ -50,6 +50,13 @@ struct task_group {
   int exiting;
   int exit_status;
   int exit_signum;
+  // Protected by wait_lock. Process-directed pending signals stay here until
+  // a member can accept them; stop state is accounted across live members.
+  uint64 signal_pending;
+  struct linux_signal_info signal_info[LINUX_NSIG];
+  int stopped_tasks;
+  int stop_signum;
+  int stop_event_sent;
 };
 _Static_assert(sizeof(struct task_group) <= PGSIZE, "task group fits one page");
 
@@ -126,6 +133,10 @@ int proc_tid(const struct proc *);
 int proc_tgid(const struct proc *);
 uint64 proc_task_cookie(const struct proc *);
 int proc_group_live_tasks(struct proc *);
+void proc_group_signal_promote(struct proc *);
+uint64 proc_group_signal_pending_mask(struct proc *);
+int proc_group_signal_take(struct proc *, uint64, struct linux_signal_info *);
+int proc_group_signal_wait_prepare(struct proc *, uint64, void *);
 // Acquires wait_lock; locked relationship readers must not call this helper.
 int proc_parent_tgid(struct proc *);
 

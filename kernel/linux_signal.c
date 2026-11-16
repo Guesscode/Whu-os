@@ -180,6 +180,12 @@ pending_locked(struct proc *p)
 }
 
 int
+linux_signal_pending_locked(struct proc *p)
+{
+  return pending_locked(p);
+}
+
+int
 linux_signal_proc_init(struct proc *p)
 {
   memset(&p->signals, 0, sizeof(p->signals));
@@ -439,6 +445,7 @@ linux_signal_mask_begin(struct proc *p, uint64 usermask, uint64 sigsetsize)
   p->signals.mask_active = 1;
   p->signals.blocked = clean_mask(mask);
   release(&p->lock);
+  proc_group_signal_promote(p);
   return 0;
 }
 
@@ -454,6 +461,8 @@ linux_signal_mask_end(struct proc *p, int interrupted)
       p->signals.blocked = p->signals.saved_mask;
   }
   release(&p->lock);
+  if (!interrupted)
+    proc_group_signal_promote(p);
 }
 
 static int
@@ -608,11 +617,13 @@ sys_linux_rt_sigtimedwait(void)
   wanted = clean_mask(wanted);
   uint64 start = r_time();
   for (;;) {
+    uint64 group_ready = proc_group_signal_pending_mask(p);
     // The clock wakes &ticks under tickslock, then p.lock. Signal enqueue
     // already clears chan under p.lock even for blocked wanted signals.
     if (timeaddr) acquire(&tickslock);
     acquire(&p->lock);
     uint64 ready = p->signals.pending & wanted;
+    ready |= group_ready & wanted;
     // Linux next_signal prioritizes its synchronous ordinary-signal set.
     uint64 synchronous = ready & (SIGNAL_BIT(4) | SIGNAL_BIT(5) | SIGNAL_BIT(7) |
                                   SIGNAL_BIT(8) | SIGNAL_BIT(11) | SIGNAL_BIT(31));
@@ -622,11 +633,23 @@ sys_linux_rt_sigtimedwait(void)
       if (ready & SIGNAL_BIT(n)) { sig = n; break; }
     if (sig) {
       struct linux_signal_info pending = p->signals.info[sig - 1];
-      p->signals.pending &= ~SIGNAL_BIT(sig);
-      memset(&p->signals.info[sig - 1], 0, sizeof(pending));
-      p->chan = 0;
-      release(&p->lock);
-      if (timeaddr) release(&tickslock);
+      if (p->signals.pending & SIGNAL_BIT(sig)) {
+        pending = p->signals.info[sig - 1];
+        p->signals.pending &= ~SIGNAL_BIT(sig);
+        p->signals.process_pending &= ~SIGNAL_BIT(sig);
+        memset(&p->signals.info[sig - 1], 0, sizeof(pending));
+        p->chan = 0;
+        release(&p->lock);
+        if (timeaddr) release(&tickslock);
+      } else {
+        release(&p->lock);
+        if (timeaddr) release(&tickslock);
+        if (!proc_group_signal_take(p, SIGNAL_BIT(sig), &pending))
+          continue;
+        acquire(&p->lock);
+        p->chan = 0;
+        release(&p->lock);
+      }
       // Like Linux, output EFAULT occurs after consumption. Do not discard
       // wait4's independent child-state event when consuming SIGCHLD here.
       if (infoaddr) {
@@ -648,12 +671,14 @@ sys_linux_rt_sigtimedwait(void)
       if (timeaddr) release(&tickslock);
       return error;
     }
-    // Check wanted pending and register the wait in one p.lock interval.
-    // Reusing sleep_prepare_interruptible would miss a blocked SIGCHLD in
-    // the gap and could overwrite a wakeup. sleep checks the registered chan.
-    p->chan = timeaddr ? (void *)&ticks : (void *)&p->signals;
     release(&p->lock);
+    // Atomically check task and group pending while registering under the
+    // canonical wait_lock -> p.lock order. Keep tickslock across registration
+    // so the timeout cannot expire in the check/register gap.
+    int retry = proc_group_signal_wait_prepare(p, wanted,
+        timeaddr ? (void *)&ticks : (void *)&p->signals);
     if (timeaddr) release(&tickslock);
+    if (retry) continue;
     sleep();
   }
 }
@@ -682,6 +707,7 @@ linux_signal_deliver(struct proc *p)
 {
   struct signal_frame frame;
   for (;;) {
+    proc_group_signal_promote(p);
     acquire(&p->lock);
     if (p->killed) {
       release(&p->lock);
@@ -715,6 +741,7 @@ linux_signal_deliver(struct proc *p)
     struct linux_sigaction action = linux_signal_disposition(p, sig);
     if (ignored(s, sig)) {
       s->pending &= ~SIGNAL_BIT(sig);
+      s->process_pending &= ~SIGNAL_BIT(sig);
       release(&p->lock);
       continue;
     }
@@ -725,6 +752,7 @@ linux_signal_deliver(struct proc *p)
       continue;
     }
     s->pending &= ~SIGNAL_BIT(sig);
+    s->process_pending &= ~SIGNAL_BIT(sig);
     if (action.handler == LINUX_SIG_DFL) {
       release(&p->lock);
       signal_die(p, sig);
@@ -871,8 +899,10 @@ sys_linux_rt_sigaction(void)
     release(&p->signals.sighand->lock);
     if (legacy)
       p->signals.legacy32 = 1;
-    if (ignored(&p->signals, sig))
+    if (ignored(&p->signals, sig)) {
       p->signals.pending &= ~SIGNAL_BIT(sig);
+      p->signals.process_pending &= ~SIGNAL_BIT(sig);
+    }
     release(&p->lock);
     if (sig == LINUX_SIGCHLD &&
         (action.handler == LINUX_SIG_IGN || (action.flags & LINUX_SA_NOCLDWAIT)))
@@ -905,6 +935,7 @@ sys_linux_rt_sigprocmask(void)
       mask = p->signals.blocked & ~mask;
     p->signals.blocked = clean_mask(mask);
     release(&p->lock);
+    proc_group_signal_promote(p);
   }
   return 0;
 }
@@ -920,8 +951,10 @@ sys_linux_rt_sigpending(void)
     return 0;
   struct proc *p = myproc();
   acquire(&p->lock);
-  mask = p->signals.pending & p->signals.blocked;
+  uint64 blocked = p->signals.blocked;
+  mask = p->signals.pending & blocked;
   release(&p->lock);
+  mask |= proc_group_signal_pending_mask(p) & blocked;
   return write_user(p, addr, &mask, size) < 0 ? -14 : 0;
 }
 
