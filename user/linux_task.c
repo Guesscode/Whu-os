@@ -848,6 +848,45 @@ static void exec_race_stop_quiesce_test(const char *self,int continue_while_quie
       "linux_task: PASS exec_clone_race_cont_in_quiesce\n" :
       "linux_task: PASS exec_clone_race_stop_in_quiesce\n");
 }
+
+static void exec_race_kill_quiesce_test(const char *self)
+{
+  const char *path="/linux_task_exec_kill_ctl";
+  long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
+  char zero[PAGE];for(int i=0;i<PAGE;i++)zero[i]=0;
+  CHECK(call(64,fd,(word)zero,PAGE,0,0,0)==PAGE);
+  word control_address=call(222,0,PAGE,3,1,fd,0);
+  CHECK(control_address<(word)-4095);
+  close_file(fd);
+  struct exec_race_control *control=(void *)control_address;
+  control->quiesced=control->acknowledge=0;
+
+  int ready[2];make_pipe(ready);
+  long child=clone_tid(17,~0UL);CHECK(child>=0);
+  if(!child) {
+    close_file(ready[0]);
+    exec_writeback_rollback_test(self,1,0,ready[1],-1,
+        control_address+__builtin_offsetof(struct exec_race_control,quiesced));
+    close_file(ready[1]);
+    quit(0);
+  }
+  close_file(ready[1]);
+  char token=0;
+  CHECK(call(63,ready[0],(word)&token,1,0,0,0)==1 && token=='r');
+  word deadline=now()+5000000000UL;
+  while(!control->quiesced && now()<deadline)
+    CHECK(call(124,0,0,0,0,0,0)==0);
+  CHECK(control->quiesced==1);
+  CHECK(call(129,child,9,0,0,0,0)==0); // SIGKILL while all exec peers are parked.
+  control->acknowledge=1;
+  int status=-1;
+  CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==9);
+  CHECK(call(260,child,0,1,0,0,0)==-10); // The group produced one reap event.
+  close_file(ready[0]);
+  unmap_pages(control_address,1);
+  CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
+  print("linux_task: PASS exec_clone_race_kill_in_quiesce\n");
+}
 #endif
 
 static void poll_pipe_tests(void)
@@ -1333,6 +1372,10 @@ void __attribute__((noreturn)) task_entry(word *initial)
   }
   if(initial[0]==2 && same(arguments[1],"exec-race-cont-quiesce")) {
     exec_race_stop_quiesce_test(arguments[0],1);
+    quit(0);
+  }
+  if(initial[0]==2 && same(arguments[1],"exec-race-kill-quiesce")) {
+    exec_race_kill_quiesce_test(arguments[0]);
     quit(0);
   }
   if(initial[0]==4 && same(arguments[1],"thread-rollback-unexpected")) {
