@@ -298,10 +298,15 @@ sys_linux_clone(void)
   uint64 legacy_noop = LINUX_CLONE_PARENT_SETTID | LINUX_CLONE_SYSVSEM |
                        LINUX_CLONE_DETACHED;
   int exit_signal = flags & LINUX_CLONE_EXIT_SIGNAL_MASK;
+  int thread = (flags & LINUX_CLONE_THREAD) != 0;
   flags &= ~LINUX_CLONE_EXIT_SIGNAL_MASK;
-  if ((exit_signal != 0 && exit_signal != 17) ||
-      (flags & ~(tid_flags | sharing | legacy_noop | LINUX_CLONE_VM)) != 0 ||
-      ((flags & LINUX_CLONE_SIGHAND) && !(flags & LINUX_CLONE_VM))) return -22;
+  if ((thread ? (exit_signal != 0 && exit_signal != 17 && exit_signal != 10) :
+                (exit_signal != 0 && exit_signal != 17)) ||
+      (flags & ~(tid_flags | sharing | legacy_noop | LINUX_CLONE_VM |
+                 LINUX_CLONE_THREAD)) != 0 ||
+      ((flags & LINUX_CLONE_SIGHAND) && !(flags & LINUX_CLONE_VM)) ||
+      (thread && ((flags & (LINUX_CLONE_VM | LINUX_CLONE_SIGHAND)) !=
+                  (LINUX_CLONE_VM | LINUX_CLONE_SIGHAND)))) return -22;
   if (stack && (stack & 15)) return -22;
   return kclone(stack, flags, exit_signal, parent_tid, child_tid, tls);
 }

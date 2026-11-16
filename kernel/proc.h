@@ -37,11 +37,15 @@ enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE, STOPPED };
 enum syscall_abi { ABI_XV6, ABI_LINUX };
 
 // A task owns this attachment even while being constructed or awaiting reap.
-// Groups currently have one member; shared mm/files do not imply a shared group.
-// Parent relationships still use proc.parent under wait_lock.
+// live_tasks counts published, non-exited tasks; ref also includes zombies.
+// Parent relationships still use proc.parent under wait_lock and point at the
+// parent group's leader so they remain valid if the creating task exits.
 struct task_group {
   int ref;
   int tgid;
+  struct proc *leader;
+  int live_tasks;
+  int exit_event_sent;
   // Lifecycle state is protected by wait_lock, together with parent links.
   int exiting;
   int exit_status;
@@ -91,6 +95,8 @@ struct proc {
   int killed;           // If non-zero, have been killed
   int xstate;           // Exit status to be returned to parent's wait
   int exit_signal;      // Linux clone child notification; zero means no signal
+  int group_member;     // live_tasks membership, protected by wait_lock
+  int autoreap;         // nonleader zombie, consumed by scheduler after switch
   int pid;              // User-visible task ID, independent of task_cookie.
   uint64 task_cookie;   // Allocation identity; never changes across exec/yield.
   struct task_group *group;
@@ -115,10 +121,11 @@ struct proc {
 };
 
 // Use the current task or hold the observed task's lock/lifetime protection.
-// The group attachment is immutable until freeproc; no CLONE_THREAD yet.
+// The group attachment is immutable after publication until freeproc.
 int proc_tid(const struct proc *);
 int proc_tgid(const struct proc *);
 uint64 proc_task_cookie(const struct proc *);
+int proc_group_live_tasks(struct proc *);
 // Acquires wait_lock; locked relationship readers must not call this helper.
 int proc_parent_tgid(struct proc *);
 

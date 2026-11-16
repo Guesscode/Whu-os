@@ -263,6 +263,11 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   char *operand = execfn;
   char canonical[MAXPATH];
 
+  // De-threading and exec rollback for a live multi-member group are handled
+  // in G4. Refuse exec before touching shared objects until that transaction exists.
+  if (p->syscall_abi == ABI_LINUX && proc_group_live_tasks(p) > 1)
+    return -11;
+
   linux_namespace_lock();
   // Preserve AT_EXECFN's original operand. A native path whose cwd cannot be
   // represented still executes normally; only its readlink display is limited.

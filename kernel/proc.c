@@ -22,6 +22,7 @@ struct spinlock pid_lock;
 
 extern void forkret(void);
 static void freeproc(struct proc *p);
+static void wakeup_group_waiters(struct task_group *group);
 
 extern char trampoline[]; // trampoline.S
 
@@ -112,6 +113,15 @@ proc_tgid(const struct proc *p)
   return p->group->tgid;
 }
 
+int
+proc_group_live_tasks(struct proc *p)
+{
+  acquire(&wait_lock);
+  int live = p->group->live_tasks;
+  release(&wait_lock);
+  return live;
+}
+
 uint64
 proc_task_cookie(const struct proc *p)
 {
@@ -134,12 +144,15 @@ proc_parent_tgid(struct proc *p)
 }
 
 static struct task_group *
-group_alloc_single(int tgid)
+group_alloc_single(int tgid, struct proc *leader)
 {
   struct task_group *group = (struct task_group *)kalloc();
   if (group) {
     group->ref = 1;
     group->tgid = tgid;
+    group->leader = leader;
+    group->live_tasks = 1;
+    group->exit_event_sent = 0;
     group->exiting = 0;
     group->exit_status = 0;
     group->exit_signum = 0;
@@ -155,6 +168,13 @@ group_put(struct task_group *group)
   int remaining = __atomic_sub_fetch(&group->ref, 1, __ATOMIC_ACQ_REL);
   if (remaining < 0) panic("group reference");
   if (!remaining) kfree(group);
+}
+
+static void
+group_get(struct task_group *group)
+{
+  int refs = __atomic_add_fetch(&group->ref, 1, __ATOMIC_ACQ_REL);
+  if (refs <= 1) panic("group reference");
 }
 
 struct file *
@@ -364,13 +384,15 @@ found:
     return 0;
   }
   *error = -12; // Every subsequent failure is a resource allocation failure.
-  p->group = group_alloc_single(proc_tid(p));
+  p->group = group_alloc_single(proc_tid(p), p);
   if (!p->group) {
     freeproc(p);
     release(&p->lock);
     return 0;
   }
   p->start_clock = r_time();
+  p->group_member = 1;
+  p->autoreap = 0;
   p->vm_bytes = p->resident_pages = 0;
   p->syscall_abi = ABI_XV6;
   p->exit_signal = 17;
@@ -478,6 +500,8 @@ freeproc(struct proc *p)
   p->killed = 0;
   p->xstate = 0;
   p->exit_signal = 0;
+  p->group_member = 0;
+  p->autoreap = 0;
   p->state = UNUSED;
 }
 
@@ -579,6 +603,7 @@ kclone(uint64 child_stack, uint64 flags, int exit_signal, uint64 parent_tid,
   int error;
   struct proc *np;
   struct proc *p = myproc();
+  int thread = (flags & LINUX_CLONE_THREAD) != 0;
 
   // Allocate process.
   if ((np = allocproc(&error)) == 0) return error;
@@ -669,12 +694,40 @@ kclone(uint64 child_stack, uint64 flags, int exit_signal, uint64 parent_tid,
   proc_publish_vm(np);
 
   pid = proc_tid(np);
-  if (flags & LINUX_CLONE_PARENT_SETTID)
-    copyout(p->mm->root, p->mm->sz, parent_tid, (char *)&pid, sizeof(pid));
 
   acquire(&wait_lock);
-  np->parent = p;
+  if (p->group->exiting) {
+    release(&wait_lock);
+    // This late failure follows all fallible preparation. Drop the candidate's
+    // private references outside task/group locks before releasing its slot.
+    if (np->mm != p->mm) linux_mmap_clear(np, 0);
+    struct file *exe = np->exe_file;
+    np->exe_file = 0;
+    if (exe) fileclose(exe);
+    struct files_context *files = np->files;
+    np->files = 0;
+    files_put(files);
+    struct fs_context *fs = np->fs;
+    np->fs = 0;
+    fs_put(fs);
+    acquire(&np->lock);
+    freeproc(np);
+    release(&np->lock);
+    return -11;
+  }
+  if (thread) {
+    struct task_group *private_group = np->group;
+    group_get(p->group);
+    np->group = p->group;
+    group_put(private_group);
+    p->group->live_tasks++;
+    np->exit_signal = 0;
+  }
+  np->parent = p->group->leader;
   release(&wait_lock);
+
+  if (flags & LINUX_CLONE_PARENT_SETTID)
+    copyout(p->mm->root, p->mm->sz, parent_tid, (char *)&pid, sizeof(pid));
 
   acquire(&np->lock);
   np->state = RUNNABLE;
@@ -725,10 +778,13 @@ reparent(struct proc *p)
   struct proc *pp;
 
   for (pp = proc; pp < &proc[NPROC]; pp++) {
-    if (pp->parent == p) {
+    acquire(&pp->lock);
+    if (pp->group && pp->group->leader == pp && pp->parent &&
+        pp->parent->group == p->group) {
       pp->parent = initproc;
+      release(&pp->lock);
       wakeup(initproc);
-    }
+    } else release(&pp->lock);
   }
 }
 
@@ -791,25 +847,41 @@ kexit(int status)
     cause = p->group->exit_signum;
   }
 
-  // Give any children to init.
-  reparent(p);
-
+  if (!p->group_member || p->group->live_tasks <= 0)
+    panic("task group live count");
+  p->group_member = 0;
+  int last = --p->group->live_tasks == 0;
+  struct proc *leader = p->group->leader;
   int autoreap = 0;
-  if (p->exit_signal)
-    autoreap = linux_signal_notify_parent(p,
-        cause ? LINUX_CLD_KILLED : LINUX_CLD_EXITED, cause ? cause : status & 255);
-  if (autoreap) {
-    // Explicit SIG_IGN/NOCLDWAIT has no waitable child for the old parent.
-    // The existing init reaper owns the real zombie and releases its resources.
-    p->parent = initproc;
+  if (last && !p->group->exit_event_sent) {
+    p->group->exit_event_sent = 1;
+    if (leader != p) {
+      // The leader may have become a zombie earlier. The group's externally
+      // visible status belongs to the final live member.
+      acquire(&leader->lock);
+      leader->xstate = status;
+      leader->signals.fatal_signum = cause;
+      release(&leader->lock);
+    }
+    reparent(leader);
+    if (leader->exit_signal)
+      autoreap = linux_signal_notify_parent(leader,
+          cause ? LINUX_CLD_KILLED : LINUX_CLD_EXITED,
+          cause ? cause : status & 255);
+    struct task_group *parent_group = leader->parent ? leader->parent->group : 0;
+    if (autoreap) {
+      // Explicit SIG_IGN/NOCLDWAIT has no waitable child for the old parent.
+      // The existing init reaper owns the real zombie and releases its resources.
+      leader->parent = initproc;
+      wakeup(initproc);
+    }
+    if (parent_group) wakeup_group_waiters(parent_group);
   }
-
-  // Parent might be sleeping in wait().
-  wakeup(p->parent);
 
   acquire(&p->lock);
 
   p->xstate = status;
+  p->autoreap = leader != p;
   p->state = ZOMBIE;
 
   release(&wait_lock);
@@ -831,7 +903,7 @@ kexit_group(int status)
   release(&current->lock);
 
   // wait_lock serialises group membership publication and proc parent state.
-  // USED candidates are marked too; clone publication must recheck this marker.
+  // Clone candidates recheck this marker before they attach and become runnable.
   acquire(&wait_lock);
   // The first group-exit request owns the terminal status. A concurrent peer
   // must not make the result depend on which task happens to leave last.
@@ -842,12 +914,14 @@ kexit_group(int status)
   }
   status = group->exit_status;
   for (struct proc *p = proc; p < &proc[NPROC]; p++) {
-    if (p == current || p->group != group) continue;
+    if (p == current) continue;
     acquire(&p->lock);
-    if (p->state != UNUSED && p->state != ZOMBIE) {
+    if (p->group == group && p->state != UNUSED && p->state != ZOMBIE) {
       p->killed = 1;
-      if (p->state == SLEEPING || p->state == STOPPED)
+      if (p->state == SLEEPING || p->state == STOPPED) {
+        p->chan = 0;
         p->state = RUNNABLE;
+      }
     }
     release(&p->lock);
   }
@@ -870,9 +944,10 @@ wait_common(uint64 addr, int target, int options, int linux_status)
     // Scan through table looking for exited children.
     havekids = 0;
     for (pp = proc; pp < &proc[NPROC]; pp++) {
-      if (pp->parent == p) {
+      acquire(&pp->lock);
+      if (pp->group && pp->group->leader == pp && pp->parent &&
+          pp->parent->group == p->group) {
         // make sure the child isn't still in exit() or swtch().
-        acquire(&pp->lock);
         if (linux_status) {
           int wants_clone = (options & LINUX_WAIT_WCLONE) != 0;
           int wants_all = (options & LINUX_WAIT_WALL) != 0;
@@ -888,7 +963,7 @@ wait_common(uint64 addr, int target, int options, int linux_status)
         }
 
         havekids = 1;
-        int exited = pp->state == ZOMBIE;
+        int exited = pp->state == ZOMBIE && pp->group->live_tasks == 0;
         int stopped = linux_status && (options & 2) && pp->state == STOPPED &&
                       pp->signals.stop_pending;
         int continued = linux_status && (options & 8) && pp->signals.continued_pending;
@@ -921,7 +996,7 @@ wait_common(uint64 addr, int target, int options, int linux_status)
           return pid;
         }
         release(&pp->lock);
-      }
+      } else release(&pp->lock);
     }
 
     // No point waiting if we don't have any children.
@@ -974,12 +1049,16 @@ linux_reap_ignored_children(struct proc *parent)
   release(&parent->lock);
   if (reap) {
     for (struct proc *p = proc; p < &proc[NPROC]; p++) {
-      if (p->parent != parent || p->exit_signal != 17) continue;
       acquire(&p->lock);
-      if (p->state == ZOMBIE) p->parent = initproc;
+      if (!p->group || p->group->leader != p || !p->parent ||
+          p->parent->group != parent->group || p->exit_signal != 17) {
+        release(&p->lock);
+        continue;
+      }
+      if (p->state == ZOMBIE && p->group->live_tasks == 0) p->parent = initproc;
       release(&p->lock);
     }
-    wakeup(parent);
+    wakeup_group_waiters(parent->group);
     wakeup(initproc);
   }
   release(&wait_lock);
@@ -1099,7 +1178,16 @@ scheduler(void)
         c->proc = 0;
         found = 1;
       }
-      release(&p->lock);
+      if (p->autoreap && p->state == ZOMBIE) {
+        uint64 cookie = proc_task_cookie(p);
+        release(&p->lock);
+        acquire(&wait_lock);
+        acquire(&p->lock);
+        if (p->task_cookie == cookie && p->autoreap && p->state == ZOMBIE)
+          freeproc(p);
+        release(&p->lock);
+        release(&wait_lock);
+      } else release(&p->lock);
     }
     if (found == 0) {
       // nothing to run; stop running on this core until an interrupt.
@@ -1237,6 +1325,21 @@ wakeup(void *chan)
       if (p->state == SLEEPING) {
         p->state = RUNNABLE;
       }
+    }
+    release(&p->lock);
+  }
+}
+
+// A process group may wait from any member. Wake every member waiting for a
+// child-group event; the normal wait scan under wait_lock chooses the winner.
+static void
+wakeup_group_waiters(struct task_group *group)
+{
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->group == group && p->chan == p) {
+      p->chan = 0;
+      if (p->state == SLEEPING) p->state = RUNNABLE;
     }
     release(&p->lock);
   }
