@@ -267,6 +267,17 @@ static void tid_tests(void)
   CHECK(call(260,quiet_child,(word)&quiet_status,WAIT_WALL,0,0,0)==quiet_child &&
         quiet_status==0);
 
+  long exit_child=clone_tid(17,~0UL);CHECK(exit_child>=0);
+  if(!exit_child){call(93,37,0,0,0,0,0);CHECK(0);}
+  int exit_status=-1;
+  CHECK(call(260,exit_child,(word)&exit_status,0,0,0,0)==exit_child &&
+        exit_status==(37<<8));
+  exit_child=clone_tid(17,~0UL);CHECK(exit_child>=0);
+  if(!exit_child){call(94,41,0,0,0,0,0);CHECK(0);}
+  exit_status=-1;
+  CHECK(call(260,exit_child,(word)&exit_status,0,0,0,0)==exit_child &&
+        exit_status==(41<<8));
+
   word tls=map_pages(1), expected_tls=tls+128, parent_tp=get_tp();
   long tls_child=clone_tid_tls(17|CLONE_SETTLS,0,~0UL,expected_tls);
   CHECK(tls_child>=0);
