@@ -1,0 +1,49 @@
+# ADR 0007：模仿 F7LY 的后续开发顺序
+
+状态：已采纳的开发方向；功能仍待实现。日期：2026-11-16。
+
+## 背景
+
+WHU-OS 已接入双架构 basic、BusyBox、Lua 与完整 libctest 脚本；当前 libctest
+未全通过，主要缺少共享地址空间线程、futex 和 socket。可写文件容量与语义还不足以
+承载 iozone、lmbench、UnixBench。实际通过数只见[状态表](../spec/official-test-status.md)。
+
+查看本机 F7LY Git 历史，选择其**推进顺序**作为参考：2025-06-15 的
+`8ff482c2` 等提交接入 libctest；06-23 的 `1b03e5a0` 开始 futex；06-29 的
+`180f4c28`、`2974c51e`、`98b38dcc` 调整文件表、共享 VMA 与 clone；07-11/12
+的 `c0355859`、`17881f52`、`7c39b6a5` 引入 lwext4/fs2 并逐步接通。
+这些提交并非同日完成验收：`98b38dcc` 标为 untest，`7c39b6a5` 标为部分初始化。
+F7LY 在 basic 阶段已有早期 ext4 代码；fs2 是后来的替换。提交作者日期和分支
+合并顺序也不总一致，历史只能说明工作方向，不能证明功能通过。
+
+## 决策
+
+模仿 F7LY 的**先跑真实负载、用失败驱动接口，再补线程同步和大容量文件系统**的节奏。
+WHU-OS 的具体顺序为：固定现有基线与原断言 → fd/进程引用接缝 → 共享 mm 与
+线程组 → futex/robust → 已有文件接口补全与定位写/截断/同步 → 接入上游 C 版
+lwext4 可写后端 → 真实文件负载 → 单独实现本机 socket。每批完成专项后回归
+basic、BusyBox、Lua 和 libctest，不能把后续批次的成功倒填前批成绩。
+
+现有 `pread64`、向量 I/O、原生 rename、只读 ext4 与 FAT16 不重新实现。
+F7LY 的 C++/EASTL、内存分配、VFS、网络模型和可疑的早期 futex 代码不直接移植；
+仅核对其调用关系与缺口，所有算法和锁顺序以 WHU-OS 当前 C 内核、双架构现场及
+实际测例为准。磁盘格式由上游 lwext4 负责，WHU-OS 实现块设备和 Linux ABI 接线。
+
+原有[两线合作草案](../plans/next-stage-linux-compatibility.md)保留为接口和资源细节，
+实施优先级由[后续代码计划](../plans/f7ly-followup-implementation.md)确定；
+功能目标见[下一阶段规格](../spec/next-stage-functional-contract.md)。
+
+## 后果
+
+- 线程/futex 可在当前原生/FAT/只读 ext4 上验收，不以新后端作为前置条件；
+  lwext4 的独立后端研究也可提前进行，但公共接线等 fd 引用稳定后实施。
+- 引入共享 mm 会影响 VM、trapframe、exec、信号、fd、cwd 和 TLB；必须先满足
+  生命周期与并发验收，不能只让 `clone` 接受更多 flag。
+- 可写 ext4 解决容量和名称问题，不自动解决 libctest 的线程/socket 失败。
+  新文件负载要按原脚本与真实文件内容判断，不以可启动或返回 0 代替。
+- 本决策不更改现有官方盘只读保护、两设备提交契约或已有测试状态。
+
+## 被保留的边界
+
+旧[ADR 0006](0006-linux-compatibility.md)描述阶段 0—10 的实际行为；本 ADR
+只决定下一阶段路线。未验收能力在 spec 中均标为目标，不写入当前 ABI 能力表。
