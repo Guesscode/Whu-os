@@ -812,12 +812,23 @@ scheduler(void)
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
+        struct mm_context *mm = p->mm;
+        // Do not hold p->lock while waiting for a shared-mm turn. An active
+        // task may need this lock to inspect or reap the queued task.
+        release(&p->lock);
+        aspace_wait_turn(mm);
+        acquire(&p->lock);
+        if (p->state != RUNNABLE || p->mm != mm) {
+          aspace_cancel_turn(mm);
+          release(&p->lock);
+          continue;
+        }
         // Switch to chosen process.  It is the process's job
         // to release its lock and then reacquire it
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
-        aspace_enter(p->mm,p);
+        aspace_enter_reserved(mm,p);
         swtch(&c->context, &p->context);
 
         // Don't re-enable interrupts on release.
@@ -825,6 +836,8 @@ scheduler(void)
 
         // Process is done running for now.
         // It should have changed its p->state before coming back.
+        // exec may replace p->mm while the task is running and transfers its
+        // mm turn itself; leave whichever mm the task owns on return.
         aspace_leave(p->mm);
         c->proc = 0;
         found = 1;

@@ -25,16 +25,23 @@ int mm_live_put(struct mm_context *mm)
   if(previous<=0)panic("mm live underflow");
   return previous==1;
 }
-void aspace_enter(struct mm_context *mm,struct proc *p)
+void aspace_wait_turn(struct mm_context *mm)
+{
+  push_off();
+  uint64 ticket=__atomic_fetch_add(&mm->next_ticket,1,__ATOMIC_RELAXED);
+  while(__atomic_load_n(&mm->serving_ticket,__ATOMIC_ACQUIRE)!=ticket){}
+  pop_off();
+}
+void aspace_cancel_turn(struct mm_context *mm)
+{ __atomic_add_fetch(&mm->serving_ticket,1,__ATOMIC_RELEASE); }
+void aspace_enter_reserved(struct mm_context *mm,struct proc *p)
 {
   // One task at a time may execute a shared root: TRAPFRAME has one fixed VA.
-  // Waiting here is safe because the active task leaves from the scheduler;
-  // this CPU holds only the incoming task's scheduler lock.
+  // The scheduler reserves a turn before taking p->lock, so a waiter never
+  // blocks another task that needs this lock while it owns the mm turn.
   push_off();
   uint slot=cpuid();
   uint64 bit=1UL<<slot;
-  uint64 ticket=__atomic_fetch_add(&mm->next_ticket,1,__ATOMIC_RELAXED);
-  while(__atomic_load_n(&mm->serving_ticket,__ATOMIC_ACQUIRE)!=ticket){}
   uint64 previous=__atomic_fetch_or(&mm->active,bit,__ATOMIC_ACQ_REL);
   if(previous)panic("concurrent execution of shared mm");
   pte_t *trap=walk(mm->root,TRAPFRAME,0);
@@ -48,6 +55,11 @@ void aspace_enter(struct mm_context *mm,struct proc *p)
   uint64 generation=__atomic_load_n(&mm->generation,__ATOMIC_ACQUIRE);
   if(mm->seen[slot]!=generation){arch_tlb_flush_local_all();mm->seen[slot]=generation;}
   pop_off();
+}
+void aspace_enter(struct mm_context *mm,struct proc *p)
+{
+  aspace_wait_turn(mm);
+  aspace_enter_reserved(mm,p);
 }
 void aspace_leave(struct mm_context *mm)
 {
