@@ -31,7 +31,7 @@
 - [提交契约](../spec/platform-submission.md)、[测试资源](../spec/test-inventory.md)、[运行入口](../spec/workload-probes.md)：如何复现；官方外部要求另外保留来源。
 - [Linux兼容性决策](../adr/0006-linux-compatibility.md)：合并后的决策、理由和后果，不再复制每轮通过数。
 - [讲义](../lecture/README.md)：面向新手的解释，16—20讲覆盖阶段0—10。
-- [下一步合作计划](next-stage-linux-compatibility.md)：线程/futex与可写ext4两线分工、公共接口和验收依赖；本机socket保留为随后独立阶段。[讨论簿](discussion-issues.md)保留性能研究方向。
+- [ADR 0007](../adr/0007-follow-f7ly-sequence.md)、[下一阶段目标规格](../spec/next-stage-functional-contract.md)与[代码编写计划](f7ly-followup-implementation.md)：参照F7LY历史确定后续顺序、目标行为和逐批验收。[原两线合作草案](next-stage-linux-compatibility.md)保留接口/资源细节，[讨论簿](discussion-issues.md)保留性能研究方向。
 
 ## 测试与后续工作
 
@@ -39,7 +39,7 @@
 具体架构/libc、源码版本、环境、通过数和已知限制统一维护在测试状态表，不能将不同轮次
 拼成一次最好成绩，也不能将产物重建绑定写成新一次客体实跑。
 
-后续按合作计划并行规划共享mm/线程/futex与lwext4后端，公共fd、挂载、exec/mmap由线程负责人统一整合；
-先交付引用接口，再接入后端并验证并发生命周期，随后单独评审本机IPv4回环socket。性能候选在功能基线
+后续按代码编写计划先固定引用接口，再交付共享mm/线程/futex和文件接口；lwext4后端可独立调研，
+公共接线等前置接口稳定后集成，随后单独评审本机IPv4回环socket。性能候选在功能基线
 稳定并有热点测量后选取；登记候选不代表已经实施或取得性能收益。
 团队计划只维护项目目标、依赖、验收和状态，不记录个人开发环境或操作流水。
