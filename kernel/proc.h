@@ -75,17 +75,13 @@ struct proc {
   // these are private to the process, so p->lock need not be held.
   enum syscall_abi syscall_abi; // 当前用户镜像的系统调用 ABI
   uint64 kstack;               // Virtual address of kernel stack
-  uint64 sz;                   // Size of process memory (bytes)
-  uint64 linux_brk_min;        // Linux 堆下界；不允许 brk 收缩到栈或镜像
-  uint64 linux_brk;            // current break, independent of mmap high-water mark
   uint64 set_child_tid, clear_child_tid; // Linux independent-mm clone lifecycle
   struct files_context *files;
   struct fs_context *fs;
   struct file *exe_file;      // Pinned executed object; independent of its pathname.
   struct linux_signals signals;
   uint64 user_ticks, system_ticks, child_user_ticks, child_system_ticks;
-  struct aspace *mm;
-  struct linux_vma vma[LINUX_VMAS]; // mmap arena; private to this unshared mm
+  struct mm_context *mm;
   pagetable_t pagetable;       // User page table
   struct trapframe *trapframe; // data page for trampoline.S
   struct context context;      // swtch() here to run process

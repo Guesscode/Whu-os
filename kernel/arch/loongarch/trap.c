@@ -61,11 +61,11 @@ uint64 usertrap(void)
         asm volatile("invtlb 0x6, %0, %1"::"r"(asid),"r"(pair):"memory");
         handled=1;
       }
-    } else if((ecode==1 || ecode==2) && vmfault(p->pagetable,p->sz,va,ecode==1))handled=1;
+    } else if((ecode==1 || ecode==2) && vmfault(p->pagetable,p->mm->sz,va,ecode==1))handled=1;
   }
   if(!handled) {
     uint64 pc=la_era();uint instruction=0;
-    int have_instruction=!(pc&3) && copyin(p->pagetable,p->sz,(char *)&instruction,pc,sizeof(instruction))==0;
+    int have_instruction=!(pc&3) && copyin(p->pagetable,p->mm->sz,(char *)&instruction,pc,sizeof(instruction))==0;
     printk("usertrap: ecode=%u era=%lx badv=%lx pid=%d instruction=%x\n",ecode,pc,la_badv(),p->pid,
       instruction);
     if(p->syscall_abi==ABI_LINUX) {

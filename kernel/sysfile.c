@@ -128,7 +128,7 @@ linux_getdents64_file(struct file *f, uint64 addr, uint64 count)
       out.off=cookie;out.type=(de.node.attr&FAT16_ATTR_DIRECTORY)?4:8;
       safestrcpy(out.name,de.name,sizeof(out.name));
       if(out.reclen>count-done){if(!done)error=-22;break;}
-      if(copyout(myproc()->pagetable,myproc()->sz,addr+done,(char *)&out,out.reclen)<0){error=-14;break;}
+      if(copyout(myproc()->pagetable,myproc()->mm->sz,addr+done,(char *)&out,out.reclen)<0){error=-14;break;}
       f->off=cookie;done+=out.reclen;
     }
     linux_mount_unlock(f->mount);releasesleep(&f->ext4_lock);return done?done:error;
@@ -201,7 +201,7 @@ linux_getdents64_file(struct file *f, uint64 addr, uint64 count)
     entry.reclen = (19 + namelen + 1 + 7) & ~7;
     entry.off = next;
     if (entry.reclen > count - written) { if (!written) error = -22; break; }
-    if (copyout(myproc()->pagetable, myproc()->sz, addr + written,
+    if (copyout(myproc()->pagetable, myproc()->mm->sz, addr + written,
                 (char *)&entry, entry.reclen) < 0) { error = -14; break; }
     written += entry.reclen;
     f->off = next;
@@ -394,7 +394,7 @@ linux_vector_io(int writing)
       allocated++;
     }
     struct file_iovec *v = file_iov_at(pages, i);
-    if (copyin(p->pagetable, p->sz, (char *)v,
+    if (copyin(p->pagetable, p->mm->sz, (char *)v,
                addr + (uint64)i * sizeof(*v), sizeof(*v)) < 0) {
       result = -14; goto out;
     }
@@ -614,7 +614,7 @@ uint64 sys_linux_fstat(void)
   struct file *f=proc_fdget(myproc(),fd);if(!f)return -9;
   struct linux_stat st;int rc=linux_file_stat(f,&st,0);fileclose(f);if(rc)return rc;
   struct proc *p=myproc();
-  return copyout(p->pagetable,p->sz,addr,(char *)&st,sizeof(st))<0?-14:0;
+  return copyout(p->pagetable,p->mm->sz,addr,(char *)&st,sizeof(st))<0?-14:0;
 }
 
 uint64
@@ -635,7 +635,7 @@ sys_linux_newfstatat(void)
   linux_metadata_put(&metadata);
   if (rc) return rc;
   struct proc *p = myproc();
-  return copyout(p->pagetable, p->sz, address, (char *)&st, sizeof(st)) < 0 ? -14 : 0;
+  return copyout(p->pagetable, p->mm->sz, address, (char *)&st, sizeof(st)) < 0 ? -14 : 0;
 }
 
 // LoongArch glibc 使用 statx 实现 fstat；复用相同的真实文件元数据。
@@ -674,7 +674,7 @@ uint64 sys_linux_statx(void)
   sx.dev_major=(st.dev>>8)&0xfff;sx.dev_minor=(st.dev&255)|((st.dev>>12)&0xffffff00);
   sx.rdev_major=(st.rdev>>8)&0xfff;sx.rdev_minor=(st.rdev&255)|((st.rdev>>12)&0xffffff00);
   struct proc *p=myproc();
-  return copyout(p->pagetable,p->sz,address,(char *)&sx,sizeof(sx))<0?-14:0;
+  return copyout(p->pagetable,p->mm->sz,address,(char *)&sx,sizeof(sx))<0?-14:0;
 }
 
 uint64
@@ -714,7 +714,7 @@ sys_linux_utimensat(void)
   struct linux_file_time requested[2] = {{0, LINUX_UTIME_NOW}, {0, LINUX_UTIME_NOW}};
   struct proc *p = myproc();
   if (times) {
-    if (copyin(p->pagetable, p->sz, (char *)requested, times, sizeof(requested)) < 0) return -14;
+    if (copyin(p->pagetable, p->mm->sz, (char *)requested, times, sizeof(requested)) < 0) return -14;
     // Linux v6.6 short-circuits before checking path, descriptor or flags.
     if (requested[0].nsec == LINUX_UTIME_OMIT &&
         requested[1].nsec == LINUX_UTIME_OMIT) return 0;
@@ -1245,7 +1245,7 @@ sys_linux_getcwd(void)
   if (!representable) return -36;
   uint len = strlen(path) + 1;
   if (size < len) return -34;
-  if (copyout(p->pagetable, p->sz, addr, path, len) < 0) return -14;
+  if (copyout(p->pagetable, p->mm->sz, addr, path, len) < 0) return -14;
   return len;
 }
 
@@ -1513,7 +1513,7 @@ linux_readlinkat_impl(void)
     actual = linux_proc_readlink(metadata.special_kind, metadata.special_pid, buffer, n);
     if (actual < 0) rc = actual;
   } else rc = -22;
-  if (!rc && copyout(myproc()->pagetable, myproc()->sz, address, buffer, actual) < 0)
+  if (!rc && copyout(myproc()->pagetable, myproc()->mm->sz, address, buffer, actual) < 0)
     rc = -14;
   kfree(buffer);
   linux_metadata_put(&metadata);
@@ -1867,14 +1867,14 @@ static int
 exec_copystr(uint64 address, char *out, uint capacity, int too_long)
 {
   struct proc *p = myproc();
-  if (copyinstr(p->pagetable, p->sz, out, address, capacity) == 0) return 0;
+  if (copyinstr(p->pagetable, p->mm->sz, out, address, capacity) == 0) return 0;
   uint used = 0;
   while (used < capacity) {
     if (address > ~(uint64)0 - used) return -14;
     uint64 at = address + used;
     uint n = PGSIZE - (at & (PGSIZE - 1));
     if (n > capacity - used) n = capacity - used;
-    if (copyin(p->pagetable, p->sz, out + used, at, n) < 0) return -14;
+    if (copyin(p->pagetable, p->mm->sz, out + used, at, n) < 0) return -14;
     for (uint i = 0; i < n; i++) if (!out[used + i]) return 0;
     used += n;
   }
@@ -2009,8 +2009,8 @@ pipe_common(int cloexec)
     fileclose(wf);
     return -24;
   }
-  if (copyout(p->pagetable, p->sz, fdarray, (char *)&fd0, sizeof(fd0)) < 0 ||
-      copyout(p->pagetable, p->sz, fdarray + sizeof(fd0), (char *)&fd1,
+  if (copyout(p->pagetable, p->mm->sz, fdarray, (char *)&fd0, sizeof(fd0)) < 0 ||
+      copyout(p->pagetable, p->mm->sz, fdarray + sizeof(fd0), (char *)&fd1,
               sizeof(fd1)) < 0) {
     fileclose(proc_fdtake(p, fd0));
     fileclose(proc_fdtake(p, fd1));
@@ -2117,12 +2117,12 @@ uint64 sys_linux_statfs(void)
   struct file metadata;int rc=linux_metadata_at(-100,path,0,&metadata);if(rc)return rc;
   struct linux_statfs out;rc=linux_file_statfs(&metadata,&out);linux_metadata_put(&metadata);
   if(rc)return rc;
-  return copyout(myproc()->pagetable,myproc()->sz,address,(char *)&out,sizeof(out))<0?-14:0;
+  return copyout(myproc()->pagetable,myproc()->mm->sz,address,(char *)&out,sizeof(out))<0?-14:0;
 }
 uint64 sys_linux_fstatfs(void)
 {
   int fd;uint64 address;argint(0,&fd);argaddr(1,&address);
   struct file *f=proc_fdget(myproc(),fd);if(!f)return -9;
   struct linux_statfs out;int rc=linux_file_statfs(f,&out);fileclose(f);if(rc)return rc;
-  return copyout(myproc()->pagetable,myproc()->sz,address,(char *)&out,sizeof(out))<0?-14:0;
+  return copyout(myproc()->pagetable,myproc()->mm->sz,address,(char *)&out,sizeof(out))<0?-14:0;
 }

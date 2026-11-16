@@ -50,7 +50,7 @@ int kernel_log_read(uint64 address, int length)
   uint64 start = kernel_log_head - n;
   for (uint i = 0; i < n; i++) snapshot[i] = kernel_log[(start+i)%KERNEL_LOG_BYTES];
   release(&pr.lock);
-  int rc = copyout(myproc()->pagetable,myproc()->sz,address,snapshot,n) < 0 ? -14 : n;
+  int rc = copyout(myproc()->pagetable,myproc()->mm->sz,address,snapshot,n) < 0 ? -14 : n;
   kfree(snapshot);
   return rc;
 }

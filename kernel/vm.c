@@ -595,7 +595,7 @@ proc_publish_vm(struct proc *p)
   uint64 limit=p->syscall_abi==ABI_LINUX?SIGTRAMP:TRAPFRAME;
   uint64 pages = user_leaf_pages(p->pagetable, PTLEVELS-1, 0, limit);
   uint64 bytes = p->syscall_abi == ABI_LINUX ?
-    (pages + linux_mmap_hole_pages(p))*PGSIZE : PGROUNDUP(p->sz);
+    (pages + linux_mmap_hole_pages(p))*PGSIZE : PGROUNDUP(p->mm->sz);
   acquire(&p->lock);
   p->vm_bytes = bytes;
   p->resident_pages = pages;

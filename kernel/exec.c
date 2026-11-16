@@ -253,7 +253,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   struct execfile file = {0};
   struct proghdr ph;
   pagetable_t pagetable = 0, oldpagetable;
-  struct aspace *newmm = 0, *oldmm;
+  struct mm_context *newmm = 0, *oldmm;
   struct proc *p = myproc();
   struct exec_scripts *scripts = 0;
   struct file *new_exe = 0;
@@ -465,7 +465,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   in_op = 0;
 
   p = myproc();
-  uint64 oldsz = p->sz;
+  uint64 oldsz = p->mm->sz;
 
   // Allocate some pages at the next page boundary.
   // Make the first inaccessible as a stack guard.
@@ -556,7 +556,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
 
   // All fallible image construction is complete. A failed mapping writeback
   // leaves the old address space intact, and the new image is discarded.
-  newmm = (struct aspace *)kalloc();
+  newmm = (struct mm_context *)kalloc();
   if (!newmm) { error = -12; goto bad; }
   if (linux_mmap_clear(p, 1) < 0) { error = -5; goto bad; }
 
@@ -598,9 +598,9 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   pop_off();
   // 只有新镜像提交成功时才切换 ABI。
   p->syscall_abi = new_abi;
-  p->sz = sz;
-  p->linux_brk_min = sz;
-  p->linux_brk = sz;
+  p->mm->sz = sz;
+  p->mm->linux_brk_min = sz;
+  p->mm->linux_brk = sz;
   p->trapframe->epc = entry;     // 动态程序先进入解释器
   p->trapframe->sp = sp;         // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);

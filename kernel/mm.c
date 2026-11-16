@@ -6,9 +6,9 @@
 #include "defs.h"
 #include "boot/boot.h"
 
-void aspace_init(struct aspace *mm,pagetable_t root)
+void aspace_init(struct mm_context *mm,pagetable_t root)
 { memset(mm,0,sizeof(*mm));mm->ref=1;mm->root=root;mm->generation=1; }
-void aspace_enter(struct aspace *mm)
+void aspace_enter(struct mm_context *mm)
 {
   // CLONE_VM remains disabled; each current task owns a distinct aspace.
   push_off();
@@ -19,9 +19,9 @@ void aspace_enter(struct aspace *mm)
   if(mm->seen[slot]!=generation){arch_tlb_flush_local_all();mm->seen[slot]=generation;}
   pop_off();
 }
-void aspace_leave(struct aspace *mm)
+void aspace_leave(struct mm_context *mm)
 { push_off();__atomic_fetch_and(&mm->active,~(1UL<<cpuid()),__ATOMIC_RELEASE);pop_off(); }
-void tlb_flush_mm_range(struct aspace *mm,uint64 va,uint64 size)
+void tlb_flush_mm_range(struct mm_context *mm,uint64 va,uint64 size)
 {
   push_off();
   __atomic_add_fetch(&mm->generation,1,__ATOMIC_RELEASE);

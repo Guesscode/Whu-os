@@ -367,13 +367,13 @@ user_range(uint64 addr, uint64 size)
 static int
 read_user(struct proc *p, void *dst, uint64 addr, uint64 size)
 {
-  return user_range(addr, size) ? copyin(p->pagetable, p->sz, dst, addr, size) : -1;
+  return user_range(addr, size) ? copyin(p->pagetable, p->mm->sz, dst, addr, size) : -1;
 }
 
 static int
 write_user(struct proc *p, uint64 addr, void *src, uint64 size)
 {
-  return user_range(addr, size) ? copyout(p->pagetable, p->sz, addr, src, size) : -1;
+  return user_range(addr, size) ? copyout(p->pagetable, p->mm->sz, addr, src, size) : -1;
 }
 
 int

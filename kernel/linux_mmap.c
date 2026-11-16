@@ -184,8 +184,8 @@ static struct linux_vma *
 find_vma(struct proc *p, uint64 va)
 {
   for (int i = 0; i < LINUX_VMAS; i++)
-    if (p->vma[i].end && va >= p->vma[i].start && va < p->vma[i].end)
-      return &p->vma[i];
+    if (p->mm->vma[i].end && va >= p->mm->vma[i].start && va < p->mm->vma[i].end)
+      return &p->mm->vma[i];
   return 0;
 }
 
@@ -212,7 +212,7 @@ linux_mmap_hole_pages(struct proc *p)
 {
   uint64 pages = 0;
   for (int i = 0; i < LINUX_VMAS; i++) {
-    struct linux_vma *v = &p->vma[i];
+    struct linux_vma *v = &p->mm->vma[i];
     if (!v->end || !v->file || v->file->type != FD_EXT4) continue;
     uint64 last = PGROUNDUP(v->file->ext4_inode.size), length = v->end - v->start;
     uint64 backed = v->offset < last ? last - v->offset : 0;
@@ -224,14 +224,14 @@ linux_mmap_hole_pages(struct proc *p)
 uint64
 linux_mmap_base(struct proc *p)
 {
-  return PGROUNDUP(p->linux_brk_min + LINUX_BRK_LIMIT);
+  return PGROUNDUP(p->mm->linux_brk_min + LINUX_BRK_LIMIT);
 }
 
 static int
 free_slot(struct proc *p)
 {
   for (int i = 0; i < LINUX_VMAS; i++)
-    if (!p->vma[i].end) return i;
+    if (!p->mm->vma[i].end) return i;
   return -1;
 }
 
@@ -244,7 +244,7 @@ find_hole(struct proc *p, uint64 length)
     if (base >= SIGTRAMP || length > SIGTRAMP - base) return 0;
     uint64 next = base;
     for (int i = 0; i < LINUX_VMAS; i++) {
-      struct linux_vma *v = &p->vma[i];
+      struct linux_vma *v = &p->mm->vma[i];
       if (v->end && base < v->end && base + length > v->start && next < v->end)
         next = v->end;
     }
@@ -257,10 +257,10 @@ static void
 merge_anonymous(struct proc *p)
 {
   for (int i = 0; i < LINUX_VMAS; i++) {
-    struct linux_vma *a = &p->vma[i];
+    struct linux_vma *a = &p->mm->vma[i];
     if (!a->end || a->file) continue;
     for (int j = 0; j < LINUX_VMAS; j++) {
-      struct linux_vma *b = &p->vma[j];
+      struct linux_vma *b = &p->mm->vma[j];
       if (i != j && b->end && !b->file && a->end == b->start &&
           a->prot == b->prot && a->flags == b->flags) {
         a->end = b->end;
@@ -287,7 +287,7 @@ replacement_vmas(struct proc *p, struct linux_vma *next, struct linux_vma *new)
   int count = 0;
   memset(next, 0, LINUX_VMAS * sizeof(*next));
   for (int i = 0; i < LINUX_VMAS; i++) {
-    struct linux_vma old = p->vma[i];
+    struct linux_vma old = p->mm->vma[i];
     if (!old.end) continue;
     if (old.start >= new->end || old.end <= new->start) {
       if (append_vma(next, &count, old)) return -12;
@@ -442,7 +442,7 @@ linux_mmap(struct proc *p, uint64 hint, uint64 len, uint64 prot,
     }
   }
   for (int i = 0; i < LINUX_VMAS; i++) {
-    struct linux_vma *old = &p->vma[i];
+    struct linux_vma *old = &p->mm->vma[i];
     if (!old->end || old->start >= v.end || old->end <= base) continue;
     if (flush_range(old, old->start > base ? old->start : base,
                          old->end < v.end ? old->end : v.end)) {
@@ -456,7 +456,7 @@ linux_mmap(struct proc *p, uint64 hint, uint64 len, uint64 prot,
   if (replacement_vmas(p, next, &v)) panic("mmap changed interval table");
   for (int i = 0; i < LINUX_VMAS; i++) if (next[i].end) hold_file(&next[i]);
   for (int i = 0; i < LINUX_VMAS; i++) {
-    struct linux_vma *old = &p->vma[i];
+    struct linux_vma *old = &p->mm->vma[i];
     if (!old->end) continue;
     if (old->start < v.end && old->end > base)
       remove_pages(p->pagetable, old, old->start > base ? old->start : base,
@@ -471,10 +471,10 @@ linux_mmap(struct proc *p, uint64 hint, uint64 len, uint64 prot,
       *src = 0;
     }
   }
-  memmove(p->vma, next, sizeof(next));
+  memmove(p->mm->vma, next, sizeof(next));
   uvmfree(staged, 0);
   drop_file(&v);
-  if (p->sz < base + size) p->sz = base + size;
+  if (p->mm->sz < base + size) p->mm->sz = base + size;
   merge_anonymous(p);
   // Also flush cached invalid translations for newly installed/EOF pages.
   tlb_flush_mm_range(p->mm, base, size);
@@ -498,18 +498,18 @@ linux_munmap(struct proc *p, uint64 start, uint64 len)
   // At most one interval can straddle both boundaries. Reserve its extra slot
   // before any PTE is changed, so an exhausted table leaves the mapping intact.
   for (int i = 0; i < LINUX_VMAS; i++) {
-    struct linux_vma *v = &p->vma[i];
+    struct linux_vma *v = &p->mm->vma[i];
     if (v->end && v->start < start && v->end > end && free_slot(p) < 0)
       return -12;
   }
   for (int i = 0; i < LINUX_VMAS; i++) {
-    struct linux_vma *v = &p->vma[i];
+    struct linux_vma *v = &p->mm->vma[i];
     if (!v->end || v->start >= end || v->end <= start) continue;
     if (flush_range(v, v->start > start ? v->start : start,
                        v->end < end ? v->end : end)) return -5;
   }
   for (int i = 0; i < LINUX_VMAS; i++) {
-    struct linux_vma *v = &p->vma[i];
+    struct linux_vma *v = &p->mm->vma[i];
     if (!v->end || v->start >= end || v->end <= start) continue;
     uint64 lo = v->start > start ? v->start : start;
     uint64 hi = v->end < end ? v->end : end;
@@ -518,7 +518,7 @@ linux_munmap(struct proc *p, uint64 start, uint64 len)
     else if (lo == v->start) { v->offset += hi - v->start; v->start = hi; }
     else if (hi == v->end) v->end = lo;
     else {
-      struct linux_vma *tail = &p->vma[free_slot(p)];
+      struct linux_vma *tail = &p->mm->vma[free_slot(p)];
       *tail = *v;
       hold_file(tail);
       tail->offset += hi - v->start;
@@ -555,7 +555,7 @@ linux_mprotect(struct proc *p, uint64 start, uint64 len, uint64 prot)
   }
   int slots = 0, needed = 0;
   for (int i = 0; i < LINUX_VMAS; i++) {
-    struct linux_vma *v = &p->vma[i];
+    struct linux_vma *v = &p->mm->vma[i];
     if (!v->end) { slots++; continue; }
     if (v->start >= end || v->end <= start) continue;
     if (v->file && v->flags == LINUX_MAP_SHARED && (prot & 2) &&
@@ -568,7 +568,7 @@ linux_mprotect(struct proc *p, uint64 start, uint64 len, uint64 prot)
   // flush_range tests the old WRITE permission. Complete every potentially
   // failing writeback before changing any PTE, VMA or mapping reference.
   for (int i = 0; i < LINUX_VMAS; i++) {
-    struct linux_vma *v = &p->vma[i];
+    struct linux_vma *v = &p->mm->vma[i];
     if (!v->end || v->start >= end || v->end <= start || !(v->prot & 2) ||
         (prot & 2)) continue;
     if (flush_range(v, v->start > start ? v->start : start,
@@ -578,7 +578,7 @@ linux_mprotect(struct proc *p, uint64 start, uint64 len, uint64 prot)
   // No fallible operation remains. Each additional file fragment owns a file
   // reference; splitting does not add or remove physical-page references.
   for (int i = 0; i < LINUX_VMAS; i++) {
-    struct linux_vma *v = &p->vma[i];
+    struct linux_vma *v = &p->mm->vma[i];
     if (!v->end || v->start >= end || v->end <= start || v->prot == prot)
       continue;
     struct linux_vma old = *v;
@@ -588,14 +588,14 @@ linux_mprotect(struct proc *p, uint64 start, uint64 len, uint64 prot)
       struct linux_vma head = old;
       head.end = lo;
       hold_file(&head);
-      p->vma[free_slot(p)] = head;
+      p->mm->vma[free_slot(p)] = head;
     }
     if (old.end > hi) {
       struct linux_vma tail = old;
       tail.start = hi;
       tail.offset += hi - old.start;
       hold_file(&tail);
-      p->vma[free_slot(p)] = tail;
+      p->mm->vma[free_slot(p)] = tail;
     }
     v->offset += lo - old.start;
     v->start = lo;
@@ -621,11 +621,11 @@ linux_mmap_clear(struct proc *p, int writeback)
 {
   if (writeback)
     for (int i = 0; i < LINUX_VMAS; i++) {
-      struct linux_vma *v = &p->vma[i];
+      struct linux_vma *v = &p->mm->vma[i];
       if (v->end && flush_range(v, v->start, v->end)) return -5;
     }
   for (int i = 0; i < LINUX_VMAS; i++) {
-    struct linux_vma *v = &p->vma[i];
+    struct linux_vma *v = &p->mm->vma[i];
     if (!v->end) continue;
     remove_pages(p->pagetable, v, v->start, v->end);
     drop_file(v);
@@ -638,7 +638,7 @@ int
 linux_mmap_fork(struct proc *src, struct proc *dst)
 {
   for (int i = 0; i < LINUX_VMAS; i++) {
-    struct linux_vma *v = &src->vma[i], *child = &dst->vma[i];
+    struct linux_vma *v = &src->mm->vma[i], *child = &dst->mm->vma[i];
     if (!v->end) continue;
     *child = *v;
     hold_file(child);
