@@ -406,6 +406,8 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E102 | logs/run/smoke-docker-riscv-qemu-x8NS4pTe/ 与 logs/run/smoke-docker-loongarch-qemu-5nFoDDL1/：加入私有QUIESCE barrier后的当前源码重跑16轮固定seed伪随机yield exec/clone回滚压力，两架构均覆盖至少8种延迟档位并以guest退出码0结束 |
 | E103 | logs/run/smoke-docker-riscv-qemu-I8ZCzOkp/ 与 logs/run/smoke-docker-loongarch-qemu-U8J0MoKl/：屏障确认exec仍在QUIESCE后，父进程依次发送SIGSTOP、SIGCONT，再确认并放行；`WNOHANG|WUNTRACED`轮询确认没有停止事件，写回EIO回滚后子组正常退出。guest含`PASS exec_clone_race_cont_in_quiesce`且退出码0 |
 | E104 | logs/run/smoke-docker-riscv-qemu-G3rt1xpm/ 与 logs/run/smoke-docker-loongarch-qemu-Rln4ARIb/：E103代码后的默认无注入双架构四核`linux_task,linux_signaltest,usertests -q`集成回归 |
+| E105 | logs/run/smoke-docker-riscv-qemu-kIHNTXUS/ 与 logs/run/smoke-docker-loongarch-qemu-tmLB2UgO/：仅启用QUIESCE测试屏障、不注入写回故障；全部peer静止时父进程发SIGKILL并放行exec，验证线程组以signal 9退出且只可wait/reap一次；双架构guest通过 |
+| E106 | logs/run/smoke-docker-riscv-qemu-pjrc6XeB/ 与 logs/run/smoke-docker-loongarch-qemu-ALZQBnTw/：E105代码后的默认无注入双架构四核`linux_task,linux_signaltest,usertests -q`集成回归 |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。

@@ -344,6 +344,9 @@ QUIESCE后写入通知并等外部父进程确认。父进程观察到通知才�
 同一源码随后重跑16轮伪随机yield的exec/clone回滚压力，双架构通过，见E102。
 再增加`exec-race-cont-quiesce`：父进程在屏障确认QUIESCE后先发SIGSTOP，立即SIGCONT，再确认并放行exec；
 子组应在写回失败回滚后正常退出，不产生WUNTRACED停止事件。双架构场景及默认四核集成回归通过，见E103/E104。
+随后用仅启用屏障、关闭写回故障注入的`XV6_MMAP_FAULT=barrier`构建覆盖SIGKILL：在所有peer静止后杀死
+线程组，再放行exec；原父进程取得一次signal-9终止状态，第二次wait返回ECHILD。双架构场景与默认四核集成
+回归通过，见E105/E106。
 
 
 ### P3：futex、robust 与 pthread 原用例
