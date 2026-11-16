@@ -80,7 +80,20 @@ def main():
         results.append({'test':'boot','status':'passed','mask':online,'boot_hwid':primary})
         for c in filter(None,a.commands.split(',')):
             g.send(c)
-            if c == 'usertests -q': g.expect(b'ALL TESTS PASSED',240)
+            if c.startswith('linux_run '):
+                path=c.split()[1]
+                start=len(g.data)
+                g.expect(f'linux-run: {path} exit='.encode(),300)
+                g.expect(b'\n',5)
+                body=bytes(g.data[start:])
+                match=re.search(rb'linux-run: '+re.escape(path.encode())+rb' exit=(-?\d+)',body)
+                if not match: raise RuntimeError(f'{c}: missing child exit record')
+                code=int(match[1])
+                if code != 0: raise RuntimeError(f'{c}: child exited {code}')
+                if re.search(rb'usertrap(?:\(\))?:|panic:|BOOT-FAIL:',body):
+                    tail=body[-12000:].decode(errors='replace')
+                    raise RuntimeError(f'{c}: guest fault in child output:\n{tail}')
+            elif c == 'usertests -q': g.expect(b'ALL TESTS PASSED',240)
             else: g.expect((c.split()[0]+': PASS').encode(),60)
             g.expect(b'$ ')
             results.append({'test':c,'status':'passed'});print(c+': passed',flush=True)
