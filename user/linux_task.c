@@ -40,6 +40,7 @@ __asm__(".global task_clone_start\ntask_clone_start:\n"
 // Only the parent returns through its old C frame. The child starts a fresh
 // function on the new stack; it never restores parent-frame locals after clone.
 long task_clone_start(word flags, word stack);
+static void close_file(int fd);
 static long start_worker(word flags, word stack, void (*entry)(word), word argument)
 {
   word *frame=(word *)(stack-2*sizeof(word));
@@ -192,6 +193,11 @@ static void clone_mmap_oom_tests(void)
   const word chunk_pages=768;
 #endif
   const word chunk_bytes=chunk_pages*PAGE;
+  const char *path="/linux_task_clone_oom_file";
+  long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
+  char marker='F';CHECK(call(64,fd,(word)&marker,1,0,0,0)==1);
+  word file_mapping=call(222,0,PAGE,1,2,fd,0);CHECK(file_mapping<(word)-4095);
+  CHECK(*(volatile char *)file_mapping=='F');close_file(fd);
   word regions[32];int count=0;
   for(;count<32;count++) {
     word address=call(222,0,chunk_bytes,3,0x22,~0UL,0);
@@ -205,7 +211,12 @@ static void clone_mmap_oom_tests(void)
   volatile unsigned char *first=(void *)regions[0];*first=0x5a;
   CHECK(clone_tid(17,~0UL)==-12);
   CHECK(*first==0x5a);*first=0xa5;CHECK(*first==0xa5);
+  CHECK(*(volatile char *)file_mapping=='F');
   for(int i=0;i<count;i++)CHECK(call(215,regions[i],chunk_bytes,0,0,0,0)==0);
+  unmap_pages(file_mapping,1);
+  fd=call(56,(word)-100,(word)path,2,0,0,0);CHECK(fd>=0);
+  CHECK(call(46,fd,0,0,0,0,0)==0);close_file(fd);
+  CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
   long recovered=clone_tid(17,~0UL);CHECK(recovered>=0);
   if(!recovered)quit(0);
   wait_child(recovered);
