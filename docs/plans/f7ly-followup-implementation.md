@@ -207,11 +207,20 @@ RISC-V与LoongArch的`linux_task,usertests -q`通过，见E70与E71。
 #### G2第三片：进程槽高水位与回收
 
 `linux_task`以不同用户栈创建至少48个共享mm、独立组的live子task（NPROC=64），直到clone
-资源分配失败；释放共享门闩后逐个wait并核对共享完成标记，随后确认普通fork型clone可重新创建。
+因进程槽耗尽返回EAGAIN；释放共享门闩后逐个wait并核对共享完成标记，随后确认普通fork型clone可重新创建。
 RISC-V与LoongArch的`linux_task,usertests -q`通过，见E73。首次迭代的测试恢复步骤曾误用
 CLONE_VM且不提供独立栈，产生用户指令页故障；改为独立mm恢复clone后通过。这是测试缺陷，
 没有据此认定内核回归。此证据覆盖并发进程槽高水位及回收，不等同于分配器故障注入，
 也未覆盖候选已部分取得VMA/文件/sighand引用后的OOM回滚；这些仍是G2待办。
+
+#### G2第四片：区分 EAGAIN/ENOMEM 与匿名 VMA clone 回滚
+
+`allocproc`将无可用进程槽/ID报告为EAGAIN，将候选task/mm分配失败报告为ENOMEM；Linux clone
+保留这两个错误，native fork仍映射为既有的-1。`linux_task`在RV/LA各自RAM配置下填充大量
+匿名映射，释放一个chunk保留候选task准备空间，再要求复制源mm时返回ENOMEM；源映射仍可读写，
+解除压力后fork型clone可创建。双架构`linux_task,usertests -q`通过，见E74。该回归实际覆盖
+匿名VMA的clone内存失败与恢复；文件VMA引用在更晚候选阶段的失败回滚仍需单独证据，G2发布屏障
+也尚未实施。
 
 #### G2第二片：拆分 exit_signal 与 `__WCLONE` 等待
 

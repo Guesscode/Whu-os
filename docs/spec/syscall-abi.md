@@ -57,7 +57,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 174—177 | `getuid`、`geteuid`、`getgid`、`getegid` | 暴露既有单用户模型的真实固定root身份0；无身份setter、set-id exec或能力切换，不宣称多用户凭据 |
 | 214 | `brk` | 堆位于镜像 / 解释器 / 栈之后，增长上限 32 MiB；失败返回原 break |
 | 215 | `munmap` | 解除 mmap 区域，支持部分解除及区间拆分；不解除 ELF / 堆 / 栈 |
-| 220 | `clone` | 接受SIGCHLD及CHILD_SETTID/CLEARTID、SETTLS、VM、FILES、FS、SIGHAND的受限组合；SIGHAND要求VM，THREAD仍拒绝，每个新task取得独立单成员组；16字节对齐新栈；RV child_tid=a4/TLS=a3，LA child_tid=a3/TLS=a4 |
+| 220 | `clone` | 受限flags含exit_signal=0/SIGCHLD、PARENT_SETTID、CHILD_SETTID/CLEARTID、SETTLS、VM、FILES、FS、SIGHAND、空SYSVSEM及旧DETACHED；零exit_signal用__WCLONE/__WALL等待；SIGHAND要求VM，THREAD仍拒绝；进程槽耗尽EAGAIN、内存分配失败ENOMEM；16字节对齐新栈；RV parent_tid=a2/TLS=a3/child_tid=a4，LA parent_tid=a2/child_tid=a3/TLS=a4 |
 | 221 | `execve` | 支持 path / argv / envp、ELF及最多4层有界shebang；保留路径/格式/权限/I/O/分配/参数错误，详见[ELF契约](linux-dynamic-elf.md#脚本与错误返回) |
 | 222 | `mmap` | 匿名PRIVATE、原生PRIVATE/SHARED、ext4 PRIVATE；支持受限MAP_FIXED、NONE及EOF洞，详见下节 |
 | 226 | `mprotect` | 真实修改已有用户页的NONE/R/RW/RX/RWX，预检、共享写回、VMA拆分及架构同步；契约见[页保护](elf-and-page-protection.md) |
