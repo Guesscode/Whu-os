@@ -285,6 +285,17 @@ robust/futex join、组级wait普通子进程的所有竞态或多成员exec。
 - RISC-V：`logs/run/smoke-docker-riscv-qemu-6HlYHvh8/`
 - LoongArch：`logs/run/smoke-docker-loongarch-qemu-SIICPMEJ/`
 
+### E80：G3 线程组定向信号首片
+
+新增`kill(tgid, SIGTERM)`集成场景：向含有阻塞读线程的线程组发送默认致命信号，
+验证线程组退出、阻塞成员被唤醒、父进程只收到一次wait事件且wait状态报告SIGTERM。
+同时回归init对默认致命信号/SIGSTOP的保护。RISC-V与LoongArch四核
+`linux_task lifecycle,linux_signaltest,usertests -q`均通过。当前普通进程定向信号只排入一个成员的task队列；
+独立组pending、待处理信号在成员退出时迁移及SIGSTOP/SIGCONT全组状态尚未验收。
+
+- RISC-V：`logs/run/smoke-docker-riscv-qemu-CntBD236/`
+- LoongArch：`logs/run/smoke-docker-loongarch-qemu-YhNKQGIO/`
+
 ## 项目回归与证据入口
 
 本轮E66：双架构4CPU的`linux_task lifecycle`、`linux_fd`、`linux_vm`、`linux_signaltest`与
@@ -338,6 +349,7 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E77 | logs/run/smoke-docker-riscv-qemu-4l5egy1F/ 与 logs/run/smoke-docker-loongarch-qemu-GJM8MPAh/：G3组退出状态首次请求固定改动的四核兼容性回归；不覆盖多成员竞态 |
 | E78 | logs/run/smoke-docker-riscv-qemu-cESkeXig/ 与 logs/run/smoke-docker-loongarch-qemu-VAHuBQB7/：Linux致命task退出接入`kexit_group`及四核`linux_task,linux_signaltest,usertests -q` |
 | E79 | logs/run/smoke-docker-riscv-qemu-6HlYHvh8/ 与 logs/run/smoke-docker-loongarch-qemu-SIICPMEJ/：多成员THREAD共享TGID、leader先退/末成员wait回收、exit_group唤醒peer及四核集成回归 |
+| E80 | logs/run/smoke-docker-riscv-qemu-CntBD236/ 与 logs/run/smoke-docker-loongarch-qemu-YhNKQGIO/：`kill(tgid,SIGTERM)`唤醒线程组阻塞成员、SIGTERM wait状态及双架构四核集成回归 |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。

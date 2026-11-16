@@ -266,6 +266,12 @@ task共享TGID但有独立TID；wait只识别组leader，leader先退时保留zo
 进程级信号广播/组pending、同组wait普通子组的完整竞态及futex join仍待完成。RISC-V与LoongArch四核
 `linux_task,linux_signaltest,usertests -q`通过，见E79。
 
+G3信号首片补上`kill(tgid, sig)`查找线程组、向一个未屏蔽该信号的成员排队普通信号，
+并唤醒组内睡眠成员；若所有成员均屏蔽，则暂存到一个成员的task队列，待其解除屏蔽后处理。
+SIGKILL设置固定的组退出原因并唤醒所有成员。该实现尚未建立独立组pending队列，
+也未完成SIGSTOP/SIGCONT的全组状态转换；单个task退出时组内待处理信号迁移仍需补齐。
+RISC-V与LoongArch四核的`linux_task lifecycle,linux_signaltest,usertests -q`通过，见E80。
+
 
 ### P3：futex、robust 与 pthread 原用例
 
