@@ -16,6 +16,8 @@ typedef unsigned long word;
 #define CLONE_SETTLS (1UL << 19)
 #define CLONE_PARENT_SETTID (1UL << 20)
 #define CLONE_DETACHED (1UL << 22)
+#define WAIT_WCLONE 0x80000000UL
+#define WAIT_WALL 0x40000000UL
 
 #if defined(__loongarch__)
 __asm__(".global _start\n_start:\n move $a0, $sp\n b task_entry\n");
@@ -177,6 +179,19 @@ static void tid_tests(void)
   if(!bad_parent_tid)quit(0);
   CHECK(bad_parent_tid>0 && parent_guard.tid==0xdeadbeef);
   wait_child(bad_parent_tid);
+
+  CHECK(clone_tid(10,~0UL)==-22); // Non-SIGCHLD signals await full wait semantics.
+  long quiet_child=clone_tid(0,~0UL);CHECK(quiet_child>=0);
+  if(!quiet_child)quit(0);
+  int quiet_status=-1;
+  CHECK(call(260,quiet_child,(word)&quiet_status,0,0,0,0)==-10);
+  CHECK(call(260,quiet_child,(word)&quiet_status,WAIT_WCLONE,0,0,0)==quiet_child &&
+        quiet_status==0);
+  quiet_child=clone_tid(0,~0UL);CHECK(quiet_child>=0);
+  if(!quiet_child)quit(0);
+  quiet_status=-1;
+  CHECK(call(260,quiet_child,(word)&quiet_status,WAIT_WALL,0,0,0)==quiet_child &&
+        quiet_status==0);
 
   word tls=map_pages(1), expected_tls=tls+128, parent_tp=get_tp();
   long tls_child=clone_tid_tls(17|CLONE_SETTLS,0,~0UL,expected_tls);
