@@ -12,6 +12,11 @@
 #include "stat.h"
 
 #define SHARED_PAGES 128
+#ifdef XV6_MMAP_FAULT_ONCE
+// Private integration builds may fail the first shared-file flush to verify
+// rollback. This state and behavior do not exist in product builds.
+static int fail_first_shared_flush = 1;
+#endif
 static struct {
   struct spinlock lock; // index/slot reservation only; never held over I/O
   struct shared_page {
@@ -146,6 +151,10 @@ static int
 flush_range(struct linux_vma *v, uint64 start, uint64 end)
 {
   if (!v->file || v->flags != LINUX_MAP_SHARED || !(v->prot & 2)) return 0;
+#ifdef XV6_MMAP_FAULT_ONCE
+  if (__atomic_exchange_n(&fail_first_shared_flush, 0, __ATOMIC_ACQ_REL))
+    return -5;
+#endif
   struct inode *ip = v->file->ip;
   for (uint64 va = start; va < end; va += PGSIZE) {
     uint off = v->offset + va - v->start;

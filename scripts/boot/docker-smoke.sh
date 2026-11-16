@@ -22,6 +22,7 @@ done
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 docker=${DOCKER_BIN:-docker}
 image=${F7LY_DEV_IMAGE:-zhouzhouyi/os-contest:20260510}
+mmap_fault=${SMOKE_MMAP_FAULT:-}
 mkdir -p "$root/logs/run"
 out=$(mktemp -d "$root/logs/run/smoke-docker-${profile}-XXXXXXXX")
 "$docker" image inspect "$image" --format '{{.Id}}' > "$out/docker-image-id.txt"
@@ -35,16 +36,16 @@ tar -C "$root" --exclude='*.o' --exclude='*.d' --exclude='*.asm' \
   --exclude='user/_*' --exclude='user/usys.S' \
   -cf - Makefile README kernel user mkfs scripts mk | \
   "$docker" run "${docker_args[@]}" --name "$name" --network none -i \
-    -e TEST_PROGRAMS="${SMOKE_TEST_PROGRAMS:-}" "$image" sh -eu -c '
+    -e TEST_PROGRAMS="${SMOKE_TEST_PROGRAMS:-}" -e XV6_MMAP_FAULT="$mmap_fault" "$image" sh -eu -c '
       profile=$1; shift
       mkdir /tmp/work
       tar -C /tmp/work -xf -
       cd /tmp/work
       mkdir -p logs/run/smoke
-      printf "TEST_PROGRAMS=%s\n" "$TEST_PROGRAMS" > logs/run/smoke/test-programs.txt
+      printf "TEST_PROGRAMS=%s\nXV6_MMAP_FAULT=%s\n" "$TEST_PROGRAMS" "$XV6_MMAP_FAULT" > logs/run/smoke/test-programs.txt
       find kernel user mk scripts mkfs -type f -print0 | sort -z | xargs -0 sha256sum > logs/run/smoke/source.sha256
       sha256sum Makefile README >> logs/run/smoke/source.sha256
-      make -j4 build PROFILE="$profile" > logs/run/smoke/build.log 2>&1
+      make -j4 build PROFILE="$profile" XV6_MMAP_FAULT="$XV6_MMAP_FAULT" > logs/run/smoke/build.log 2>&1
       python3 -m venv --without-pip /tmp/smoke-venv
       . /tmp/smoke-venv/bin/activate
       python scripts/boot/smoke.py --profile "$profile" --logs logs/run/smoke/guest "$@"

@@ -52,6 +52,14 @@ else
 $(error 无效 XV6_RO_FAULT=$(XV6_RO_FAULT))
 endif
 endif
+ifneq ($(XV6_MMAP_FAULT),)
+ifeq ($(XV6_MMAP_FAULT),once)
+CFLAGS += -DXV6_MMAP_FAULT_ONCE
+UFLAGS += -DXV6_MMAP_FAULT_ONCE
+else
+$(error 无效 XV6_MMAP_FAULT=$(XV6_MMAP_FAULT))
+endif
+endif
 
 .PHONY: build all submission submission-riscv submission-loongarch run qemu config-force print-config check-qemu-version
 build: $(KERNEL) $(FS_IMAGE)
