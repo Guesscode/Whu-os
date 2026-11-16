@@ -16,7 +16,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 ## Linux 已分派接口
 
-分派表共 **72个入口**（阶段10新增4个固定root身份查询及pread64，后续新增pwrite64、truncate/ftruncate、fsync/fdatasync；阶段8为62、A+B为61、
+分派表共 **73个入口**（阶段10新增4个固定root身份查询及pread64，后续新增pwrite64、truncate/ftruncate、fsync/fdatasync、madvise；阶段8为62、A+B为61、
 137轮为60、阶段6G为59、阶段5B为32）。阶段10还在既有mmap/mprotect/prlimit等入口
 补真实语义，不因扩展能力重复计算syscall数量；
 历史小集合和最新全量结果分别见[当前状态](official-test-status.md)。相同函数可承接多个入口，例如 `exit` 与
@@ -61,6 +61,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 221 | `execve` | 支持 path / argv / envp、ELF及最多4层有界shebang；保留路径/格式/权限/I/O/分配/参数错误，详见[ELF契约](linux-dynamic-elf.md#脚本与错误返回) |
 | 222 | `mmap` | 匿名PRIVATE、原生PRIVATE/SHARED、ext4 PRIVATE；支持受限MAP_FIXED、NONE及EOF洞，详见下节 |
 | 226 | `mprotect` | 真实修改已有用户页的NONE/R/RW/RX/RWX，预检、共享写回、VMA拆分及架构同步；契约见[页保护](elf-and-page-protection.md) |
+| 233 | `madvise` | 支持匿名私有 VMA 的 `MADV_DONTNEED`，保留映射并将覆盖页清零；其他 advice 返回 EINVAL，非匿名私有映射返回 ENOMEM |
 | 260 | `wait4` | 支持正pid/-1、WNOHANG/WUNTRACED/WCONTINUED、真实signal/stop/continue状态；不支持进程组或非空rusage |
 | 261 | `prlimit64` | 当前进程STACK固定64KiB只读查询及真实NOFILE查询/设置；他PID及其他资源仍不支持，详见下节 |
 | 278 | `getrandom` | 真实DTB种子/ChaCha20独立public域，支持flags0/1，单次最多256字节，按页返回真实copyout前缀；不含熵池/重播种，详见下节 |

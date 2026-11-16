@@ -31,6 +31,10 @@ files/fs/sighand，以及独立 clone 子 task 的 `CLONE_SETTLS` 初步支持�
 验收：两个 task 共享内存与 fd，独立 TID/TLS 正确；并发 close/dup/read、
 fork/exec/exit、坏指针、OOM 和失败回滚无悬挂引用；RV/LA 多核反复运行。
 
+`madvise(233)` 当前仅实现 `MADV_DONTNEED` 对匿名私有 VMA 的可观察零页语义；
+由于现有 Linux 映射为 eager population，该操作暂不回收物理页。其他 advice 和文件映射
+明确返回错误，不计为完整 `madvise` 支持。
+
 ### 1.1 G0 原调用矩阵与证据边界
 
 G0 已完成取证和目标合同冻结；G1单成员身份已完成约定验收，G2—G6尚未实施。
@@ -209,6 +213,7 @@ G2—G5各自需双架构专项及相应原程序回归，G6保留真正同mm并
 
 验收：原 libctest 的 create/join、mutex、cond、sem、robust、cancel 身份逐项
 通过；受控交错覆盖“比较后、入队前”、超时与唤醒同时发生、地址重用和线程退出。
+
 
 ## 3. 文件接口补齐
 

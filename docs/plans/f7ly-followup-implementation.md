@@ -260,6 +260,13 @@ ext4，并在 FAT `linux_mounttest` 中覆盖两个同步入口；`519e4a3` 补�
 `logs/run/smoke-docker-loongarch-qemu-Ph0yjyhJ/`。P4 的 libcbench、重启读回和
 故障注入验收仍未完成。
 
+libcbench E69首轮运行把阻塞分离为：RV musl 调用 `madvise(233)`，四组合的多项线程/
+robust/内存场景出现子进程页故障。现已接通 `MADV_DONTNEED` 对匿名私有VMA的零页
+语义；`linux_vm` 原程序验证建议页读回为零，双架构 `linux_vm,linux_task,usertests -q`
+通过。该实现因仍保留已分配物理页而不声称回收能力；文件映射和其他 advice 明确拒绝。
+libcbench 仍为真实失败，详见[状态表E69](../spec/official-test-status.md#e69-libcbench-首轮诊断与-madvise233)。
+P4 的重启读回、故障注入与 libcbench 全项通过仍未完成。
+
 ### P5：lwext4 后端与真实辅助盘
 
 主要文件：新增上游 C 源码及专用配置/许可清单、适配模块；

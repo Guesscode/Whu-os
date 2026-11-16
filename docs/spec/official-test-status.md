@@ -1,6 +1,6 @@
 # 官方测试集最新通过情况
 
-维护日期：2026-11-16（Asia/Shanghai）；最近内核实测：2026-11-16。
+维护日期：2026-11-17（Asia/Singapore）；最近内核实测：2026-11-17。
 用户确认服务器与本地使用相同测试集；环境、源码绑定和原评分器仍需分别核对。
 **当前完整libctest未全通过，线上最新回执仍为587分。**
 本轮G1已接入单成员组与稳定task身份，证据E68；完整多成员组及futex仍未支持。
@@ -17,7 +17,7 @@ RV=RISC-V，LA=LoongArch。每个组合为一架构×一libc，各套件单位�
 | Lua / 9脚本 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | 两版平台，E68 |
 | libctest平台10.0.2 / static107+dynamic110 | 192/217 | 154/217 | 192/217 | 154/217 | E68；692通过/176失败/0未运行，旧PASS零退化 |
 | libctest平台9.2.1 / 同上 | 192/217 | 154/217 | 192/217 | 154/217 | E68；692通过/176失败/0未运行，旧PASS零退化 |
-| libcbench / 1次多项基准 | 未运行 | 未运行 | 未运行 | 未运行 | — |
+| libcbench / 27项多项基准 | 未通过：15项输出计时，12项子进程访问故障；parent exit 0 | 未通过：set_robust_list/tgkill缺失并有子进程fault；parent exit 0 | 未通过：多个子进程fault；parent exit 0 | 未通过：set_robust_list缺失并有子进程fault；parent exit 0 | E69，官方二进制原样直接运行；不计完整套件通过 |
 | iozone / 8次工具调用 | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | lmbench / 24次顶层调用 | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | UnixBench / 27次调用 | 未运行 | 未运行 | 未运行 | 未运行 | — |
@@ -161,6 +161,30 @@ Docker：zhouzhouyi/os-contest:20260510，ID
 官方盘只读、原生盘独立snapshot；路径/完整盘SHA见[清单](test-inventory.md)。
 旧worktree的HEAD dbf2172不包含当时未提交阶段9/10，归档manifest才是历史实测依据。
 本次发布提交见Git与交付回执；整合到主目录后不把同一证据冒充主目录新实测。
+
+### E69：libcbench 首轮诊断与 madvise(233)
+
+按官方盘核对，四份 `/musl/libcbench_testcode.sh`、`/glibc/libcbench_testcode.sh`
+均在对应 libc 目录运行 `./libc-bench`。为避开 native shell 无法 chdir 到只读 ext4
+下层目录的命名空间限制，诊断通过 `linux_run /<libc>/libc-bench` 直接执行同一份
+官方 ELF；这不是原 shell 包装器的完整成绩。官方盘以只读方式挂载，native盘为 QEMU
+snapshot；运行器要求真实 parent exit 记录，并把 child `usertrap` 列为失败。
+
+RISC-V musl 原始运行发现 syscall 233 未分派；在实现匿名私有 `MADV_DONTNEED` 零页
+语义后重跑，未再出现该 ENOSYS。该轮 27 个基准标签中 15 个输出时间，12 个子进程
+访问故障；外层程序虽然 exit 0，仍判为未通过。glibc 观察到 set_robust_list(99)、
+tgkill(131) 缺失及 `free(): invalid pointer`；LoongArch 两 libc 也有子进程访问故障，
+glibc 同样有 robust-list 缺口。对应日志：
+
+- RISC-V musl：`logs/run/smoke-docker-riscv-qemu-Kzq5GtXI/`
+- RISC-V glibc：`logs/run/smoke-docker-riscv-qemu-1ximlwN6/`
+- LoongArch musl：`logs/run/smoke-docker-loongarch-qemu-ipRJ9HUn/`
+- LoongArch glibc：`logs/run/smoke-docker-loongarch-qemu-JpgLG6rk/`
+
+新增的 `linux_vm` MADV_DONTNEED 零页断言及 `linux_vm,linux_task,usertests -q`
+双架构回归通过，日志为 `logs/run/smoke-docker-riscv-qemu-JpRiIyXt/` 和
+`logs/run/smoke-docker-loongarch-qemu-gAsa495U/`。这些结果只完成首轮定位；
+线程组、robust/futex 和完整 libcbench 验收仍未通过。
 
 ## 项目回归与证据入口
 

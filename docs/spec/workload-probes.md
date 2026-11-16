@@ -65,7 +65,7 @@ musl解释器普通链接、/tmp、/bin/sh只能借用正确旧对象或创建�
 | 程序 | 主要检查 | 安装范围 |
 | --- | --- | --- |
 | linux_names | 长名称、边界、同前缀/枚举、旧格式拒绝 | 默认；盘格式见名称契约 |
-| linux_vm / linux_sparse | VMA/共享文件、空洞、OOM/fork/exec/exit和回收 | 默认 |
+| linux_vm / linux_sparse | VMA/共享文件、空洞、MADV_DONTNEED匿名私有页、OOM/fork/exec/exit和回收 | 默认 |
 | linux_protect | normal含NX/icache及文件/共享生命周期；mapping含NONE/FIXED/ext4 EOF | 默认；LA完整NX限制单列 |
 | linux_fd / linux_entry | OFD/CLOEXEC/管道/向量I/O及clone/TID/ppoll | 默认 |
 | linux_exe + linux_exetest | 当前执行对象、rename/unlink/替换、fork/exec/引用回收 | 选装 |
