@@ -306,7 +306,14 @@ leader/父子关系并把exec调用者的TID改为TGID，再安装新镜像。`l
 exec验收，检查exec后`pid==tid==原TGID`且`ppid`不变，并用`linux_run`检查退出码；另覆盖leader
 先退出、余下线程exec后由原父进程wait并取得成功状态。RISC-V与LoongArch四核的
 `linux_task,linux_signaltest,usertests -q`通过，见E87；新增leader退出场景的双架构`linux_task`
-证据见E88。并发clone/exec定向竞态、写回失败回滚及更复杂的信号/停止交错仍未单独验收。
+证据见E88。该批成功路径证据未覆盖写回失败回滚、并发clone/exec定向竞态及更复杂的信号/停止交错；写回失败回滚随后由第六片单独验收。
+
+G4第六片增加仅用于私有回归构建的`XV6_MMAP_FAULT=once`编译期开关：第一个共享文件映射写回
+返回EIO，不提供guest syscall且默认产品构建不含注入逻辑。`linux_task exec-rollback`令非leader
+在peer阻塞于pipe read时exec；断言返回`-EIO`、组身份和旧映射保留、被协调中断的peer恢复后
+完成read、线程正常退出，随后第二次写回成功且文件读回更新字节。RISC-V/LoongArch私有注入构建
+通过，见E89；关闭注入后的双架构`linux_task,linux_signaltest,usertests -q`也通过，见E90。
+exec与clone候选发布的定向并发竞态及更复杂的信号/停止交错仍待验收。
 
 
 ### P3：futex、robust 与 pthread 原用例
