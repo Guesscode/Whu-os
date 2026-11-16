@@ -397,6 +397,8 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E93 | logs/run/smoke-docker-riscv-qemu-f3Jf7M0P/ 与 logs/run/smoke-docker-loongarch-qemu-UIcHMXbh/：当前源码 `XV6_MMAP_FAULT=once` 私有构建重跑 `linux_run /linux_task exec-race`，双架构均输出 `PASS exec_clone_race_rollback` 且guest退出码为0；每份快照含源码SHA256、镜像ID、命令与guest结果 |
 | E94 | logs/run/smoke-docker-riscv-qemu-j7nRZI6R/ 与 logs/run/smoke-docker-loongarch-qemu-sdUM29Sh/：`XV6_MMAP_FAULT=four`私有构建重复四轮受控clone发布/exec回滚；每轮均完成EIO、候选撤销、旧组恢复、munmap及文件读回，guest退出码为0 |
 | E95 | logs/run/smoke-docker-riscv-qemu-JSzqx4Eh/ 与 logs/run/smoke-docker-loongarch-qemu-ORxrgKYp/：新私有故障模式代码对应的默认无注入双架构四核`linux_task,linux_signaltest,usertests -q`集成回归 |
+| E96 | logs/run/smoke-docker-riscv-qemu-Z8WQQy55/ 与 logs/run/smoke-docker-loongarch-qemu-7qI0u8fu/：固定seed伪随机yield延迟（0—15次、至少8档）下16轮受控exec/clone发布竞态与写回EIO回滚；两架构guest均以0退出，每轮验证候选不发布、旧组恢复、文件读回与映射清理 |
+| E97 | logs/run/smoke-docker-riscv-qemu-ayEf0s04/ 与 logs/run/smoke-docker-loongarch-qemu-Fm3AVl2H/：E96代码后的默认无注入双架构四核`linux_task,linux_signaltest,usertests -q`集成回归 |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。

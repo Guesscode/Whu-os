@@ -325,6 +325,12 @@ RISC-V/LoongArch私有注入构建通过，见E89。`linux_task exec-race`再断
 `linux_task,linux_signaltest,usertests -q`均在双架构通过，见E94/E95。此为重复受控时序，不代表随机压力
 或信号/停止交错已覆盖。
 
+后续G4压力片增加16轮`exec-race-stress`：每轮使用固定seed生成0—15次yield延迟，并要求至少覆盖8种
+延迟档位；候选发布仍经私有parent-TID切点与真实PREP门闩，exec继续注入EIO，逐轮验证旧组/peer恢复、
+TID未发布、映射写回和清理。测试控制区映射在每轮末显式释放。RISC-V/LoongArch的16轮压力专项和默认
+`linux_task,linux_signaltest,usertests -q`集成回归通过，见E96/E97。该扰动可复现但仍是用户态yield时序，
+不能代替真正随机调度或信号/停止交错验收。
+
 
 ### P3：futex、robust 与 pthread 原用例
 
