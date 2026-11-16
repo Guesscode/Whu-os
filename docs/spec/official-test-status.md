@@ -318,6 +318,16 @@ SIGCONT恢复组并报告继续状态，随后SIGKILL能结束全组。双架构
 - RISC-V：`logs/run/smoke-docker-riscv-qemu-L1rVLbrD/`
 - LoongArch：`logs/run/smoke-docker-loongarch-qemu-io4i6gO1/`
 
+### E83：G4 多成员 exec 的失败语义前置
+
+多成员线程组内验证：缺失可执行路径返回ENOENT、坏argv返回EFAULT；有效ELF完成候选镜像及共享
+files/sighand准备后返回EAGAIN，并确认TGID/TID与组成员仍存活。双架构四核
+`linux_task lifecycle,linux_signaltest,usertests -q`通过。此项仅验证拒绝前的准备和回滚；
+peer可恢复静止、成功de_thread及leader/TGID移交仍未实现。
+
+- RISC-V：`logs/run/smoke-docker-riscv-qemu-8UvRnHXz/`
+- LoongArch：`logs/run/smoke-docker-loongarch-qemu-ZaU8SNiU/`
+
 ## 项目回归与证据入口
 
 本轮E66：双架构4CPU的`linux_task lifecycle`、`linux_fd`、`linux_vm`、`linux_signaltest`与
@@ -374,6 +384,7 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E80 | logs/run/smoke-docker-riscv-qemu-CntBD236/ 与 logs/run/smoke-docker-loongarch-qemu-YhNKQGIO/：`kill(tgid,SIGTERM)`唤醒线程组阻塞成员、SIGTERM wait状态及双架构四核集成回归 |
 | E81 | logs/run/smoke-docker-riscv-qemu-BibXKEWk/ 与 logs/run/smoke-docker-loongarch-qemu-NrzItud0/：组pending屏蔽/查询/解除屏蔽、SIGSTOP全组停止/单次wait事件、SIGCONT恢复及SIGKILL回归 |
 | E82 | logs/run/smoke-docker-riscv-qemu-L1rVLbrD/ 与 logs/run/smoke-docker-loongarch-qemu-io4i6gO1/：同组线程等待并回收另一成员创建的普通子进程，双架构四核集成回归 |
+| E83 | logs/run/smoke-docker-riscv-qemu-8UvRnHXz/ 与 logs/run/smoke-docker-loongarch-qemu-ZaU8SNiU/：多成员exec错误分类、有效候选准备后回滚与双架构四核集成回归 |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。

@@ -279,6 +279,11 @@ G3补充了同组 wait 的基本路径：由线程创建普通子进程，另一
 依赖共享父组关系而不是把线程TID当成可wait子项。双架构四核完整回归通过，见E82；
 多个同组waiter竞争同一子组、leader退出/reparent交错及autoreap组合还需单独验证。
 
+G4前置片把多成员exec的拒绝点移到路径/argv/ELF及files/sighand候选准备之后：准备失败保留原有ENOENT、
+EFAULT、ENOEXEC等错误；有效镜像候选仍返回EAGAIN并走统一回滚，避免改动旧组。此改动同时明确拒绝
+“leader已退、非leader成为唯一live成员”直接exec，因为它仍需de_thread身份移交。双架构四核集成证据见E83；
+可恢复QUIESCING、peer离场与成功提交尚未实现，不能据此宣称G4完成。
+
 
 ### P3：futex、robust 与 pthread 原用例
 
