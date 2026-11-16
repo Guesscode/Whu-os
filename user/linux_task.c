@@ -785,6 +785,9 @@ static void exec_race_stop_resume_test(const char *self)
 }
 
 struct exec_race_control { volatile word quiesced, acknowledge; };
+static volatile int exec_quiesce_signal_count;
+static void exec_quiesce_signal_handler(int sig)
+{ if(sig==10)exec_quiesce_signal_count++; }
 
 static void exec_race_stop_quiesce_test(const char *self,int continue_while_quiesced)
 {
@@ -886,6 +889,50 @@ static void exec_race_kill_quiesce_test(const char *self)
   unmap_pages(control_address,1);
   CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
   print("linux_task: PASS exec_clone_race_kill_in_quiesce\n");
+}
+
+static void exec_race_signal_quiesce_test(const char *self)
+{
+  const char *path="/linux_task_exec_signal_ctl";
+  long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
+  char zero[PAGE];for(int i=0;i<PAGE;i++)zero[i]=0;
+  CHECK(call(64,fd,(word)zero,PAGE,0,0,0)==PAGE);
+  word control_address=call(222,0,PAGE,3,1,fd,0);
+  CHECK(control_address<(word)-4095);
+  close_file(fd);
+  struct exec_race_control *control=(void *)control_address;
+  control->quiesced=control->acknowledge=0;
+
+  int ready[2];make_pipe(ready);
+  long child=clone_tid(17,~0UL);CHECK(child>=0);
+  if(!child) {
+    close_file(ready[0]);
+    struct { word handler, flags, mask; } action={
+      (word)exec_quiesce_signal_handler,0,0
+    };
+    exec_quiesce_signal_count=0;
+    CHECK(call(134,10,(word)&action,0,8,0,0)==0);
+    exec_writeback_rollback_test(self,1,0,ready[1],-1,
+        control_address+__builtin_offsetof(struct exec_race_control,quiesced));
+    CHECK(exec_quiesce_signal_count==1);
+    close_file(ready[1]);
+    quit(0);
+  }
+  close_file(ready[1]);
+  char token=0;
+  CHECK(call(63,ready[0],(word)&token,1,0,0,0)==1 && token=='r');
+  word deadline=now()+5000000000UL;
+  while(!control->quiesced && now()<deadline)
+    CHECK(call(124,0,0,0,0,0,0)==0);
+  CHECK(control->quiesced==1);
+  CHECK(call(129,child,10,0,0,0,0)==0); // Queue SIGUSR1 while all peers are parked.
+  control->acknowledge=1;
+  int status=-1;
+  CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0);
+  close_file(ready[0]);
+  unmap_pages(control_address,1);
+  CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
+  print("linux_task: PASS exec_clone_race_signal_in_quiesce\n");
 }
 #endif
 
@@ -1376,6 +1423,10 @@ void __attribute__((noreturn)) task_entry(word *initial)
   }
   if(initial[0]==2 && same(arguments[1],"exec-race-kill-quiesce")) {
     exec_race_kill_quiesce_test(arguments[0]);
+    quit(0);
+  }
+  if(initial[0]==2 && same(arguments[1],"exec-race-signal-quiesce")) {
+    exec_race_signal_quiesce_test(arguments[0]);
     quit(0);
   }
   if(initial[0]==4 && same(arguments[1],"thread-rollback-unexpected")) {
