@@ -148,6 +148,42 @@ static void store_bytes(word address, word value, int count)
   for(int i=0;i<count;i++){p[i]=value&255;value>>=8;}
 }
 
+struct clone_pressure_state { volatile int release, done[64]; };
+struct clone_pressure_job { struct clone_pressure_state *state; int slot; };
+
+static void clone_pressure_worker(word argument)
+{
+  struct clone_pressure_job *job=(void *)argument;
+  while(!job->state->release)CHECK(call(124,0,0,0,0,0,0)==0);
+  job->state->done[job->slot]=1;
+  quit(0);
+}
+
+static void clone_resource_pressure_tests(void)
+{
+  word area=map_pages(66);
+  struct clone_pressure_state *state=(void *)area;
+  struct clone_pressure_job *jobs=(void *)(area+sizeof(*state));
+  long children[64];int count=0;
+  state->release=0;
+  for(int i=0;i<64;i++) {
+    state->done[i]=0;jobs[i]=(struct clone_pressure_job){state,i};
+    word stack=area+(word)(i+2)*PAGE;
+    long child=start_worker(17|CLONE_VM,stack,clone_pressure_worker,(word)&jobs[i]);
+    if(child<0)break;
+    CHECK(child>0);children[count++]=child;
+  }
+  CHECK(count>=48 && count<64); // Reach real process-slot pressure before cleanup.
+  state->release=1;
+  for(int i=0;i<count;i++){wait_child(children[i]);CHECK(state->done[i]==1);}
+  unmap_pages(area,66);
+  // Use a separate address space here: clone with CLONE_VM and a zero stack
+  // would let this short-lived child overwrite the parent's C call frame.
+  long recovered=clone_tid(17,~0UL);CHECK(recovered>=0);
+  if(!recovered)quit(0);
+  wait_child(recovered);
+}
+
 static void tid_tests(void)
 {
   long parent=pid();CHECK(parent>0 && call(178,0,0,0,0,0,0)==parent);
@@ -222,6 +258,7 @@ static void tid_tests(void)
     wait_child(child);
   }
   CHECK(call(96,0,0,0,0,0,0)==parent);
+  clone_resource_pressure_tests();
 }
 
 static void bad_child_pointer(word address, word hole)
