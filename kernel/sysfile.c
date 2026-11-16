@@ -1262,8 +1262,8 @@ static long linux_fat_open_path(char *path,int flags)
   f->readable=mode!=1;f->writable=mode!=0;
   f->status_flags=mode|(flags&(LINUX_O_APPEND|LINUX_O_NONBLOCK|LINUX_O_LARGEFILE|0x10000));
   safestrcpy(f->linux_path,path,MAXPATH);
-  int fd=fdalloc(f);if(fd<0){fileclose(f);return -24;}
-  myproc()->cloexec[fd]=!!(flags&LINUX_O_CLOEXEC);
+  int fd=fdalloc_from(f,0,!!(flags&LINUX_O_CLOEXEC));
+  if(fd<0){fileclose(f);return -24;}
   return fd;
 }
 
@@ -1301,9 +1301,8 @@ linux_openat_impl(void)
       rc=linux_proc_exe_copy(f,pid);
       if(rc){fileclose(f);return rc;}
       f->status_flags=flags&(LINUX_O_NONBLOCK|LINUX_O_LARGEFILE);
-      int fd=fdalloc(f);
+      int fd=fdalloc_from(f,0,!!(flags&LINUX_O_CLOEXEC));
       if(fd<0){fileclose(f);return -24;}
-      myproc()->cloexec[fd]=!!(flags&LINUX_O_CLOEXEC);
       return fd;
     }
     if (mode || trunc) return -30;
@@ -1311,11 +1310,10 @@ linux_openat_impl(void)
     f=filealloc();if(!f)return -23;
     rc=linux_proc_open(f,kind,pid);
     if(rc){fileclose(f);return rc;}
-    int fd=fdalloc(f);
-    if(fd<0){fileclose(f);return -24;}
     f->readable=1;f->writable=0;f->status_flags=flags&(LINUX_O_NONBLOCK|LINUX_O_LARGEFILE|0x10000);
     safestrcpy(f->linux_path,path,MAXPATH);
-    myproc()->cloexec[fd]=!!(flags&LINUX_O_CLOEXEC);
+    int fd=fdalloc_from(f,0,!!(flags&LINUX_O_CLOEXEC));
+    if(fd<0){fileclose(f);return -24;}
     return fd;
   }
   long fat=linux_fat_open_path(path,flags);
@@ -1379,13 +1377,6 @@ linux_openat_impl(void)
     if (ip) iunlockput(ip);
     end_op(); return -23;
   }
-  int fd = fdalloc(f);
-  if (fd < 0) {
-    fileclose(f);
-    if (ip) iunlockput(ip);
-    end_op(); return -24;
-  }
-  myproc()->cloexec[fd] = !!(flags & LINUX_O_CLOEXEC);
   f->off = 0;
   safestrcpy(f->linux_path, path, sizeof(f->linux_path));
   f->readable = mode != 1;
@@ -1409,6 +1400,8 @@ linux_openat_impl(void)
     f->ext4_inode = inode;
   }
   end_op();
+  int fd = fdalloc_from(f, 0, !!(flags & LINUX_O_CLOEXEC));
+  if (fd < 0) { fileclose(f); return -24; }
   return fd;
 }
 
@@ -1721,9 +1714,7 @@ native_open_impl(void)
     return -1;
   }
 
-  if ((f = filealloc()) == 0 || (fd = fdalloc(f)) < 0) {
-    if (f)
-      fileclose(f);
+  if ((f = filealloc()) == 0) {
     iunlockput(ip);
     end_op();
     return -1;
@@ -1749,6 +1740,8 @@ native_open_impl(void)
   iunlock(ip);
   end_op();
 
+  fd = fdalloc(f);
+  if (fd < 0) { fileclose(f); return -1; }
   return fd;
 }
 
@@ -1996,25 +1989,19 @@ pipe_common(int cloexec)
   int error = pipealloc(&rf, &wf);
   if (error < 0)
     return error;
-  fd0 = -1;
-  if ((fd0 = fdalloc(rf)) < 0 || (fd1 = fdalloc(wf)) < 0) {
-    if (fd0 >= 0) {
-      p->ofile[fd0] = 0;
-      p->cloexec[fd0] = 0;
-    }
-    fileclose(rf);
+  fd0 = fdalloc_from(rf, 0, cloexec);
+  if (fd0 < 0) { fileclose(rf); fileclose(wf); return -24; }
+  fd1 = fdalloc_from(wf, 0, cloexec);
+  if (fd1 < 0) {
+    fileclose(proc_fdtake(p, fd0));
     fileclose(wf);
     return -24;
   }
-  p->cloexec[fd0] = p->cloexec[fd1] = cloexec;
   if (copyout(p->pagetable, p->sz, fdarray, (char *)&fd0, sizeof(fd0)) < 0 ||
       copyout(p->pagetable, p->sz, fdarray + sizeof(fd0), (char *)&fd1,
               sizeof(fd1)) < 0) {
-    p->ofile[fd0] = 0;
-    p->ofile[fd1] = 0;
-    p->cloexec[fd0] = p->cloexec[fd1] = 0;
-    fileclose(rf);
-    fileclose(wf);
+    fileclose(proc_fdtake(p, fd0));
+    fileclose(proc_fdtake(p, fd1));
     return -14;
   }
   return 0;
