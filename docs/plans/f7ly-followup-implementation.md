@@ -222,6 +222,13 @@ CLONE_VM且不提供独立栈，产生用户指令页故障；改为独立mm恢�
 匿名VMA的clone内存失败与恢复；文件VMA引用在更晚候选阶段的失败回滚仍需单独证据，G2发布屏障
 也尚未实施。
 
+#### G2第五片：文件 VMA 引用的 OOM 回滚
+
+在同一压力用例中先建立native文件的私有VMA，再建立大匿名VMA。候选复制先持有并复制文件VMA，
+随后在匿名VMA页复制中遇到ENOMEM；确认父文件映射仍可读，移除父VMA后`ftruncate`成功，证明失败
+候选的inode `mmap_refs` 已释放。RISC-V与LoongArch的`linux_task,usertests -q`通过，见E75。
+这补上native inode映射引用的回滚证据；ext4只读VMA的对象引用及G2候选组发布屏障仍未验收。
+
 #### G2第二片：拆分 exit_signal 与 `__WCLONE` 等待
 
 `clone` 低8位现独立解析；当前接受`exit_signal=0`和`SIGCHLD`，其他信号继续返回EINVAL。
