@@ -174,6 +174,7 @@ static void file_operations(void)
   long fd=opened(data_path,CREAT|EXCL|RDWR);
   for(unsigned i=0;i<sizeof(pattern);i++)pattern[i]=(i*31+7)%251;
   write_bytes(fd,pattern,sizeof(pattern));CHECK(seek(fd,0,0)==0);
+  CHECK(call(82,fd,0,0,0,0,0)==0&&call(83,fd,0,0,0,0,0)==0);
   read_bytes(fd,contents,sizeof(pattern));CHECK(equal(contents,pattern,sizeof(pattern)));
   unsigned char replacement='X';
   CHECK(seek(fd,0,1)==sizeof(pattern));
