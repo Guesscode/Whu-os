@@ -101,10 +101,10 @@ G1先为每个task建立自己的单成员组。Linux getpid读组TGID，gettid�
 glibc 的 fork 可能请求 `CLONE_CHILD_SETTID`。这里写入的是4字节 PID，位置在子进程地址空间；
 子进程进入用户态前，`forkret()` 才执行该写入。坏指针按当前契约忽略写入错误，
 不能为了写 TID 擅自把原本未映射的洞补成内存。
-`set_tid_address` 和 `CLONE_CHILD_CLEARTID` 当前只记录清理地址；`exit` 丢弃登记，
-尚未把用户地址清零。`CLONE_SETTLS` 为子 task 设置架构 TP。它们仍不是完整线程退出
-协议：没有 `CLONE_THREAD`/多成员组，也没有 futex 等待队列，因此 clear-child-TID 尚不能
-清零并唤醒 pthread_join 的等待者。
+`set_tid_address` 和 `CLONE_CHILD_CLEARTID` 登记清理地址；`exit` 在释放 mm 前尝试把
+该用户地址写成4字节零，坏地址或只读地址会忽略写入失败。当前没有 futex 等待队列，
+所以清零不会唤醒 `pthread_join` 的等待者。`CLONE_SETTLS` 为子 task 设置架构 TP。
+它们仍不是完整线程退出协议：没有 `CLONE_THREAD`/多成员组，也没有 futex 等待队列。
 
 `CLONE_VM` 与文件映射 `MAP_SHARED` 是不同机制：前者共享整张页表和 VMA 元数据，后者只
 让独立地址空间中的映射共享后端物理页。相关边界见[ABI契约](../spec/syscall-abi.md)，

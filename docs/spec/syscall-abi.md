@@ -42,7 +42,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 48、79、88 | `faccessat`、`newfstatat`、`utimensat` | raw faccessat 旧三参 ABI；root 单用户检查、持久 mode/time、NOFOLLOW / EMPTY_PATH，见下节 |
 | 80、291 | `fstat`、`statx` | 转换原生 / ext4 元数据；`statx` 支持限定 path / fd / flags，不能外推完整身份、时间戳或文件系统能力 |
 | 93、94 | `exit`、`exit_group` | 仅开放单成员组，均结束当前task并截取低8位退出状态；尚无多成员组退出 |
-| 96、178 | `set_tid_address`、`gettid` | set_tid_address仅登记地址并返回TID；gettid读取task TID。当前退出不清零登记地址、不提供futex唤醒 |
+| 96、178 | `set_tid_address`、`gettid` | 尚无线程组：set_tid_address登记退出清理地址并返回TID；task退出时在释放mm前尝试向该地址写4字节零，坏地址忽略；不提供futex唤醒。gettid读取task TID |
 | 101、115 | `nanosleep`、`clock_nanosleep` | 真实硬件时钟已逝时间判定，tick调度等待；不提前到期，信号返回EINTR与剩余时间，不随SA_RESTART重启 |
 | 113、169 | `clock_gettime`、`gettimeofday` | 使用启动时钟服务；`clock_gettime` 支持 realtime(0)、monotonic(1)、realtime_coarse(5)；5读取同一真实realtime源，睡眠仍仅0/1 |
 | 116、179 | `syslog`、`sysinfo` | 真实printk ring、进程/内存/时钟/负载；syslog仅READ_ALL3与SIZE_BUFFER10 |
@@ -187,9 +187,10 @@ STOPPED与continued事件在copyout成功后消费，原生wait仍返回原xstat
 正PID kill检查真实进程，signal0只探测；无进程返回ESRCH，PID1受保护，进程组尚不支持。
 
 独立mm clone在子forkret回用户前写4字节child_tid，忽略坏地址错误且保持Linux洞未映射。
-没有对应flag时忽略额外指针。`CLONE_CHILD_CLEARTID` 与 `set_tid_address` 当前只记录
-退出清理地址；`exit` 会丢弃登记，但尚未将用户地址清零或唤醒 futex。成功exec重置登记，
-失败exec保留。完整清零、唤醒与共享线程生命周期仍是后续目标。
+没有对应flag时忽略额外指针。`CLONE_CHILD_CLEARTID` 与 `set_tid_address` 登记退出清理地址；
+`exit` 在释放 mm 前尝试将该用户地址写为4字节零，坏地址或只读地址的写入失败会被忽略，
+不会改变退出结果。当前尚未唤醒 futex，因此不能依此实现 pthread_join。成功exec重置登记，
+失败exec保留。线程组生命周期、futex唤醒与完整 pthread join 仍是后续目标。
 
 wait、pipe、console、nanosleep和ppoll的用户等待原子检查pending再登记channel；
 信号在proc.lock下清channel并唤醒，内核FS/log等内部锁保持原有不可中断等待。

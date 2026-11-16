@@ -194,6 +194,14 @@ QEMU10.0.2/9.2.1平台各692/868、旧PASS逐项零退化，完整libctest仍有
 本片源码及约定验收均完成，P2整体仍未完成。下一步G2准备/发布与合法组合尚未实施，
 不自动推进多成员退出/exec、futex或真正同mm并行。
 
+`CLONE_CHILD_CLEARTID`/`set_tid_address` 的退出清零已接通：task 在释放 mm 前尝试向
+登记地址写入4字节零，坏地址写入失败被忽略；尚不唤醒 futex，成功 exec 仍只重置登记。
+`linux_task` 的共享 mm 父子退出场景验证父 task 能观察 TID 写入及退出清零。RISC-V 和
+LoongArch 多核 guest 均通过 `linux_task,usertests -q`，日志分别为
+`logs/run/smoke-docker-riscv-qemu-FXqbEkXQ/` 与
+`logs/run/smoke-docker-loongarch-qemu-sznnH8cX/`。
+
+
 ### P3：futex、robust 与 pthread 原用例
 
 主要文件：新增有实际调用者的 futex 模块，`kernel/syscall.*`、`sysproc.c`、
