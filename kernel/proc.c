@@ -723,6 +723,18 @@ reparent(struct proc *p)
 // An exited process remains in the zombie state
 // until its parent calls wait().
 void
+linux_clear_child_tid(struct proc *p)
+{
+  uint64 address = p->clear_child_tid;
+  p->clear_child_tid = 0;
+  if (address) {
+    uint zero = 0;
+    // A stale or invalid registration must not prevent task exit.
+    copyout(p->mm->root, p->mm->sz, address, (char *)&zero, sizeof(zero));
+  }
+}
+
+void
 kexit(int status)
 {
   struct proc *p = myproc();
@@ -731,7 +743,8 @@ kexit(int status)
     panic("init exiting");
 
   // A shared mm keeps its mappings until its last live task exits.
-  p->set_child_tid = p->clear_child_tid = 0;
+  p->set_child_tid = 0;
+  linux_clear_child_tid(p);
 
   if (mm_live_put(p->mm)) {
     if (linux_mmap_clear(p, 1) < 0) {

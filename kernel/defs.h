@@ -118,6 +118,7 @@ void            printkinit(void);
 // proc.c
 int             cpuid(void);
 void            kexit(int);
+void            linux_clear_child_tid(struct proc *);
 int             kfork(void);
 int             kclone(uint64, uint64, uint64, uint64);
 int             linux_wait4(int, uint64, int);

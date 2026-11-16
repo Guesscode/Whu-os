@@ -373,8 +373,27 @@ static void shared_context_tests(void)
   }
   unmap_pages(shared,2);
 
+  shared=map_pages(2);
+  volatile unsigned int *clear_tid=(void *)shared;
+  volatile unsigned int *release_child=(void *)(shared+sizeof(*clear_tid));
+  *clear_tid=0;*release_child=0;
+  long child=clone_tid_stack(17|CLONE_VM|CHILD_SETTID|CHILD_CLEARTID,
+                             shared+2*PAGE,(word)clear_tid);
+  CHECK(child>=0);
+  if(!child) {
+    CHECK(*clear_tid==(unsigned int)pid());
+    while(!*release_child)CHECK(call(124,0,0,0,0,0,0)==0);
+    quit(0);
+  }
+  while(!*clear_tid)CHECK(call(124,0,0,0,0,0,0)==0);
+  CHECK(*clear_tid==(unsigned int)child);
+  *release_child=1;
+  wait_child(child);
+  CHECK(*clear_tid==0); // CLONE_CHILD_CLEARTID is visible in a shared mm.
+  unmap_pages(shared,2);
+
   int ends[2];make_pipe(ends);
-  long child=clone_tid(17|CLONE_FILES,~0UL);CHECK(child>=0);
+  child=clone_tid(17|CLONE_FILES,~0UL);CHECK(child>=0);
   if(!child){close_file(ends[0]);quit(0);}
   wait_child(child);
   CHECK(call(25,ends[0],1,0,0,0,0)==-9); // F_GETFD sees the shared close.
