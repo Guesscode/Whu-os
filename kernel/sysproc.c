@@ -295,8 +295,7 @@ sys_linux_clone(void)
       (flags & ~(tid_flags | sharing | legacy_noop | LINUX_CLONE_VM)) != 0 ||
       ((flags & LINUX_CLONE_SIGHAND) && !(flags & LINUX_CLONE_VM))) return -22;
   if (stack && (stack & 15)) return -22;
-  int pid = kclone(stack, flags, exit_signal, parent_tid, child_tid, tls);
-  return pid < 0 ? -11 : pid;
+  return kclone(stack, flags, exit_signal, parent_tid, child_tid, tls);
 }
 
 uint64

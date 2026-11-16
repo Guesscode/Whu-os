@@ -339,9 +339,11 @@ alloc_identity(struct proc *p)
 // and return with p->lock held.
 // If there are no free procs, or a memory allocation fails, return 0.
 static struct proc *
-allocproc(void)
+allocproc(int *error)
 {
   struct proc *p;
+
+  *error = -11; // No process slot or task ID is EAGAIN.
 
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
@@ -358,6 +360,7 @@ found:
     release(&p->lock);
     return 0;
   }
+  *error = -12; // Every subsequent failure is a resource allocation failure.
   p->group = group_alloc_single(proc_tid(p));
   if (!p->group) {
     freeproc(p);
@@ -527,8 +530,9 @@ void
 userinit(void)
 {
   struct proc *p;
+  int error;
 
-  p = allocproc();
+  p = allocproc(&error);
   initproc = p;
 
   p->fs->cwd = namei("/");
@@ -569,13 +573,12 @@ kclone(uint64 child_stack, uint64 flags, int exit_signal, uint64 parent_tid,
        uint64 child_tid, uint64 tls)
 {
   int i, pid;
+  int error;
   struct proc *np;
   struct proc *p = myproc();
 
   // Allocate process.
-  if ((np = allocproc()) == 0) {
-    return -1;
-  }
+  if ((np = allocproc(&error)) == 0) return error;
   // USED is not runnable. File-backed VM copies may sleep; do not hold the
   // child's scheduler spinlock across allocation or file reference work.
   release(&np->lock);
@@ -593,11 +596,11 @@ kclone(uint64 child_stack, uint64 flags, int exit_signal, uint64 parent_tid,
       ordinary = linux_mmap_base(p);
     np->mm->sz = p->mm->sz;
     if (uvmcopy(p->mm->root, np->mm->root, ordinary) < 0) {
-      acquire(&np->lock); freeproc(np); release(&np->lock); return -1;
+      acquire(&np->lock); freeproc(np); release(&np->lock); return -12;
     }
     if (linux_mmap_fork(p, np) < 0) {
       linux_mmap_clear(np, 0);
-      acquire(&np->lock); freeproc(np); release(&np->lock); return -1;
+      acquire(&np->lock); freeproc(np); release(&np->lock); return -12;
     }
     np->mm->sz = p->mm->sz;
   }
@@ -606,7 +609,7 @@ kclone(uint64 child_stack, uint64 flags, int exit_signal, uint64 parent_tid,
   if(!(flags & LINUX_CLONE_VM) && np->syscall_abi==ABI_LINUX &&
      mappages(np->mm->root,SIGTRAMP,PGSIZE,linux_signal_page(),PTE_R|PTE_X|PTE_U)<0) {
     linux_mmap_clear(np, 0);
-    acquire(&np->lock);freeproc(np);release(&np->lock);return -1;
+    acquire(&np->lock);freeproc(np);release(&np->lock);return -12;
   }
   if (!(flags & LINUX_CLONE_VM)) {
     np->mm->linux_brk_min = p->mm->linux_brk_min;
@@ -680,7 +683,8 @@ kclone(uint64 child_stack, uint64 flags, int exit_signal, uint64 parent_tid,
 int
 kfork(void)
 {
-  return kclone(0, 0, 17, 0, 0, 0);
+  int pid = kclone(0, 0, 17, 0, 0, 0);
+  return pid < 0 ? -1 : pid;
 }
 
 // Namespace lock is held by the rename caller. Include USED children so a
