@@ -480,7 +480,7 @@ signal_die(struct proc *p, int sig)
   acquire(&p->lock);
   p->signals.fatal_signum = sig;
   release(&p->lock);
-  kexit(-1);
+  kexit_group(-1);
   __builtin_unreachable();
 }
 
@@ -679,7 +679,7 @@ linux_signal_deliver(struct proc *p)
     acquire(&p->lock);
     if (p->killed) {
       release(&p->lock);
-      kexit(-1);
+      kexit_group(-1);
     }
     struct linux_signals *s = &p->signals;
     uint64 ready = s->pending & ~s->blocked;

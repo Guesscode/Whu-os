@@ -142,6 +142,7 @@ group_alloc_single(int tgid)
     group->tgid = tgid;
     group->exiting = 0;
     group->exit_status = 0;
+    group->exit_signum = 0;
   }
   return group;
 }
@@ -780,16 +781,19 @@ kexit(int status)
   release(&p->lock);
   fs_put(fs);
 
+  int cause = 0;
   acquire(&wait_lock);
 
   // A peer that observes the group exit marker must converge on the same
   // externally visible process status, regardless of which task leaves last.
-  if (p->group->exiting) status = p->group->exit_status;
+  if (p->group->exiting) {
+    status = p->group->exit_status;
+    cause = p->group->exit_signum;
+  }
 
   // Give any children to init.
   reparent(p);
 
-  int cause = p->signals.fatal_signum;
   int autoreap = 0;
   if (p->exit_signal)
     autoreap = linux_signal_notify_parent(p,
@@ -820,6 +824,11 @@ kexit_group(int status)
 {
   struct proc *current = myproc();
   struct task_group *group = current->group;
+  int cause;
+
+  acquire(&current->lock);
+  cause = current->signals.fatal_signum;
+  release(&current->lock);
 
   // wait_lock serialises group membership publication and proc parent state.
   // USED candidates are marked too; clone publication must recheck this marker.
@@ -829,6 +838,7 @@ kexit_group(int status)
   if (!group->exiting) {
     group->exiting = 1;
     group->exit_status = status;
+    group->exit_signum = cause;
   }
   status = group->exit_status;
   for (struct proc *p = proc; p < &proc[NPROC]; p++) {

@@ -46,7 +46,7 @@ uint64 usertrap(void)
   p->trapframe->epc=la_era();
   int device=0,handled=0;
   if(ecode==0xb) {
-    if(killed(p))kexit(-1);
+    if(killed(p)){if(p->syscall_abi==ABI_LINUX)kexit_group(-1);else kexit(-1);}
     p->trapframe->epc+=4;
     intr_on();syscall();handled=1;
   } else if((device=devintr(status))!=0)handled=1;
@@ -98,7 +98,7 @@ uint64 usertrap(void)
     }
     else setkilled(p);
   }
-  if(killed(p))kexit(-1);
+  if(killed(p)){if(p->syscall_abi==ABI_LINUX)kexit_group(-1);else kexit(-1);}
   if(device==2)yield();
   prepare_return();
   return kva_to_pa((uint64)p->mm->root);

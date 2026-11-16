@@ -45,6 +45,7 @@ struct task_group {
   // Lifecycle state is protected by wait_lock, together with parent links.
   int exiting;
   int exit_status;
+  int exit_signum;
 };
 _Static_assert(sizeof(struct task_group) <= PGSIZE, "task group fits one page");
 
