@@ -270,8 +270,9 @@ sys_linux_clone(void)
   argaddr(LINUX_CLONE_CHILD_TID_ARG, &child_tid);
   // glibc fork also requests child TID lifecycle, without sharing an mm.
   uint64 tid_flags = LINUX_CLONE_CHILD_SETTID | LINUX_CLONE_CHILD_CLEARTID;
-  uint64 sharing = LINUX_CLONE_FS | LINUX_CLONE_FILES;
-  if ((flags & ~(tid_flags | sharing | LINUX_CLONE_VM)) != 17) return -22;
+  uint64 sharing = LINUX_CLONE_FS | LINUX_CLONE_FILES | LINUX_CLONE_SIGHAND;
+  if ((flags & ~(tid_flags | sharing | LINUX_CLONE_VM)) != 17 ||
+      ((flags & LINUX_CLONE_SIGHAND) && !(flags & LINUX_CLONE_VM))) return -22;
   if (stack && (stack & 15)) return -22;
   int pid = kclone(stack, flags, child_tid);
   return pid < 0 ? -11 : pid;

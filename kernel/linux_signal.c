@@ -199,24 +199,62 @@ linux_signal_proc_destroy(struct proc *p)
 }
 
 void
-linux_signal_fork(struct proc *parent, struct proc *child)
+linux_signal_fork(struct proc *parent, struct proc *child, int share_sighand)
 {
   acquire(&parent->lock);
-  acquire(&parent->signals.sighand->lock);
-  memmove(child->signals.sighand->action, parent->signals.sighand->action,
-          sizeof(child->signals.sighand->action));
-  release(&parent->signals.sighand->lock);
+  struct linux_sighand *h=parent->signals.sighand;
+  acquire(&h->lock);
+  if (share_sighand) h->ref++;
+  else memmove(child->signals.sighand->action, h->action, sizeof(h->action));
+  release(&h->lock);
   child->signals.blocked = parent->signals.blocked;
   child->signals.legacy32 = parent->signals.legacy32;
   release(&parent->lock);
+  if (share_sighand) {
+    linux_signal_proc_destroy(child);
+    child->signals.sighand=h;
+  }
+}
+
+int
+linux_signal_exec_prepare(struct proc *p, struct linux_sighand **prepared)
+{
+  *prepared=0;
+  struct linux_sighand *old=p->signals.sighand;
+  acquire(&old->lock);
+  int shared=old->ref>1;
+  release(&old->lock);
+  if (!shared) return 0;
+  struct linux_sighand *copy=(struct linux_sighand *)kalloc();
+  if (!copy) return -12;
+  memset(copy,0,sizeof(*copy));
+  initlock(&copy->lock,"sighand");
+  copy->ref=1;
+  acquire(&old->lock);
+  memmove(copy->action,old->action,sizeof(copy->action));
+  release(&old->lock);
+  *prepared=copy;
+  return 0;
 }
 
 void
-linux_signal_exec(struct proc *p, int new_linux_abi)
+linux_signal_exec_discard(struct linux_sighand *prepared)
+{ if (prepared) kfree(prepared); }
+
+void
+linux_signal_exec(struct proc *p, int new_linux_abi, struct linux_sighand *prepared)
 {
   // 原生/私有/标准 ELF 都重置旧 handler；忽略处置和 mask/pending 继续继承。
   (void)new_linux_abi;
   acquire(&p->lock);
+  if (prepared) {
+    struct linux_sighand *old=p->signals.sighand;
+    p->signals.sighand=prepared;
+    acquire(&old->lock);
+    int last=--old->ref==0;
+    release(&old->lock);
+    if (last) kfree(old);
+  }
   acquire(&p->signals.sighand->lock);
   for (int i = 0; i < LINUX_NSIG; i++) {
     uint64 handler = p->signals.sighand->action[i].handler == LINUX_SIG_IGN ? LINUX_SIG_IGN : LINUX_SIG_DFL;

@@ -10,6 +10,7 @@ typedef unsigned long word;
 #define CLONE_VM (1UL << 8)
 #define CLONE_FS (1UL << 9)
 #define CLONE_FILES (1UL << 10)
+#define CLONE_SIGHAND (1UL << 11)
 
 #if defined(__loongarch__)
 __asm__(".global _start\n_start:\n move $a0, $sp\n b task_entry\n");
@@ -98,7 +99,7 @@ static void tid_tests(void)
   CHECK(call(96,(word)&marker,0,0,0,0,0)==parent && marker==0xa1b2c3d4);
   CHECK(call(96,0,0,0,0,0,0)==parent && marker==0xa1b2c3d4);
   CHECK(call(96,~0UL,0,0,0,0,0)==parent && marker==0xa1b2c3d4);
-  CHECK(clone_tid(17|0x800,0)==-22);   // CLONE_SIGHAND requires shared handlers.
+  CHECK(clone_tid(17|CLONE_SIGHAND,0)==-22); // Requires CLONE_VM.
   CHECK(clone_tid(17|0x80000,0)==-22);  // CLONE_SETTLS must not be ignored.
   CHECK(clone_tid(17|0x100000,0)==-22); // CLONE_PARENT_SETTID is not this subset.
   CHECK(clone_tid(17|(1UL<<40),0)==-22);
@@ -305,6 +306,7 @@ static void poll_time_tests(void)
 
 static int same(const char *a, const char *b)
 { while(*a && *a==*b){a++;b++;}return *a==*b; }
+static void signal_marker(int sig) { (void)sig; }
 
 static void shared_context_tests(void)
 {
@@ -341,6 +343,43 @@ static void shared_context_tests(void)
   CHECK(call(35,(word)-100,(word)dir,0x200,0,0,0)==0);
 }
 
+static void shared_sighand_tests(const char *self)
+{
+  struct raw_action { word handler, flags, mask; };
+  struct raw_action action={0,0,0}, observed={0,0,0};
+  CHECK(call(134,10,(word)&action,0,8,0,0)==0);
+  word stack=map_pages(1);
+  long child=clone_tid_stack(17|CLONE_VM|CLONE_SIGHAND,stack+PAGE,~0UL);
+  CHECK(child>=0);
+  if(!child) {
+    struct raw_action changed={1,0,0};
+    CHECK(call(134,10,(word)&changed,0,8,0,0)==0);quit(0);
+  }
+  wait_child(child);
+  CHECK(call(134,10,0,(word)&observed,8,0,0)==0 && observed.handler==1);
+  action=(struct raw_action){0,0,0};
+  CHECK(call(134,10,(word)&action,0,8,0,0)==0);
+  unmap_pages(stack,1);
+
+  action=(struct raw_action){(word)signal_marker,0,0};
+  CHECK(call(134,10,(word)&action,0,8,0,0)==0);
+  stack=map_pages(1);
+  child=clone_tid_stack(17|CLONE_VM|CLONE_SIGHAND,stack+PAGE,~0UL);
+  CHECK(child>=0);
+  if(!child) {
+    char digits[24];number(digits,pid());
+    char *args[]={(char *)self,"after-exec",digits,0};
+    call(221,(word)self,(word)args,0,0,0,0);CHECK(0);
+  }
+  wait_child(child);
+  observed=(struct raw_action){0,0,0};
+  CHECK(call(134,10,0,(word)&observed,8,0,0)==0 &&
+        observed.handler==(word)signal_marker);
+  action=(struct raw_action){0,0,0};
+  CHECK(call(134,10,(word)&action,0,8,0,0)==0);
+  unmap_pages(stack,1);
+}
+
 void __attribute__((noreturn)) task_entry(word *initial)
 {
   if(initial[0]==3) {
@@ -360,5 +399,6 @@ void __attribute__((noreturn)) task_entry(word *initial)
   print("linux_task: clone/TID PASS\n");
   poll_pipe_tests();poll_pointer_tests();poll_time_tests();
   shared_context_tests();
-  print("linux_task: PASS clone/TID/ppoll/shared-context\n");quit(0);
+  shared_sighand_tests(self);
+  print("linux_task: PASS clone/TID/ppoll/shared-context/sighand\n");quit(0);
 }

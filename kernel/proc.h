@@ -13,6 +13,7 @@
 #define LINUX_CLONE_VM             0x00000100UL
 #define LINUX_CLONE_FS             0x00000200UL
 #define LINUX_CLONE_FILES          0x00000400UL
+#define LINUX_CLONE_SIGHAND        0x00000800UL
 
 // Per-CPU state.
 struct cpu {

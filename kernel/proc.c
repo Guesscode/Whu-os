@@ -462,7 +462,7 @@ kclone(uint64 child_stack, uint64 flags, uint64 child_tid)
     release(&p->fs->lock);
   }
   linux_namespace_unlock();
-  linux_signal_fork(p, np);
+  linux_signal_fork(p, np, flags & LINUX_CLONE_SIGHAND);
   np->set_child_tid = (flags & LINUX_CLONE_CHILD_SETTID) ? child_tid : 0;
   np->clear_child_tid = (flags & LINUX_CLONE_CHILD_CLEARTID) ? child_tid : 0;
 

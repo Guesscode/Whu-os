@@ -60,8 +60,10 @@ void linux_signal_init(void);
 uint64 linux_signal_page(void);
 int linux_signal_proc_init(struct proc *);
 void linux_signal_proc_destroy(struct proc *);
-void linux_signal_fork(struct proc *, struct proc *);
-void linux_signal_exec(struct proc *, int new_linux_abi);
+void linux_signal_fork(struct proc *, struct proc *, int share_sighand);
+int linux_signal_exec_prepare(struct proc *, struct linux_sighand **);
+void linux_signal_exec_discard(struct linux_sighand *);
+void linux_signal_exec(struct proc *, int new_linux_abi, struct linux_sighand *);
 struct linux_sigaction linux_signal_disposition(struct proc *, int);
 
 // queue 持目标 proc.lock；CONT 的恢复/父通知调用者还须持 wait_lock。

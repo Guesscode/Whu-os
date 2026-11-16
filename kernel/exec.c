@@ -254,6 +254,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   struct proghdr ph;
   pagetable_t pagetable = 0, oldpagetable;
   struct mm_context *newmm = 0, *oldmm;
+  struct linux_sighand *new_sighand = 0;
   int oldmm_last_live = 0;
   struct proc *p = myproc();
   struct exec_scripts *scripts = 0;
@@ -560,10 +561,12 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   // leaves the old address space intact, and the new image is discarded.
   newmm = (struct mm_context *)kalloc();
   if (!newmm) { error = -12; goto bad; }
+  if (linux_signal_exec_prepare(p,&new_sighand) < 0) { error = -12; goto bad; }
   if (oldmm_last_live && linux_mmap_clear(p, 1) < 0) { error = -5; goto bad; }
 
   p->set_child_tid = p->clear_child_tid = 0;
-  linux_signal_exec(p, new_abi == ABI_LINUX);
+  linux_signal_exec(p, new_abi == ABI_LINUX, new_sighand);
+  new_sighand = 0;
 
   // No fallible image work remains. Failed exec must preserve these fds;
   // successful exec closes them for native, private and standard ELF alike.
@@ -625,6 +628,7 @@ bad:
   if (pagetable)
     proc_freepagetable(pagetable, sz);
   if (newmm) kfree(newmm);
+  linux_signal_exec_discard(new_sighand);
   execclose(&file);
   if (in_op)
     end_op();
