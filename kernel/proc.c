@@ -18,11 +18,6 @@ struct proc *initproc;
 
 int nextpid = 1;
 static uint64 next_task_cookie = 1;
-#ifdef XV6_MMAP_FAULT_ONCE
-// In the private exec-race image, yield the second CLONE_THREAD candidate
-// after resource preparation so a peer exec wins the publication gate.
-static int exec_race_clone_yields = 2;
-#endif
 struct spinlock pid_lock;
 
 extern void forkret(void);
@@ -1030,8 +1025,7 @@ kclone(uint64 child_stack, uint64 flags, int exit_signal, uint64 parent_tid,
   proc_publish_vm(np);
 
 #ifdef XV6_MMAP_FAULT_ONCE
-  if (thread && __atomic_load_n(&exec_race_clone_yields, __ATOMIC_RELAXED) > 0 &&
-      __atomic_sub_fetch(&exec_race_clone_yields, 1, __ATOMIC_ACQ_REL) == 0) {
+  if (thread && parent_tid && parent_tid != ~0UL) {
     // The race probe passes a valid PARENT_SETTID slot as a private start
     // signal, ensuring the exec peer cannot begin before this exact point.
     uint ready = 1;
