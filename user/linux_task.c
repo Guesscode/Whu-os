@@ -15,6 +15,7 @@ typedef unsigned long word;
 #define CLONE_SYSVSEM (1UL << 18)
 #define CLONE_SETTLS (1UL << 19)
 #define CLONE_PARENT_SETTID (1UL << 20)
+#define CLONE_DETACHED (1UL << 22)
 
 #if defined(__loongarch__)
 __asm__(".global _start\n_start:\n move $a0, $sp\n b task_entry\n");
@@ -99,6 +100,17 @@ static long clone_tid_tls(word flags, word stack, word ctid, word tls)
   return call(220,flags,stack,~0UL,tls,ctid,0);
 #endif
 }
+static long clone_parent_tid(word flags, word stack, word ptid,
+                             word ctid, word tls)
+{
+  // CLONE_PARENT_SETTID is in a2 on both raw Linux clone ABIs; the final
+  // child_tid and TLS arguments are reversed on LoongArch.
+#if defined(__loongarch__)
+  return call(220,flags,stack,ptid,ctid,tls,0);
+#else
+  return call(220,flags,stack,ptid,tls,ctid,0);
+#endif
+}
 static long clone_tid_stack(word flags, word stack, word ctid)
 { return clone_tid_tls(flags,stack,ctid,~0UL); }
 static long clone_tid(word flags, word ctid)
@@ -142,8 +154,29 @@ static void tid_tests(void)
   CHECK(call(96,0,0,0,0,0,0)==parent && marker==0xa1b2c3d4);
   CHECK(call(96,~0UL,0,0,0,0,0)==parent && marker==0xa1b2c3d4);
   CHECK(clone_tid(17|CLONE_SIGHAND,0)==-22); // Requires CLONE_VM.
-  CHECK(clone_tid(17|CLONE_PARENT_SETTID,0)==-22); // Not this subset.
   CHECK(clone_tid(17|(1UL<<40),0)==-22);
+
+  volatile struct { unsigned int before, tid, after; } parent_guard =
+    {0x13579bdf,0xaabbccdd,0x2468ace0};
+  volatile struct { unsigned int before, tid, after; } child_guard =
+    {0x11223344,0x55667788,0x99aabbcc};
+  long parent_tid_child=clone_parent_tid(17|CLONE_PARENT_SETTID|CHILD_SETTID|
+      CHILD_CLEARTID,0,(word)&parent_guard.tid,(word)&child_guard.tid,~0UL);
+  if(!parent_tid_child) {
+    long own=pid();
+    CHECK(child_guard.tid==(unsigned int)own &&
+          child_guard.before==0x11223344 && child_guard.after==0x99aabbcc);
+    quit(0);
+  }
+  CHECK(parent_tid_child>0 && parent_guard.tid==(unsigned int)parent_tid_child &&
+        parent_guard.before==0x13579bdf && parent_guard.after==0x2468ace0 &&
+        child_guard.tid==0x55667788);
+  wait_child(parent_tid_child);
+  parent_guard.tid=0xdeadbeef;
+  long bad_parent_tid=clone_parent_tid(17|CLONE_PARENT_SETTID,0,~0UL,~0UL,~0UL);
+  if(!bad_parent_tid)quit(0);
+  CHECK(bad_parent_tid>0 && parent_guard.tid==0xdeadbeef);
+  wait_child(bad_parent_tid);
 
   word tls=map_pages(1), expected_tls=tls+128, parent_tp=get_tp();
   long tls_child=clone_tid_tls(17|CLONE_SETTLS,0,~0UL,expected_tls);
@@ -503,8 +536,9 @@ static void identity_tests(const char *self)
   }
   unmap_pages(area,3);
   CHECK(clone_tid(17|CLONE_VM|CLONE_SIGHAND|CLONE_THREAD,0)==-22);
-  CHECK(clone_tid(17|CLONE_SYSVSEM,0)==-22);
-  CHECK(clone_tid(17|CLONE_PARENT_SETTID,0)==-22);
+  long legacy=clone_tid(17|CLONE_SYSVSEM|CLONE_DETACHED,0);CHECK(legacy>=0);
+  if(!legacy)quit(0);
+  wait_child(legacy);
 }
 
 static void shared_files_exec_tests(const char *self)
