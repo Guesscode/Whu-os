@@ -403,26 +403,29 @@ linux_mmap(struct proc *p, uint64 hint, uint64 len, uint64 prot,
   int result = replacement_vmas(p, next, &v);
   if (result) return result;
   if (!anonymous) {
-    if (fd >= NOFILE || !p->ofile[fd]) return -9;
-    struct file *f = p->ofile[fd];
-    if (f->type == FD_FAT || f->type == FD_PROC) return -95;
-    if (f->type != FD_INODE && f->type != FD_EXT4) return -19;
-    if (!f->readable || (type == LINUX_MAP_SHARED && (prot & 2) && !f->writable))
-      return -13;
+    struct file *f = fd < NOFILE ? proc_fdget(p, (int)fd) : 0;
+    if (!f) return -9;
+    int error = 0;
+    if (f->type == FD_FAT || f->type == FD_PROC) error = -95;
+    else if (f->type != FD_INODE && f->type != FD_EXT4) error = -19;
+    else if (!f->readable || (type == LINUX_MAP_SHARED && (prot & 2) && !f->writable))
+      error = -13;
+    if (error) { fileclose(f); return error; }
     if (f->type == FD_EXT4) {
-      if ((f->ext4_inode.mode & 0170000) != 0100000) return -19;
-      if (type != LINUX_MAP_PRIVATE) return -95;
-      v.file = filedup(f);
+      if ((f->ext4_inode.mode & 0170000) != 0100000) error = -19;
+      else if (type != LINUX_MAP_PRIVATE) error = -95;
+      if (error) { fileclose(f); return error; }
+      v.file = f; // The descriptor reference becomes the VMA's reference.
     } else {
       ilock(f->ip);
-      if (f->ip->type != T_FILE) { iunlock(f->ip); return -19; }
+      if (f->ip->type != T_FILE) error = -19;
       // Native writable files retain the existing no-mapped-truncation model.
-      if (off >= f->ip->size || size > PGROUNDUP((uint64)f->ip->size) - off) {
-        iunlock(f->ip); return -22;
-      }
-      v.file = filedup(f);
-      f->ip->mmap_refs++;
+      else if (off >= f->ip->size || size > PGROUNDUP((uint64)f->ip->size) - off)
+        error = -22;
+      if (!error) f->ip->mmap_refs++;
       iunlock(f->ip);
+      if (error) { fileclose(f); return error; }
+      v.file = f;
     }
   }
   // Staging owns every new physical/shared-page reference until commit. No old

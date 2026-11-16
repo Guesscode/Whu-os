@@ -196,19 +196,21 @@ linux_resolve_at_flags(int dirfd, const char *input, char *out, int follow_final
     safestrcpy(cwd, p->linux_cwd, sizeof(cwd));
     release(&p->lock);
   } else {
-    if (dirfd < 0 || dirfd >= NOFILE || !p->ofile[dirfd]) return -9;
-    struct file *f = p->ofile[dirfd];
-    if (filegetpath(f, cwd) < 0) return -20;
+    struct file *f = proc_fdget(p, dirfd);
+    if (!f) return -9;
+    if (filegetpath(f, cwd) < 0) { fileclose(f); return -20; }
     int directory = 0;
+    int removed = 0;
     if (f->type == FD_INODE) {
       ilock(f->ip);
       directory = f->ip->type == T_DIR;
-      int removed = !f->ip->nlink;
+      removed = !f->ip->nlink;
       iunlock(f->ip);
-      if (removed) return -2;
     } else if(f->type==FD_FAT) directory=!!(f->fat_node.attr&FAT16_ATTR_DIRECTORY);
     else if (f->type == FD_PROC) directory = f->special_kind==1 || f->special_kind==2;
     else if (f->type == FD_EXT4) directory = (f->ext4_inode.mode & 0170000) == 0040000;
+    fileclose(f);
+    if (removed) return -2;
     if (!directory) return -20;
   }
   return resolve_from(cwd, input, out, follow_final);
