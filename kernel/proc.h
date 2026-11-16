@@ -14,6 +14,7 @@
 #define LINUX_CLONE_FS             0x00000200UL
 #define LINUX_CLONE_FILES          0x00000400UL
 #define LINUX_CLONE_SIGHAND        0x00000800UL
+#define LINUX_CLONE_SETTLS          0x00080000UL
 
 // Per-CPU state.
 struct cpu {
@@ -29,7 +30,7 @@ enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE, STOPPED };
 enum syscall_abi { ABI_XV6, ABI_LINUX };
 
 // Signal dispositions have their own lifetime and lock. Fork copies them;
-// future CLONE_SIGHAND tasks may share this object.
+// CLONE_SIGHAND tasks share this object when paired with CLONE_VM.
 struct linux_sighand {
   struct spinlock lock;
   int ref;
@@ -38,7 +39,7 @@ struct linux_sighand {
 _Static_assert(sizeof(struct linux_sighand) <= PGSIZE, "sighand fits one page");
 
 // Descriptor table lifetime is separate from a task. Fork copies it; clone
-// may later share it after the shared-task lifetime rules are in place.
+// may share it with CLONE_FILES.
 struct files_context {
   struct spinlock lock;
   int ref;
@@ -77,7 +78,7 @@ struct proc {
   // these are private to the process, so p->lock need not be held.
   enum syscall_abi syscall_abi; // 当前用户镜像的系统调用 ABI
   uint64 kstack;               // Virtual address of kernel stack
-  uint64 set_child_tid, clear_child_tid; // Linux independent-mm clone lifecycle
+  uint64 set_child_tid, clear_child_tid; // Linux clone TID addresses; clear/wake pending
   struct files_context *files;
   struct fs_context *fs;
   struct file *exe_file;      // Pinned executed object; independent of its pathname.

@@ -11,6 +11,7 @@ typedef unsigned long word;
 #define CLONE_FS (1UL << 9)
 #define CLONE_FILES (1UL << 10)
 #define CLONE_SIGHAND (1UL << 11)
+#define CLONE_SETTLS (1UL << 19)
 
 #if defined(__loongarch__)
 __asm__(".global _start\n_start:\n move $a0, $sp\n b task_entry\n");
@@ -59,18 +60,29 @@ static long pid(void)
 { return call(172,0,0,0,0,0,0); }
 static void wait_child(long child)
 { int status=-1;CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0); }
-static long clone_tid_stack(word flags, word stack, word ctid)
+static long clone_tid_tls(word flags, word stack, word ctid, word tls)
 {
-  // The two raw ABIs place child_tid and TLS in opposite slots. TLS is ignored
-  // without CLONE_SETTLS, so poison its slot to catch an accidental swap.
+  // The two raw ABIs place child_tid and TLS in opposite slots.
 #if defined(__loongarch__)
-  return call(220,flags,stack,~0UL,ctid,~0UL,0);
+  return call(220,flags,stack,~0UL,ctid,tls,0);
 #else
-  return call(220,flags,stack,~0UL,~0UL,ctid,0);
+  return call(220,flags,stack,~0UL,tls,ctid,0);
 #endif
 }
+static long clone_tid_stack(word flags, word stack, word ctid)
+{ return clone_tid_tls(flags,stack,ctid,~0UL); }
 static long clone_tid(word flags, word ctid)
 { return clone_tid_stack(flags,0,ctid); }
+static word get_tp(void)
+{
+  word value;
+#if defined(__loongarch__)
+  asm volatile("move %0, $tp":"=r"(value));
+#else
+  asm volatile("mv %0, tp":"=r"(value));
+#endif
+  return value;
+}
 static word map_pages(word count)
 {
   word address=call(222,0,count*PAGE,3,0x22,~0UL,0);
@@ -100,9 +112,15 @@ static void tid_tests(void)
   CHECK(call(96,0,0,0,0,0,0)==parent && marker==0xa1b2c3d4);
   CHECK(call(96,~0UL,0,0,0,0,0)==parent && marker==0xa1b2c3d4);
   CHECK(clone_tid(17|CLONE_SIGHAND,0)==-22); // Requires CLONE_VM.
-  CHECK(clone_tid(17|0x80000,0)==-22);  // CLONE_SETTLS must not be ignored.
   CHECK(clone_tid(17|0x100000,0)==-22); // CLONE_PARENT_SETTID is not this subset.
   CHECK(clone_tid(17|(1UL<<40),0)==-22);
+
+  word tls=map_pages(1), expected_tls=tls+128, parent_tp=get_tp();
+  long tls_child=clone_tid_tls(17|CLONE_SETTLS,0,~0UL,expected_tls);
+  CHECK(tls_child>=0);
+  if(!tls_child){CHECK(get_tp()==expected_tls);quit(0);}
+  wait_child(tls_child);
+  CHECK(get_tp()==parent_tp);unmap_pages(tls,1);
 
   for(int clear=0;clear<2;clear++) {
     volatile struct { unsigned int before, tid, after; } guard =
