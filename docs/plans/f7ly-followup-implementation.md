@@ -370,6 +370,13 @@ QUIESCE后写入通知并等外部父进程确认。父进程观察到通知才�
 成功路径一起在同一源码快照通过；默认无注入四核`linux_task,linux_signaltest,usertests -q`回归通过，见E115/E116。
 SIGKILL与PREP/QUIESCE/COMMIT竞争的胜出边界及进程级多信号同时pending仍需继续核验。
 
+增加仅供私有回归构建的第二阶段屏障，可在`proc_group_exec_commit`之后、等待peer离场之前暂停exec。
+该点向线程组发SIGKILL并放行后，父进程只收到一次signal-9退出，第二次wait为ECHILD；同批重跑
+QUIESCE SIGKILL、普通信号/停止信号成功迁移及默认双架构四核集成通过，见E117/E119。该结果确认不可逆提交后
+组终止仍优先成为外部可见退出原因，候选新镜像不会被错误地报告为成功exec。对QUIESCE与COMMIT边界、同组task退出
+同时发生以及进程级多信号pending的更广交错仍需压力验收。新增屏障仅在`XV6_MMAP_FAULT`私有构建编译，
+默认产品构建无该停顿逻辑。原EIO `exec-race` 与 `exec-rollback`分别以独立一次性注入guest复验，见E118。
+
 
 ### P3：futex、robust 与 pthread 原用例
 

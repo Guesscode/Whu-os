@@ -8,8 +8,9 @@ files/fs/sighand，以及独立 clone 子 task 的 `CLONE_SETTLS` 支持；G3已
 `CLONE_THREAD` 的共享TGID、单task退出、组退出与末成员等待/回收。进程定向普通信号有独立组pending，
 并在成员可接收时转入task队列；SIGKILL终止整个组，默认STOP/CONT按组更新状态；futex/robust仍未实现。
 G4已接通非leader成功exec的de_thread，包括存活leader接管和leader已退出后的接管；双架构
-`linux_task`覆盖身份、父wait结果及私有EIO注入下的可恢复回滚，完整状态见[实现计划](../plans/f7ly-followup-implementation.md)。
-exec/clone候选发布定向并发及信号/停止交错仍需单独验收。G1已接入普通进程的单成员组及稳定task身份，
+`linux_task`覆盖身份、父wait结果、私有EIO回滚、QUIESCE/COMMIT中的SIGKILL，以及SIGUSR1/SIGTERM和STOP/CONT
+成功提交交错，完整状态见[实现计划](../plans/f7ly-followup-implementation.md)。更广的exec/clone候选发布、同组退出
+与多信号并发仍需验收。G1已接入普通进程的单成员组及稳定task身份，
 已完成本片约定回归，结果见[状态表E68](official-test-status.md)；不支持的组合保持明确错误。
 
 ## 1. 共享资源、线程组与 clone

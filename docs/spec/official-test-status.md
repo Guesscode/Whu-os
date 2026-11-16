@@ -418,6 +418,9 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E114 | logs/run/smoke-docker-riscv-qemu-3wdrv9xv/ 与 logs/run/smoke-docker-loongarch-qemu-kqQuIYbS/：c2d7a7c代码后的默认无注入四核`linux_run /linux_task,linux_run /linux_signaltest,usertests -q`回归，两架构三项全部通过；源码清单SHA-256及Docker镜像ID同E113。 |
 | E115 | logs/run/smoke-docker-riscv-qemu-i9867DLa/ 与 logs/run/smoke-docker-loongarch-qemu-Nn4V52Fp/：仅启用QUIESCE屏障，同一源码快照连续运行SIGUSR1、exec后SIGSTOP/CONT、QUIESCE内STOP/CONT取消和SIGTERM四种成功exec场景；两架构全部通过，SIGTERM以signal-15状态结束。源码清单SHA-256为`5217f642c2e04c427c3c9ca058b347b931f97d218cf79d58762af10b887a3e34`，Docker镜像ID均为固定镜像`sha256:85dec949df7cef41fd03d30c6ad69f952204540e18d2c62bced9d2e262fef12d`。 |
 | E116 | logs/run/smoke-docker-riscv-qemu-RejpZOyC/ 与 logs/run/smoke-docker-loongarch-qemu-1a6DjXFb/：686f504代码后的默认无注入四核`linux_run /linux_task,linux_run /linux_signaltest,usertests -q`回归，两架构三项全部通过；源码清单SHA-256及Docker镜像ID同E115。 |
+| E117 | logs/run/smoke-docker-riscv-qemu-ATKEnqTP/ 与 logs/run/smoke-docker-loongarch-qemu-mAzgBqQR/：`XV6_MMAP_FAULT=barrier`仅测试构建在QUIESCE与COMMIT后提供分阶段屏障；精确COMMIT屏障后发SIGKILL并放行，父进程观察signal-9且第二次wait为ECHILD；同批重跑QUIESCE SIGKILL、SIGUSR1/SIGTERM迁移及STOP/CONT成功提交场景。双架构全部通过；源码清单SHA-256为`f8be5b68f0885039e1d7a29529e511ebce28a782f732bd65226d2c7bed70ed35`，镜像ID为固定测试镜像。 |
+| E118 | logs/run/smoke-docker-riscv-qemu-VRwl1NxZ/、logs/run/smoke-docker-loongarch-qemu-AdooFoun/、logs/run/smoke-docker-riscv-qemu-xjpWbjD8/ 与 logs/run/smoke-docker-loongarch-qemu-SO9uucTG/：`XV6_MMAP_FAULT=once`分别独立启动`exec-race`和`exec-rollback`，避免一次性EIO预算被前一个场景消费；两架构四份guest均通过。源码清单SHA-256及镜像ID同E117。 |
+| E119 | logs/run/smoke-docker-riscv-qemu-ycXSo8Zm/ 与 logs/run/smoke-docker-loongarch-qemu-wrZbEH7B/：eeeb624代码后的默认无注入四核`linux_run /linux_task,linux_run /linux_signaltest,usertests -q`回归，两架构三项全部通过；源码清单SHA-256及镜像ID同E117。 |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。
