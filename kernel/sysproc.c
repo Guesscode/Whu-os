@@ -271,7 +271,7 @@ sys_linux_clone(void)
   // glibc fork also requests child TID lifecycle, without sharing an mm.
   uint64 tid_flags = LINUX_CLONE_CHILD_SETTID | LINUX_CLONE_CHILD_CLEARTID;
   uint64 sharing = LINUX_CLONE_FS | LINUX_CLONE_FILES;
-  if ((flags & ~(tid_flags | sharing)) != 17) return -22;
+  if ((flags & ~(tid_flags | sharing | LINUX_CLONE_VM)) != 17) return -22;
   if (stack && (stack & 15)) return -22;
   int pid = kclone(stack, flags, child_tid);
   return pid < 0 ? -11 : pid;

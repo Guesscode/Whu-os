@@ -254,6 +254,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   struct proghdr ph;
   pagetable_t pagetable = 0, oldpagetable;
   struct mm_context *newmm = 0, *oldmm;
+  int oldmm_last_live = 0;
   struct proc *p = myproc();
   struct exec_scripts *scripts = 0;
   struct file *new_exe = 0;
@@ -466,6 +467,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
 
   p = myproc();
   uint64 oldsz = p->mm->sz;
+  oldmm_last_live = __atomic_load_n(&p->mm->live,__ATOMIC_ACQUIRE) == 1;
 
   // Allocate some pages at the next page boundary.
   // Make the first inaccessible as a stack guard.
@@ -558,7 +560,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   // leaves the old address space intact, and the new image is discarded.
   newmm = (struct mm_context *)kalloc();
   if (!newmm) { error = -12; goto bad; }
-  if (linux_mmap_clear(p, 1) < 0) { error = -5; goto bad; }
+  if (oldmm_last_live && linux_mmap_clear(p, 1) < 0) { error = -5; goto bad; }
 
   p->set_child_tid = p->clear_child_tid = 0;
   linux_signal_exec(p, new_abi == ABI_LINUX);
@@ -592,7 +594,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   aspace_leave(oldmm);
   p->mm = newmm;
   aspace_init(p->mm,pagetable);
-  aspace_enter(p->mm);
+  aspace_enter(p->mm,p);
   newmm = 0;
   pop_off();
   // 只有新镜像提交成功时才切换 ABI。
@@ -602,8 +604,11 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   p->mm->linux_brk = sz;
   p->trapframe->epc = entry;     // 动态程序先进入解释器
   p->trapframe->sp = sp;         // initial stack pointer
-  proc_freepagetable(oldpagetable, oldsz);
-  kfree(oldmm);
+  mm_live_put(oldmm);
+  if (mm_put(oldmm)) {
+    proc_freepagetable(oldpagetable, oldsz);
+    kfree(oldmm);
+  }
   struct file *old_exe = p->exe_file;
   p->exe_file = new_exe;
   new_exe = 0;

@@ -5,22 +5,59 @@
 #include "proc.h"
 #include "defs.h"
 #include "boot/boot.h"
+#include "memlayout.h"
 
 void aspace_init(struct mm_context *mm,pagetable_t root)
-{ memset(mm,0,sizeof(*mm));mm->ref=1;mm->root=root;mm->generation=1; }
-void aspace_enter(struct mm_context *mm)
+{ memset(mm,0,sizeof(*mm));mm->ref=mm->live=1;mm->root=root;mm->generation=1; }
+void mm_get(struct mm_context *mm)
+{ __atomic_add_fetch(&mm->ref,1,__ATOMIC_RELAXED); }
+int mm_put(struct mm_context *mm)
 {
-  // CLONE_VM remains disabled; each current task owns a distinct aspace.
+  int previous=__atomic_fetch_sub(&mm->ref,1,__ATOMIC_ACQ_REL);
+  if(previous<=0)panic("mm reference underflow");
+  return previous==1;
+}
+void mm_live_get(struct mm_context *mm)
+{ __atomic_add_fetch(&mm->live,1,__ATOMIC_RELAXED); }
+int mm_live_put(struct mm_context *mm)
+{
+  int previous=__atomic_fetch_sub(&mm->live,1,__ATOMIC_ACQ_REL);
+  if(previous<=0)panic("mm live underflow");
+  return previous==1;
+}
+void aspace_enter(struct mm_context *mm,struct proc *p)
+{
+  // One task at a time may execute a shared root: TRAPFRAME has one fixed VA.
+  // Waiting here is safe because the active task leaves from the scheduler;
+  // this CPU holds only the incoming task's scheduler lock.
   push_off();
   uint slot=cpuid();
-  uint64 previous=__atomic_fetch_or(&mm->active,1UL<<slot,__ATOMIC_SEQ_CST);
-  if(previous&~(1UL<<slot))panic("concurrent execution of unshared mm");
+  uint64 bit=1UL<<slot;
+  uint64 ticket=__atomic_fetch_add(&mm->next_ticket,1,__ATOMIC_RELAXED);
+  while(__atomic_load_n(&mm->serving_ticket,__ATOMIC_ACQUIRE)!=ticket){}
+  uint64 previous=__atomic_fetch_or(&mm->active,bit,__ATOMIC_ACQ_REL);
+  if(previous)panic("concurrent execution of shared mm");
+  pte_t *trap=walk(mm->root,TRAPFRAME,0);
+  if(!trap || !(*trap&PTE_V))panic("mm trapframe mapping");
+  uint64 trap_pa=kva_to_pa((uint64)p->trapframe);
+  if(PTE2PA(*trap)!=trap_pa) {
+    __atomic_store_n(trap,PA2PTE(trap_pa)|PTE_FLAGS(*trap),__ATOMIC_RELEASE);
+    __atomic_add_fetch(&mm->generation,1,__ATOMIC_RELEASE);
+    arch_tlb_flush_local_all();
+  }
   uint64 generation=__atomic_load_n(&mm->generation,__ATOMIC_ACQUIRE);
   if(mm->seen[slot]!=generation){arch_tlb_flush_local_all();mm->seen[slot]=generation;}
   pop_off();
 }
 void aspace_leave(struct mm_context *mm)
-{ push_off();__atomic_fetch_and(&mm->active,~(1UL<<cpuid()),__ATOMIC_RELEASE);pop_off(); }
+{
+  push_off();
+  uint64 bit=1UL<<cpuid();
+  uint64 previous=__atomic_fetch_and(&mm->active,~bit,__ATOMIC_RELEASE);
+  if(!(previous&bit))panic("mm leave without entry");
+  __atomic_add_fetch(&mm->serving_ticket,1,__ATOMIC_RELEASE);
+  pop_off();
+}
 void tlb_flush_mm_range(struct mm_context *mm,uint64 va,uint64 size)
 {
   push_off();

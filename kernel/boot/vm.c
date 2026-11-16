@@ -84,8 +84,8 @@ void arch_tlb_flush(pagetable_t root,uint64 va,uint64 size)
 {
   push_off();
   extern pagetable_t kernel_pagetable;
-  // 当前 ABI 拒绝 CLONE_VM；同一用户 mm 同时只在一个 CPU 执行。
-  // 非当前根每次激活使用 ASID=0 并失效；共享内核根向所有 online CPU 同步。
+  // A shared user mm is serialized to one CPU; inactive CPUs flush on their
+  // next entry through the mm generation. The shared kernel root is global.
   struct proc *p=myproc();
   if(root!=kernel_pagetable && (!p || p->mm->root!=root)){pop_off();return;}
   io_fence(); // PTE stores must be globally visible before remote invalidation.

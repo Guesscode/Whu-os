@@ -7,6 +7,7 @@ typedef unsigned long word;
 #define PAGE 4096UL
 #define CHILD_SETTID (1UL << 24)
 #define CHILD_CLEARTID (1UL << 21)
+#define CLONE_VM (1UL << 8)
 #define CLONE_FS (1UL << 9)
 #define CLONE_FILES (1UL << 10)
 
@@ -57,16 +58,18 @@ static long pid(void)
 { return call(172,0,0,0,0,0,0); }
 static void wait_child(long child)
 { int status=-1;CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0); }
-static long clone_tid(word flags, word ctid)
+static long clone_tid_stack(word flags, word stack, word ctid)
 {
   // The two raw ABIs place child_tid and TLS in opposite slots. TLS is ignored
   // without CLONE_SETTLS, so poison its slot to catch an accidental swap.
 #if defined(__loongarch__)
-  return call(220,flags,0,~0UL,ctid,~0UL,0);
+  return call(220,flags,stack,~0UL,ctid,~0UL,0);
 #else
-  return call(220,flags,0,~0UL,~0UL,ctid,0);
+  return call(220,flags,stack,~0UL,~0UL,ctid,0);
 #endif
 }
+static long clone_tid(word flags, word ctid)
+{ return clone_tid_stack(flags,0,ctid); }
 static word map_pages(word count)
 {
   word address=call(222,0,count*PAGE,3,0x22,~0UL,0);
@@ -95,7 +98,7 @@ static void tid_tests(void)
   CHECK(call(96,(word)&marker,0,0,0,0,0)==parent && marker==0xa1b2c3d4);
   CHECK(call(96,0,0,0,0,0,0)==parent && marker==0xa1b2c3d4);
   CHECK(call(96,~0UL,0,0,0,0,0)==parent && marker==0xa1b2c3d4);
-  CHECK(clone_tid(17|0x100,0)==-22);    // CLONE_VM is still unsupported.
+  CHECK(clone_tid(17|0x800,0)==-22);   // CLONE_SIGHAND requires shared handlers.
   CHECK(clone_tid(17|0x80000,0)==-22);  // CLONE_SETTLS must not be ignored.
   CHECK(clone_tid(17|0x100000,0)==-22); // CLONE_PARENT_SETTID is not this subset.
   CHECK(clone_tid(17|(1UL<<40),0)==-22);
@@ -305,6 +308,21 @@ static int same(const char *a, const char *b)
 
 static void shared_context_tests(void)
 {
+  word shared=map_pages(2);
+  for(int round=0;round<4;round++) {
+    *(volatile word *)shared=0x1122334455667788UL;
+    long child=clone_tid_stack(17|CLONE_VM,shared+2*PAGE,~0UL);CHECK(child>=0);
+    if(!child){
+      CHECK(*(volatile word *)shared==0x1122334455667788UL);
+      *(volatile word *)shared=0x8877665544332211UL;quit(0);
+    }
+    while(*(volatile word *)shared==0x1122334455667788UL)
+      CHECK(call(124,0,0,0,0,0,0)==0);
+    wait_child(child);
+    CHECK(*(volatile word *)shared==0x8877665544332211UL);
+  }
+  unmap_pages(shared,2);
+
   int ends[2];make_pipe(ends);
   long child=clone_tid(17|CLONE_FILES,~0UL);CHECK(child>=0);
   if(!child){close_file(ends[0]);quit(0);}

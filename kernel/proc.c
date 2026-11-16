@@ -296,10 +296,10 @@ freeproc(struct proc *p)
   if (p->trapframe)
     kfree((void *)p->trapframe);
   p->trapframe = 0;
-  if (p->mm && p->mm->root)
-    proc_freepagetable(p->mm->root, p->mm->sz);
-  if (p->mm) p->mm->root = 0;
-  if (p->mm) kfree(p->mm);
+  if (p->mm && mm_put(p->mm)) {
+    if (p->mm->root) proc_freepagetable(p->mm->root, p->mm->sz);
+    kfree(p->mm);
+  }
   p->mm = 0;
   p->pid = 0;
   p->name[0] = 0;
@@ -413,27 +413,37 @@ kclone(uint64 child_stack, uint64 flags, uint64 child_tid)
   // child's scheduler spinlock across allocation or file reference work.
   release(&np->lock);
 
-  // Copy user memory from parent to child.
-  uint64 ordinary = p->mm->sz;
-  if (p->syscall_abi == ABI_LINUX && ordinary > linux_mmap_base(p))
-    ordinary = linux_mmap_base(p);
-  np->mm->sz = p->mm->sz;
-  if (uvmcopy(p->mm->root, np->mm->root, ordinary) < 0 ||
-      linux_mmap_fork(p, np) < 0) {
-    acquire(&np->lock);
-    freeproc(np);
-    release(&np->lock);
-    return -1;
+  // Fork copies an mm; CLONE_VM pins the already complete mm object.
+  if (flags & LINUX_CLONE_VM) {
+    proc_freepagetable(np->mm->root, 0);
+    kfree(np->mm);
+    np->mm = p->mm;
+    mm_get(np->mm);
+    mm_live_get(np->mm);
+  } else {
+    uint64 ordinary = p->mm->sz;
+    if (p->syscall_abi == ABI_LINUX && ordinary > linux_mmap_base(p))
+      ordinary = linux_mmap_base(p);
+    np->mm->sz = p->mm->sz;
+    if (uvmcopy(p->mm->root, np->mm->root, ordinary) < 0) {
+      acquire(&np->lock); freeproc(np); release(&np->lock); return -1;
+    }
+    if (linux_mmap_fork(p, np) < 0) {
+      linux_mmap_clear(np, 0);
+      acquire(&np->lock); freeproc(np); release(&np->lock); return -1;
+    }
+    np->mm->sz = p->mm->sz;
   }
-  np->mm->sz = p->mm->sz;
   np->syscall_abi = p->syscall_abi;
-  if(np->syscall_abi==ABI_LINUX &&
+  if(!(flags & LINUX_CLONE_VM) && np->syscall_abi==ABI_LINUX &&
      mappages(np->mm->root,SIGTRAMP,PGSIZE,linux_signal_page(),PTE_R|PTE_X|PTE_U)<0) {
     linux_mmap_clear(np, 0);
     acquire(&np->lock);freeproc(np);release(&np->lock);return -1;
   }
-  np->mm->linux_brk_min = p->mm->linux_brk_min;
-  np->mm->linux_brk = p->mm->linux_brk;
+  if (!(flags & LINUX_CLONE_VM)) {
+    np->mm->linux_brk_min = p->mm->linux_brk_min;
+    np->mm->linux_brk = p->mm->linux_brk;
+  }
   linux_namespace_lock();
   if (flags & LINUX_CLONE_FS) {
     acquire(&p->fs->lock); p->fs->ref++; release(&p->fs->lock);
@@ -555,14 +565,15 @@ kexit(int status)
   if (p == initproc)
     panic("init exiting");
 
-  // Every supported task has its own mm: Linux mm_release does not perform a
-  // shared-mm clear/futex wake here. Drop registrations; never forge a wake.
+  // A shared mm keeps its mappings until its last live task exits.
   p->set_child_tid = p->clear_child_tid = 0;
 
-  if (linux_mmap_clear(p, 1) < 0) {
-    printk("mmap: exit writeback failed pid=%d\n", p->pid);
-    status = -1;
-    linux_mmap_clear(p, 0);
+  if (mm_live_put(p->mm)) {
+    if (linux_mmap_clear(p, 1) < 0) {
+      printk("mmap: exit writeback failed pid=%d\n", p->pid);
+      status = -1;
+      linux_mmap_clear(p, 0);
+    }
   }
 
   struct files_context *files = p->files;
@@ -805,7 +816,7 @@ scheduler(void)
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
-        aspace_enter(p->mm);
+        aspace_enter(p->mm,p);
         swtch(&c->context, &p->context);
 
         // Don't re-enable interrupts on release.
