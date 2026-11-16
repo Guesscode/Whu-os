@@ -35,6 +35,8 @@ extern struct cpu cpus[NCPU];
 
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE, STOPPED };
 enum syscall_abi { ABI_XV6, ABI_LINUX };
+enum group_exec_state { GROUP_EXEC_IDLE, GROUP_EXEC_PREP, GROUP_EXEC_QUIESCE,
+                        GROUP_EXEC_COMMIT };
 
 // A task owns this attachment even while being constructed or awaiting reap.
 // live_tasks counts published, non-exited tasks; ref also includes zombies.
@@ -50,6 +52,10 @@ struct task_group {
   int exiting;
   int exit_status;
   int exit_signum;
+  int exec_state;
+  struct proc *exec_owner;
+  int exec_quiesced;
+  int exec_retiring;
   // Protected by wait_lock. Process-directed pending signals stay here until
   // a member can accept them; stop state is accounted across live members.
   uint64 signal_pending;
@@ -103,6 +109,7 @@ struct proc {
   int xstate;           // Exit status to be returned to parent's wait
   int exit_signal;      // Linux clone child notification; zero means no signal
   int group_member;     // live_tasks membership, protected by wait_lock
+  int exec_quiesce_requested, exec_quiesced, exec_retiring, exec_was_stopped;
   int autoreap;         // nonleader zombie, consumed by scheduler after switch
   int pid;              // User-visible task ID, independent of task_cookie.
   uint64 task_cookie;   // Allocation identity; never changes across exec/yield.
@@ -134,6 +141,9 @@ int proc_tgid(const struct proc *);
 uint64 proc_task_cookie(const struct proc *);
 int proc_group_live_tasks(struct proc *);
 int proc_group_exec_requires_dethread(struct proc *);
+int proc_group_exec_begin(struct proc *);
+void proc_group_exec_abort(struct proc *);
+void proc_group_exec_finish(struct proc *);
 void proc_group_signal_promote(struct proc *);
 uint64 proc_group_signal_pending_mask(struct proc *);
 int proc_group_signal_take(struct proc *, uint64, struct linux_signal_info *);

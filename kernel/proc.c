@@ -131,6 +131,60 @@ proc_group_exec_requires_dethread(struct proc *p)
   return required;
 }
 
+int
+proc_group_exec_begin(struct proc *p)
+{
+  acquire(&wait_lock);
+  struct task_group *group = p->group;
+  if (group->exiting || group->exec_state != GROUP_EXEC_IDLE) {
+    release(&wait_lock);
+    return -11;
+  }
+  group->exec_state = GROUP_EXEC_PREP;
+  group->exec_owner = p;
+  group->exec_quiesced = 0;
+  group->exec_retiring = 0;
+  release(&wait_lock);
+  return 0;
+}
+
+static void
+group_exec_end(struct proc *p)
+{
+  acquire(&wait_lock);
+  struct task_group *group = p->group;
+  if (group->exec_owner == p) {
+    group->exec_state = GROUP_EXEC_IDLE;
+    group->exec_owner = 0;
+    group->exec_quiesced = 0;
+    group->exec_retiring = 0;
+    for (struct proc *peer = proc; peer < &proc[NPROC]; peer++) {
+      if (peer == p || peer->group != group) continue;
+      acquire(&peer->lock);
+      peer->exec_quiesced = 0;
+      peer->exec_quiesce_requested = 0;
+      if (peer->state == SLEEPING && peer->chan == group) {
+        peer->chan = 0;
+        peer->state = RUNNABLE;
+      }
+      release(&peer->lock);
+    }
+  }
+  release(&wait_lock);
+}
+
+void
+proc_group_exec_abort(struct proc *p)
+{
+  group_exec_end(p);
+}
+
+void
+proc_group_exec_finish(struct proc *p)
+{
+  group_exec_end(p);
+}
+
 void
 proc_group_signal_promote(struct proc *p)
 {
@@ -240,6 +294,10 @@ group_alloc_single(int tgid, struct proc *leader)
     group->exiting = 0;
     group->exit_status = 0;
     group->exit_signum = 0;
+    group->exec_state = GROUP_EXEC_IDLE;
+    group->exec_owner = 0;
+    group->exec_quiesced = 0;
+    group->exec_retiring = 0;
     group->signal_pending = 0;
     memset(group->signal_info, 0, sizeof(group->signal_info));
     group->stopped_tasks = 0;
@@ -482,6 +540,8 @@ found:
   p->start_clock = r_time();
   p->group_member = 1;
   p->autoreap = 0;
+  p->exec_quiesce_requested = p->exec_quiesced = 0;
+  p->exec_retiring = p->exec_was_stopped = 0;
   p->vm_bytes = p->resident_pages = 0;
   p->syscall_abi = ABI_XV6;
   p->exit_signal = 17;
@@ -591,6 +651,8 @@ freeproc(struct proc *p)
   p->exit_signal = 0;
   p->group_member = 0;
   p->autoreap = 0;
+  p->exec_quiesce_requested = p->exec_quiesced = 0;
+  p->exec_retiring = p->exec_was_stopped = 0;
   p->state = UNUSED;
 }
 
@@ -785,7 +847,8 @@ kclone(uint64 child_stack, uint64 flags, int exit_signal, uint64 parent_tid,
   pid = proc_tid(np);
 
   acquire(&wait_lock);
-  if (p->group->exiting) {
+  if (p->group->exiting ||
+      (thread && p->group->exec_state != GROUP_EXEC_IDLE)) {
     release(&wait_lock);
     // This late failure follows all fallible preparation. Drop the candidate's
     // private references outside task/group locks before releasing its slot.
@@ -1031,11 +1094,19 @@ kexit_group(int status)
     group->stop_event_sent = 0;
   }
   status = group->exit_status;
+  // A pending exec transaction must not keep killed peers parked or block
+  // their final clone/exit cleanup. The first group exit request wins.
+  group->exec_state = GROUP_EXEC_IDLE;
+  group->exec_owner = 0;
+  group->exec_quiesced = 0;
+  group->exec_retiring = 0;
   for (struct proc *p = proc; p < &proc[NPROC]; p++) {
     if (p == current) continue;
     acquire(&p->lock);
     if (p->group == group && p->state != UNUSED && p->state != ZOMBIE) {
       p->killed = 1;
+      p->exec_quiesce_requested = 0;
+      p->exec_quiesced = 0;
       if (p->state == SLEEPING || p->state == STOPPED) {
         p->chan = 0;
         p->state = RUNNABLE;

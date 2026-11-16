@@ -247,6 +247,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   int linux_stack = 0, entry_ok = 0, has_interp = 0, has_dynamic = 0;
   int error = -8;
   int in_op = 1;
+  int group_exec = 0;
   char interp[MAXPATH];
   struct elfhdr elf;
   enum syscall_abi new_abi;
@@ -565,6 +566,13 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   // Until all preparation succeeds, a failed exec still uses the old table.
   if (proc_files_exec_prepare(p, &new_files) < 0) { error = -12; goto bad; }
 
+  // Hold the group publication gate while validating and committing exec.
+  // A concurrent CLONE_THREAD candidate may prepare in parallel, but its
+  // final publication check will fail while this gate is held.
+  int gate_error = proc_group_exec_begin(p);
+  if (gate_error) { error = gate_error; goto bad; }
+  group_exec = 1;
+
   // A successful multi-member exec still needs the G4 de_thread transaction,
   // but let ordinary path/ELF/argv preparation errors retain their Linux errno.
   // This check also catches a nonleader left alone after its peers exited.
@@ -637,6 +645,8 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   p->exe_file = new_exe;
   new_exe = 0;
   if (old_exe) fileclose(old_exe);
+  proc_group_exec_finish(p);
+  group_exec = 0;
 
   // syscall() writes this into the new image's a0. Standard ELF takes argc
   // from its stack; a0 is the optional rtld finalizer and must start null.
@@ -646,6 +656,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   return linux_stack ? 0 : argc;
 
 bad:
+  if (group_exec) proc_group_exec_abort(p);
   if (pagetable)
     proc_freepagetable(pagetable, sz);
   if (newmm) kfree(newmm);
