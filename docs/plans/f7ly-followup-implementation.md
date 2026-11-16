@@ -194,6 +194,15 @@ QEMU10.0.2/9.2.1平台各692/868、旧PASS逐项零退化，完整libctest仍有
 本片源码及约定验收均完成，P2整体仍未完成。下一步G2准备/发布与合法组合尚未实施，
 不自动推进多成员退出/exec、futex或真正同mm并行。
 
+#### G2首片：parent TID 与旧式兼容flag
+
+当前首片已接入`CLONE_PARENT_SETTID`：父地址空间按4字节写入新TID，坏目标不撤销子进程；
+`CLONE_SYSVSEM`在当前无sem-undo模型中作为空状态共享，`CLONE_DETACHED`按旧式无效果flag接受。
+`CLONE_THREAD`仍拒绝，且G2剩余的flag/exit_signal矩阵、候选创建/发布屏障与OOM回滚仍待完成，
+本片不计作G2完成。RISC-V与LoongArch的`linux_task,usertests -q`通过，见E70。
+两轮RISC-V失败均为新增测试把父进程断言误用于clone子进程，已修正测试分支后重跑通过；
+不属于产品故障。
+
 `CLONE_CHILD_CLEARTID`/`set_tid_address` 的退出清零已接通：task 在释放 mm 前尝试向
 登记地址写入4字节零，坏地址写入失败被忽略；尚不唤醒 futex，成功 exec 仍只重置登记。
 `linux_task` 的共享 mm 父子退出场景验证父 task 能观察 TID 写入及退出清零。RISC-V 和

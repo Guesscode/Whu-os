@@ -186,6 +186,16 @@ glibc 同样有 robust-list 缺口。对应日志：
 `logs/run/smoke-docker-loongarch-qemu-gAsa495U/`。这些结果只完成首轮定位；
 线程组、robust/futex 和完整 libcbench 验收仍未通过。
 
+### E70：G2 clone 首片回归
+
+实现`CLONE_PARENT_SETTID`父地址空间4字节写入及坏地址不阻止创建，并接受当前空sem-undo
+模型中的`CLONE_SYSVSEM`和旧式无效果`CLONE_DETACHED`；`CLONE_THREAD`仍拒绝。RISC-V与
+LoongArch的`linux_task,usertests -q`均通过。首轮失败来自新测试未在clone子进程先检查返回值0，
+修正测试分支后重跑通过。该证据仅覆盖G2首片，不代表线程组发布屏障、完整clone矩阵或G2完成。
+
+- RISC-V：`logs/run/smoke-docker-riscv-qemu-MiXYwCX4/`
+- LoongArch：`logs/run/smoke-docker-loongarch-qemu-79296oVs/`
+
 ## 项目回归与证据入口
 
 本轮E66：双架构4CPU的`linux_task lifecycle`、`linux_fd`、`linux_vm`、`linux_signaltest`与
@@ -229,6 +239,7 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E66 | logs/run/lifecycle-evidence-o4tk4dtc/verification.json：本轮源码/补丁绑定、单/多核生命周期、入口19/19、双QEMU平台、逐身份比较及原评分器重放 |
 | E67 | logs/run/g0-contract-82sj6y4o/verification.json：四组合原ELF/库ABI矩阵、Linux参考、当前消费者、状态/引用/锁序合同；非WHU成绩 |
 | E68 | logs/run/g1-identity-ku9epbmg/verification.json：G1身份/锁/生命周期、单/多核、入口与平台回归；A/B及旧专项失败复现分别绑定 |
+| E70 | logs/run/smoke-docker-riscv-qemu-MiXYwCX4/ 与 logs/run/smoke-docker-loongarch-qemu-79296oVs/：G2首片`linux_task,usertests -q`双架构回归 |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。
