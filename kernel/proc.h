@@ -71,3 +71,4 @@ struct proc {
 // descriptor removes its slot first and returns that slot's reference.
 struct file *proc_fdget(struct proc *, int);
 struct file *proc_fdtake(struct proc *, int);
+struct file *proc_fdtake_cloexec(struct proc *, int);

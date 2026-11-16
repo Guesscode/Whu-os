@@ -122,6 +122,21 @@ proc_fdtake(struct proc *p, int fd)
   return f;
 }
 
+struct file *
+proc_fdtake_cloexec(struct proc *p, int fd)
+{
+  if (fd < 0 || fd >= NOFILE) return 0;
+  acquire(&p->lock);
+  struct file *f = 0;
+  if (p->cloexec[fd] && p->ofile[fd]) {
+    f = p->ofile[fd];
+    p->ofile[fd] = 0;
+    p->cloexec[fd] = 0;
+  }
+  release(&p->lock);
+  return f;
+}
+
 int
 allocpid()
 {
@@ -370,12 +385,14 @@ kclone(uint64 child_stack, uint64 flags, uint64 child_tid)
   np->trapframe->a0 = 0;
   if (child_stack) np->trapframe->sp = child_stack;
 
-  // increment reference counts on open file descriptors.
+  // A parent slot cannot be removed between observing it and pinning its OFD.
+  acquire(&p->lock);
   for (i = 0; i < NOFILE; i++)
     if (p->ofile[i]) {
       np->ofile[i] = filedup(p->ofile[i]);
       np->cloexec[i] = p->cloexec[i];
     }
+  release(&p->lock);
 
   safestrcpy(np->name, p->name, sizeof(p->name));
   if (p->exe_file) np->exe_file = filedup(p->exe_file);
@@ -460,12 +477,8 @@ kexit(int status)
 
   // Close all open files.
   for (int fd = 0; fd < NOFILE; fd++) {
-    if (p->ofile[fd]) {
-      struct file *f = p->ofile[fd];
-      p->ofile[fd] = 0;
-      p->cloexec[fd] = 0;
-      fileclose(f);
-    }
+    struct file *f = proc_fdtake(p, fd);
+    if (f) fileclose(f);
   }
 
   struct file *old_exe = p->exe_file;

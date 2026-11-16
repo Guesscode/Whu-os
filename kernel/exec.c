@@ -563,12 +563,8 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   // No fallible image work remains. Failed exec must preserve these fds;
   // successful exec closes them for native, private and standard ELF alike.
   for (i = 0; i < NOFILE; i++) {
-    if (p->ofile[i] && p->cloexec[i]) {
-      struct file *f = p->ofile[i];
-      p->ofile[i] = 0;
-      p->cloexec[i] = 0;
-      fileclose(f);
-    }
+    struct file *f = proc_fdtake_cloexec(p, i);
+    if (f) fileclose(f);
   }
 
   // Save program name for debugging.
