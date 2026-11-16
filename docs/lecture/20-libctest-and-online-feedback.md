@@ -1,6 +1,6 @@
 # 第 20 讲：从 libctest 到提交入口，理解接口、生命周期与真实成绩
 
-[讲义目录](README.md) · [上一篇：Lua、exec 与测试证据](19-lua-exec-and-test-evidence.md)
+[讲义目录](README.md) · [上一篇：Lua、exec 与测试证据](19-lua-exec-and-test-evidence.md) · [下一讲：线程与可写文件系统](21-libctest-futex-and-lwext4.md)
 
 本讲解释阶段 8—10：为什么几个 libc 测例需要信号、随机数、文件映射和进程回收共同
 配合；线上 BusyBox 超时又怎样引出一次有测量依据的锁优化。这里讲的是当前源码已经
