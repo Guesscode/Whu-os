@@ -11,7 +11,9 @@ files/fs/sighand，以及独立 clone 子 task 的 `CLONE_SETTLS` 初步支持�
 ## 1. 共享资源、线程组与 clone
 
 - `clone(220)` 逐步从独立 mm 的 fork 子集扩展。当前接受 SIGCHLD、
-  CHILD_SETTID/CLEARTID、SETTLS、VM、FILES、FS、SIGHAND 的受限组合；
+  PARENT_SETTID、CHILD_SETTID/CLEARTID、SETTLS、VM、FILES、FS、SIGHAND、
+  SYSVSEM、DETACHED 的受限组合；SYSVSEM在当前没有sem-undo操作的模型中无额外状态，
+  DETACHED为旧式无效果flag。PARENT_SETTID按4字节写父地址空间，写入失败不撤销创建；
   SIGHAND 要求 VM。`THREAD`/多成员组语义尚未实现。每个 task 有独立内核栈、
   trapframe 和 TID；SETTLS 初始化子 task 的 TP。共享 mm、files、fs、sighand
   分别持引用。
@@ -37,7 +39,8 @@ fork/exec/exit、坏指针、OOM 和失败回滚无悬挂引用；RV/LA 多核�
 
 ### 1.1 G0 原调用矩阵与证据边界
 
-G0 已完成取证和目标合同冻结；G1单成员身份已完成约定验收，G2—G6尚未实施。
+G0 已完成取证和目标合同冻结；G1单成员身份已完成约定验收，G2首片已实现；
+G2其余发布/回滚和flag矩阵，以及G3—G6尚未完成。
 本节保留G0取证时的输入与观察，不把G1后续运行倒填为G0成绩。依据是四组合原盘的
 8 份 static/dynamic ELF、所链接的原 libc/解释器指令，以及单独记录的 Linux
 参考运行；完整输入 SHA、反汇编、命令和轨迹见[状态表 E67](official-test-status.md)。
