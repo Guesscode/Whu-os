@@ -436,7 +436,7 @@ filepwrite(struct file *f, uint64 addr, int n, uint64 position)
   if (position > 0x7fffffffffffffffUL || n < 0) return -22;
   if (f->type != FD_INODE && f->type != FD_FAT &&
       !(f->type == FD_DEVICE && f->major == LINUX_BLOCK_MAJOR))
-    return -29; // ESPIPE: streams and read-only backends have no positional-write contract.
+    return -29; // ESPIPE: streams have no positional-write contract.
   if (!n) return 0;
   if (acquiresleep_interruptible(&f->ext4_lock) < 0) return -LINUX_ERESTARTSYS;
   uint64 saved = f->off;

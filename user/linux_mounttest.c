@@ -175,6 +175,11 @@ static void file_operations(void)
   for(unsigned i=0;i<sizeof(pattern);i++)pattern[i]=(i*31+7)%251;
   write_bytes(fd,pattern,sizeof(pattern));CHECK(seek(fd,0,0)==0);
   read_bytes(fd,contents,sizeof(pattern));CHECK(equal(contents,pattern,sizeof(pattern)));
+  unsigned char replacement='X';
+  CHECK(seek(fd,0,1)==sizeof(pattern));
+  CHECK(call(68,fd,(word)&replacement,1,100,0,0)==1&&seek(fd,0,1)==sizeof(pattern));
+  CHECK(call(67,fd,(word)contents,1,100,0,0)==1&&contents[0]=='X'&&seek(fd,0,1)==sizeof(pattern));
+  CHECK(call(68,fd,(word)(pattern+100),1,100,0,0)==1&&seek(fd,0,1)==sizeof(pattern));
   CHECK(seek(fd,8193,0)==8193);write_bytes(fd,"Z",1);CHECK(seek(fd,6000,0)==6000);
   memset(contents,99,2194);read_bytes(fd,contents,2194);
   for(int i=0;i<2193;i++)CHECK(contents[i]==0);
