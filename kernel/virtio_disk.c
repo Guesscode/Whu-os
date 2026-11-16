@@ -258,6 +258,61 @@ disk_request(uint64 sector, void *data, uint length, int write)
   return completion.error;
 }
 
+// Submit the virtio-blk FLUSH command. It has no data descriptor, only a
+// request header and the device-written status byte.
+static int
+disk_flush_request(void)
+{
+  if (!disk.transport.flush) return -95;
+  struct disk_completion completion = {0, 0};
+  acquire(&disk.vdisk_lock);
+  int idx[2];
+  while (1) {
+    idx[0] = alloc_desc();
+    if (idx[0] >= 0) {
+      idx[1] = alloc_desc();
+      if (idx[1] >= 0) break;
+      free_desc(idx[0]);
+    }
+    sleep_prepare(&disk.free[0]);
+    release(&disk.vdisk_lock);
+    sleep();
+    acquire(&disk.vdisk_lock);
+  }
+
+  struct virtio_blk_req *req = &disk.ops[idx[0]];
+  req->type = VIRTIO_BLK_T_FLUSH;
+  req->reserved = 0;
+  req->sector = 0;
+  disk.desc[idx[0]].addr = kva_to_pa((uint64)req);
+  disk.desc[idx[0]].len = sizeof(*req);
+  disk.desc[idx[0]].flags = VRING_DESC_F_NEXT;
+  disk.desc[idx[0]].next = idx[1];
+  disk.info[idx[0]].status = 0xff;
+  disk.desc[idx[1]].addr = kva_to_pa((uint64)&disk.info[idx[0]].status);
+  disk.desc[idx[1]].len = 1;
+  disk.desc[idx[1]].flags = VRING_DESC_F_WRITE;
+  disk.desc[idx[1]].next = 0;
+  disk.info[idx[0]].completion = &completion;
+  disk.info[idx[0]].expected_length = 1;
+
+  disk.avail->ring[disk.avail->idx % NUM] = idx[0];
+  io_fence();
+  disk.avail->idx++;
+  io_fence();
+  vt_notify(&disk.transport);
+  while (!completion.done) {
+    sleep_prepare(&completion);
+    release(&disk.vdisk_lock);
+    sleep();
+    acquire(&disk.vdisk_lock);
+  }
+  disk.info[idx[0]].completion = 0;
+  free_chain(idx[0]);
+  release(&disk.vdisk_lock);
+  return completion.error;
+}
+
 static int
 slice_valid(uint minor)
 {
@@ -335,6 +390,16 @@ disk_write(uint minor, uint64 offset, const void *data, uint length)
 {
   acquiresleep(&disk.io_lock);
   int rc = disk_bytes(minor, offset, (void *)data, length, 1);
+  releasesleep(&disk.io_lock);
+  return rc;
+}
+
+int
+disk_flush(uint minor)
+{
+  acquiresleep(&disk.io_lock);
+  int rc = slice_valid(minor);
+  if (!rc) rc = disk_flush_request();
   releasesleep(&disk.io_lock);
   return rc;
 }

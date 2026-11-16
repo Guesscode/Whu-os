@@ -52,6 +52,7 @@ int             fileread(struct file*, uint64, int n);
 int             filepread(struct file*, uint64, int, uint64);
 int             filepwrite(struct file*, uint64, int, uint64);
 int             filetruncate(struct file*, uint64);
+int             filesync(struct file*);
 int             filestat(struct file*, uint64 addr);
 int             filewrite(struct file*, uint64, int n);
 
@@ -102,6 +103,7 @@ void            initlog(int, struct superblock*);
 void            log_write(struct buf*);
 void            begin_op(void);
 void            end_op(void);
+void            log_sync(void);
 
 // pipe.c
 int             pipealloc(struct file**, struct file**);

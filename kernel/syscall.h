@@ -52,6 +52,8 @@
 #define LINUX_SYS_readlinkat  78
 #define LINUX_SYS_newfstatat  79
 #define LINUX_SYS_fstat       80
+#define LINUX_SYS_fsync       82
+#define LINUX_SYS_fdatasync   83
 #define LINUX_SYS_utimensat   88
 #define LINUX_SYS_exit        93
 #define LINUX_SYS_exit_group  94

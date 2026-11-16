@@ -479,6 +479,31 @@ filetruncate(struct file *f, uint64 size)
 }
 
 int
+filesync(struct file *f)
+{
+  if (f->type == FD_INODE) {
+    // Every native inode mutation is logged and committed before its system
+    // call returns. Wait for any concurrent transaction, then flush the
+    // device cache so completed log/home writes reach stable storage.
+    log_sync();
+    return disk_flush(DISK_NATIVE);
+  }
+  if (f->type == FD_FAT) {
+    linux_mount_lock(f->mount);
+    int rc = disk_flush(DISK_FAT);
+    linux_mount_unlock(f->mount);
+    return rc;
+  }
+  if (f->type == FD_DEVICE && f->major == LINUX_BLOCK_MAJOR) {
+    return linux_block_sync(f->ip->minor);
+  }
+  // A read-only ext4 descriptor cannot have dirty file data in this kernel.
+  if (f->type == FD_EXT4 && !f->writable) return 0;
+  if (f->type == FD_NONE) return -9;
+  return -22;
+}
+
+int
 filewrite(struct file *f, uint64 addr, int n)
 {
   if (n < 0) return -1;

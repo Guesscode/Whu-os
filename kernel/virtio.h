@@ -94,6 +94,7 @@ struct virtq_used {
 
 #define VIRTIO_BLK_T_IN  0 // read the disk
 #define VIRTIO_BLK_T_OUT 1 // write the disk
+#define VIRTIO_BLK_T_FLUSH 4 // flush volatile device cache
 
 // the format of the first descriptor in a disk request.
 // to be followed by two more descriptors containing

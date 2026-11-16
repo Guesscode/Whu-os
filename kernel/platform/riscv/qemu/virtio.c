@@ -23,7 +23,9 @@ int vt_open(struct virtio_transport *t,uint index,int readonly)
   if(!readonly && (low&(1U<<VIRTIO_BLK_F_RO))){vt_reset(t);return -30;}
   t->readonly=readonly;
   REG(t,VIRTIO_MMIO_DRIVER_FEATURES_SEL)=0;
-  REG(t,VIRTIO_MMIO_DRIVER_FEATURES)=low&(1U<<VIRTIO_BLK_F_RO);
+  uint32 accepted=low&((1U<<VIRTIO_BLK_F_RO)|(1U<<VIRTIO_BLK_F_FLUSH));
+  REG(t,VIRTIO_MMIO_DRIVER_FEATURES)=accepted;
+  t->flush=!!(accepted&(1U<<VIRTIO_BLK_F_FLUSH));
   if(t->mmio_version==2) {
     REG(t,VIRTIO_MMIO_DEVICE_FEATURES_SEL)=1;
     if(!(REG(t,VIRTIO_MMIO_DEVICE_FEATURES)&1)){vt_reset(t);return -30;}

@@ -9,6 +9,7 @@ struct virtio_transport {
   uint32 mmio_version;
   // Driver access policy, not a requirement that the device advertises RO.
   int readonly;
+  int flush;
   uint irq;
 };
 #ifdef PLATFORM_SUBMISSION

@@ -292,6 +292,18 @@ sys_linux_ftruncate(void)
 }
 
 uint64
+sys_linux_fsync(void)
+{
+  int fd;
+  argint(0, &fd);
+  struct file *f = proc_fdget(myproc(), fd);
+  if (!f) return -9;
+  int result = filesync(f);
+  fileclose(f);
+  return result;
+}
+
+uint64
 sys_linux_close(void)
 {
   int fd;

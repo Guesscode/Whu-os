@@ -98,7 +98,9 @@ int vt_open(struct virtio_transport *t,uint index,int readonly)
   c->feature_select=0;uint32 low=c->feature;
   c->feature_select=1;uint32 high=c->feature;
   if(!(high&1) || (!readonly && (low&(1U<<VIRTIO_BLK_F_RO)))){vt_reset(t);return -30;}
-  c->driver_select=0;c->driver_feature=low&(1U<<VIRTIO_BLK_F_RO);
+  uint32 accepted=low&((1U<<VIRTIO_BLK_F_RO)|(1U<<VIRTIO_BLK_F_FLUSH));
+  c->driver_select=0;c->driver_feature=accepted;
+  t->flush=!!(accepted&(1U<<VIRTIO_BLK_F_FLUSH));
   c->driver_select=1;c->driver_feature=1;
   c->config_msix=0xffff;c->status=3|8;io_fence();
   if(!(c->status&8)){vt_reset(t);return -5;}

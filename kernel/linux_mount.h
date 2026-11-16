@@ -25,6 +25,7 @@ int linux_native_cwd_busy(const char*);
 int linux_mount_cover_busy(const char*);
 int linux_block_check(uint, int);
 int linux_block_io(struct file*, uint64, int, int);
+int linux_block_sync(uint);
 int linux_block_poll(uint);
 int linux_mounts_text(char*, uint);
 uint64 sys_linux_mount(void);

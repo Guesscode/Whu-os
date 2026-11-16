@@ -217,6 +217,13 @@ int linux_block_check(uint minor,int access) {
   return 0;
 }
 int linux_block_poll(uint minor) { return linux_block_check(minor,0)?LINUX_POLLERR:LINUX_POLLIN|LINUX_POLLOUT; }
+int linux_block_sync(uint minor) {
+  if(minor!=DISK_FAT)return -95;
+  linux_mount_lock(&fat_mount);
+  int rc=disk_flush(minor);
+  linux_mount_unlock(&fat_mount);
+  return rc;
+}
 int linux_block_io(struct file *f,uint64 address,int length,int writing) {
   uint minor=f->ip->minor;uint64 size;int rc=disk_capacity(minor,&size);if(rc)return rc;
   if(writing) {

@@ -243,8 +243,8 @@ log_write(struct buf *b)
   release(&log.lock);
 }
 
-uint64
-sys_sync(void)
+void
+log_sync(void)
 {
   acquire(&log.lock);
   if (log.committing || log.outstanding > 0) {
@@ -257,5 +257,11 @@ sys_sync(void)
     }
   }
   release(&log.lock);
+}
+
+uint64
+sys_sync(void)
+{
+  log_sync();
   return 0;
 }

@@ -23,5 +23,7 @@ int disk_readonly(uint minor);
 // The owner serializes sector read-modify-write against native buffer I/O.
 int disk_read(uint minor, uint64 offset, void *data, uint length);
 int disk_write(uint minor, uint64 offset, const void *data, uint length);
+// Flush the device's volatile write cache, or return -95 if unavailable.
+int disk_flush(uint minor);
 
 #endif
