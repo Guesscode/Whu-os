@@ -361,6 +361,11 @@ QUIESCE后写入通知并等外部父进程确认。父进程观察到通知才�
 避免把线程自身`getppid()`返回的线程组ID误当进程父ID。与SIGUSR1成功提交场景一起双架构通过，默认四核
 `linux_task,linux_signaltest,usertests -q`也通过，见E111/E112。SIGTERM/致命信号和多路pending组合仍需验收。
 
+再覆盖QUIESCE中SIGSTOP后立即SIGCONT、随后exec成功的交错。父进程以WUNTRACED等待到子组结束，断言没有
+停止事件且新镜像正常退出；若出现意外停止，测试先继续并回收子组再报告失败。与SIGUSR1迁移及成功exec后
+停止/继续事件场景同批双架构通过，默认四核集成回归也通过，见E113/E114。组终止信号与exec的提交竞争仍需
+分别核对优先级/返回合同，G4仍未完成。
+
 
 ### P3：futex、robust 与 pthread 原用例
 
