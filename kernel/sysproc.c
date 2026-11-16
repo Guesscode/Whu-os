@@ -27,13 +27,21 @@ sys_exit(void)
   return 0; // not reached
 }
 
-// 当前只开放单成员组；exit 与 exit_group 均走该 task 的退出路径。
 uint64
 sys_linux_exit(void)
 {
   int status;
   argint(0, &status);
   kexit(status & 0xff);
+  return 0;
+}
+
+uint64
+sys_linux_exit_group(void)
+{
+  int status;
+  argint(0, &status);
+  kexit_group(status & 0xff);
   return 0;
 }
 

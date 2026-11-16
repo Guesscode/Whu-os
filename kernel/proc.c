@@ -140,6 +140,8 @@ group_alloc_single(int tgid)
   if (group) {
     group->ref = 1;
     group->tgid = tgid;
+    group->exiting = 0;
+    group->exit_status = 0;
   }
   return group;
 }
@@ -780,6 +782,10 @@ kexit(int status)
 
   acquire(&wait_lock);
 
+  // A peer that observes the group exit marker must converge on the same
+  // externally visible process status, regardless of which task leaves last.
+  if (p->group->exiting) status = p->group->exit_status;
+
   // Give any children to init.
   reparent(p);
 
@@ -807,6 +813,31 @@ kexit(int status)
   // Jump into the scheduler, never to return.
   sched();
   panic("zombie exit");
+}
+
+void
+kexit_group(int status)
+{
+  struct proc *current = myproc();
+  struct task_group *group = current->group;
+
+  // wait_lock serialises group membership publication and proc parent state.
+  // USED candidates are marked too; clone publication must recheck this marker.
+  acquire(&wait_lock);
+  group->exiting = 1;
+  group->exit_status = status;
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    if (p == current || p->group != group) continue;
+    acquire(&p->lock);
+    if (p->state != UNUSED && p->state != ZOMBIE) {
+      p->killed = 1;
+      if (p->state == SLEEPING || p->state == STOPPED)
+        p->state = RUNNABLE;
+    }
+    release(&p->lock);
+  }
+  release(&wait_lock);
+  kexit(status);
 }
 
 // Wait for a child process to exit and return its pid.

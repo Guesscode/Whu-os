@@ -109,6 +109,7 @@ extern uint64 sys_close(void);
 extern uint64 sys_sync(void);
 extern uint64 sys_poweroff(void);
 extern uint64 sys_linux_exit(void);
+extern uint64 sys_linux_exit_group(void);
 extern uint64 sys_linux_writev(void);
 extern uint64 sys_linux_write(void);
 extern uint64 sys_linux_read(void);
@@ -237,7 +238,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_fstat] = sys_linux_fstat,
   [LINUX_SYS_statx] = sys_linux_statx,
   [LINUX_SYS_exit] = sys_linux_exit,
-  [LINUX_SYS_exit_group] = sys_linux_exit,
+  [LINUX_SYS_exit_group] = sys_linux_exit_group,
   [LINUX_SYS_set_tid_address] = sys_linux_set_tid_address,
   [LINUX_SYS_getpid] = sys_linux_getpid,
   [LINUX_SYS_getppid] = sys_linux_getppid,

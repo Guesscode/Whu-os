@@ -42,6 +42,9 @@ enum syscall_abi { ABI_XV6, ABI_LINUX };
 struct task_group {
   int ref;
   int tgid;
+  // Lifecycle state is protected by wait_lock, together with parent links.
+  int exiting;
+  int exit_status;
 };
 _Static_assert(sizeof(struct task_group) <= PGSIZE, "task group fits one page");
 
