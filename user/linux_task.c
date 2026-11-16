@@ -944,7 +944,7 @@ static void exec_signal_success_worker(word argument)
   number(process,(word)pid());number(parent,(word)job->parent_id);
   char *args[]={(char *)job->self,"thread-after-exec",process,parent,0};
   call(221,(word)job->self,(word)args,0,0,0,0);
-  CHECK(0); // Successful exec never returns; pending SIGUSR1 should terminate it.
+  CHECK(0); // Successful exec never returns; pending signal should survive it.
 }
 
 static void exec_race_signal_success_test(const char *self,int scenario)
@@ -995,7 +995,7 @@ static void exec_race_signal_success_test(const char *self,int scenario)
     CHECK(call(129,child,19,0,0,0,0)==0);
     CHECK(call(129,child,18,0,0,0,0)==0);
   } else {
-    int signal=stop?19:10;
+    int signal=stop?19:scenario==3?15:10;
     CHECK(call(129,child,signal,0,0,0,0)==0); // Signal old group leader while parked.
   }
   control->acknowledge=1;
@@ -1015,12 +1015,17 @@ static void exec_race_signal_success_test(const char *self,int scenario)
       CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0);
     } else CHECK(event==child && status==0);
     CHECK(!stopped);
-  } else CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==10);
+  } else {
+    int expected_status=scenario==3?15:10;
+    CHECK(call(260,child,(word)&status,0,0,0,0)==child &&
+          status==expected_status);
+  }
   close_file(ready[0]);
   unmap_pages(control_address,1);
   CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
   print(scenario==1 ? "linux_task: PASS exec_clone_race_stop_success\n" :
         scenario==2 ? "linux_task: PASS exec_clone_race_cont_success\n" :
+        scenario==3 ? "linux_task: PASS exec_clone_race_term_success\n" :
                       "linux_task: PASS exec_clone_race_signal_success\n");
 }
 #endif
@@ -1528,6 +1533,10 @@ void __attribute__((noreturn)) task_entry(word *initial)
   }
   if(initial[0]==2 && same(arguments[1],"exec-race-cont-success")) {
     exec_race_signal_success_test(arguments[0],2);
+    quit(0);
+  }
+  if(initial[0]==2 && same(arguments[1],"exec-race-term-success")) {
+    exec_race_signal_success_test(arguments[0],3);
     quit(0);
   }
   if(initial[0]==4 && same(arguments[1],"thread-rollback-unexpected")) {
