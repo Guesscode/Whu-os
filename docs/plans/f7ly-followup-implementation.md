@@ -236,6 +236,13 @@ LoongArch 多核 guest 均通过 `linux_task,usertests -q`，日志分别为
 通过门槛：位置与链接/重命名专项、重启读回、故障注入、双架构原 ABI 回归。
 同步能力须核实设备 flush 才能计为实现。
 
+实施记录：`c24bbac` 接通 `pwrite64(68)`，在 OFD 位置锁内暂存/恢复位置，写路径复用
+既有 backend 并保留 `O_APPEND` 与拒绝 native 稀疏洞行为。原 `linux_pread` 用例新增位置写、
+坏指针、非法/越EOF位置、只写fd和共享偏移断言；RISC-V 与 LoongArch 均通过该原程序、
+`linux_task` 和完整 `usertests -q`。`linux_mounttest` 另验证 FAT 文件定位写后内容可见且
+共享位置不变。最终日志：`logs/run/smoke-docker-riscv-qemu-GHZhsWgs/`、
+`logs/run/smoke-docker-loongarch-qemu-mSb30DHi/`；两轮均挂载固定官方 ext4 盘只读。
+
 ### P5：lwext4 后端与真实辅助盘
 
 主要文件：新增上游 C 源码及专用配置/许可清单、适配模块；

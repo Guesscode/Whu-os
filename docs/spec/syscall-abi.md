@@ -16,7 +16,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 ## Linux 已分派接口
 
-分派表共 **67个入口**（阶段10新增4个固定root身份查询及pread64；阶段8为62、A+B为61、
+分派表共 **68个入口**（阶段10新增4个固定root身份查询及pread64，后续新增pwrite64；阶段8为62、A+B为61、
 137轮为60、阶段6G为59、阶段5B为32）。阶段10还在既有mmap/mprotect/prlimit等入口
 补真实语义，不因扩展能力重复计算syscall数量；
 历史小集合和最新全量结果分别见[当前状态](official-test-status.md)。相同函数可承接多个入口，例如 `exit` 与
@@ -37,7 +37,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 63、64 | `read`、`write` | 使用真实文件 / 管道 / 设备后端；ext4 只读；部分后端错误统一折算，尚非完整 Linux 错误细分 |
 | 73 | `ppoll` | 实际fd就绪、逐槽revents、单调超时和临时mask；观察延迟至多一个现有tick，详见下节 |
 | 62、65、66 | `lseek`、`readv`、`writev` | 普通文件 / 管道向量 I/O、共享偏移及部分完成；管道不可 seek，设备多 iovec readv 不支持 |
-| 67 | `pread64` | 真实位置读取，保持共享OFD位置；支持既有可seek后端，流为ESPIPE，边界与前缀见下节 |
+| 67、68 | `pread64`、`pwrite64` | 真实位置读写并保持共享OFD位置；写仅支持可写native/FAT/块设备后端，流为ESPIPE，边界与前缀见下节 |
 | 36、38、78、276 | `symlinkat`、`renameat`、`readlinkat`、`renameat2` | 通用链接与原生目录 / 文件原子 rename；renameat2 仅 0 / NOREPLACE，跨后端 EXDEV、下层迁移不支持 |
 | 48、79、88 | `faccessat`、`newfstatat`、`utimensat` | raw faccessat 旧三参 ABI；root 单用户检查、持久 mode/time、NOFOLLOW / EMPTY_PATH，见下节 |
 | 80、291 | `fstat`、`statx` | 转换原生 / ext4 元数据；`statx` 支持限定 path / fd / flags，不能外推完整身份、时间戳或文件系统能力 |
@@ -246,7 +246,7 @@ clock_nanosleep仅clock0/1、flags0/TIMER_ABSTIME，其他clock/flag为EINVAL；
 已逝时间，绝对等待与相应clock_gettime同源。相对EINTR写剩余，绝对模式忽略remaining，
 两者均不受SA_RESTART重启。源码接入和客体验收进度分别见阶段6计划。
 
-### 64位文件位置与pread64（阶段10）
+### 64位文件位置 I/O（阶段10及后续）
 
 共享open-file description的off为uint64，但有效位置限定0..INT64_MAX。
 lseek的SET/CUR/END在加减前检查：负结果EINVAL，超出有效范围EOVERFLOW，失败不改位置。
@@ -255,15 +255,17 @@ native读取先判断真实EOF再转成readi的32位偏移，越EOF读0，不绕
 写入仍遵守原生文件上限和原有拒洞规则，native目录超32位cookie的getdents明确EINVAL。
 ext4/FAT/块盘维持真实后端容量，不能把64位位置解释为无界数据存储。
 
-pread64使用LP64四参数fd/buffer/count/offset，count沿read上限0x7ffff000处理，
-拒绝负offset和溢出地址；只对支持seek的native/ext4/proc/FAT/实际块设备提供位置读取。
-pipe、console/RTC/null/zero等流仍ESPIPE。可中断OFD锁覆盖保存位置、真实读取和无条件恢复，
+pread64/pwrite64使用LP64四参数fd/buffer/count/offset，count沿read上限0x7ffff000处理，
+拒绝负offset和溢出地址；pread只对支持seek的native/ext4/proc/FAT/实际块设备提供位置读取；
+pwrite仅接可写native/FAT/实际块设备。pipe、console/RTC/null/zero等流仍ESPIPE。
+可中断OFD锁覆盖保存位置、真实I/O和无条件恢复，
 所有read/write/vector/seek/getdents位置消费者使用同一锁；已有CLONE_FILES与受限共享mm task，
 dup/fork同OFD的并发操作也不会观察临时位置。错误、EOF与短读均保留原共享位置。
+`O_APPEND`仍由底层写语义选择EOF；native文件不允许创建稀疏洞，越过EOF的位置写返回EINVAL。
 后续线程阶段须重新核对fdget及锁序，不把现有证明直接外推并发close。
 
 坏用户页返回EFAULT或已复制的真实前缀，锁等待中断保留既有ERESTARTSYS语义。
-`linux_pread`/`linux_preadtest`为选装专项，覆盖位置保持、边界、dup/fork并发、
+`linux_pread`/`linux_preadtest`为选装专项，覆盖位置读写保持、边界、dup/fork并发、
 EOF/拒洞及真实后端；host模型不等于guest锁等待EINTR已验证。原fflush_exit/lseek_large
 保持原断言，实际快照与结果见[阶段10](../plans/README.md)。
 

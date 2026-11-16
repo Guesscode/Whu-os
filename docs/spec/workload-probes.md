@@ -69,8 +69,8 @@ musl解释器普通链接、/tmp、/bin/sh只能借用正确旧对象或创建�
 | linux_protect | normal含NX/icache及文件/共享生命周期；mapping含NONE/FIXED/ext4 EOF | 默认；LA完整NX限制单列 |
 | linux_fd / linux_entry | OFD/CLOEXEC/管道/向量I/O及clone/TID/ppoll | 默认 |
 | linux_exe + linux_exetest | 当前执行对象、rename/unlink/替换、fork/exec/引用回收 | 选装 |
-| linux_pread + linux_preadtest | 真实位置读取、共享位置不变、64位seek及溢出/EOF | 选装 |
-| linux_devtest / linux_mounttest / linux_systemtest | zero/设备、FAT挂载与统计、proc/系统观察 | 选装 |
+| linux_pread + linux_preadtest | native真实位置读写、共享位置不变、64位seek及溢出/EOF | 选装；带官方盘 |
+| linux_devtest / linux_mounttest / linux_systemtest | zero/设备、FAT定位写/挂载/统计、proc/系统观察 | 选装 |
 | linux_rlimittest / linux_timedwaittest / linux_sigwaittest | NOFILE/固定STACK/身份、137/133/信号/错误/guard | 选装 |
 | linux_randomtest | 278参数/short read、fork/exec和AT_RANDOM域、资源回收 | 选装；样本不重复不是熵证明 |
 
