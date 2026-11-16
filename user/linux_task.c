@@ -947,7 +947,7 @@ static void exec_signal_success_worker(word argument)
   CHECK(0); // Successful exec never returns; pending SIGUSR1 should terminate it.
 }
 
-static void exec_race_signal_success_test(const char *self,int stop)
+static void exec_race_signal_success_test(const char *self,int scenario)
 {
   const char *path="/linux_task_exec_signal_success_ctl";
   long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
@@ -990,8 +990,14 @@ static void exec_race_signal_success_test(const char *self,int stop)
   while(!control->quiesced && now()<deadline)
     CHECK(call(124,0,0,0,0,0,0)==0);
   CHECK(control->quiesced==1);
-  int signal=stop?19:10;
-  CHECK(call(129,child,signal,0,0,0,0)==0); // Signal the old group leader while parked.
+  int stop=scenario==1;
+  if(scenario==2) {
+    CHECK(call(129,child,19,0,0,0,0)==0);
+    CHECK(call(129,child,18,0,0,0,0)==0);
+  } else {
+    int signal=stop?19:10;
+    CHECK(call(129,child,signal,0,0,0,0)==0); // Signal old group leader while parked.
+  }
   control->acknowledge=1;
   int status=-1;
   if(stop) {
@@ -1000,12 +1006,22 @@ static void exec_race_signal_success_test(const char *self,int stop)
     CHECK(call(129,child,18,0,0,0,0)==0);
     CHECK(call(260,child,(word)&status,8,0,0,0)==child && status==0xffff);
     CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0);
+  } else if(scenario==2) {
+    long event=call(260,child,(word)&status,2,0,0,0);
+    int stopped=event==child && status==((19<<8)|0x7f);
+    if(stopped) {
+      CHECK(call(129,child,18,0,0,0,0)==0);
+      CHECK(call(260,child,(word)&status,8,0,0,0)==child && status==0xffff);
+      CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0);
+    } else CHECK(event==child && status==0);
+    CHECK(!stopped);
   } else CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==10);
   close_file(ready[0]);
   unmap_pages(control_address,1);
   CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
-  print(stop ? "linux_task: PASS exec_clone_race_stop_success\n" :
-               "linux_task: PASS exec_clone_race_signal_success\n");
+  print(scenario==1 ? "linux_task: PASS exec_clone_race_stop_success\n" :
+        scenario==2 ? "linux_task: PASS exec_clone_race_cont_success\n" :
+                      "linux_task: PASS exec_clone_race_signal_success\n");
 }
 #endif
 
@@ -1508,6 +1524,10 @@ void __attribute__((noreturn)) task_entry(word *initial)
   }
   if(initial[0]==2 && same(arguments[1],"exec-race-stop-success")) {
     exec_race_signal_success_test(arguments[0],1);
+    quit(0);
+  }
+  if(initial[0]==2 && same(arguments[1],"exec-race-cont-success")) {
+    exec_race_signal_success_test(arguments[0],2);
     quit(0);
   }
   if(initial[0]==4 && same(arguments[1],"thread-rollback-unexpected")) {
