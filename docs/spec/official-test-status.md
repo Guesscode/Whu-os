@@ -255,6 +255,15 @@ LoongArch 的 `linux_task,usertests -q` 均通过。当前仍拒绝 `CLONE_THREA
 - RISC-V：`logs/run/smoke-docker-riscv-qemu-mYP2coWw/`
 - LoongArch：`logs/run/smoke-docker-loongarch-qemu-EGbIsNtg/`
 
+### E77：G3 组退出状态首次请求固定
+
+`kexit_group` 现只允许首次请求设置组退出状态；后续请求读取已固定状态，并据此退出，避免多个成员
+并发调用时后写状态覆盖先写状态。当前 `CLONE_THREAD` 仍关闭，因此双架构四核回归仅证明该改动编译并
+兼容现有行为，不覆盖多成员并发竞态。RISC-V 与 LoongArch 的 `linux_task,usertests -q` 均通过。
+
+- RISC-V：`logs/run/smoke-docker-riscv-qemu-4l5egy1F/`
+- LoongArch：`logs/run/smoke-docker-loongarch-qemu-GJM8MPAh/`
+
 ## 项目回归与证据入口
 
 本轮E66：双架构4CPU的`linux_task lifecycle`、`linux_fd`、`linux_vm`、`linux_signaltest`与
@@ -305,6 +314,7 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E74 | logs/run/smoke-docker-riscv-qemu-YrQIlYqx/ 与 logs/run/smoke-docker-loongarch-qemu-FKainYNh/：clone错误分级及匿名VMA OOM回滚双架构回归 |
 | E75 | logs/run/smoke-docker-riscv-qemu-Hrg8EFYw/ 与 logs/run/smoke-docker-loongarch-qemu-s5pqKapi/：候选clone在匿名VMA OOM后的native文件VMA引用释放与双架构回归 |
 | E76 | logs/run/smoke-docker-riscv-qemu-mYP2coWw/ 与 logs/run/smoke-docker-loongarch-qemu-EGbIsNtg/：G3 syscall 93/94分流、单成员退出状态及双架构`linux_task,usertests -q` |
+| E77 | logs/run/smoke-docker-riscv-qemu-4l5egy1F/ 与 logs/run/smoke-docker-loongarch-qemu-GJM8MPAh/：G3组退出状态首次请求固定改动的四核兼容性回归；不覆盖多成员竞态 |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。

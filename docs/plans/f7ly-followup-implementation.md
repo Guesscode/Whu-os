@@ -246,10 +246,14 @@ LoongArch 多核 guest 均通过 `linux_task,usertests -q`，日志分别为
 
 #### G3首片：分开 `exit` 与 `exit_group` 入口
 
-syscall 93 `exit` 保持当前task退出，94 `exit_group` 进入组退出路径：在 `wait_lock` 下固定组退出标记/状态，
-并请求、唤醒同组非僵尸task；task最终退出时采用已固定的组状态。当前 `CLONE_THREAD` 仍被拒绝，
+syscall 93 `exit` 保持当前task退出，94 `exit_group` 进入组退出路径：在 `wait_lock` 下首次请求固定组退出标记/状态，
+并请求、唤醒同组非僵尸task；后续退出请求不能覆盖先固定的状态，task最终退出时采用已固定的组状态。当前 `CLONE_THREAD` 仍被拒绝，
 所以同组只有一个成员；本片只验证两个 syscall 的独立分派和各自低8位退出状态可由父进程 wait 回收，
 不构成多成员组退出、leader先退或组级wait通知的验收。双架构 `linux_task,usertests -q` 通过，见E76。
+
+G3后续状态机检查修正了组退出状态的覆盖问题：并发 `exit_group` 请求现在由第一个持有 `wait_lock`
+的请求固定退出码，避免退出结果随最后离场task变化。该不变量在当前单成员模型下不可由运行时竞态触发；
+本次双架构四核回归只作为兼容性证据，未验收多成员竞态，见E77。
 
 
 ### P3：futex、robust 与 pthread 原用例
