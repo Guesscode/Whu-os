@@ -786,7 +786,7 @@ static void exec_race_stop_resume_test(const char *self)
 
 struct exec_race_control { volatile word quiesced, acknowledge; };
 
-static void exec_race_stop_quiesce_test(const char *self)
+static void exec_race_stop_quiesce_test(const char *self,int continue_while_quiesced)
 {
   const char *path="/linux_task_exec_quiesce_ctl";
   long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
@@ -817,17 +817,36 @@ static void exec_race_stop_quiesce_test(const char *self)
   CHECK(control->quiesced==1);
   print("linux_task: exec_quiesce_reached\n");
   CHECK(call(129,child,19,0,0,0,0)==0); // The private hook confirms QUIESCE.
+  if(continue_while_quiesced)
+    CHECK(call(129,child,18,0,0,0,0)==0);
   control->acknowledge=1;
   int status=-1;
-  CHECK(call(260,child,(word)&status,2,0,0,0)==child &&
-        status==((19<<8)|0x7f));
-  CHECK(call(129,child,18,0,0,0,0)==0);
-  CHECK(call(260,child,(word)&status,8,0,0,0)==child && status==0xffff);
-  CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0);
+  if(continue_while_quiesced) {
+    deadline=now()+5000000000UL;
+    for(;;) {
+      long result=call(260,child,(word)&status,3,0,0,0);
+      CHECK(result>=0);
+      if(result==child) {
+        CHECK(status!=((19<<8)|0x7f)); // CONT canceled the pending group stop.
+        CHECK(status==0);
+        break;
+      }
+      CHECK(now()<deadline);
+      CHECK(call(124,0,0,0,0,0,0)==0);
+    }
+  } else {
+    CHECK(call(260,child,(word)&status,2,0,0,0)==child &&
+          status==((19<<8)|0x7f));
+    CHECK(call(129,child,18,0,0,0,0)==0);
+    CHECK(call(260,child,(word)&status,8,0,0,0)==child && status==0xffff);
+    CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0);
+  }
   close_file(ready[0]);
   unmap_pages(control_address,1);
   CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
-  print("linux_task: PASS exec_clone_race_stop_in_quiesce\n");
+  print(continue_while_quiesced ?
+      "linux_task: PASS exec_clone_race_cont_in_quiesce\n" :
+      "linux_task: PASS exec_clone_race_stop_in_quiesce\n");
 }
 #endif
 
@@ -1309,7 +1328,11 @@ void __attribute__((noreturn)) task_entry(word *initial)
     quit(0);
   }
   if(initial[0]==2 && same(arguments[1],"exec-race-stop-quiesce")) {
-    exec_race_stop_quiesce_test(arguments[0]);
+    exec_race_stop_quiesce_test(arguments[0],0);
+    quit(0);
+  }
+  if(initial[0]==2 && same(arguments[1],"exec-race-cont-quiesce")) {
+    exec_race_stop_quiesce_test(arguments[0],1);
     quit(0);
   }
   if(initial[0]==4 && same(arguments[1],"thread-rollback-unexpected")) {
