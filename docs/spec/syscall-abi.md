@@ -16,7 +16,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 ## Linux 已分派接口
 
-分派表共 **70个入口**（阶段10新增4个固定root身份查询及pread64，后续新增pwrite64与truncate/ftruncate；阶段8为62、A+B为61、
+分派表共 **72个入口**（阶段10新增4个固定root身份查询及pread64，后续新增pwrite64、truncate/ftruncate、fsync/fdatasync；阶段8为62、A+B为61、
 137轮为60、阶段6G为59、阶段5B为32）。阶段10还在既有mmap/mprotect/prlimit等入口
 补真实语义，不因扩展能力重复计算syscall数量；
 历史小集合和最新全量结果分别见[当前状态](official-test-status.md)。相同函数可承接多个入口，例如 `exit` 与
@@ -42,6 +42,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 36、38、78、276 | `symlinkat`、`renameat`、`readlinkat`、`renameat2` | 通用链接与原生目录 / 文件原子 rename；renameat2 仅 0 / NOREPLACE，跨后端 EXDEV、下层迁移不支持 |
 | 48、79、88 | `faccessat`、`newfstatat`、`utimensat` | raw faccessat 旧三参 ABI；root 单用户检查、持久 mode/time、NOFOLLOW / EMPTY_PATH，见下节 |
 | 80、291 | `fstat`、`statx` | 转换原生 / ext4 元数据；`statx` 支持限定 path / fd / flags，不能外推完整身份、时间戳或文件系统能力 |
+| 82、83 | `fsync`、`fdatasync` | native 等待日志提交并发送 virtio flush；FAT 在挂载锁内发送设备 flush；设备未协商 flush 时返回 EOPNOTSUPP。只读 ext4 无脏数据时成功；管道等不支持对象返回 EINVAL |
 | 93、94 | `exit`、`exit_group` | 仅开放单成员组，均结束当前task并截取低8位退出状态；尚无多成员组退出 |
 | 96、178 | `set_tid_address`、`gettid` | 尚无线程组：set_tid_address登记退出清理地址并返回TID；task退出时在释放mm前尝试向该地址写4字节零，坏地址忽略；不提供futex唤醒。gettid读取task TID |
 | 101、115 | `nanosleep`、`clock_nanosleep` | 真实硬件时钟已逝时间判定，tick调度等待；不提前到期，信号返回EINTR与剩余时间，不随SA_RESTART重启 |

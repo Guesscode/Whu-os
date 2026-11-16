@@ -249,6 +249,17 @@ EBUSY；只读 ext4 仍拒绝路径写入。选装原程序及FAT mount 专项�
 与完整 `usertests -q` 的日志分别为 `logs/run/smoke-docker-riscv-qemu-2WMkcrVm/` 和
 `logs/run/smoke-docker-loongarch-qemu-WXudCE94/`。
 
+`67f2b06` 接入 virtio-blk FLUSH 特性协商及请求；`fsync(82)`/`fdatasync(83)` 对
+native 文件先等日志事务提交，再 flush 设备；对 FAT 文件在挂载 I/O 锁内 flush；
+无设备 flush 能力返回 EOPNOTSUPP。只读 ext4 文件无可写脏数据时成功。`77ed934`
+在 `linux_pread` 所调用的 `linux_preadtest` 中覆盖 native 同步调用、非法 fd、只读
+ext4，并在 FAT `linux_mounttest` 中覆盖两个同步入口；`519e4a3` 补充管道的 EINVAL
+断言。RISC-V、LoongArch 均通过
+`linux_mounttest,linux_pread,linux_task,usertests -q`；最终日志为
+`logs/run/smoke-docker-riscv-qemu-EDeqLYUK/` 与
+`logs/run/smoke-docker-loongarch-qemu-Ph0yjyhJ/`。P4 的 libcbench、重启读回和
+故障注入验收仍未完成。
+
 ### P5：lwext4 后端与真实辅助盘
 
 主要文件：新增上游 C 源码及专用配置/许可清单、适配模块；

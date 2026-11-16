@@ -214,15 +214,17 @@ G2—G5各自需双架构专项及相应原程序回归，G6保留真正同mm并
 
 现有 `pread64(67)`、`pwrite64(68)`、`ftruncate(46)`/`truncate(45)`、
 `readv(65)`、`writev(66)` 和原生 rename 保留并回归。pwrite 与截断已接 native/FAT
-可写后端；活跃映射时拒绝截断，native 扩展为稀疏零区。尚待实现的
-`fsync(82)`/`fdatasync(83)` 仅在对应后端具备语义时开放：
+可写后端；活跃映射时拒绝截断，native 扩展为稀疏零区。
+`fsync(82)`/`fdatasync(83)` 已接入 native 与 FAT：native 等待日志提交后发送
+virtio-blk FLUSH，FAT 在挂载 I/O 锁内发送 FLUSH；未协商设备 flush 特性时返回
+EOPNOTSUPP。只读 ext4 没有可写脏数据，fsync 返回成功。后端范围与不支持对象见 ABI：
 
 - 定位写不改变共享 OFD 偏移；append 的 EOF 选择与写入在同一对象锁内完成。
   短写报告真实前缀，坏用户地址不能把未复制的数据写入文件。
 - 截断更改真实文件大小，扩展形成零洞；映射期间的收缩若尚未实现 PTE
   撤销、跨核失效与 EOF 规则，则返回 EBUSY。只读后端返回 EROFS。
-- 同步成功必须覆盖后端缓存与块设备 flush 所要求的范围；若设备不提供
-  可验证的持久化能力，返回不支持错误，不能把普通 write 完成当作 fsync。
+- 同步成功必须覆盖后端缓存与块设备 flush 所要求的范围；不能把普通 write
+  完成当作 fsync。
 - 目录 fd、cwd、打开后 unlink、rename 后旧 fd、软硬链接和跨后端 EXDEV
   使用真实对象身份。不同后端不静默回退到被覆盖目录。
 
