@@ -65,3 +65,9 @@ struct proc {
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
 };
+
+// A descriptor lookup pins the open file while the caller may sleep.
+// The caller releases the returned reference with fileclose(). Closing a
+// descriptor removes its slot first and returns that slot's reference.
+struct file *proc_fdget(struct proc *, int);
+struct file *proc_fdtake(struct proc *, int);

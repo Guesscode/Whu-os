@@ -86,9 +86,13 @@ sys_read(void)
 
   argaddr(1, &p);
   argint(2, &n);
-  if (argfd(0, 0, &f) < 0)
+  int fd;
+  argint(0, &fd);
+  if ((f = proc_fdget(myproc(), fd)) == 0)
     return -1;
-  return fileread(f, p, n);
+  int result = fileread(f, p, n);
+  fileclose(f);
+  return result;
 }
 
 uint64
@@ -100,13 +104,17 @@ sys_write(void)
 
   argaddr(1, &p);
   argint(2, &n);
-  if (argfd(0, 0, &f) < 0)
+  int fd;
+  argint(0, &fd);
+  if ((f = proc_fdget(myproc(), fd)) == 0)
     return -1;
 
   int result = filewrite(f, p, n);
   // Preserve xv6's inode short-write contract. Linux exposes the successful
   // prefix through its separate syscall handler; pipe/device results stay raw.
-  if (f->type == FD_INODE && result >= 0 && result < n) return -1;
+  int inode = f->type == FD_INODE;
+  fileclose(f);
+  if (inode && result >= 0 && result < n) return -1;
   return result;
 }
 
@@ -229,12 +237,16 @@ sys_linux_read(void)
 {
   struct file *f;
   uint64 addr, count;
+  int fd;
+  argint(0, &fd);
   argaddr(1, &addr); argaddr(2, &count);
-  if (argfd(0, 0, &f) < 0 || !f->readable) return -9;
+  if ((f = proc_fdget(myproc(), fd)) == 0) return -9;
+  if (!f->readable) { fileclose(f); return -9; }
   if (count > 0x7ffff000ULL) count = 0x7ffff000ULL;
-  if (!count) return 0;
-  if (addr > ~(uint64)0 - count) return -14;
+  if (!count) { fileclose(f); return 0; }
+  if (addr > ~(uint64)0 - count) { fileclose(f); return -14; }
   int n = fileread(f, addr, (int)count);
+  fileclose(f);
   return n == -1 ? -5 : n;
 }
 
@@ -243,22 +255,26 @@ sys_linux_pread64(void)
 {
   struct file *f;
   uint64 address, count, position;
+  int fd;
+  argint(0, &fd);
   argaddr(1, &address); argaddr(2, &count); argaddr(3, &position);
-  if (argfd(0, 0, &f) < 0 || !f->readable) return -9;
-  if (position > 0x7fffffffffffffffUL) return -22;
+  if ((f = proc_fdget(myproc(), fd)) == 0) return -9;
+  if (!f->readable) { fileclose(f); return -9; }
+  if (position > 0x7fffffffffffffffUL) { fileclose(f); return -22; }
   if (count > 0x7ffff000UL) count = 0x7ffff000UL;
-  if (address > ~0UL - count) return -14;
-  return filepread(f, address, (int)count, position);
+  if (address > ~0UL - count) { fileclose(f); return -14; }
+  int result = filepread(f, address, (int)count, position);
+  fileclose(f);
+  return result;
 }
 
 uint64
 sys_linux_close(void)
 {
   int fd;
-  struct file *f;
-  if (argfd(0, &fd, &f) < 0) return -9;
-  myproc()->ofile[fd] = 0;
-  myproc()->cloexec[fd] = 0;
+  argint(0, &fd);
+  struct file *f = proc_fdtake(myproc(), fd);
+  if (!f) return -9;
   fileclose(f);
   return 0;
 }
@@ -323,13 +339,17 @@ sys_linux_write(void)
 {
   struct file *f;
   uint64 addr, count;
+  int fd;
+  argint(0, &fd);
   argaddr(1, &addr);
   argaddr(2, &count);
-  if (argfd(0, 0, &f) < 0 || !f->writable) return -9;
+  if ((f = proc_fdget(myproc(), fd)) == 0) return -9;
+  if (!f->writable) { fileclose(f); return -9; }
   if (count > 0x7ffff000ULL) count = 0x7ffff000ULL;
-  if (!count) return 0;
-  if (addr > ~(uint64)0 - count) return -14;
+  if (!count) { fileclose(f); return 0; }
+  if (addr > ~(uint64)0 - count) { fileclose(f); return -14; }
   int n = filewrite(f, addr, (int)count);
+  fileclose(f);
   return n == -1 ? -5 : n;
 }
 
@@ -411,12 +431,9 @@ uint64
 sys_close(void)
 {
   int fd;
-  struct file *f;
-
-  if (argfd(0, &fd, &f) < 0)
-    return -1;
-  myproc()->ofile[fd] = 0;
-  myproc()->cloexec[fd] = 0;
+  argint(0, &fd);
+  struct file *f = proc_fdtake(myproc(), fd);
+  if (!f) return -1;
   fileclose(f);
   return 0;
 }

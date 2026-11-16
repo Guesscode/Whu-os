@@ -99,6 +99,29 @@ myproc(void)
   return p;
 }
 
+struct file *
+proc_fdget(struct proc *p, int fd)
+{
+  if (fd < 0 || fd >= NOFILE) return 0;
+  acquire(&p->lock);
+  struct file *f = p->ofile[fd];
+  if (f) filedup(f);
+  release(&p->lock);
+  return f;
+}
+
+struct file *
+proc_fdtake(struct proc *p, int fd)
+{
+  if (fd < 0 || fd >= NOFILE) return 0;
+  acquire(&p->lock);
+  struct file *f = p->ofile[fd];
+  p->ofile[fd] = 0;
+  p->cloexec[fd] = 0;
+  release(&p->lock);
+  return f;
+}
+
 int
 allocpid()
 {
