@@ -255,6 +255,10 @@ G3后续状态机检查修正了组退出状态的覆盖问题：并发 `exit_gr
 的请求固定退出码，避免退出结果随最后离场task变化。该不变量在当前单成员模型下不可由运行时竞态触发；
 本次双架构四核回归只作为兼容性证据，未验收多成员竞态，见E77。
 
+Linux 默认致命信号和 trap 中的 killed task 现也经 `kexit_group` 收口，并记录首个退出请求携带的致命信号，
+使当前单成员进程的 wait 仍报告 signal termination。RISC-V/LoongArch 四核 `linux_task,linux_signaltest,usertests -q`
+通过，见E78。THREAD仍关闭，此证据不覆盖组级pending信号、多成员致命信号传播或同组wait通知。
+
 
 ### P3：futex、robust 与 pthread 原用例
 
