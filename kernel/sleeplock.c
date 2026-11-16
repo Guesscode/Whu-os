@@ -16,7 +16,7 @@ initsleeplock(struct sleeplock *lk, char *name)
   lk->name = name;
   lk->locked = 0;
   lk->waiters = 0;
-  lk->pid = 0;
+  lk->owner_cookie = 0;
 }
 
 void
@@ -32,7 +32,7 @@ acquiresleep(struct sleeplock *lk)
     lk->waiters--;
   }
   lk->locked = 1;
-  lk->pid = myproc()->pid;
+  lk->owner_cookie = proc_task_cookie(myproc());
   release(&lk->lk);
 }
 
@@ -54,7 +54,7 @@ acquiresleep_interruptible(struct sleeplock *lk)
     lk->waiters--;
   }
   lk->locked = 1;
-  lk->pid = myproc()->pid;
+  lk->owner_cookie = proc_task_cookie(myproc());
   release(&lk->lk);
   return 0;
 }
@@ -64,7 +64,7 @@ releasesleep(struct sleeplock *lk)
 {
   acquire(&lk->lk);
   lk->locked = 0;
-  lk->pid = 0;
+  lk->owner_cookie = 0;
   // Registration and this test use the same guard. A prepared waiter counts
   // until it returns from sleep and reacquires the guard, even if a wakeup or
   // signal made it runnable before sleep(). No waiter can register after the
@@ -79,7 +79,7 @@ holdingsleep(struct sleeplock *lk)
   int r;
 
   acquire(&lk->lk);
-  r = lk->locked && (lk->pid == myproc()->pid);
+  r = lk->locked && (lk->owner_cookie == proc_task_cookie(myproc()));
   release(&lk->lk);
   return r;
 }

@@ -12,7 +12,7 @@
 uint64
 sys_poweroff(void)
 {
-  if (myproc()->pid != 1)
+  if (proc_tid(myproc()) != 1)
     return -1;
   platform_shutdown(0);
 }
@@ -26,7 +26,7 @@ sys_exit(void)
   return 0; // not reached
 }
 
-// 当前内核没有 Linux 线程组；单线程 exit 与 exit_group 均结束进程。
+// 当前只开放单成员组；exit 与 exit_group 均走该 task 的退出路径。
 uint64
 sys_linux_exit(void)
 {
@@ -87,22 +87,25 @@ sys_linux_mprotect(void)
 uint64
 sys_getpid(void)
 {
-  return myproc()->pid;
+  return proc_tid(myproc());
 }
 
-// 父进程指针受 wait_lock 保护，退出重绑定也使用同一把锁。
-extern struct spinlock wait_lock;
+uint64
+sys_linux_getpid(void)
+{
+  return proc_tgid(myproc());
+}
+
+uint64
+sys_linux_gettid(void)
+{
+  return proc_tid(myproc());
+}
 
 uint64
 sys_linux_getppid(void)
 {
-  struct proc *p = myproc();
-  int pid;
-
-  acquire(&wait_lock);
-  pid = p->parent ? p->parent->pid : 0;
-  release(&wait_lock);
-  return pid;
+  return proc_parent_tgid(myproc());
 }
 
 // Linux ABI personality information; release denotes the compatibility ABI,
@@ -286,7 +289,7 @@ sys_linux_set_tid_address(void)
   uint64 address;
   argaddr(0, &address);
   myproc()->clear_child_tid = address;
-  return myproc()->pid;
+  return proc_tid(myproc());
 }
 
 // The existing filesystem/DAC model has exactly one root identity: all

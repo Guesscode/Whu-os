@@ -68,5 +68,14 @@ G0取证后冻结线程组路线的进一步约束，详见[目标规格§1](../
 这份决策增加后续必须验证的错误/生命周期路径，没有改变当前ABI。Linux-user工具限制与
 原盘默认布局缺libgcc_s的资源问题单列，参考运行不计WHU成绩，也不借工具链库补官方盘。
 
+G1采用最小单成员组：每个task持一页TGID/ref附件，失败构建及最终回收做纯内存put，
+exec不换group；父关系仍由p.parent/wait_lock唯一维护。共享mm/files/fs/sighand不共享group。
+用户TID保留在p.pid，64位cookie独立单调分配，供scheduler复核与sleep owner实际消费，
+不新增成员索引、group自旋锁或task引用框架。代价是每个存活/待回收task增加一页；
+后续多成员计数、发布屏障及延后摘除仍在G2/G3，不能把此次附件当作完整线程组。
+Linux身份查询与proc/prlimit/信号来源迁移访问器，原self-only权限和clone拒绝组合不变。
+组与cookie的生命周期由失败、exec、槽复用、原生及多核实际消费者共同验收；
+host锁模型仅验证生产锁代码的拥有者和等待机制，不代替guest与平台回归。
+
 旧[ADR 0006](0006-linux-compatibility.md)描述阶段 0—10 的实际行为；本 ADR
 记录后续路线、P1/P2生命周期与G0合同决策。未验收能力在spec中均标为目标，不写入当前ABI能力表。

@@ -11,7 +11,10 @@ typedef unsigned long word;
 #define CLONE_FS (1UL << 9)
 #define CLONE_FILES (1UL << 10)
 #define CLONE_SIGHAND (1UL << 11)
+#define CLONE_THREAD (1UL << 16)
+#define CLONE_SYSVSEM (1UL << 18)
 #define CLONE_SETTLS (1UL << 19)
+#define CLONE_PARENT_SETTID (1UL << 20)
 
 #if defined(__loongarch__)
 __asm__(".global _start\n_start:\n move $a0, $sp\n b task_entry\n");
@@ -79,6 +82,12 @@ static void check(int ok, int line)
 #define CHECK(x) check(!!(x),__LINE__)
 static long pid(void)
 { return call(172,0,0,0,0,0,0); }
+static long tid(void)
+{ return call(178,0,0,0,0,0,0); }
+static long ppid(void)
+{ return call(173,0,0,0,0,0,0); }
+static void check_identity(long expected, long parent)
+{ CHECK(expected>0 && parent>0 && pid()==expected && tid()==expected && ppid()==parent); }
 static void wait_child(long child)
 { int status=-1;CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0); }
 static long clone_tid_tls(word flags, word stack, word ctid, word tls)
@@ -133,7 +142,7 @@ static void tid_tests(void)
   CHECK(call(96,0,0,0,0,0,0)==parent && marker==0xa1b2c3d4);
   CHECK(call(96,~0UL,0,0,0,0,0)==parent && marker==0xa1b2c3d4);
   CHECK(clone_tid(17|CLONE_SIGHAND,0)==-22); // Requires CLONE_VM.
-  CHECK(clone_tid(17|0x100000,0)==-22); // CLONE_PARENT_SETTID is not this subset.
+  CHECK(clone_tid(17|CLONE_PARENT_SETTID,0)==-22); // Not this subset.
   CHECK(clone_tid(17|(1UL<<40),0)==-22);
 
   word tls=map_pages(1), expected_tls=tls+128, parent_tp=get_tp();
@@ -429,6 +438,56 @@ static word argument_number(const char *s)
   return value;
 }
 
+struct identity_job { int gate; long parent; const char *self; };
+
+static void identity_worker(word argument)
+{
+  struct identity_job *job=(void *)argument;
+  long expected=0;
+  CHECK(call(63,job->gate,(word)&expected,sizeof(expected),0,0,0)==sizeof(expected));
+  CHECK(expected!=job->parent);
+  check_identity(expected,job->parent);
+  for(int i=0;i<3;i++) {
+    CHECK(call(124,0,0,0,0,0,0)==0);
+    check_identity(expected,job->parent);
+  }
+  char *missing[]={"/linux_task_identity_missing",0};
+  CHECK(call(221,(word)missing[0],(word)missing,0,0,0,0)==-2);
+  check_identity(expected,job->parent);
+  CHECK(call(221,(word)job->self,~0UL,0,0,0,0)==-14);
+  check_identity(expected,job->parent);
+  char digits[24],parent[24];number(digits,expected);number(parent,job->parent);
+  char *args[]={(char *)job->self,"identity-after-exec",digits,parent,0};
+  call(221,(word)job->self,(word)args,0,0,0,0);CHECK(0);
+}
+
+static void identity_tests(const char *self)
+{
+  long parent=pid(),ancestor=ppid();check_identity(parent,ancestor);
+  // These groups remain independent even when all existing contexts are shared.
+  const word flags[]={17,17|CLONE_VM,
+                     17|CLONE_VM|CLONE_FILES|CLONE_FS|CLONE_SIGHAND};
+  word area=map_pages(3);struct identity_job *job=(void *)area;
+  for(int round=0;round<6;round++) {
+    for(int i=0;i<sizeof(flags)/sizeof(flags[0]);i++) {
+      int ends[2];make_pipe(ends);
+      *job=(struct identity_job){ends[0],parent,self};
+      long child=start_worker(flags[i],area+3*PAGE,identity_worker,(word)job);
+      CHECK(child>0 && child!=parent);
+      // Send the real parent-side clone result, rather than trusting the child's
+      // two ID calls to agree with each other while both return a wrong ID.
+      CHECK(call(64,ends[1],(word)&child,sizeof(child),0,0,0)==sizeof(child));
+      close_file(ends[1]);wait_child(child);close_file(ends[0]);
+      CHECK(call(260,child,0,1,0,0,0)==-10);
+      check_identity(parent,ancestor);
+    }
+  }
+  unmap_pages(area,3);
+  CHECK(clone_tid(17|CLONE_VM|CLONE_SIGHAND|CLONE_THREAD,0)==-22);
+  CHECK(clone_tid(17|CLONE_SYSVSEM,0)==-22);
+  CHECK(clone_tid(17|CLONE_PARENT_SETTID,0)==-22);
+}
+
 static void shared_files_exec_tests(const char *self)
 {
   int ends[2];make_pipe(ends);
@@ -616,6 +675,11 @@ static void lifecycle_tests(const char *self, const char *selected)
 void __attribute__((noreturn)) task_entry(word *initial)
 {
   char **arguments=(void *)(initial+1);
+  if(initial[0]==4 && same(arguments[1],"identity-after-exec")) {
+    long expected=argument_number(arguments[2]),parent=argument_number(arguments[3]);
+    check_identity(expected,parent);
+    CHECK(call(124,0,0,0,0,0,0)==0);check_identity(expected,parent);quit(0);
+  }
   if(initial[0]==4 && same(arguments[1],"files-after-exec")) {
     int closed=argument_number(arguments[2]),retained=argument_number(arguments[3]);
     CHECK(closed>=0 && closed<NOFILE && retained>=0 && retained<NOFILE && closed!=retained);
@@ -650,13 +714,19 @@ void __attribute__((noreturn)) task_entry(word *initial)
   }
   const char *selected=initial[0]==2?arguments[1]:0;
   CHECK(initial[0]==1 || (initial[0]==2 &&
-        (same(selected,"lifecycle") || same(selected,"lifecycle-files") ||
+        (same(selected,"identity") || same(selected,"lifecycle") || same(selected,"lifecycle-files") ||
          same(selected,"lifecycle-pipe") || same(selected,"lifecycle-mm"))));
   const char *argument=(void *)initial[1];char self[128];int n=0;
   if(argument[0]!='/')self[n++]='/';
   for(int i=0;;i++){CHECK(n<sizeof(self));self[n++]=argument[i];if(!argument[i])break;}
-  if(selected){lifecycle_tests(self,selected);print("linux_task: PASS lifecycle\n");quit(0);}
-  tid_tests();tid_pointer_tests();exec_tests(self);
+  if(selected) {
+    if(same(selected,"identity")) {
+      tid_tests();identity_tests(self);exec_tests(self);
+      print("linux_task: PASS identity\n");quit(0);
+    }
+    lifecycle_tests(self,selected);print("linux_task: PASS lifecycle\n");quit(0);
+  }
+  tid_tests();tid_pointer_tests();exec_tests(self);identity_tests(self);
   print("linux_task: clone/TID PASS\n");
   poll_pipe_tests();poll_pointer_tests();poll_time_tests();
   shared_context_tests();

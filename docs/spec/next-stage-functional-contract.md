@@ -1,20 +1,22 @@
-# 下一阶段功能规格（目标，尚未实现）
+# 下一阶段功能规格（分批实施）
 
 本文定义[ADR 0007](../adr/0007-follow-f7ly-sequence.md)选定路线的验收契约。
 当前行为仍以[ABI](syscall-abi.md)、[映射](linux-memory-mapping.md)、
 [挂载](mount-resources.md)和[状态表](official-test-status.md)为准。
 目标以真实 libc/官方程序的调用参数核对。当前已有基础 `CLONE_VM`、共享
 files/fs/sighand，以及独立 clone 子 task 的 `CLONE_SETTLS` 初步支持；完整
-线程组、futex 与 robust 仍未实现。不支持的组合保持明确错误。
+多成员线程组、futex 与 robust 仍未实现。G1已接入普通进程的单成员组及稳定task身份，
+已完成本片约定回归，结果见[状态表E68](official-test-status.md)；不支持的组合保持明确错误。
 
 ## 1. 共享资源、线程组与 clone
 
 - `clone(220)` 逐步从独立 mm 的 fork 子集扩展。当前接受 SIGCHLD、
   CHILD_SETTID/CLEARTID、SETTLS、VM、FILES、FS、SIGHAND 的受限组合；
-  SIGHAND 要求 VM。`THREAD`/TGID 语义尚未实现。每个 task 有独立内核栈、
+  SIGHAND 要求 VM。`THREAD`/多成员组语义尚未实现。每个 task 有独立内核栈、
   trapframe 和 TID；SETTLS 初始化子 task 的 TP。共享 mm、files、fs、sighand
   分别持引用。
-  线程组目标是`getpid`返回TGID、`gettid`返回TID；当前两者仍返回task TID。
+  G1中`getpid`读取组TGID、`gettid`读取task TID；当前单成员组两者数值相同，
+  普通fork及无THREAD的共享mm子task仍各建独立组。
   内部稳定task身份与用户可见ID的转换须分离，睡眠锁不能因TGID或de_thread改号而混淆拥有者。
 - fd 表内获取 OFD 引用后才解锁；close 先摘槽再释放，最后 put 可睡眠。
   CLOEXEC 属于 fd 槽，偏移与状态属于 OFD。cwd、exe、VMA 和后端对象各持有
@@ -31,7 +33,8 @@ fork/exec/exit、坏指针、OOM 和失败回滚无悬挂引用；RV/LA 多核�
 
 ### 1.1 G0 原调用矩阵与证据边界
 
-G0 已完成取证和目标合同冻结，**G1—G6 尚未实施**。依据是四组合原盘的
+G0 已完成取证和目标合同冻结；G1单成员身份已完成约定验收，G2—G6尚未实施。
+本节保留G0取证时的输入与观察，不把G1后续运行倒填为G0成绩。依据是四组合原盘的
 8 份 static/dynamic ELF、所链接的原 libc/解释器指令，以及单独记录的 Linux
 参考运行；完整输入 SHA、反汇编、命令和轨迹见[状态表 E67](official-test-status.md)。
 原测试 C 源码仅用于定位断言，不能代替所链接 libc 的 raw ABI 证据。
@@ -87,9 +90,9 @@ RV 原 musl 注册点为 TP−80、offset=−28，glibc为 TP−1792、offset=�
 沿用 kill 的 code=0 或填目标 TID 会被忽略。musl 的33与glibc的32已是实际消费者；
 musl定向34、glibc定向33另有静态路径，本次未触达，不自动承诺完整实时信号队列。
 
-当前 WHU 的差距仍在：sysproc 的 clone 仅允许旧 SIGCHLD 子集，拒绝 THREAD、
+G0冻结时 WHU 的差距如下，除G1已迁移单成员组身份外仍保留：clone 仅允许旧 SIGCHLD 子集，拒绝 THREAD、
 PARENT_SETTID、SYSVSEM、DETACHED；syscall 表没有98/99/100/130/131，getpid/gettid
-共用 task pid，exit/exit_group 共用单 task 退出。set_tid_address96 已登记地址，
+当时共用 task pid（G1已分别读取TGID/TID），exit/exit_group仍共用单 task 退出。set_tid_address96 已登记地址，
 但 exit 只重置内核字段，没有用户清零或 futex wake；CHILD_SETTID 已在首次子返回
 执行4字节 copyout 并忽略坏指针，成功exec重置TID字段。信号32—64的新处置注册、
 发送/入队及 timedwait 仍拒绝；仅查询处置与存储高位 mask 不等于内部信号已可用。
@@ -129,6 +132,8 @@ G2 首批目标接受1.1节的原 flags；DETACHED按旧式无效果flag处理�
 
 ### 1.3 task/group 所有权与锁序（G1 起实施）
 
+G1当前实现见本节正文；表中的多成员、父组关系及延后回收仍为G2—G4目标。
+
 | 对象 / 身份 | 所有权与存活合同 | 当前消费者 / 后续改动位置 |
 | --- | --- | --- |
 | task、用户TID、内部cookie | 每task独立栈/trapframe/TLS；TID可因de_thread改号，cookie在一次proc槽分配期保持稳定，复用须换cookie | `proc.*`的分配/调度ABA复核、`sleeplock.*`拥有者用内部身份；不能只改两个syscall分派 |
@@ -138,7 +143,9 @@ G2 首批目标接受1.1节的原 flags；DETACHED按旧式无效果flag处理�
 | files、fs、sighand | 每task分别持引用，按flag共享；组对象不替代这些引用 | fdget/close/CLOEXEC、cwd、处置、exec候选及错误回收沿用现有接缝 |
 | exe、VMA、OFD和后端对象 | 按现有对象分别pin，不能由leader或group提前销毁 | `exec.c`、`linux_mmap.c`、`file.*`与各后端 |
 
-G1先让普通fork/clone进程使用单成员组。getpid→TGID、gettid→用户TID、
+G1已让普通fork/clone进程使用单成员组，每task单独分配一页TGID/ref对象，
+构建失败和最终freeproc做纯内存put，zombie期间保留附件。没有group_get的共享消费者，
+不预建该接口。getpid→TGID、gettid→用户TID、
 getppid→父组TGID；无THREAD的CLONE_VM仍新建组。同步审计 `/proc/self`/exe、
 prlimit64的self检查、进程信息枚举、kill/wait、SIGCHLD发送者与init身份。
 用户可见ID与内部cookie都应有真实调用者，不在G0增加空接口或task引用框架。
@@ -181,7 +188,8 @@ exec和组退出竞争由同一group状态/关系锁选定归属，退出原因�
 在终止peer后仍可能失败的方案不得直接实施；G4需先给出可恢复静止与写回协议，
 不能以F7LY尚未完成的非leaderexec路径替代本项目验收。
 
-G0冻结上述身份/所有权及顺序约束；G1只交付单成员组和现有消费者迁移。
+G0冻结上述身份/所有权及顺序约束；G1只交付单成员组和现有消费者迁移，
+实际实现见[ABI身份契约](syscall-abi.md#单成员组与内部身份)。
 G2—G5各自需双架构专项及相应原程序回归，G6保留真正同mm并行门槛；
 当前ticket多核轮流执行不能计为并行通过，也不自动满足P3入口。
 

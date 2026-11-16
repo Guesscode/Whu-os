@@ -288,7 +288,7 @@ linux_signal_queue_locked(struct proc *p, int sig, int sender, int code, int sta
   if (p->state == ZOMBIE)
     return 0;
   struct linux_signals *s = &p->signals;
-  if (p->pid == 1 && (sig == LINUX_SIGKILL || sig == LINUX_SIGSTOP ||
+  if (proc_tgid(p) == 1 && (sig == LINUX_SIGKILL || sig == LINUX_SIGSTOP ||
                       linux_signal_disposition(p, sig).handler == LINUX_SIG_DFL))
     return -1;
   if (sig == LINUX_SIGCONT) {
@@ -331,7 +331,7 @@ linux_signal_notify_parent(struct proc *child, int code, int status)
     wake_signal_locked(parent);
   if (exiting || !(action.flags & LINUX_SA_NOCLDSTOP)) {
     int pending = (parent->signals.pending & SIGNAL_BIT(LINUX_SIGCHLD)) != 0;
-    linux_signal_queue_locked(parent, LINUX_SIGCHLD, child->pid, code, status);
+    linux_signal_queue_locked(parent, LINUX_SIGCHLD, proc_tgid(child), code, status);
     if (!pending && (parent->signals.pending & SIGNAL_BIT(LINUX_SIGCHLD))) {
       parent->signals.info[LINUX_SIGCHLD - 1].utime = child->user_ticks * 10;
       parent->signals.info[LINUX_SIGCHLD - 1].stime = child->system_ticks * 10;

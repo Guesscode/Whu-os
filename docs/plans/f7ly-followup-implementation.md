@@ -1,6 +1,6 @@
 # 参照 F7LY 节奏的后续代码编写计划
 
-状态：实施中（P1 的 fd 引用与文件上下文共享已提交；P2 已完成 mm 所有权迁移、基础 `CLONE_VM`、共享 sighand 与 `CLONE_SETTLS` 初步接线，完整线程组仍未完成）。决策见[ADR 0007](../adr/0007-follow-f7ly-sequence.md)，
+状态：实施中（P1 的 fd 引用与文件上下文共享已交付；P2 已接通受限共享 mm、sighand 与 TLS，生命周期收口及 G0/G1 已完成；G2—G6 和完整线程组仍未完成）。决策见[ADR 0007](../adr/0007-follow-f7ly-sequence.md)，
 目标行为见[下一阶段规格](../spec/next-stage-functional-contract.md)。
 本计划以已交付共享上下文源码为起点；每批开始先核对 HEAD、差异、官方盘与
 固定 Docker/QEMU 画像。F7LY 提交只提示推进顺序，不作为可复用测试结果。
@@ -94,7 +94,7 @@ RV/LA 各自 syscall 参数槽读取 TLS，并只为带 flag 的子 task 初始�
 双架构执行 `linux_task,usertests -q` 均记录为通过。调试迭代中曾出现等候
 `linux_task: PASS` 的超时；移除阶段诊断输出后，两架构最终整合回归通过。
 
-目前仍缺 `CLONE_THREAD`/TGID、`exec`/`exit_group` 对同组 task 的语义、并行执行
+该切片仍缺 `CLONE_THREAD`及多成员组、`exec`/`exit_group` 对同组 task 的语义、并行执行
 同一 mm（当前以 ticket 串行化）、坏指针与 OOM 交错的原始 pthread 负载门槛；
 P2 尚未完成，P3 暂不开放。
 
@@ -133,15 +133,16 @@ P2 尚未完成，P3 暂不开放。
 源码、实际命令、资源及日志见[测试表E66](../spec/official-test-status.md)。
 这些是生命周期切片验收，P2线程组与原同mm并行门槛仍未完成。
 
-#### P2线程组细化方案：G0已完成，G1—G6待实施
+#### P2线程组细化方案：G0/G1已完成，G2—G6待实施
 
-本方案接在生命周期收口之后。当前仍拒绝CLONE_THREAD，不提供TGID、组退出、组exec或futex；
-以下内容不是当前能力。沿用C与双架构接口，同mm串行模型的功能验证与真正并行验收分别记账。
+本方案接在生命周期收口之后。当前G1已接入单成员组TGID/TID和稳定cookie，仍拒绝CLONE_THREAD，
+不提供多成员组退出、组exec或futex；后续状态机均为目标。沿用C与双架构接口，
+同mm串行模型的功能验证与真正并行验收分别记账。
 
 | 小阶段 | 范围与依赖 | 验收及停止条件 |
 | --- | --- | --- |
 | G0：调用矩阵与状态机（已完成） | 四组合8份原ELF/库的clone/TID/TLS、futex/robust和内部信号矩阵；Linux参考与task/group所有权、状态/锁序合同已冻结，见目标规格§1.1—1.4 | E67仅为合同取证；产品源码未变，不计WHU成绩，不开放flag或信号号 |
-| G1：组对象与身份 | 先让现有普通进程使用单成员组；组身份/父组/成员表与mm引用分离，固定TGID、唯一TID及内部稳定task身份 | getpid/gettid/getppid各有明确消费者；睡眠锁拥有者不受TGID或非leader exec改号影响；无THREAD的CLONE_VM仍是独立可wait进程 |
+| G1：组对象与身份（已完成） | 普通进程使用单成员组附件，TGID与mm引用分离；父关系仍由p.parent唯一维护，不预建成员表；独立TID及稳定task cookie | 身份、失败/成功exec及真实消费者验收完成；sleep owner/scheduler用cookie；无THREAD的CLONE_VM仍独立可wait，证据E68 |
 | G2：clone准备与发布 | 分离flags与exit_signal，THREAD要求SIGHAND、SIGHAND要求VM；FILES/FS仍按各自flag共享。候选USED先参与组终止屏障，发布前重查组exec/exit状态 | 合法组合、TLS、4字节parent/child TID、坏地址及OOM逐项核验；失败无组/mm/files/fs/sighand引用遗留，不向父组发送每线程SIGCHLD |
 | G3：退出、回收、wait与信号 | 区分task exit与exit_group；定义leader先退、最后成员、组状态/退出码、外部父事件、同组wait普通子进程及定向/进程信号 | 组结束只通知一次，leader退出不提前让外部wait返回；非leader在scheduler离场后内部回收；SLEEPING/STOPPED和USED成员均不会漏过组终止 |
 | G4：leader/非leader exec | 候选镜像/files/sighand准备、可恢复的成员静止及失败回滚、不可逆提交点、de_thread与TGID/父子关系移交 | 成功只保留执行者且身份正确；可返回失败保留旧组/映射/fd/处置。不得先杀peer，再因最后写回失败返回普通exec错误 |
@@ -178,12 +179,20 @@ G1—G5可以先在当前串行mm上分片验证身份、共享可见性及生�
 本规划不降低原P2总验收，也不自动开放P3。若建议先交付串行线程组再推进futex，
 必须明确提出入口门槛拆分，保留并行验收并经阶段决定后执行。
 
-下一步为G1，尚未实施：在`proc.*`建立有实际消费者的单成员组与稳定cookie，
+G1已完成：在`proc.*`建立有实际消费者的单成员组与稳定cookie，
 迁移getpid/gettid/getppid及现有/proc、prlimit、kill/wait、SIGCHLD/init、
 sleeplock和scheduler身份消费者；锁序与所有权采用目标规格§1.3，不新增task引用框架。
 普通fork与无THREAD的共享mm子进程仍各有可wait组。专项覆盖ID/父子关系、
 槽复用、共享上下文和fork/exec/exit失败路径，再按公共机制要求运行双架构回归。
 G1不开放CLONE_THREAD，不实现组退出/组exec/futex，不把单成员组验收计为P2全部完成。
+依赖为已整合的共享files/fs/sighand/mm及生命周期修复；普通进程先消费组附件，
+失败构建与最终回收均释放纯内存组对象，exec保持附件与cookie。
+已完成真实身份/父子关系与失败exec、proc/prlimit/SIGCHLD消费者、稳定锁拥有者、
+槽复用与资源耗尽回归，双架构单/多核及干净源码入口19/19通过。
+QEMU10.0.2/9.2.1平台各692/868、旧PASS逐项零退化，完整libctest仍有176项真实FAIL；
+源码A/B、原评分和失败专项的基线复现分别绑定，见[测试表E68](../spec/official-test-status.md)。
+本片源码及约定验收均完成，P2整体仍未完成。下一步G2准备/发布与合法组合尚未实施，
+不自动推进多成员退出/exec、futex或真正同mm并行。
 
 ### P3：futex、robust 与 pthread 原用例
 

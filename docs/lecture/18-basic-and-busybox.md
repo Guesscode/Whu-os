@@ -2,7 +2,7 @@
 
 [讲义目录](README.md) · [上一篇：稀疏 ELF 与页保护](17-sparse-elf-and-page-protection.md) · [下一讲：Lua 与 exec](19-lua-exec-and-test-evidence.md)
 
-本讲解释阶段6建立的机制，并按当前 `fix/platform-submission` 的源码核对。
+本讲解释阶段6建立的机制，并按当前源码核对。
 仓库仍是 GNU11 C 与汇编的 xv6 扩展，公共内核服务于 RV、LA 两种架构。
 第10讲保留早期教学背景；本讲所述文件、信号和挂载能力以当前源码及所链 spec 为准。
 阶段7后来增加的脚本解释器和 clock5 会单独标明，不归入阶段6的历史成果。
@@ -43,7 +43,7 @@ basic 主要检查单项接口；BusyBox 是一个包含许多小工具和 shell
 ## 3. fd 是编号，struct file 才保存共享的打开状态
 
 fd 是进程自己表中的小整数，例如0、1、2通常用于输入、输出和错误输出。
-`p->ofile[fd]` 指向内核的 `struct file`，后者保存偏移、访问方式、状态标志和后端引用。
+`p->files->ofile[fd]` 指向内核的 `struct file`，后者保存偏移、访问方式、状态标志和后端引用。
 这份“打开状态”也常叫 open file description，简称 OFD。它与磁盘上的文件 inode 不是同一个对象。
 
 ```mermaid
@@ -93,12 +93,17 @@ fork 继承槽位标志；成功 exec 才关闭标记的槽，失败 exec 仍要
 close 对另一 task 可见，普通 read 仍按共享 OFD 推进偏移。共享 mm task 则看到同一用户内存，
 但其用户态通过 ticket 串行进入，尚不是完整并行线程。
 
+G1先为每个task建立自己的单成员组。Linux getpid读组TGID，gettid读task TID；
+当前两者数值相同，共享mm的父子也仍是两个组。内核另有不随exec/yield改变的cookie，
+供调度器和睡眠锁识别task；它不作为新syscall暴露。这样以后非leader exec改用户ID时，
+不会把“锁是谁持有的”也一起改掉。此接缝尚未开放CLONE_THREAD或pthread_join。
+
 glibc 的 fork 可能请求 `CLONE_CHILD_SETTID`。这里写入的是4字节 PID，位置在子进程地址空间；
 子进程进入用户态前，`forkret()` 才执行该写入。坏指针按当前契约忽略写入错误，
 不能为了写 TID 擅自把原本未映射的洞补成内存。
 `set_tid_address` 和 `CLONE_CHILD_CLEARTID` 当前只记录清理地址；`exit` 丢弃登记，
 尚未把用户地址清零。`CLONE_SETTLS` 为子 task 设置架构 TP。它们仍不是完整线程退出
-协议：没有 `CLONE_THREAD`/TGID，也没有 futex 等待队列，因此 clear-child-TID 尚不能
+协议：没有 `CLONE_THREAD`/多成员组，也没有 futex 等待队列，因此 clear-child-TID 尚不能
 清零并唤醒 pthread_join 的等待者。
 
 `CLONE_VM` 与文件映射 `MAP_SHARED` 是不同机制：前者共享整张页表和 VMA 元数据，后者只

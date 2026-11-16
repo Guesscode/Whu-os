@@ -41,8 +41,8 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 36、38、78、276 | `symlinkat`、`renameat`、`readlinkat`、`renameat2` | 通用链接与原生目录 / 文件原子 rename；renameat2 仅 0 / NOREPLACE，跨后端 EXDEV、下层迁移不支持 |
 | 48、79、88 | `faccessat`、`newfstatat`、`utimensat` | raw faccessat 旧三参 ABI；root 单用户检查、持久 mode/time、NOFOLLOW / EMPTY_PATH，见下节 |
 | 80、291 | `fstat`、`statx` | 转换原生 / ext4 元数据；`statx` 支持限定 path / fd / flags，不能外推完整身份、时间戳或文件系统能力 |
-| 93、94 | `exit`、`exit_group` | 均结束当前task并截取低8位退出状态；无线程组，尚无真正组退出 |
-| 96、178 | `set_tid_address`、`gettid` | 尚无线程组：set_tid_address仅登记地址；gettid返回真实task TID。当前退出不清零登记地址、不提供futex唤醒 |
+| 93、94 | `exit`、`exit_group` | 仅开放单成员组，均结束当前task并截取低8位退出状态；尚无多成员组退出 |
+| 96、178 | `set_tid_address`、`gettid` | set_tid_address仅登记地址并返回TID；gettid读取task TID。当前退出不清零登记地址、不提供futex唤醒 |
 | 101、115 | `nanosleep`、`clock_nanosleep` | 真实硬件时钟已逝时间判定，tick调度等待；不提前到期，信号返回EINTR与剩余时间，不随SA_RESTART重启 |
 | 113、169 | `clock_gettime`、`gettimeofday` | 使用启动时钟服务；`clock_gettime` 支持 realtime(0)、monotonic(1)、realtime_coarse(5)；5读取同一真实realtime源，睡眠仍仅0/1 |
 | 116、179 | `syslog`、`sysinfo` | 真实printk ring、进程/内存/时钟/负载；syslog仅READ_ALL3与SIZE_BUFFER10 |
@@ -51,11 +51,11 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 137 | `rt_sigtimedwait` | 普通1—31同步pending消费、128B info、单调超时及EINTR；高32—64等待集合EOPNOTSUPP，详细顺序见下节 |
 | 153 | `times` | 基于进程 tick 统计转换为 Linux 时钟单位，精度受内核调度 tick 限制 |
 | 160 | `uname` | 返回当前架构及兼容 ABI 标识，不表示内核源自所报 Linux 版本 |
-| 172、173 | `getpid`、`getppid` | 读取进程及父进程身份 |
+| 172、173 | `getpid`、`getppid` | 读取单成员组TGID及父组TGID；当前TGID与成员TID数值相同，组附件独立于mm |
 | 174—177 | `getuid`、`geteuid`、`getgid`、`getegid` | 暴露既有单用户模型的真实固定root身份0；无身份setter、set-id exec或能力切换，不宣称多用户凭据 |
 | 214 | `brk` | 堆位于镜像 / 解释器 / 栈之后，增长上限 32 MiB；失败返回原 break |
 | 215 | `munmap` | 解除 mmap 区域，支持部分解除及区间拆分；不解除 ELF / 堆 / 栈 |
-| 220 | `clone` | 接受SIGCHLD及CHILD_SETTID/CLEARTID、SETTLS、VM、FILES、FS、SIGHAND的受限组合；SIGHAND要求VM，THREAD/TGID未实现；16字节对齐新栈；RV child_tid=a4/TLS=a3，LA child_tid=a3/TLS=a4 |
+| 220 | `clone` | 接受SIGCHLD及CHILD_SETTID/CLEARTID、SETTLS、VM、FILES、FS、SIGHAND的受限组合；SIGHAND要求VM，THREAD仍拒绝，每个新task取得独立单成员组；16字节对齐新栈；RV child_tid=a4/TLS=a3，LA child_tid=a3/TLS=a4 |
 | 221 | `execve` | 支持 path / argv / envp、ELF及最多4层有界shebang；保留路径/格式/权限/I/O/分配/参数错误，详见[ELF契约](linux-dynamic-elf.md#脚本与错误返回) |
 | 222 | `mmap` | 匿名PRIVATE、原生PRIVATE/SHARED、ext4 PRIVATE；支持受限MAP_FIXED、NONE及EOF洞，详见下节 |
 | 226 | `mprotect` | 真实修改已有用户页的NONE/R/RW/RX/RWX，预检、共享写回、VMA拆分及架构同步；契约见[页保护](elf-and-page-protection.md) |
@@ -65,6 +65,23 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 `set_robust_list`（99）仍未实现；
 当前 basic 验证器允许真实 loader 的这些探测日志，不代表相应 syscall 完成。
+
+### 单成员组与内部身份
+
+`proc.group`持有独立`task_group`引用，当前只包含ref/TGID；每次allocproc分配一页，
+构建失败或最终freeproc释放，zombie等待回收期间保留。普通fork和不带THREAD的
+CLONE_VM均新建组；exec成功/失败保留原组。组不拥有或代替mm/files/fs/sighand引用，
+没有新增成员表、group锁或多成员退出/exec状态机。
+
+Linux getpid/gettid分别读取TGID/TID，getppid沿wait_lock保护的唯一p.parent关系
+导出父TGID；native getpid/kill保留task身份。Linux wait/kill、proc观察和信号来源
+按TGID读取，self-only权限范围不变；线程组共享pending、同组wait等仍未实现。
+`task_cookie`为每次proc槽分配的64位稳定身份，exec/yield不变，回收后不可复用；
+0保留为空身份，计数耗尽panic而不回绕复用。scheduler锁外等mm后按cookie/state/mm
+重查，睡眠锁以cookie识别拥有者，不依赖以后可能改号的用户TID。见
+[锁契约](sleep-locks.md)及[后续生命周期目标](next-stage-functional-contract.md#13-taskgroup-所有权与锁序g1-起实施)。
+正数32位TID计数耗尽后拒绝新分配（Linux clone为EAGAIN、native fork为−1），
+不执行signed溢出或复用旧ID；64位cookie的耗尽策略与此分别处理。
 
 ### 只读固定栈上限查询
 
@@ -240,7 +257,7 @@ ext4/FAT/块盘维持真实后端容量，不能把64位位置解释为无界数
 pread64使用LP64四参数fd/buffer/count/offset，count沿read上限0x7ffff000处理，
 拒绝负offset和溢出地址；只对支持seek的native/ext4/proc/FAT/实际块设备提供位置读取。
 pipe、console/RTC/null/zero等流仍ESPIPE。可中断OFD锁覆盖保存位置、真实读取和无条件恢复，
-所有read/write/vector/seek/getdents位置消费者使用同一锁；当前无CLONE_FILES/共享mm线程，
+所有read/write/vector/seek/getdents位置消费者使用同一锁；已有CLONE_FILES与受限共享mm task，
 dup/fork同OFD的并发操作也不会观察临时位置。错误、EOF与短读均保留原共享位置。
 后续线程阶段须重新核对fdget及锁序，不把现有证明直接外推并发close。
 
@@ -258,7 +275,7 @@ EOF/拒洞及真实后端；host模型不等于guest锁等待EINTR已验证。�
 部分解除、拆分和空洞复用，fork / exec / exit 维护其生命周期。阶段 2B 支持原生
 普通文件的私有/共享映射，全局最多128个共享页；阶段10新增只读ext4 PRIVATE、
 受限MAP_FIXED和兼容DENYWRITE，ext4 EOF后整页真实SIGBUS。原生文件仍拒绝超EOF映射，
-msync、映射中截断、匿名SHARED/共享mm线程仍未支持。边界与错误码见
+msync、映射中截断、匿名SHARED及CLONE_THREAD仍未支持。边界与错误码见
 [映射契约](linux-memory-mapping.md)。
 
 Linux 文件短写返回实际已写字节数；原生 xv6 inode 写在 syscall 边界保持短写返回

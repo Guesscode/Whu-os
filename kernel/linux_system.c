@@ -75,7 +75,7 @@ linux_proc_lookup(const char *path, int *kind, int *pid)
     return 0;
   }
   int self = component(name, n, "self");
-  uint number = self ? myproc()->pid : 0;
+  uint number = self ? proc_tgid(myproc()) : 0;
   if (!self) {
     if (!n || name[0] == '0') return -2;
     for (int i = 0; i < n; i++) {
@@ -93,19 +93,19 @@ linux_proc_lookup(const char *path, int *kind, int *pid)
   int executable = component(name, p - name, "exe");
   if (!executable && !component(name, p - name, "stat")) return -2;
   if (*p) return -20;
-  if (executable && number != myproc()->pid) return -95;
+  if (executable && number != proc_tgid(myproc())) return -95;
   if (executable && !myproc()->exe_file) return -2;
   *kind = executable ? PROC_EXE : PROC_STAT; *pid = number;
   return 0;
 }
 
-// Only the current task is supported. Its independent-mm exec/exit cannot
+// Only the current single-member process is supported. Its exec/exit cannot
 // race this syscall, so no proc spinlock is held over a final fileclose.
 int
 linux_proc_exe_get(int pid, struct file **out)
 {
   struct proc *p = myproc();
-  if (pid != p->pid) return -95;
+  if (pid != proc_tgid(p)) return -95;
   if (!p->exe_file) return -2;
   *out = filedup(p->exe_file);
   return 0;
@@ -140,7 +140,7 @@ linux_proc_readlink(int kind, int pid, char *out, uint capacity)
   char target[MAXPATH + 11];
   uint length = 0;
   if (kind == PROC_SELF) {
-    char reverse[12]; int n = 0; uint value = myproc()->pid;
+    char reverse[12]; int n = 0; uint value = proc_tgid(myproc());
     do { reverse[n++] = '0' + value % 10; value /= 10; } while (value);
     while (n) target[length++] = reverse[--n];
   } else if (kind == PROC_EXE) {
@@ -204,7 +204,7 @@ proc_directory(char *data, int kind, int pid)
   if (rc) return rc;
   if (kind == PROC_PID) {
     rc = dirent_add(data, &used, proc_ino(PROC_STAT, pid), 8, "stat");
-    if (!rc && pid == myproc()->pid && myproc()->exe_file)
+    if (!rc && pid == proc_tgid(myproc()) && myproc()->exe_file)
       rc = dirent_add(data, &used, proc_ino(PROC_EXE, pid), 10, "exe");
   } else {
     rc = dirent_add(data, &used, proc_ino(PROC_MEMINFO, 0), 8, "meminfo");
@@ -467,7 +467,7 @@ sys_linux_prlimit64(void)
   struct proc *p = myproc();
   // Self-only: no cross-task credential/capability model. STACK remains the
   // read-only fixed exec policy; NOFILE is enforced at descriptor allocation.
-  if ((pid && pid != p->pid) || (resource != 3 && resource != 7) ||
+  if ((pid && pid != proc_tgid(p)) || (resource != 3 && resource != 7) ||
       (resource == 3 && newaddr)) return -95;
   // The standard Linux exec stack is fixed at this cap with a guard and no
   // automatic growth. Legacy private ELF stacks can be smaller. This query

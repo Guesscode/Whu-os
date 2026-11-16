@@ -94,6 +94,8 @@ extern uint64 sys_fstat(void);
 extern uint64 sys_chdir(void);
 extern uint64 sys_dup(void);
 extern uint64 sys_getpid(void);
+extern uint64 sys_linux_getpid(void);
+extern uint64 sys_linux_gettid(void);
 extern uint64 sys_sbrk(void);
 extern uint64 sys_pause(void);
 extern uint64 sys_uptime(void);
@@ -232,9 +234,9 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_exit] = sys_linux_exit,
   [LINUX_SYS_exit_group] = sys_linux_exit,
   [LINUX_SYS_set_tid_address] = sys_linux_set_tid_address,
-  [LINUX_SYS_getpid] = sys_getpid,
+  [LINUX_SYS_getpid] = sys_linux_getpid,
   [LINUX_SYS_getppid] = sys_linux_getppid,
-  [LINUX_SYS_gettid] = sys_getpid,
+  [LINUX_SYS_gettid] = sys_linux_gettid,
   [LINUX_SYS_nanosleep] = sys_linux_nanosleep,
   [LINUX_SYS_clock_gettime] = sys_linux_clock_gettime,
   [LINUX_SYS_sched_yield] = sys_linux_sched_yield,
@@ -292,7 +294,7 @@ syscall(void)
     p->trapframe->a0 = syscalls[num]();
     if (num == SYS_exec || num == SYS_execve) proc_publish_vm(p);
   } else {
-    printk("%d %s: unknown sys call %d\n", p->pid, p->name, (int)num);
+    printk("%d %s: unknown sys call %d\n", proc_tid(p), p->name, (int)num);
     p->trapframe->a0 = -1;
   }
 }

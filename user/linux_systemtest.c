@@ -26,7 +26,10 @@ struct stat64 {
   long blocks,atime,atime_ns,mtime,mtime_ns,ctime,ctime_ns;unsigned int unused[2];
 };
 struct process_stat { long pid,field[25];char state,comm[16]; };
-struct directory_info { int own,child,meminfo,mounts,stat,dot,parent;word own_ino,child_ino; };
+struct directory_info {
+  int own,child,meminfo,mounts,stat,self,exe,dot,parent;
+  word own_ino,child_ino,self_ino,exe_ino;
+};
 _Static_assert(sizeof(struct sysinfo64)==112 &&
                __builtin_offsetof(struct sysinfo64,procs)==80 &&
                __builtin_offsetof(struct sysinfo64,mem_unit)==104,"Linux LP64 sysinfo");
@@ -146,7 +149,7 @@ static void valid_process(const struct process_stat *p,long pid,long ppid)
 }
 static word wire_word(const char *p)
 { word result=0;for(int i=7;i>=0;i--)result=result*256+(unsigned char)p[i];return result; }
-static struct directory_info scan_directory(long fd,long target)
+static struct directory_info scan_directory(long fd,long target,int root)
 {
   struct directory_info found;memset(&found,0,sizeof(found));
   char data[128];long previous=seek(fd,0,1);CHECK(previous>=0);
@@ -160,14 +163,16 @@ static struct directory_info scan_directory(long fd,long target)
       while(k<available && name[k])k++;
       CHECK(k<available);
       word ino=wire_word(data+at),next=wire_word(data+at+8);unsigned type=(unsigned char)data[at+18];
-      CHECK(ino && next>(word)previous && (type==4||type==8));previous=next;
-      if(same(name,"."))found.dot++;
-      else if(same(name,".."))found.parent++;
-      else if(same(name,"meminfo")){found.meminfo++;CHECK(type==8);}
-      else if(same(name,"mounts")){found.mounts++;CHECK(type==8);}
-      else if(same(name,"stat")){found.stat++;CHECK(type==8);}
+      CHECK(ino && next>(word)previous);previous=next;
+      if(same(name,".")){found.dot++;CHECK(type==4);}
+      else if(same(name,"..")){found.parent++;CHECK(type==4);}
+      else if(same(name,"meminfo")){found.meminfo++;CHECK(root && type==8);}
+      else if(same(name,"mounts")){found.mounts++;CHECK(root && type==8);}
+      else if(same(name,"stat")){found.stat++;CHECK(!root && type==8);}
+      else if(same(name,"self")){found.self++;found.self_ino=ino;CHECK(root && type==10);}
+      else if(same(name,"exe")){found.exe++;found.exe_ino=ino;CHECK(!root && type==10);}
       else {
-        const char *end=name;long pid=integer(&end);CHECK(!*end && pid>0 && type==4);
+        const char *end=name;long pid=integer(&end);CHECK(root && !*end && pid>0 && type==4);
         if(pid==own){found.own++;found.own_ino=ino;}
         if(pid==target){found.child++;found.child_ino=ino;}
       }
@@ -175,7 +180,18 @@ static struct directory_info scan_directory(long fd,long target)
     }
     CHECK(seek(fd,0,1)==previous);
   }
-  CHECK(found.dot==1 && found.parent==1);return found;
+  CHECK(found.dot==1 && found.parent==1);
+  if(root)CHECK(found.meminfo==1 && found.mounts==1 && found.self==1 && !found.stat && !found.exe);
+  else CHECK(found.stat==1 && found.exe==1 && !found.self && !found.meminfo && !found.mounts);
+  return found;
+}
+
+static void expect_link(long directory,const char *name,const char *expected)
+{
+  char actual[128];memset(actual,0x5a,sizeof(actual));word n=length(expected);
+  CHECK(n<sizeof(actual));
+  CHECK(call(78,directory,(word)name,(word)actual,sizeof(actual),0,0)==(long)n);
+  CHECK(equal(actual,expected,n) && actual[n]==0x5a); // readlink does not append NUL.
 }
 static struct sysinfo64 system_info(void)
 {
@@ -210,12 +226,30 @@ static void proc_tests(void)
   CHECK(call(61,fd,(word)text,1,0,0,0)==-22 && seek(fd,0,1)==0);
   CHECK(call(61,fd,~0UL,128,0,0,0)==-14 && seek(fd,0,1)==0);
   CHECK(call(63,fd,(word)text,1,0,0,0)==-21);
-  struct directory_info list=scan_directory(fd,0);
-  CHECK(list.own==1 && list.meminfo==1 && list.mounts==1 && !list.stat);
+  struct directory_info list=scan_directory(fd,0,1);
+  CHECK(list.own==1 && list.meminfo==1 && list.mounts==1 && !list.stat && list.self==1 && !list.exe);
+  expect_link(fd,"self",own_number);expect_link(CWD,"/proc/self",own_number);
+  struct stat64 link;
+  CHECK(call(79,fd,(word)"self",(word)&link,0x100,0,0)==0);
+  CHECK((link.mode&0170000)==0120000 && link.ino==list.self_ino && link.dev==root.dev);
   long pidfd=open_at(fd,own_number,DIRECTORY);CHECK(pidfd>=0);
   struct stat64 directory=metadata(pidfd);
   CHECK(directory.ino==list.own_ino && directory.dev==root.dev && (directory.mode&0177777)==0040555);
-  struct directory_info files=scan_directory(pidfd,0);CHECK(files.stat==1 && !files.meminfo);
+  struct directory_info files=scan_directory(pidfd,0,0);
+  CHECK(files.stat==1 && !files.meminfo && !files.mounts && !files.self && files.exe==1);
+  char expected_exe[128];word path_length=length(executable);
+  CHECK(path_length<sizeof(expected_exe));
+  if(executable[0]=='/')copy(expected_exe,executable);
+  else {
+    CHECK(call(17,(word)expected_exe,sizeof(expected_exe),0,0,0,0)>0);
+    word prefix=length(expected_exe);
+    CHECK(prefix>0 && prefix+path_length+1<sizeof(expected_exe));
+    if(expected_exe[prefix-1]!='/')expected_exe[prefix++]='/';
+    copy(expected_exe+prefix,executable);
+  }
+  expect_link(pidfd,"exe",expected_exe);expect_link(CWD,"/proc/self/exe",expected_exe);
+  CHECK(call(79,pidfd,(word)"exe",(word)&link,0x100,0,0)==0);
+  CHECK((link.mode&0170000)==0120000 && link.ino==files.exe_ino && link.dev==root.dev);
   long statfd=open_at(pidfd,"stat",0);CHECK(statfd>=0);struct stat64 st=metadata(statfd);
   CHECK((st.mode&0177777)==0100444 && st.dev==root.dev && st.size>0);
   CHECK(call(61,statfd,(word)text,sizeof(text),0,0,0)==-20);
@@ -235,7 +269,7 @@ static void proc_tests(void)
 static void memory_tests(void)
 {
   group="memory";CHECK(call(179,~0UL,0,0,0,0,0)==-14);
-  // PROT_NONE is outside the current VM contract; an unmapped page is the guard.
+  // Use an unmapped guard to exercise a user range that crosses a real hole.
   word boundary=map(2*PAGE);unmap(boundary+PAGE,PAGE);
   CHECK(call(179,boundary+PAGE-112,0,0,0,0,0)==0);
   CHECK(call(179,boundary+PAGE-56,0,0,0,0,0)==-14);unmap(boundary,PAGE);
@@ -297,8 +331,8 @@ static void snapshot_tests(void)
   close_fd(ready[1]);close_fd(gate[0]);get_byte(ready[0]);
   CHECK(seek(duplicate,0,1)==12);close_fd(duplicate);
   struct sysinfo64 alive=system_info();CHECK(alive.procs==before.procs+1);
-  struct directory_info prior=scan_directory(oldroot,child);CHECK(prior.own==1 && !prior.child);
-  long live=open_file("/proc",DIRECTORY);struct directory_info list=scan_directory(live,child);CHECK(list.child==1);
+  struct directory_info prior=scan_directory(oldroot,child,1);CHECK(prior.own==1 && !prior.child);
+  long live=open_file("/proc",DIRECTORY);struct directory_info list=scan_directory(live,child,1);CHECK(list.child==1);
   char path[64];proc_path(path,child,"/stat");long held=open_file(path,0);
   long n=read_all(held,saved,sizeof(saved));struct process_stat snapshot=parse_stat(saved);
   valid_process(&snapshot,child,own);CHECK((word)snapshot.field[22]>=start);
@@ -308,8 +342,8 @@ static void snapshot_tests(void)
   CHECK(call(79,CWD,(word)path,(word)&st,0,0,0)==-2);
   CHECK(seek(held,0,0)==0 && read_all(held,text,sizeof(text))==n && equal(text,saved,n));
   CHECK(metadata(held).size==n);close_fd(held);
-  CHECK(seek(live,0,0)==0);list=scan_directory(live,child);CHECK(list.child==1);close_fd(live);
-  long fresh=open_file("/proc",DIRECTORY);list=scan_directory(fresh,child);CHECK(!list.child);close_fd(fresh);
+  CHECK(seek(live,0,0)==0);list=scan_directory(live,child,1);CHECK(list.child==1);close_fd(live);
+  long fresh=open_file("/proc",DIRECTORY);list=scan_directory(fresh,child,1);CHECK(!list.child);close_fd(fresh);
   close_fd(oldroot);child=0;struct sysinfo64 gone=system_info();CHECK(gone.procs==before.procs);
 }
 

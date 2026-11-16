@@ -176,7 +176,7 @@ pipevector(struct pipe *pi, struct file_iovec **pages, int count, int total,
   release(&pi->lock);
   if (broken && pr->syscall_abi == ABI_LINUX) {
     acquire(&pr->lock);
-    linux_signal_queue_locked(pr, LINUX_SIGPIPE, pr->pid, 0, 0);
+    linux_signal_queue_locked(pr, LINUX_SIGPIPE, proc_tgid(pr), 0, 0);
     release(&pr->lock);
   }
   if (broken && pr->syscall_abi != ABI_LINUX) return -1;

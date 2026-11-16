@@ -17,6 +17,7 @@ struct proc proc[NPROC];
 struct proc *initproc;
 
 int nextpid = 1;
+static uint64 next_task_cookie = 1;
 struct spinlock pid_lock;
 
 extern void forkret(void);
@@ -97,6 +98,60 @@ myproc(void)
   struct proc *p = c->proc;
   pop_off();
   return p;
+}
+
+int
+proc_tid(const struct proc *p)
+{
+  return p->pid;
+}
+
+int
+proc_tgid(const struct proc *p)
+{
+  return p->group->tgid;
+}
+
+uint64
+proc_task_cookie(const struct proc *p)
+{
+  return p->task_cookie;
+}
+
+static int
+parent_tgid_locked(struct proc *p)
+{
+  return p->parent ? proc_tgid(p->parent) : 0;
+}
+
+int
+proc_parent_tgid(struct proc *p)
+{
+  acquire(&wait_lock);
+  int parent = parent_tgid_locked(p);
+  release(&wait_lock);
+  return parent;
+}
+
+static struct task_group *
+group_alloc_single(int tgid)
+{
+  struct task_group *group = (struct task_group *)kalloc();
+  if (group) {
+    group->ref = 1;
+    group->tgid = tgid;
+  }
+  return group;
+}
+
+// Last put is pure memory destruction, including on failed construction.
+// Resource contexts have their own references and are not owned by this group.
+static void
+group_put(struct task_group *group)
+{
+  int remaining = __atomic_sub_fetch(&group->ref, 1, __ATOMIC_ACQ_REL);
+  if (remaining < 0) panic("group reference");
+  if (!remaining) kfree(group);
 }
 
 struct file *
@@ -262,17 +317,21 @@ fs_put(struct fs_context *fs)
   kfree(fs);
 }
 
-int
-allocpid()
+static int
+alloc_identity(struct proc *p)
 {
-  int pid;
-
   acquire(&pid_lock);
-  pid = nextpid;
-  nextpid = nextpid + 1;
+  if (nextpid <= 0) {
+    release(&pid_lock);
+    return -1;
+  }
+  // Zero denotes no owner. Exhaustion must not reuse a stable identity.
+  if (!next_task_cookie) panic("task cookie exhausted");
+  p->pid = nextpid;
+  nextpid = nextpid == 0x7fffffff ? 0 : nextpid + 1;
+  p->task_cookie = next_task_cookie++;
   release(&pid_lock);
-
-  return pid;
+  return 0;
 }
 
 // Look in the process table for an UNUSED proc.
@@ -295,7 +354,16 @@ allocproc(void)
   return 0;
 
 found:
-  p->pid = allocpid();
+  if (alloc_identity(p) < 0) {
+    release(&p->lock);
+    return 0;
+  }
+  p->group = group_alloc_single(proc_tid(p));
+  if (!p->group) {
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
   p->start_clock = r_time();
   p->vm_bytes = p->resident_pages = 0;
   p->syscall_abi = ABI_XV6;
@@ -394,6 +462,9 @@ freeproc(struct proc *p)
     mm_put(p->mm);
   }
   p->mm = 0;
+  if (p->group) group_put(p->group);
+  p->group = 0;
+  p->task_cookie = 0;
   p->pid = 0;
   p->name[0] = 0;
   p->chan = 0;
@@ -587,7 +658,7 @@ kclone(uint64 child_stack, uint64 flags, uint64 child_tid, uint64 tls)
   if (p->exe_file) np->exe_file = filedup(p->exe_file);
   proc_publish_vm(np);
 
-  pid = np->pid;
+  pid = proc_tid(np);
 
   acquire(&wait_lock);
   np->parent = p;
@@ -728,9 +799,14 @@ wait_common(uint64 addr, int target, int options, int linux_status)
     // Scan through table looking for exited children.
     havekids = 0;
     for (pp = proc; pp < &proc[NPROC]; pp++) {
-      if (pp->parent == p && (target == -1 || pp->pid == target)) {
+      if (pp->parent == p) {
         // make sure the child isn't still in exit() or swtch().
         acquire(&pp->lock);
+        int child_id = linux_status ? proc_tgid(pp) : proc_tid(pp);
+        if (target != -1 && child_id != target) {
+          release(&pp->lock);
+          continue;
+        }
 
         havekids = 1;
         int exited = pp->state == ZOMBIE;
@@ -739,7 +815,7 @@ wait_common(uint64 addr, int target, int options, int linux_status)
         int continued = linux_status && (options & 8) && pp->signals.continued_pending;
         if (exited || stopped || continued) {
           // Found one.
-          pid = pp->pid;
+          pid = child_id;
           int status = linux_status ? (pp->signals.fatal_signum ?
                        pp->signals.fatal_signum : (pp->xstate & 0xff) << 8) : pp->xstate;
           if (!exited) status = stopped ? (pp->signals.stop_signum << 8) | 0x7f : 0xffff;
@@ -860,11 +936,11 @@ linux_kill(int pid, int sig)
   if (sig < 0 || sig > LINUX_NSIG) return -22;
   if (sig >= 32) return -95; // no realtime queue or shared-thread groups
   if (pid <= 0) return -38;  // no process-group namespace yet
-  int sender = myproc()->pid;
+  int sender = proc_tgid(myproc());
   acquire(&wait_lock);
   for (struct proc *p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
-    if (p->pid == pid && p->state != UNUSED && p->state != USED) {
+    if (p->state != UNUSED && p->state != USED && proc_tgid(p) == pid) {
       int resumed = sig == LINUX_SIGCONT && p->state == STOPPED;
       int result = sig ? linux_signal_queue_locked(p, sig, sender, 0, 0) : 0;
       release(&p->lock);
@@ -906,7 +982,7 @@ scheduler(void)
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
         struct mm_context *mm = p->mm;
-        int pid = p->pid;
+        uint64 cookie = proc_task_cookie(p);
         // Reaping or exec can replace this task/mm while the lock is dropped.
         // A ticket reservation owns a reference until validation/cancellation.
         mm_get(mm);
@@ -915,7 +991,7 @@ scheduler(void)
         release(&p->lock);
         aspace_wait_turn(mm);
         acquire(&p->lock);
-        if (p->state != RUNNABLE || p->mm != mm || p->pid != pid) {
+        if (p->state != RUNNABLE || p->mm != mm || proc_task_cookie(p) != cookie) {
           aspace_cancel_turn(mm);
           release(&p->lock);
           mm_put(mm);
@@ -1026,7 +1102,8 @@ forkret(void)
     p->set_child_tid = 0;
     // schedule_tail semantics: write pid_t in the current child's address
     // space and ignore an invalid pointer; Linux holes must remain holes.
-    copyout(p->mm->root, p->mm->sz, address, (char *)&p->pid, sizeof(p->pid));
+    int tid = proc_tid(p);
+    copyout(p->mm->root, p->mm->sz, address, (char *)&tid, sizeof(tid));
   }
 
   // return to user space, mimicing usertrap()'s return.
@@ -1098,7 +1175,7 @@ kkill(int pid)
 
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
-    if (p->pid == pid) {
+    if (proc_tid(p) == pid) {
       p->killed = 1;
       p->chan = 0;
       if (p->state == SLEEPING || p->state == STOPPED) {
@@ -1203,10 +1280,10 @@ linux_process_info(int pid, struct linux_process_info *out)
   acquire(&wait_lock);
   for (struct proc *p = proc; p < proc + NPROC; p++) {
     acquire(&p->lock);
-    if (p->state != UNUSED && p->state != USED && p->pid == pid) {
+    if (p->state != UNUSED && p->state != USED && proc_tgid(p) == pid) {
       memset(out, 0, sizeof(*out));
-      out->pid = p->pid;
-      out->ppid = p->parent ? p->parent->pid : 0;
+      out->pid = proc_tgid(p);
+      out->ppid = parent_tgid_locked(p);
       out->state = p->state == SLEEPING ? 'S' : p->state == ZOMBIE ? 'Z' :
                    p->state == STOPPED ? 'T' : 'R';
       safestrcpy(out->name, p->name, sizeof(out->name));
@@ -1232,8 +1309,10 @@ linux_process_next(int after)
   int next = 0;
   for (struct proc *p = proc; p < proc + NPROC; p++) {
     acquire(&p->lock);
-    if (p->state != UNUSED && p->state != USED && p->pid > after &&
-        (!next || p->pid < next)) next = p->pid;
+    if (p->state != UNUSED && p->state != USED) {
+      int tgid = proc_tgid(p);
+      if (tgid > after && (!next || tgid < next)) next = tgid;
+    }
     release(&p->lock);
   }
   return next;

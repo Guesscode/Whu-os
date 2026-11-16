@@ -6,5 +6,5 @@ struct sleeplock {
 
   // For debugging:
   char *name; // Name of lock.
-  int pid;    // Process holding lock
+  uint64 owner_cookie; // Stable task identity, independent of visible TID.
 };

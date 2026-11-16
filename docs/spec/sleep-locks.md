@@ -3,7 +3,12 @@
 实现：`kernel/sleeplock.c/.h`；等待基础：`proc.c`的sleep_prepare/sleep/wakeup，
 interruptible登记：`linux_signal.c`。本契约描述当前C内核锁，不是Linux futex或共享mm线程。
 
-每个锁的locked、pid、waiters均由内部spinlock保护。无竞争获取不登记睡眠；竞争时先
+拥有者字段为64位`owner_cookie`，取自当前task分配期稳定身份；初始化/释放置0，
+两种acquire与holdingsleep使用同一cookie。用户TID/TGID不参与拥有者比较，
+未来de_thread改号不能把同一task判为他人，也不能把同PID的不同task判为拥有者。
+当前每个task仍只有单成员组；cookie不改变等待登记、锁序或唤醒策略。
+
+每个锁的locked、owner_cookie、waiters均由内部spinlock保护。无竞争获取不登记睡眠；竞争时先
 在guard内登记channel，再递增waiters，释放guard后sleep。返回先重取guard再递减，
 同区间重查locked；interruptible prepare拒绝返回-1，不留下登记计数。内部不可中断获取
 保持既有行为，kill不会在这个内核栈帧中跳过撤销登记直接退出。

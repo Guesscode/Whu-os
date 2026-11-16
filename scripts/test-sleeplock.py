@@ -133,14 +133,39 @@ static void reset(void)
  atomic_store(&wake_calls,0);atomic_store(&prep_calls,0);atomic_store(&sleep_calls,0);atomic_store(&slept_calls,0);
  atomic_store(&in_critical,0);protected_counter=0;current=&processes[0];
  initsleeplock(&tested,"host fixture");live=1;
- CHECK(!tested.waiters && !tested.locked && !tested.pid);
+ CHECK(!tested.waiters && !tested.locked && !tested.owner_cookie);
 }
 static unsigned waiters(void)
 { acquire(&tested.lk);unsigned n=tested.waiters;release(&tested.lk);return n; }
 static void owner_enter(void)
-{ CHECK(holdingsleep(&tested));CHECK(tested.pid==current->pid);CHECK(atomic_fetch_add(&in_critical,1)==0);protected_counter++; }
+{ CHECK(holdingsleep(&tested));CHECK(tested.owner_cookie==current->task_cookie);CHECK(atomic_fetch_add(&in_critical,1)==0);protected_counter++; }
 static void owner_leave(void)
 { CHECK(atomic_fetch_sub(&in_critical,1)==1);releasesleep(&tested); }
+static void test_owner_cookie(void)
+{
+ for(unsigned interruptible=0;interruptible<2;interruptible++) {
+  reset();
+  if(interruptible)CHECK(!acquiresleep_interruptible(&tested));else acquiresleep(&tested);
+  owner_enter();
+  struct proc *owner=current;
+  int original_pid=owner->pid;
+  uint64 cookie=owner->task_cookie;
+  CHECK(cookie>0xffffffffUL && cookie!=processes[1].task_cookie);
+  // A future de_thread may rename the visible TID while the same task owns
+  // an internal lock. Identity must follow the task rather than its number.
+  owner->pid=processes[1].pid;
+  CHECK(holdingsleep(&tested) && tested.owner_cookie==cookie);
+  // The same visible ID on another task must not grant ownership.
+  current=&processes[1];
+  CHECK(current->pid==owner->pid && !holdingsleep(&tested));
+  current=owner;
+  CHECK(holdingsleep(&tested));
+  owner->pid=original_pid;
+  owner_leave();
+  CHECK(!holdingsleep(&tested) && !tested.owner_cookie && !waiters());
+  CHECK(!atomic_load(&wake_calls) && !atomic_load(&prep_calls) && !atomic_load(&sleep_calls));
+ }
+}
 static void set_result(struct proc *p,int result)
 { mutex_lock(&p->mutex);p->result=result;p->finished=1;CHECK(!pthread_cond_broadcast(&p->condition));CHECK(!pthread_mutex_unlock(&p->mutex)); }
 struct worker_args { unsigned slot,interruptible,iterations; };
@@ -273,8 +298,8 @@ static void test_stress(void)
 int main(void)
 {
  alarm(100);
- for(unsigned i=0;i<9;i++) {processes[i].pid=i+1;CHECK(!pthread_mutex_init(&processes[i].mutex,0));CHECK(!pthread_cond_init(&processes[i].condition,0));}
- current=&processes[0];test_uncontended();test_prepare_before_sleep();test_multiple_and_rearm();test_interruptions();test_stress();
+ for(unsigned i=0;i<9;i++) {processes[i].pid=i+1;processes[i].task_cookie=0x1c0000000UL+i+1;CHECK(!pthread_mutex_init(&processes[i].mutex,0));CHECK(!pthread_cond_init(&processes[i].condition,0));}
+ current=&processes[0];test_owner_cookie();test_uncontended();test_prepare_before_sleep();test_multiple_and_rearm();test_interruptions();test_stress();
  CHECK(!pthread_mutex_destroy(&tested.lk.mutex));
  for(unsigned i=0;i<9;i++) {CHECK(!pthread_mutex_destroy(&processes[i].mutex));CHECK(!pthread_cond_destroy(&processes[i].condition));}
  CHECK(!pthread_mutex_destroy(&hook_lock));CHECK(!pthread_cond_destroy(&hook_condition));
@@ -287,7 +312,7 @@ int main(void)
 STUBS = {
     'arch.h': '', 'memlayout.h': '',
     'spinlock.h': '''#ifndef HOST_SPINLOCK_H\n#define HOST_SPINLOCK_H\n#include <pthread.h>\nstruct spinlock { pthread_mutex_t mutex; int owner; };\nvoid initlock(struct spinlock *, char *);\nvoid acquire(struct spinlock *);\nvoid release(struct spinlock *);\n#endif\n''',
-    'proc.h': '''#ifndef HOST_PROC_H\n#define HOST_PROC_H\n#include <pthread.h>\nstruct proc { int pid; pthread_mutex_t mutex; pthread_cond_t condition; void *chan; unsigned sleeping,signal,killed,prepared,acquired,finished; int result; };\nstruct proc *myproc(void);\n#endif\n''',
+    'proc.h': '''#ifndef HOST_PROC_H\n#define HOST_PROC_H\n#include <pthread.h>\nstruct proc { int pid; uint64 task_cookie; pthread_mutex_t mutex; pthread_cond_t condition; void *chan; unsigned sleeping,signal,killed,prepared,acquired,finished; int result; };\nstruct proc *myproc(void);\nstatic inline uint64 proc_task_cookie(const struct proc *p) { return p->task_cookie; }\n#endif\n''',
     'defs.h': '''void sleep_prepare(void *);\nint sleep_prepare_interruptible(void *);\nvoid model_sleep(void);\nvoid wakeup(void *);\n''',
 }
 
