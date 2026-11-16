@@ -196,6 +196,15 @@ LoongArch的`linux_task,usertests -q`均通过。首轮失败来自新测试未�
 - RISC-V：`logs/run/smoke-docker-riscv-qemu-MiXYwCX4/`
 - LoongArch：`logs/run/smoke-docker-loongarch-qemu-79296oVs/`
 
+### E71：parent TID 错误地址矩阵
+
+扩充`linux_task`验证`CLONE_PARENT_SETTID`对NULL、地址1、未映射、只读页及跨入
+`PROT_NONE`页的目标均不阻止有效子进程创建；测试不依赖跨页写入的原子性。RISC-V与
+LoongArch的`linux_task,usertests -q`均通过。本项沿用E70实现，仅增加ABI边界覆盖。
+
+- RISC-V：`logs/run/smoke-docker-riscv-qemu-CIrRiaWG/`
+- LoongArch：`logs/run/smoke-docker-loongarch-qemu-ZDjYJhL2/`
+
 ## 项目回归与证据入口
 
 本轮E66：双架构4CPU的`linux_task lifecycle`、`linux_fd`、`linux_vm`、`linux_signaltest`与
@@ -240,6 +249,7 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E67 | logs/run/g0-contract-82sj6y4o/verification.json：四组合原ELF/库ABI矩阵、Linux参考、当前消费者、状态/引用/锁序合同；非WHU成绩 |
 | E68 | logs/run/g1-identity-ku9epbmg/verification.json：G1身份/锁/生命周期、单/多核、入口与平台回归；A/B及旧专项失败复现分别绑定 |
 | E70 | logs/run/smoke-docker-riscv-qemu-MiXYwCX4/ 与 logs/run/smoke-docker-loongarch-qemu-79296oVs/：G2首片`linux_task,usertests -q`双架构回归 |
+| E71 | logs/run/smoke-docker-riscv-qemu-CIrRiaWG/ 与 logs/run/smoke-docker-loongarch-qemu-ZDjYJhL2/：parent TID无效地址矩阵及双架构`linux_task,usertests -q` |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。
