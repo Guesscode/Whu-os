@@ -263,11 +263,6 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   char *operand = execfn;
   char canonical[MAXPATH];
 
-  // De-threading and exec rollback for a live multi-member group are handled
-  // in G4. Refuse exec before touching shared objects until that transaction exists.
-  if (p->syscall_abi == ABI_LINUX && proc_group_live_tasks(p) > 1)
-    return -11;
-
   linux_namespace_lock();
   // Preserve AT_EXECFN's original operand. A native path whose cwd cannot be
   // represented still executes normally; only its readlink display is limited.
@@ -569,6 +564,14 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   // Snapshot a shared descriptor table without changing its slots or flags.
   // Until all preparation succeeds, a failed exec still uses the old table.
   if (proc_files_exec_prepare(p, &new_files) < 0) { error = -12; goto bad; }
+
+  // A successful multi-member exec still needs the G4 de_thread transaction,
+  // but let ordinary path/ELF/argv preparation errors retain their Linux errno.
+  // This check also catches a nonleader left alone after its peers exited.
+  if (p->syscall_abi == ABI_LINUX && proc_group_exec_requires_dethread(p)) {
+    error = -11;
+    goto bad;
+  }
 
   // Preparation may sleep while another task exits the old mm. Sample its
   // live count only now, holding our mm turn without timer-driven scheduling.

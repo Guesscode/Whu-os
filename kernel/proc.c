@@ -122,6 +122,15 @@ proc_group_live_tasks(struct proc *p)
   return live;
 }
 
+int
+proc_group_exec_requires_dethread(struct proc *p)
+{
+  acquire(&wait_lock);
+  int required = p->group->live_tasks > 1 || p->group->leader != p;
+  release(&wait_lock);
+  return required;
+}
+
 void
 proc_group_signal_promote(struct proc *p)
 {

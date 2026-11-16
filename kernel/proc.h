@@ -133,6 +133,7 @@ int proc_tid(const struct proc *);
 int proc_tgid(const struct proc *);
 uint64 proc_task_cookie(const struct proc *);
 int proc_group_live_tasks(struct proc *);
+int proc_group_exec_requires_dethread(struct proc *);
 void proc_group_signal_promote(struct proc *);
 uint64 proc_group_signal_pending_mask(struct proc *);
 int proc_group_signal_take(struct proc *, uint64, struct linux_signal_info *);

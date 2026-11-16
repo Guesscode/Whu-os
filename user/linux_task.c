@@ -458,7 +458,7 @@ static long start_thread_wait_worker(word flags, word stack,
   frame[0]=(word)thread_wait_worker;frame[1]=(word)job;
   return task_clone_tid_start(flags,(word)frame,(word)&job->clear_tid);
 }
-static void thread_group_tests(void)
+static void thread_group_tests(const char *self)
 {
   const word thread_flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|
                           CLONE_THREAD|CHILD_SETTID|CHILD_CLEARTID;
@@ -485,7 +485,11 @@ static void thread_group_tests(void)
   CHECK(job.tid==tid_value && pid()==owner && tid()==owner_tid && ppid()==parent);
   CHECK(call(260,tid_value,0,1,0,0,0)==-10); // Threads are not wait4 children.
   char *unavailable_argv[]={"/no-such-thread-exec",0};
-  CHECK(call(221,(word)unavailable_argv[0],(word)unavailable_argv,0,0,0,0)==-11);
+  CHECK(call(221,(word)unavailable_argv[0],(word)unavailable_argv,0,0,0,0)==-2);
+  CHECK(call(221,(word)self,~0UL,0,0,0,0)==-14);
+  char *valid_argv[]={(char *)self,0};
+  CHECK(call(221,(word)self,(word)valid_argv,0,0,0,0)==-11);
+  CHECK(pid()==owner && tid()==owner_tid && job.tid==tid_value);
   char token='x';CHECK(call(64,gate[1],(word)&token,1,0,0,0)==1);
   while(job.clear_tid)CHECK(call(124,0,0,0,0,0,0)==0);
   CHECK(job.clear_tid==0 && pid()==owner && tid()==owner_tid);
@@ -1023,7 +1027,7 @@ static void mm_lifetime_tests(const char *self)
 
 static void lifecycle_tests(const char *self, const char *selected)
 {
-  if(!selected || same(selected,"lifecycle")) thread_group_tests();
+  if(!selected || same(selected,"lifecycle")) thread_group_tests(self);
   if(!selected || same(selected,"lifecycle") || same(selected,"lifecycle-files")) {
     shared_files_exec_tests(self);print("linux_task: lifecycle files-exec PASS\n");
   }
