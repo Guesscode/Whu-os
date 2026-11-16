@@ -824,8 +824,13 @@ kexit_group(int status)
   // wait_lock serialises group membership publication and proc parent state.
   // USED candidates are marked too; clone publication must recheck this marker.
   acquire(&wait_lock);
-  group->exiting = 1;
-  group->exit_status = status;
+  // The first group-exit request owns the terminal status. A concurrent peer
+  // must not make the result depend on which task happens to leave last.
+  if (!group->exiting) {
+    group->exiting = 1;
+    group->exit_status = status;
+  }
+  status = group->exit_status;
   for (struct proc *p = proc; p < &proc[NPROC]; p++) {
     if (p == current || p->group != group) continue;
     acquire(&p->lock);
