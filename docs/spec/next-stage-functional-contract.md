@@ -24,7 +24,7 @@ exec/clone候选发布定向并发及信号/停止交错仍需单独验收。G1�
   进程槽/ID耗尽返回EAGAIN，候选进程或mm分配失败返回ENOMEM；
   SIGHAND 要求 VM。`THREAD`现要求VM+SIGHAND，低8位0/17/10均不作为每线程父通知；成员共享TGID、
   独立TID/内核栈/trapframe/TLS，wait4不单独回收线程，外部父wait等线程组最后成员退出。
-  多成员exec的de_thread基础路径已接入G4；私有EIO注入已验证写回失败回滚，exec/clone发布竞态和更复杂的并发场景仍需验收；线程等待/同步还需P3 futex。
+  多成员exec的de_thread基础路径已接入G4；私有EIO注入已验证写回失败回滚和一个受控exec/clone候选发布竞态，更广的时序/压力及复杂并发场景仍需验收；线程等待/同步还需P3 futex。
   SETTLS初始化子task的TP。共享 mm、files、fs、sighand
   分别持引用。
   G1中`getpid`读取组TGID、`gettid`读取task TID；当前单成员组两者数值相同，

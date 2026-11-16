@@ -309,11 +309,14 @@ exec验收，检查exec后`pid==tid==原TGID`且`ppid`不变，并用`linux_run`
 证据见E88。该批成功路径证据未覆盖写回失败回滚、并发clone/exec定向竞态及更复杂的信号/停止交错；写回失败回滚随后由第六片单独验收。
 
 G4第六片增加仅用于私有回归构建的`XV6_MMAP_FAULT=once`编译期开关：第一个共享文件映射写回
-返回EIO，不提供guest syscall且默认产品构建不含注入逻辑。`linux_task exec-rollback`令非leader
-在peer阻塞于pipe read时exec；断言返回`-EIO`、组身份和旧映射保留、被协调中断的peer恢复后
-完成read、线程正常退出，随后第二次写回成功且文件读回更新字节。RISC-V/LoongArch私有注入构建
-通过，见E89；关闭注入后的双架构`linux_task,linux_signaltest,usertests -q`也通过，见E90。
-exec与clone候选发布的定向并发竞态及更复杂的信号/停止交错仍待验收。
+返回EIO；`exec-race`模式还在第二个THREAD候选完成准备后停在发布前，直到exec peer取得PREP门闩，
+再让候选走真实拒绝/回收路径。没有guest syscall，默认产品构建不含注入或调度逻辑。
+`linux_task exec-rollback`令非leader在peer阻塞于pipe read时exec；断言返回`-EIO`、组身份和旧映射
+保留、被协调中断的peer恢复后完成read、线程正常退出，随后第二次写回成功且文件读回更新字节。
+RISC-V/LoongArch私有注入构建通过，见E89。`linux_task exec-race`再断言候选返回`EAGAIN`且
+未写child TID/未运行，exec写回失败后组和peer恢复，证据见E91。关闭注入后的当前源码双架构
+`linux_task,linux_signaltest,usertests -q`通过，见E92。随机时序/压力下的更多exec-clone交错与
+信号/停止交错仍需验收。
 
 
 ### P3：futex、robust 与 pthread 原用例
