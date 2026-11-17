@@ -377,6 +377,13 @@ QUIESCE SIGKILL、普通信号/停止信号成功迁移及默认双架构四核�
 同时发生以及进程级多信号pending的更广交错仍需压力验收。新增屏障仅在`XV6_MMAP_FAULT`私有构建编译，
 默认产品构建无该停顿逻辑。原EIO `exec-race` 与 `exec-rollback`分别以独立一次性注入guest复验，见E118。
 
+最后旧mm写回前还需处理将被exec退休的peer的clear-child-TID。若只在peer退出时清零，
+该写入可能发生在最后一次共享VMA写回之后，随后旧mm撤销映射，文件仍保留非零TID。
+当前实现先在可恢复QUIESCE中快照并清零这些地址，再执行最后写回；写回失败时恢复快照，
+成功提交后peer退出仍执行常规清零。独立文件映射回读与一次性EIO回滚均已在双架构验证，见E120/E121；
+默认`linux_task,linux_signaltest,usertests -q`集成回归见E122。此处覆盖的是clear值持久化和回滚，
+clear-child-TID对应的futex唤醒尚未实现，仍属于P3；G4及G5整体仍未完成。
+
 
 ### P3：futex、robust 与 pthread 原用例
 
