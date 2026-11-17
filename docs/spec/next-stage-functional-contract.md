@@ -228,10 +228,11 @@ G2—G5各自需双架构专项及相应原程序回归，G6保留真正同mm并
   固定成功返回替代等待/唤醒。REQUEUE 已有原消费者，PI等其余操作仍先列调用
   与原断言再分批扩展。tkill/tgkill、内部信号32/33与SI_TKILL契约由1.1节约束。
 
-当前已实现无期限WAIT/WAKE及WAIT_BITSET/WAKE_BITSET掩码匹配，包含PRIVATE key与按映射页物理身份
-构造的共享key；WAIT_BITSET允许CLOCK_REALTIME flag和NULL timeout。clear-child-TID清零后会用共享key
-唤醒一个等待者。WAIT/WAKE及clear-child-TID双架构测试见E123，默认三套回归见E124；bitset专项见E125。
-有限超时、REQUEUE、撤映射/物理页复用下的等待节点生命周期及信号交错尚未验收，不代表本节目标已满足。
+当前已实现WAIT/WAKE及WAIT_BITSET/WAKE_BITSET掩码匹配，包含PRIVATE key与按映射页物理身份构造的共享key；
+WAIT接受相对monotonic timeout，WAIT_BITSET接受绝对monotonic/realtime timeout及NULL timeout，timer对最近futex期限
+编程并在到期时唤醒。clear-child-TID清零后会用共享key唤醒一个等待者。无期限等待和clear-child-TID见E123，默认回归
+见E124；bitset见E125；有限期限专项和默认集成回归见E126/E127。REQUEUE、撤映射/物理页复用下的等待节点生命周期及
+信号交错尚未验收，不代表本节目标已满足。
 
 验收：原 libctest 的 create/join、mutex、cond、sem、robust、cancel 身份逐项
 通过；受控交错覆盖“比较后、入队前”、超时与唤醒同时发生、地址重用和线程退出。

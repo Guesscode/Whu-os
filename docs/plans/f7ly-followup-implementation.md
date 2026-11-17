@@ -411,7 +411,9 @@ WAKE按操作数唤醒匹配key；PRIVATE key为(mm, virtual word)，共享key�
 `linux_task,linux_signaltest,usertests -q`通过，见E124。随后增加无期限WAIT_BITSET、
 WAKE_BITSET与位掩码筛选，允许WAIT_BITSET的CLOCK_REALTIME flag和NULL timeout；双架构
 `linux_task`覆盖不匹配掩码不唤醒、匹配掩码唤醒、非空timeout返回ENOSYS及零bitset返回EINVAL，见E125。
-有限超时、REQUEUE、映射撤销时的等待节点生命周期处理仍缺，robust链和完整libctest验收尚未开始，不能计P3完成。
+随后为WAIT接入相对monotonic期限、为WAIT_BITSET接入绝对monotonic/realtime期限；clock timer选择最近futex期限，
+到期扫描并直接唤醒对应waiter，不用等待循环轮询。双架构限时专项及完整`linux_task,linux_signaltest,usertests -q`
+回归通过，见E126/E127。REQUEUE、映射撤销时的等待节点生命周期处理仍缺，robust链和完整libctest验收尚未开始，不能计P3完成。
 
 ### P4：文件接口与 libcbench
 
