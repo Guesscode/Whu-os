@@ -16,11 +16,10 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 ## Linux 已分派接口
 
-分派表共 **73个入口**（阶段10新增4个固定root身份查询及pread64，后续新增pwrite64、truncate/ftruncate、fsync/fdatasync、madvise；阶段8为62、A+B为61、
+分派表共 **75个入口**（本批PR #4新增madvise233；P2新增普通信号tkill/tgkill，PR #3接入truncate/ftruncate、fsync/fdatasync及定位写68；阶段10为67、阶段8为62、A+B为61、
 137轮为60、阶段6G为59、阶段5B为32）。阶段10还在既有mmap/mprotect/prlimit等入口
 补真实语义，不因扩展能力重复计算syscall数量；
-历史小集合和最新全量结果分别见[当前状态](official-test-status.md)。相同函数可承接多个入口，例如 `exit` 与
-`exit_group`，两者不意味着已经实现线程组。
+历史小集合和最新全量结果分别见[当前状态](official-test-status.md)。P2线程组已完成约定验收（E69）；本节描述接口，不能代替当前快照的guest及官方测试证据。
 
 | 编号 | 调用 | 当前能力与限制 |
 | --- | --- | --- |
@@ -38,30 +37,31 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 63、64 | `read`、`write` | 使用真实文件 / 管道 / 设备后端；ext4 只读；部分后端错误统一折算，尚非完整 Linux 错误细分 |
 | 73 | `ppoll` | 实际fd就绪、逐槽revents、单调超时和临时mask；观察延迟至多一个现有tick，详见下节 |
 | 62、65、66 | `lseek`、`readv`、`writev` | 普通文件 / 管道向量 I/O、共享偏移及部分完成；管道不可 seek，设备多 iovec readv 不支持 |
-| 67、68 | `pread64`、`pwrite64` | 真实位置读写并保持共享OFD位置；写仅支持可写native/FAT/块设备后端，流为ESPIPE，边界与前缀见下节 |
+| 67 | `pread64` | 真实位置读取，保持共享OFD位置；支持既有可seek后端，流为ESPIPE，边界与前缀见下节 |
+| 68 | `pwrite64` | OFD锁内定位写后恢复共享位置；native/FAT及可写块设备复用真实写路径，保留APPEND及后端边界 |
 | 36、38、78、276 | `symlinkat`、`renameat`、`readlinkat`、`renameat2` | 通用链接与原生目录 / 文件原子 rename；renameat2 仅 0 / NOREPLACE，跨后端 EXDEV、下层迁移不支持 |
 | 48、79、88 | `faccessat`、`newfstatat`、`utimensat` | raw faccessat 旧三参 ABI；root 单用户检查、持久 mode/time、NOFOLLOW / EMPTY_PATH，见下节 |
 | 80、291 | `fstat`、`statx` | 转换原生 / ext4 元数据；`statx` 支持限定 path / fd / flags，不能外推完整身份、时间戳或文件系统能力 |
-| 82、83 | `fsync`、`fdatasync` | native 等待日志提交并发送 virtio flush；FAT 在挂载锁内发送设备 flush；设备未协商 flush 时返回 EOPNOTSUPP。只读 ext4 无脏数据时成功；管道等不支持对象返回 EINVAL |
-| 93、94 | `exit`、`exit_group` | `exit`结束当前task；`exit_group`设置组退出状态并请求同组task退出。当前仅有单成员组，两者最终都回收当前task并截取低8位状态；多成员效果尚未开放 |
-| 96、178 | `set_tid_address`、`gettid` | 尚无线程组：set_tid_address登记退出清理地址并返回TID；task退出时在释放mm前尝试向该地址写4字节零，坏地址忽略；不提供futex唤醒。gettid读取task TID |
+| 82、83 | `fsync`、`fdatasync` | native先写回共享映射缓存、等待日志提交，再发送virtio FLUSH；FAT在挂载锁内FLUSH；未协商能力返回EOPNOTSUPP，管道返回EINVAL |
+| 93、94 | `exit`、`exit_group` | raw exit只退当前task；exit_group固定一次组退出原因并终止全部成员，普通状态取低8位 |
+| 96、178 | `set_tid_address`、`gettid` | 登记4字节退出清零目标并返回task TID；旧mm有其他live使用者时真实清零，尚无futex唤醒 |
 | 101、115 | `nanosleep`、`clock_nanosleep` | 真实硬件时钟已逝时间判定，tick调度等待；不提前到期，信号返回EINTR与剩余时间，不随SA_RESTART重启 |
 | 113、169 | `clock_gettime`、`gettimeofday` | 使用启动时钟服务；`clock_gettime` 支持 realtime(0)、monotonic(1)、realtime_coarse(5)；5读取同一真实realtime源，睡眠仍仅0/1 |
 | 116、179 | `syslog`、`sysinfo` | 真实printk ring、进程/内存/时钟/负载；syslog仅READ_ALL3与SIZE_BUFFER10 |
 | 124 | `sched_yield` | 交出当前 CPU |
-| 129、133—136、139 | `kill`、`rt_sigsuspend/action/procmask/pending/return` | 普通信号1—31、真实用户帧与FP/TLS、STOP/CONT和阻塞中断；RT发送/注册不支持，详见下节 |
+| 129—131、133—136、139 | `kill`、`tkill`、`tgkill`、`rt_sigsuspend/action/procmask/pending/return` | 普通信号1—31、组pending与task定向pending、真实用户帧与FP/TLS、组STOP/CONT和阻塞中断；32—64发送/注册不支持 |
 | 137 | `rt_sigtimedwait` | 普通1—31同步pending消费、128B info、单调超时及EINTR；高32—64等待集合EOPNOTSUPP，详细顺序见下节 |
-| 153 | `times` | 基于进程 tick 统计转换为 Linux 时钟单位，精度受内核调度 tick 限制 |
+| 153 | `times` | 累计组内存活/已退出成员及任意成员回收的子组tick，转换为Linux时钟单位；精度受调度tick限制 |
 | 160 | `uname` | 返回当前架构及兼容 ABI 标识，不表示内核源自所报 Linux 版本 |
-| 172、173 | `getpid`、`getppid` | 读取单成员组TGID及父组TGID；当前TGID与成员TID数值相同，组附件独立于mm |
+| 172、173 | `getpid`、`getppid` | 读取当前组TGID及父组TGID；gettid可与TGID不同，组身份独立于mm |
 | 174—177 | `getuid`、`geteuid`、`getgid`、`getegid` | 暴露既有单用户模型的真实固定root身份0；无身份setter、set-id exec或能力切换，不宣称多用户凭据 |
 | 214 | `brk` | 堆位于镜像 / 解释器 / 栈之后，增长上限 32 MiB；失败返回原 break |
 | 215 | `munmap` | 解除 mmap 区域，支持部分解除及区间拆分；不解除 ELF / 堆 / 栈 |
-| 220 | `clone` | 受限flags含exit_signal=0/SIGCHLD、PARENT_SETTID、CHILD_SETTID/CLEARTID、SETTLS、VM、FILES、FS、SIGHAND、空SYSVSEM及旧DETACHED；零exit_signal用__WCLONE/__WALL等待；THREAD要求VM+SIGHAND，线程共享TGID且不能单独wait，支持线程低8位0/17/10；多成员exec暂返回EAGAIN，组级信号/futex尚未完成；进程槽耗尽EAGAIN、内存分配失败ENOMEM；16字节对齐新栈；RV parent_tid=a2/TLS=a3/child_tid=a4，LA parent_tid=a2/child_tid=a3/TLS=a4 |
+| 220 | `clone` | 接受CHILD_SETTID/CLEARTID、PARENT_SETTID、SETTLS、VM、FILES、FS、SIGHAND、THREAD及空sem-undo的SYSVSEM/旧DETACHED；THREAD要求SIGHAND，SIGHAND要求VM；非THREAD要求SIGCHLD，THREAD退出信号限0/10/17；16字节对齐新栈；RV child_tid=a4/TLS=a3，LA child_tid=a3/TLS=a4 |
 | 221 | `execve` | 支持 path / argv / envp、ELF及最多4层有界shebang；保留路径/格式/权限/I/O/分配/参数错误，详见[ELF契约](linux-dynamic-elf.md#脚本与错误返回) |
 | 222 | `mmap` | 匿名PRIVATE、原生PRIVATE/SHARED、ext4 PRIVATE；支持受限MAP_FIXED、NONE及EOF洞，详见下节 |
 | 226 | `mprotect` | 真实修改已有用户页的NONE/R/RW/RX/RWX，预检、共享写回、VMA拆分及架构同步；契约见[页保护](elf-and-page-protection.md) |
-| 233 | `madvise` | 支持匿名私有 VMA 的 `MADV_DONTNEED`，保留映射并将覆盖页清零；其他 advice 返回 EINVAL，非匿名私有映射返回 ENOMEM |
+| 233 | `madvise` | 仅匿名PRIVATE的DONTNEED(4)：真实回收数据页/RSS，保留VMA与权限，后续合法访问补零；其他advice及文件范围EINVAL，空洞ENOMEM；见[映射契约](linux-memory-mapping.md) |
 | 260 | `wait4` | 支持正pid/-1、WNOHANG/WUNTRACED/WCONTINUED、真实signal/stop/continue状态；不支持进程组或非空rusage |
 | 261 | `prlimit64` | 当前进程STACK固定64KiB只读查询及真实NOFILE查询/设置；他PID及其他资源仍不支持，详见下节 |
 | 278 | `getrandom` | 真实DTB种子/ChaCha20独立public域，支持flags0/1，单次最多256字节，按页返回真实copyout前缀；不含熵池/重播种，详见下节 |
@@ -69,19 +69,25 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 `set_robust_list`（99）仍未实现；
 当前 basic 验证器允许真实 loader 的这些探测日志，不代表相应 syscall 完成。
 
-### 单成员组与内部身份
+### 线程组与内部身份
 
-`proc.group`持有独立`task_group`引用，当前只包含ref/TGID；每次allocproc分配一页，
-构建失败或最终freeproc释放，zombie等待回收期间保留。普通fork和不带THREAD的
-CLONE_VM均新建组；exec成功/失败保留原组。组不拥有或代替mm/files/fs/sighand引用，
-没有新增成员表、group锁或多成员退出/exec状态机。
+`proc.group`持有`task_group`引用；普通fork和不带THREAD的CLONE_VM新建组，
+THREAD加入调用者的组，files/fs仍分别按flag决定共享。组记录TGID、父组、创建中/存活/
+待离场成员及exec/exit状态；不代替mm/files/fs/sighand引用。父组关系由wait_lock唯一维护。
+候选USED先登记创建屏障，发布前复核epoch；资源失败在锁外回收引用，坏TID目标不撤销创建。
 
-Linux getpid/gettid分别读取TGID/TID，getppid沿wait_lock保护的唯一p.parent关系
-导出父TGID；native getpid/kill保留task身份。Linux wait/kill、proc观察和信号来源
-按TGID读取，self-only权限范围不变；线程组共享pending、同组wait等仍未实现。
+Linux getpid/gettid分别读取TGID/TID，getppid沿父组导出TGID；native getpid读取task TID，
+native kill按TID定位后请求整个目标组退出。
+同组任意成员可以wait普通子组，成员本身不可单独wait；wait不是pthread join。
+leader先退出保留有界锚点并释放实际上下文，最后成员、候选及off-CPU回收完成后才发一次组事件。
+非leader成功exec取得原TGID对应的可见TID，旧TID撤销，cookie和物理trapframe槽不改。
+exec前先静止peer并完成全部可失败准备；失败恢复旧组，提交后才终止peer并换镜像。
+`/proc/<TGID>/stat`报告真实组成员数；最终zombie保留一个身份锚点，num_threads为1。
+VM/RSS从已pin的mm读取同一对已发布统计，worker更新共享映射后不会读取leader的旧缓存。
+新exec根在公开指针前先准备统计，避免旧对象释放睡眠期间暴露初始化的0值。
 `task_cookie`为每次proc槽分配的64位稳定身份，exec/yield不变，回收后不可复用；
-0保留为空身份，计数耗尽panic而不回绕复用。scheduler锁外等mm后按cookie/state/mm
-重查，睡眠锁以cookie识别拥有者，不依赖以后可能改号的用户TID。见
+0保留为空身份，计数耗尽panic而不回绕复用。scheduler暂时pin mm，放开task锁后按
+cookie/state/mm重查；不再等待共享mm的ticket。睡眠锁以cookie识别拥有者，不依赖以后可能改号的用户TID。见
 [锁契约](sleep-locks.md)及[后续生命周期目标](next-stage-functional-contract.md#13-taskgroup-所有权与锁序g1-起实施)。
 正数32位TID计数耗尽后拒绝新分配（Linux clone为EAGAIN、native fork为−1），
 不执行signed溢出或复用旧ID；64位cookie的耗尽策略与此分别处理。
@@ -158,15 +164,19 @@ NONBLOCK 管道无数据 / 空间返回 EAGAIN，至多512字节 pipe writev 作
 ## 信号、进程与可中断等待
 
 信号定点、旧回归与完整shell均有双架构实测；逐轮快照及最终候选结果见[阶段计划](../plans/README.md)。
-action由引用sighand及其锁保护，mask/pending归task并由proc.lock保护；
+action由引用sighand及其锁保护，mask和定向pending归task并由proc.lock保护；
+进程pending归group.sig_lock保护，普通异步交付只由未屏蔽成员领取；137同步等待可按
+wanted集合领取已屏蔽信号。tkill/tgkill不转成组广播。
+定向发送的siginfo记录SI_TKILL=-6及发送者TGID，内部信号32/33仍归P3。
 普通fork复制action/mask、pending从空开始，CLONE_SIGHAND仅在VM组合下共享action；
 成功exec重置caught处置、保留ignore/mask/pending、重置方言/临时状态，失败exec不改变它们。
 原生/私有ELF转入时同样清除旧Linux handler，不能按原调用者ABI跳入旧地址。
 
-共享mm仍以ticket串行执行。调度器放开task锁等票前持有mm引用，取得轮次后复核task身份、
-状态和mm；失效预留退票并释放引用。最后live task在可睡眠上下文清理VMA，最后mm引用
-仅释放普通用户页、页表与对象。exec在不可调度区更新最后live判断与mm切换，
-旧表/OFD的可睡眠释放延后；ticket等待继续服务现有远端TLB/icache应答。
+共享mm不再永久串行：每task使用独立supervisor trapframe虚拟槽，允许多个CPU同时进入用户态。
+可睡眠VM事务保护VMA/brk/映射快照并临时暂停用户执行；页表短锁保护PTE和逐页用户复制。
+copyin/out不等待VM事务或用户gate；写回按copy_seq复核，撤映射经远端TLB确认后回收。
+调度预留仍pin mm并复核cookie/state；最后live的原子释放者清理VMA，最后mm引用仅析构。
+旧表/OFD的可睡眠释放延后；详细锁序见[映射契约](linux-memory-mapping.md)。
 
 raw rt_sigaction标准为24字节handler/flags/mask，size=8；实际官方RV musl以SA_RESTORER
 明确声明32字节handler/flags/restorer/mask。默认standard24，已声明的RV进程仅查询时
@@ -179,8 +189,9 @@ rt_sigprocmask要求size=8，rt_sigpending允许0—8字节；KILL/STOP不能屏
 两架构信号帧均为siginfo128后接真实ucontext，整数/TP、RV GP及标量FP完整转换。
 RV帧1088字节；LA含FPU/FCC扩展和终止头为880字节。sigreturn只恢复用户字段，
 不接收kernel trapframe；坏帧终止用户进程为SIGSEGV，不panic或静默回退。
-Linux ABI专用共享RXU页SIGTRAMP=TRAPFRAME-PGSIZE提供rt_sigreturn；Linux分配/装载/
-保护范围在它之前。native不预占该页，原生堆上界保留TRAPFRAME；释放时按真实共享物理页
+每task的槽为`TRAPFRAME-slot*PGSIZE`，保留区底为`TF_BANK_BASE=TRAMPOLINE-NPROC*PGSIZE`。
+Linux ABI专用共享RXU页`SIGTRAMP=TF_BANK_BASE-PGSIZE`提供rt_sigreturn；Linux分配/装载/
+保护范围在它之前。native不预占该页，原生堆上界为TF_BANK_BASE；释放时按真实共享物理页
 身份摘stub，不能泄漏native同地址heap页。内核trampoline保持非用户页。
 
 Linux wait4普通退出编码为exit低8位<<8，signal终止低7位为signo；没有实际core dump位。
@@ -189,17 +200,22 @@ STOPPED与continued事件在copyout成功后消费，原生wait仍返回原xstat
 默认SIGCHLD忽略不会自动回收。wait_lock与proc.lock协调parent通知、状态发布和回收。
 正PID kill检查真实进程，signal0只探测；无进程返回ESRCH，PID1受保护，进程组尚不支持。
 
-独立mm clone在子forkret回用户前写4字节child_tid，忽略坏地址错误且保持Linux洞未映射。
-没有对应flag时忽略额外指针。`CLONE_CHILD_CLEARTID` 与 `set_tid_address` 登记退出清理地址；
-`exit` 在释放 mm 前尝试将该用户地址写为4字节零，坏地址或只读地址的写入失败会被忽略，
-不会改变退出结果。当前尚未唤醒 futex，因此不能依此实现 pthread_join。成功exec重置登记，
-失败exec保留。线程组生命周期、futex唤醒与完整 pthread join 仍是后续目标。
+clone在子forkret首次回用户前写4字节child_tid，独立或共享mm均适用；忽略坏地址错误且保持Linux洞未映射。
+没有对应flag时忽略额外指针。parent/child TID各写4字节且地址相互独立，坏目标忽略，
+跨页失败允许已经写入的前缀。clear-TID在旧mm尚可访问且仍有其他live使用者时清零，
+随后注销；成功exec同样处理旧登记，失败保留。文件SHARED上的晚清零经预备覆盖写回，
+不新增该组合的拒绝条件。futex唤醒、robust和pthread join仍归P3，清零不是join完成证据。
 
 wait、pipe、console、nanosleep和ppoll的用户等待原子检查pending再登记channel；
 信号在proc.lock下清channel并唤醒，内核FS/log等内部锁保持原有不可中断等待。
 仅console用户输出串行锁额外提供可中断获取。完成部分I/O时返回已完成字节；断端管道
 生成SIGPIPE并返回EPIPE。restartable wait/pipe/console用内部ERESTARTSYS在交付前按
 SA_RESTART恢复原a0/PC，否则向用户暴露EINTR；nanosleep和ppoll不重启。
+
+内部exec/组停止的静止请求不充当用户信号。可睡眠调用先释放当前栈帧的资源再停在安全点，
+保留原请求、截止时间及已安装临时mask；ppoll的私有输入页另有退出回收者。
+失败exec恢复后续接原等待，不泄漏假EINTR、不重新计时或重读已复制的mask/输入。
+真实信号仍遵守上述EINTR/SA_RESTART/remaining规则；成功exec终止peer时回收保存状态。
 
 ppoll保留重复和负fd槽，坏fd为POLLNVAL，ERR/HUP无须显式请求，返回有revents的槽数；
 后端在自己的锁下检查真实状态。复用现有tick观察就绪，信号可以立即唤醒；超时比较
@@ -220,7 +236,7 @@ NULL timeout无限，零值无目标时EAGAIN（已有目标优先取走）；�
 重启；默认终止/STOP仍走实际处置。size或时间非法EINVAL，输入set/time坏地址EFAULT且
 不消费；非空info输出EFAULT发生在消费之后，不能套用wait4的copyout后消费顺序。
 
-选择/消费与登记chan共用proc.lock，有限等待遵守tickslock→proc.lock；复用入队清chan及
+选择/消费与登记chan遵守proc.lock→group.sig_lock，有限等待的tickslock在二者外层；复用入队清chan及
 sleep最后检查，没有新等待框架。首轮双架构4CPU137/旧133/signal通过，精确快照及局限见
 `logs/run/stage8-timedwait-probe-4vh4qrc5/verification.json`；全阶段结果见
 [阶段8](../plans/README.md)，决策见[兼容性决策](../adr/0006-linux-compatibility.md)。
@@ -268,7 +284,8 @@ dup/fork同OFD的并发操作也不会观察临时位置。错误、EOF与短读
 后续线程阶段须重新核对fdget及锁序，不把现有证明直接外推并发close。
 
 `ftruncate(fd, length)` 与 `truncate(path, length)` 支持 native regular inode 与 FAT regular file；
-`ftruncate` 要求可写fd且不改变共享文件位置，路径调用按当前固定root身份解析。长度超过
+`ftruncate`要求可写fd且不改变共享文件位置；有效只读fd返回EINVAL，正长度的无效fd返回EBADF。
+负长度在fd/路径解析前返回EINVAL，路径调用按当前固定root身份解析。长度超过
 有符号64位范围为EINVAL，native超过文件容量为EFBIG；FAT按真实簇余量返回ENOSPC。
 native扩展只更新长度，未分配区读取为零；缩短会清掉保留末块EOF之后的数据并释放尾块。
 FAT扩展实际分配并清零新簇。文件存在映射时两种截断均返回EBUSY，避免映射页与后端长度
@@ -288,7 +305,7 @@ EOF/拒洞及真实后端；host模型不等于guest锁等待EINTR已验证。�
 部分解除、拆分和空洞复用，fork / exec / exit 维护其生命周期。阶段 2B 支持原生
 普通文件的私有/共享映射，全局最多128个共享页；阶段10新增只读ext4 PRIVATE、
 受限MAP_FIXED和兼容DENYWRITE，ext4 EOF后整页真实SIGBUS。原生文件仍拒绝超EOF映射，
-msync、映射中截断、匿名SHARED及CLONE_THREAD仍未支持。边界与错误码见
+msync、映射中截断及匿名SHARED仍未支持。边界与错误码见
 [映射契约](linux-memory-mapping.md)。
 
 Linux 文件短写返回实际已写字节数；原生 xv6 inode 写在 syscall 边界保持短写返回
@@ -336,17 +353,25 @@ Linux 栈大小调整而改变。
 阶段 0 的能力核对和验证器变更见 [兼容性决策](../adr/0006-linux-compatibility.md)
 与[阶段计划](../plans/README.md)。
 
+### 定位写pwrite64
+
+`pwrite64(68)`先pin fd对应OFD，在位置锁内暂存偏移、设置指定位置、复用真实后端写入，
+随后恢复偏移；并发read/write/pread不会观察临时位置。只写fd可用，只读fd返回EBADF。
+负位置或超出有符号64位范围为EINVAL，用户范围溢出为EFAULT；count按既有Linux上界裁切。
+当前支持native、FAT与可写块设备；流及无定位写契约后端为ESPIPE。APPEND沿原写路径取EOF，
+native越EOF定位写仍拒绝稀疏洞；短写、坏指针及错误均保留后端真实结果，不保证全写。
+清TID仍经PT锁/copy_seq保护，exec旧mm写回协议不因新增定位写而改变。
+
 ## 系统观察与设备
 
 proc提供root/PID目录、PID/stat(字段1–24)、meminfo、mounts，以及当前self/exe链接。
 普通文本/目录每open一页
 稳定快照，dup/fork共享偏移，最后close释放；cmdline未实现，用户程序以真实comm回退。
-PID/PPID/state来自进程表，VM/RSS由当前独立mm owner在exec/fork/brk/mmap/munmap等变更后
-发布，页表递归使用实际PTLEVELS，观察者不跨CPU读取正在变更的PTE。native sbrk成功增长设置
-vm_bytes=PGROUNDUP(new_sz)，仅eager将resident_pages增加
-(PGROUNDUP(new_sz)-PGROUNDUP(old_sz))/PGSIZE；lazy增长RSS不变，实际fault成功后再增加1；
-shrink对可能混有lazy hole的页表重新计数，失败及零增量不改统计。exec/fork等仍从真实PTE发布。
-无进程组/session/controlling tty或fault accounting模型的字段为0，tpgid=-1；不是完整procfs。
+PID/PPID/state来自组/任务表，VM/RSS由共享mm统一发布；观察者pin mm后读取同一对
+受PT锁保护的统计，不跨CPU扫描正在变更的PTE。exec/fork/brk/mmap/munmap等按实际
+PTLEVELS及VMA空洞重新计数；native成功非零sbrk也重新发布，VM为PGROUNDUP(sz)。
+lazy增长不增加驻留页，实际fault成功后在PT锁内增加RSS；失败及零增量sbrk不改统计。
+无POSIX作业控制进程组/session/controlling tty或fault accounting模型的字段为0，tpgid=-1；不是完整procfs。
 
 `/proc/self`动态指向当前PID目录；self或本进程数字PID的exe为真实执行对象magic link。
 native inode/ext4 volume+inode由独立file引用pin住，fork继承、成功exec替换、失败保留、

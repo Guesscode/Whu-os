@@ -75,6 +75,8 @@ struct inode*   nameiparent(char*, char*);
 int             readi(struct inode*, int, uint64, uint, uint);
 void            stati(struct inode*, struct stat*);
 int             writei(struct inode*, int, uint64, uint, uint);
+int             inode_overwrite_prepare(struct inode*, uint, uint);
+void            inode_overwrite_commit(struct inode*, const void*, uint, uint);
 void            itrunc(struct inode*);
 int             itrunc_size(struct inode*, uint);
 void            ireclaim(int);
@@ -123,10 +125,10 @@ void            printkinit(void);
 // proc.c
 int             cpuid(void);
 void            kexit(int);
-void            kexit_group(int);
 void            linux_clear_child_tid(struct proc *);
+void            linux_wait_reset(struct proc *);
 int             kfork(void);
-int             kclone(uint64, uint64, int, uint64, uint64, uint64);
+int             kclone(uint64, uint64, uint64, uint64, uint64);
 int             linux_wait4(int, uint64, int);
 int             growproc(int);
 void            proc_mapstacks(pagetable_t);
@@ -218,6 +220,8 @@ int             copyin(pagetable_t, uint64, char *, uint64, uint64);
 int             copyinstr(pagetable_t, uint64, char *, uint64, uint64);
 int             ismapped(pagetable_t, uint64);
 uint64          vmfault(pagetable_t, uint64, uint64, int);
+// Access is one Linux protection bit: read=1, write=2, instruction=4.
+uint64          vmfault_access(pagetable_t, uint64, uint64, uint);
 
 // virtio_disk.c
 void            virtio_disk_init(void);

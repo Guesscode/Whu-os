@@ -3,8 +3,8 @@
 [讲义目录](README.md) · [上一篇：libctest 与完整提交](20-libctest-and-online-feedback.md)
 
 本讲解释[ADR 0007](../adr/0007-follow-f7ly-sequence.md)为什么选择当前的后续顺序。
-`pread`、rename、基础共享 mm、clone、sighand 与 TLS 已有实现；futex、完整线程组
-及 lwext4 可写后端仍是目标设计。最新官方成绩只查[状态表](../spec/official-test-status.md)。
+`pread`、rename、共享mm、clone、sighand与TLS已有实现；P2线程组及真正并行已完成约定验收。
+futex与lwext4可写后端仍是后续目标。最新官方成绩只查[状态表](../spec/official-test-status.md)。
 
 ## 1. libctest 是什么，为什么适合当路标
 
@@ -39,7 +39,7 @@ A 可能永远睡下去。这叫丢失唤醒。地址本身也不足以标识等
 超时、信号、退出和 unmap 会同时触碰队列，所以每一条路径都必须释放引用。
 
 当前 [sysproc.c](../../kernel/sysproc.c) 的 `clone` 接受受限的
-`CLONE_VM/FILES/FS/SIGHAND`、child-TID 生命周期 flag 和 `CLONE_SETTLS`。
+`CLONE_VM/FILES/FS/SIGHAND/THREAD`、parent/child-TID生命周期flag和`CLONE_SETTLS`。
 `set_tid_address` 登记清理地址，但退出尚无 futex 唤醒；futex 98 尚无分派。
 因此它们还不能支撑 glibc pthread 的 join/mutex 等完整同步路径。后续按
 [目标规格](../spec/next-stage-functional-contract.md)实现等待与唤醒。
@@ -58,6 +58,17 @@ A 可能永远睡下去。这叫丢失唤醒。地址本身也不足以标识等
 `ftruncate(46)` 与路径 `truncate(45)` 已支持 native/FAT 文件；native 扩展使用稀疏零区，
 FAT 按簇扩展。二者在文件仍映射时返回 `EBUSY`，只读 ext4 路径返回 `EROFS`。
 
+`mmap`写文件会先改共享内存页。仅等待日志、再向设备发送FLUSH，仍可能遗漏这些页；
+原PR #3就存在这个缺口。现在`filesync()`先按inode同步全部可能被修改的共享缓存，
+再等待日志提交、执行设备FLUSH。即使调用者没有映射，另一个进程对同一文件的修改也会被写回。
+写回期间临时保留缓存页和inode引用，防止最后一个映射退出时把数据或引用提前释放；
+这不表示并发写入能得到原子文件快照。
+
+验证时，普通read可能直接读到同一份缓存，所以“写后读一致”不能证明落盘。
+`linux_synctest prepare`让子进程保留脏映射，父进程同步后停住；停止本QEMU，
+再用同一私有可写盘启动新QEMU执行verify，才能检查冷读数据。本轮两架构正例通过，
+仅移除缓存同步的同ELF负例都真实失败；完整QEMU9清单仍718/868，旧通过项没有回退。
+
 rename 更改的是**目录中的名字映射**，不是打开文件对象的身份：
 
 ```text
@@ -75,10 +86,9 @@ WHU-OS 已有原生 rename 与真实 exe pin；[sysfile.c](../../kernel/sysfile.
 VMA 是进程记录的一段虚拟地址区间，包含权限、文件映射和偏移。
 现在 [linux_mmap.c](../../kernel/linux_mmap.c)把页表、VMA 与 brk 放在引用计数的
 `mm_context` 中。普通 fork 复制地址空间；已实现的 `CLONE_VM` 让两个 task
-**共用同一张页表和 VMA 集合**。由于 TRAPFRAME 仍位于固定虚拟地址，当前用
-公平 ticket 让共享 mm 的 task 轮流进入用户态，并在切换时重绑 TRAPFRAME；
-调度器等待 ticket 时会先释放候选 task 的 `p->lock`，取得轮次后再检查其状态，
-避免正在运行的 task 在 wait4 中检查子 task 时形成锁依赖。这提供共享语义，但还不是并行线程执行。
+**共用同一张页表和VMA集合**。早期TRAPFRAME固定在同一虚拟地址，曾用公平ticket
+让共享mm的task轮流进入用户态并重绑TRAPFRAME；等票前放开task锁，避免wait4锁环。
+P2已改为每task独立槽及VM/PT两层同步，平时允许真正并行，具体过程见第7节。
 
 ```mermaid
 flowchart LR
@@ -87,25 +97,14 @@ flowchart LR
     M --> P["物理页和文件映射引用"]
 ```
 
-因此先让 mm 有明确的引用和同步，再为每个 task 建独立 trapframe 与内核栈；
-`CLONE_SETTLS` 会为子 task 设置架构 TP，但这不等同于实现 `CLONE_THREAD`、
-TGID、完整 libc TLS 生命周期或并行用户态执行。当前共享 sighand 也只在
+因此先让mm有明确的引用和同步，再为每个task建独立trapframe与内核栈；
+`CLONE_SETTLS`只设置架构TP，线程组和并行由P2的其他实际路径共同完成，
+完整libc线程等待还依赖P3。共享sighand只在
 `CLONE_VM` 组合下开放，signal mask 仍属于每个 task。`munmap` 或 `mprotect` 改 PTE 后，还要让
 另一 CPU 确认 TLB 失效，才能回收旧物理页；只在本 CPU 刷新不够。
 共享 files/fs/sighand 又带来 fd、cwd 与信号对象的最后引用问题；这些上下文现已
 有引用生命周期，exec 的 sighand 替换也只在成功提交时生效。
 这些稳定后，futex 才能安全地把等待者绑定到正确的 task/mm。
-
-线程组的信号也分两个层次：`kill(tgid, sig)`面对整个进程，内核先选择一个未屏蔽信号的成员；
-如果大家都屏蔽它，信号留在组pending里，之后由解除屏蔽的成员接收。task退出前会把尚未交付的
-进程来源信号迁回组pending，避免线程退出吞掉进程信号。SIGKILL终止全组；默认停止信号要等所有
-成员停止后才向父进程报告一次，SIGCONT再恢复全组。这里不能把“共用 sighand”误解为“所有信号状态
-都共用”：mask仍是task私有，futex等待与pthread join还没有实现。
-
-多成员 `exec` 也必须把“准备新镜像”和“替换整个线程组”分开。现在路径、参数或ELF本身有错误时，
-先返回对应错误；有效候选准备完成后，由于可恢复静止和 `de_thread` 尚未实现，返回 `EAGAIN` 并丢弃候选，
-旧组继续运行。不能先杀掉其他线程，再发现写回或候选准备失败；只有所有可能失败的准备都完成后，
-才可以进入不可逆的组身份移交。
 
 F7LY 的历史中先出现 futex 初稿，随后调整文件表、共享 VMA 和 clone；
 其早期 clone 提交明确写着 untest。我们参考其发现的问题与推进方向，
@@ -148,3 +147,31 @@ F7LY 的 fs2 曾先加入大量 lwext4 源码，下一提交才加入 VFS 适配
 标出“单 task 独占 mm”的前提。未来实现每一批后，按[目标规格](../spec/next-stage-functional-contract.md)
 和[代码计划](../plans/f7ly-followup-implementation.md)核对真实代码与测试；
 本讲里的目标不能提前读成当前能力。
+
+## 7. P2线程组怎样工作
+
+G1把“一个进程的号码”和“当前执行任务的号码”分开；P2继续让多个task加入同一个组。
+`getpid()`读组TGID，`gettid()`读成员TID。每个成员仍有自己的内核栈、trapframe和TLS，
+mm、文件表、cwd和信号处置则各自按clone flag共享引用。普通fork仍创建独立组。
+
+可以把组看成一本成员登记簿：创建中的候选、活成员、正在离开CPU的成员分别计数。
+创建不是分配完页就直接运行，还要复查组是否已开始exec或退出。raw `exit(93)`只退当前成员，
+`exit_group(94)`固定整个组的退出原因；leader先退保留等待锚点，父进程要等所有成员真正
+离开CPU后才能wait成功。同组成员能wait普通子进程，wait不承担pthread join。
+
+exec先做新镜像，再让旧成员在没有文件/管道等锁的安全返回点停住。文件写回检查失败时
+恢复旧组；通过所有可失败准备后才终止旧成员。退出清TID可能再次改动文件SHARED页，
+所以提交后还要覆盖写回已经预检的现有块。另一个组也可能共享旧mm，而且已经在内核里
+准备退出；暂停用户执行拦不住它的清零。内核因此记录复制序号，写回后发现序号改变就重刷，
+确认稳定后在同一页表锁内减少live并处理最后映射，防止清零漏在两步之间。
+非leader成功exec会取得原TGID对应的可见TID，
+内部cookie和trapframe物理槽保持稳定，睡眠锁的拥有者身份因此不会混淆。
+
+真正并行还需要保护页表。现在每个task有自己的supervisor trapframe虚拟槽；VM事务
+只在修改映射时暂时暂停用户执行，平时允许多个CPU同时运行同一mm。逐页用户复制用短PT锁，
+不等可睡眠VM锁，避免持pipe/inode锁的复制与文件写回互相等待。撤映射须等远端TLB确认
+以后才释放页。验证同时检查纯用户互相依赖的多轮握手和旧串行版本负对照，不能只看四核启动。
+
+本节描述已完成的P2实现，具体验收覆盖见[计划](../plans/f7ly-followup-implementation.md)和
+[测试表](../spec/official-test-status.md)。clear-TID的真实清零已接通，futex唤醒、robust、
+取消内部信号和原pthread join仍归P3；raw线程探针通过不等于原pthread用例全部通过。

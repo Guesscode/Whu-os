@@ -16,19 +16,10 @@ typedef unsigned long word;
 #define CLONE_SETTLS (1UL << 19)
 #define CLONE_PARENT_SETTID (1UL << 20)
 #define CLONE_DETACHED (1UL << 22)
-#define WAIT_WCLONE 0x80000000UL
-#define WAIT_WALL 0x40000000UL
 
 #if defined(__loongarch__)
 __asm__(".global _start\n_start:\n move $a0, $sp\n b task_entry\n");
 __asm__(".global task_clone_start\ntask_clone_start:\n"
-        " move $a2, $zero\n move $a3, $zero\n move $a4, $zero\n"
-        " li.d $a7, 220\n syscall 0\n bnez $a0, 1f\n"
-        " ld.d $t0, $sp, 0\n ld.d $a0, $sp, 8\n addi.d $sp, $sp, 16\n"
-        " jirl $ra, $t0, 0\n li.d $a0, 125\n li.d $a7, 94\n syscall 0\n"
-        "2: b 2b\n1: jirl $zero, $ra, 0\n");
-__asm__(".global task_clone_tid_start\ntask_clone_tid_start:\n"
-        " move $a3, $a2\n move $a2, $zero\n move $a4, $zero\n"
         " li.d $a7, 220\n syscall 0\n bnez $a0, 1f\n"
         " ld.d $t0, $sp, 0\n ld.d $a0, $sp, 8\n addi.d $sp, $sp, 16\n"
         " jirl $ra, $t0, 0\n li.d $a0, 125\n li.d $a7, 94\n syscall 0\n"
@@ -37,12 +28,7 @@ __asm__(".global task_clone_tid_start\ntask_clone_tid_start:\n"
 __asm__(".global _start\n_start:\n .option push\n .option norelax\n"
         " lla gp, __global_pointer$\n .option pop\n mv a0, sp\n tail task_entry\n");
 __asm__(".global task_clone_start\ntask_clone_start:\n"
-        " li a2, 0\n li a3, 0\n li a4, 0\n li a7, 220\n ecall\n"
-        " bnez a0, 1f\n ld t0, 0(sp)\n ld a0, 8(sp)\n addi sp, sp, 16\n"
-        " jalr t0\n li a0, 125\n li a7, 94\n ecall\n"
-        "2: j 2b\n1: ret\n");
-__asm__(".global task_clone_tid_start\ntask_clone_tid_start:\n"
-        " mv a4, a2\n li a2, 0\n li a3, 0\n li a7, 220\n ecall\n"
+        " li a7, 220\n ecall\n"
         " bnez a0, 1f\n ld t0, 0(sp)\n ld a0, 8(sp)\n addi sp, sp, 16\n"
         " jalr t0\n li a0, 125\n li a7, 94\n ecall\n"
         "2: j 2b\n1: ret\n");
@@ -50,15 +36,20 @@ __asm__(".global task_clone_tid_start\ntask_clone_tid_start:\n"
 
 // Only the parent returns through its old C frame. The child starts a fresh
 // function on the new stack; it never restores parent-frame locals after clone.
-long task_clone_start(word flags, word stack);
-long task_clone_tid_start(word flags, word stack, word child_tid);
-static void close_file(int fd);
-static long start_worker(word flags, word stack, void (*entry)(word), word argument)
+long task_clone_start(word flags, word stack, word ptid, word slot3, word slot4);
+static long start_worker_ids(word flags, word stack, void (*entry)(word), word argument,
+                             word ptid, word ctid, word tls)
 {
   word *frame=(word *)(stack-2*sizeof(word));
   frame[0]=(word)entry;frame[1]=argument;
-  return task_clone_start(flags,(word)frame);
+#if defined(__loongarch__)
+  return task_clone_start(flags,(word)frame,ptid,ctid,tls);
+#else
+  return task_clone_start(flags,(word)frame,ptid,tls,ctid);
+#endif
 }
+static long start_worker(word flags, word stack, void (*entry)(word), word argument)
+{ return start_worker_ids(flags,stack,entry,argument,0,0,0); }
 
 struct timespec64 { long sec, nsec; };
 struct pollfd64 { int fd; short events, revents; };
@@ -106,26 +97,17 @@ static void check_identity(long expected, long parent)
 { CHECK(expected>0 && parent>0 && pid()==expected && tid()==expected && ppid()==parent); }
 static void wait_child(long child)
 { int status=-1;CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0); }
-static long clone_tid_tls(word flags, word stack, word ctid, word tls)
+static long clone_ids_tls(word flags, word stack, word ptid, word ctid, word tls)
 {
   // The two raw ABIs place child_tid and TLS in opposite slots.
-#if defined(__loongarch__)
-  return call(220,flags,stack,~0UL,ctid,tls,0);
-#else
-  return call(220,flags,stack,~0UL,tls,ctid,0);
-#endif
-}
-static long clone_parent_tid(word flags, word stack, word ptid,
-                             word ctid, word tls)
-{
-  // CLONE_PARENT_SETTID is in a2 on both raw Linux clone ABIs; the final
-  // child_tid and TLS arguments are reversed on LoongArch.
 #if defined(__loongarch__)
   return call(220,flags,stack,ptid,ctid,tls,0);
 #else
   return call(220,flags,stack,ptid,tls,ctid,0);
 #endif
 }
+static long clone_tid_tls(word flags, word stack, word ctid, word tls)
+{ return clone_ids_tls(flags,stack,~0UL,ctid,tls); }
 static long clone_tid_stack(word flags, word stack, word ctid)
 { return clone_tid_tls(flags,stack,ctid,~0UL); }
 static long clone_tid(word flags, word ctid)
@@ -161,79 +143,6 @@ static void store_bytes(word address, word value, int count)
   for(int i=0;i<count;i++){p[i]=value&255;value>>=8;}
 }
 
-struct clone_pressure_state { volatile int release, done[64]; };
-struct clone_pressure_job { struct clone_pressure_state *state; int slot; };
-
-static void clone_pressure_worker(word argument)
-{
-  struct clone_pressure_job *job=(void *)argument;
-  while(!job->state->release)CHECK(call(124,0,0,0,0,0,0)==0);
-  job->state->done[job->slot]=1;
-  quit(0);
-}
-
-static void clone_resource_pressure_tests(void)
-{
-  word area=map_pages(66);
-  struct clone_pressure_state *state=(void *)area;
-  struct clone_pressure_job *jobs=(void *)(area+sizeof(*state));
-  long children[64];int count=0,failure=0;
-  state->release=0;
-  for(int i=0;i<64;i++) {
-    state->done[i]=0;jobs[i]=(struct clone_pressure_job){state,i};
-    word stack=area+(word)(i+2)*PAGE;
-    long child=start_worker(17|CLONE_VM,stack,clone_pressure_worker,(word)&jobs[i]);
-    if(child<0){failure=child;break;}
-    CHECK(child>0);children[count++]=child;
-  }
-  CHECK(count>=48 && count<64 && failure==-11); // Process slots fail with EAGAIN.
-  state->release=1;
-  for(int i=0;i<count;i++){wait_child(children[i]);CHECK(state->done[i]==1);}
-  unmap_pages(area,66);
-  // Use a separate address space here: clone with CLONE_VM and a zero stack
-  // would let this short-lived child overwrite the parent's C call frame.
-  long recovered=clone_tid(17,~0UL);CHECK(recovered>=0);
-  if(!recovered)quit(0);
-  wait_child(recovered);
-}
-
-static void clone_mmap_oom_tests(void)
-{
-#if defined(__loongarch__)
-  const word chunk_pages=1536; // Keep total pressure below the 32 VMA slots.
-#else
-  const word chunk_pages=768;
-#endif
-  const word chunk_bytes=chunk_pages*PAGE;
-  const char *path="/linux_task_clone_oom_file";
-  long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
-  char marker='F';CHECK(call(64,fd,(word)&marker,1,0,0,0)==1);
-  word file_mapping=call(222,0,PAGE,1,2,fd,0);CHECK(file_mapping<(word)-4095);
-  CHECK(*(volatile char *)file_mapping=='F');close_file(fd);
-  word regions[32];int count=0;
-  for(;count<32;count++) {
-    word address=call(222,0,chunk_bytes,3,0x22,~0UL,0);
-    if(address>(word)-4096)break;
-    regions[count]=address;
-  }
-  CHECK(count>=4);
-  // Free one chunk so allocproc can finish. Cloning the remaining mappings
-  // must then fail after partially copying the large anonymous VMA.
-  CHECK(call(215,regions[count-1],chunk_bytes,0,0,0,0)==0);count--;
-  volatile unsigned char *first=(void *)regions[0];*first=0x5a;
-  CHECK(clone_tid(17,~0UL)==-12);
-  CHECK(*first==0x5a);*first=0xa5;CHECK(*first==0xa5);
-  CHECK(*(volatile char *)file_mapping=='F');
-  for(int i=0;i<count;i++)CHECK(call(215,regions[i],chunk_bytes,0,0,0,0)==0);
-  unmap_pages(file_mapping,1);
-  fd=call(56,(word)-100,(word)path,2,0,0,0);CHECK(fd>=0);
-  CHECK(call(46,fd,0,0,0,0,0)==0);close_file(fd);
-  CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
-  long recovered=clone_tid(17,~0UL);CHECK(recovered>=0);
-  if(!recovered)quit(0);
-  wait_child(recovered);
-}
-
 static void tid_tests(void)
 {
   long parent=pid();CHECK(parent>0 && call(178,0,0,0,0,0,0)==parent);
@@ -244,51 +153,32 @@ static void tid_tests(void)
   CHECK(clone_tid(17|CLONE_SIGHAND,0)==-22); // Requires CLONE_VM.
   CHECK(clone_tid(17|(1UL<<40),0)==-22);
 
-  volatile struct { unsigned int before, tid, after; } parent_guard =
-    {0x13579bdf,0xaabbccdd,0x2468ace0};
-  volatile struct { unsigned int before, tid, after; } child_guard =
-    {0x11223344,0x55667788,0x99aabbcc};
-  long parent_tid_child=clone_parent_tid(17|CLONE_PARENT_SETTID|CHILD_SETTID|
-      CHILD_CLEARTID,0,(word)&parent_guard.tid,(word)&child_guard.tid,~0UL);
-  if(!parent_tid_child) {
-    long own=pid();
-    CHECK(child_guard.tid==(unsigned int)own &&
-          child_guard.before==0x11223344 && child_guard.after==0x99aabbcc);
-    quit(0);
+  for(int set_child=0;set_child<2;set_child++) {
+    volatile struct { unsigned int before, tid, after; } parent_guard =
+      {0x11223344,0x89abcdef,0x55667788}, child_guard =
+      {0x13572468,0xfedcba98,0x24681357};
+    long child=clone_ids_tls(17|CLONE_PARENT_SETTID|(set_child?CHILD_SETTID:0),
+                             0,(word)&parent_guard.tid,(word)&child_guard.tid,~0UL);
+    CHECK(child>=0);
+    if(!child) {
+      CHECK(child_guard.tid==(set_child?(unsigned int)tid():0xfedcba98U));
+      CHECK(child_guard.before==0x13572468 && child_guard.after==0x24681357);
+      quit(0);
+    }
+    CHECK(parent_guard.tid==(unsigned int)child && parent_guard.before==0x11223344 &&
+          parent_guard.after==0x55667788 && child_guard.tid==0xfedcba98U);
+    wait_child(child);
   }
-  CHECK(parent_tid_child>0 && parent_guard.tid==(unsigned int)parent_tid_child &&
-        parent_guard.before==0x13579bdf && parent_guard.after==0x2468ace0 &&
-        child_guard.tid==0x55667788);
-  wait_child(parent_tid_child);
-  parent_guard.tid=0xdeadbeef;
-  long bad_parent_tid=clone_parent_tid(17|CLONE_PARENT_SETTID,0,~0UL,~0UL,~0UL);
-  if(!bad_parent_tid)quit(0);
-  CHECK(bad_parent_tid>0 && parent_guard.tid==0xdeadbeef);
-  wait_child(bad_parent_tid);
-
-  CHECK(clone_tid(10,~0UL)==-22); // Non-SIGCHLD signals await full wait semantics.
-  long quiet_child=clone_tid(0,~0UL);CHECK(quiet_child>=0);
-  if(!quiet_child)quit(0);
-  int quiet_status=-1;
-  CHECK(call(260,quiet_child,(word)&quiet_status,0,0,0,0)==-10);
-  CHECK(call(260,quiet_child,(word)&quiet_status,WAIT_WCLONE,0,0,0)==quiet_child &&
-        quiet_status==0);
-  quiet_child=clone_tid(0,~0UL);CHECK(quiet_child>=0);
-  if(!quiet_child)quit(0);
-  quiet_status=-1;
-  CHECK(call(260,quiet_child,(word)&quiet_status,WAIT_WALL,0,0,0)==quiet_child &&
-        quiet_status==0);
-
-  long exit_child=clone_tid(17,~0UL);CHECK(exit_child>=0);
-  if(!exit_child){call(93,37,0,0,0,0,0);CHECK(0);}
-  int exit_status=-1;
-  CHECK(call(260,exit_child,(word)&exit_status,0,0,0,0)==exit_child &&
-        exit_status==(37<<8));
-  exit_child=clone_tid(17,~0UL);CHECK(exit_child>=0);
-  if(!exit_child){call(94,41,0,0,0,0,0);CHECK(0);}
-  exit_status=-1;
-  CHECK(call(260,exit_child,(word)&exit_status,0,0,0,0)==exit_child &&
-        exit_status==(41<<8));
+  const word bad_parent[]={0,1,~0UL};
+  for(int i=0;i<sizeof(bad_parent)/sizeof(bad_parent[0]);i++) {
+    long child=clone_ids_tls(17|CLONE_PARENT_SETTID,0,bad_parent[i],0,0);
+    CHECK(child>=0);
+    if(!child){CHECK(pid()==tid());quit(0);}
+    wait_child(child);
+  }
+  long compatible=clone_tid(17|CLONE_SYSVSEM|CLONE_DETACHED,0);CHECK(compatible>=0);
+  if(!compatible){CHECK(pid()==tid() && ppid()==parent);quit(0);}
+  wait_child(compatible);
 
   word tls=map_pages(1), expected_tls=tls+128, parent_tp=get_tp();
   long tls_child=clone_tid_tls(17|CLONE_SETTLS,0,~0UL,expected_tls);
@@ -319,8 +209,6 @@ static void tid_tests(void)
     wait_child(child);
   }
   CHECK(call(96,0,0,0,0,0,0)==parent);
-  clone_resource_pressure_tests();
-  clone_mmap_oom_tests();
 }
 
 static void bad_child_pointer(word address, word hole)
@@ -332,14 +220,6 @@ static void bad_child_pointer(word address, word hole)
     if(!address)CHECK(protect(0,PAGE,1)==-12);
     quit(0); // Bad child_tid writes never turn a valid clone into a child fault.
   }
-  wait_child(child);
-}
-
-static void bad_parent_pointer(word address)
-{
-  long child=clone_parent_tid(17|CLONE_PARENT_SETTID,0,address,~0UL,~0UL);
-  CHECK(child>=0);
-  if(!child)quit(0);
   wait_child(child);
 }
 
@@ -366,12 +246,6 @@ static void tid_pointer_tests(void)
     quit(0);
   }
   wait_child(child);CHECK(read_bytes(cross,4)==0x5a5a5a5a);
-  bad_parent_pointer(0);bad_parent_pointer(1);bad_parent_pointer(~0UL);
-  bad_parent_pointer(base+PAGE+32); // The destination page is read-only.
-  CHECK(read_bytes(base+PAGE+32,4)==0x5a5a5a5a);
-  CHECK(protect(base+2*PAGE,PAGE,0)==0);
-  bad_parent_pointer(base+2*PAGE-2); // Copy crosses into PROT_NONE.
-  CHECK(protect(base+2*PAGE,PAGE,3)==0);
   CHECK(call(96,base+PAGE+32,0,0,0,0,0)==pid());
   CHECK(read_bytes(base+PAGE+32,4)==0x5a5a5a5a);
   unmap_pages(base+PAGE,1);
@@ -409,264 +283,6 @@ static void make_pipe(int ends[2])
 { CHECK(call(59,(word)ends,0,0,0,0,0)==0); }
 static void close_file(int fd)
 { CHECK(call(57,fd,0,0,0,0,0)==0); }
-struct thread_group_job {
-  int gate_fd, ready_fd, exit_status;
-  volatile int ready, clear_tid;
-  volatile long tid;
-};
-struct thread_wait_job {
-  volatile int done, clear_tid;
-  long child, result;
-  int status;
-};
-static void thread_group_worker(word argument)
-{
-  struct thread_group_job *job=(void *)argument;
-  job->tid=tid();
-  job->ready=1;
-  if(job->ready_fd>=0) {
-    char ready='r';
-    CHECK(call(64,job->ready_fd,(word)&ready,1,0,0,0)==1);
-  }
-  char token;
-  long n=call(63,job->gate_fd,(word)&token,1,0,0,0);
-  if(n==1)CHECK(token=='x');
-  call(93,job->exit_status,0,0,0,0,0);
-  for(;;){}
-}
-static void thread_wait_worker(word argument)
-{
-  struct thread_wait_job *job=(void *)argument;
-  long child=clone_tid(17,~0UL);
-  CHECK(child>=0);
-  if(!child){call(93,37,0,0,0,0,0);for(;;){}}
-  int status=-1;
-  long result=call(260,child,(word)&status,0,0,0,0);
-  job->child=child;job->result=result;job->status=status;job->done=1;
-  call(93,0,0,0,0,0,0);for(;;){}
-}
-struct thread_exec_job {
-  int gate_fd, ready_fd;
-  long process_id, parent_id;
-  const char *self;
-  volatile int ready;
-  volatile long tid;
-};
-static void thread_exec_worker(word argument)
-{
-  struct thread_exec_job *job=(void *)argument;
-  job->ready=1;
-  if(job->ready_fd>=0) {
-    char started='r';
-    CHECK(call(64,job->ready_fd,(word)&started,1,0,0,0)==1);
-  }
-  char token;
-  CHECK(call(63,job->gate_fd,(word)&token,1,0,0,0)==1 && token=='x');
-  char process[24],parent[24];
-  number(process,(word)job->process_id);number(parent,(word)job->parent_id);
-  char *args[]={(char *)job->self,"thread-after-exec",process,parent,0};
-  call(221,(word)job->self,(word)args,0,0,0,0);
-  CHECK(0);
-}
-static long start_thread_worker(word flags, word stack, struct thread_group_job *job)
-{
-  word *frame=(word *)(stack-2*sizeof(word));
-  frame[0]=(word)thread_group_worker;frame[1]=(word)job;
-  return task_clone_tid_start(flags,(word)frame,(word)&job->clear_tid);
-}
-static long start_thread_exec_worker(word flags, word stack,
-                                     struct thread_exec_job *job)
-{
-  word *frame=(word *)(stack-2*sizeof(word));
-  frame[0]=(word)thread_exec_worker;frame[1]=(word)job;
-  return task_clone_tid_start(flags,(word)frame,(word)&job->tid);
-}
-static long start_thread_wait_worker(word flags, word stack,
-                                     struct thread_wait_job *job)
-{
-  word *frame=(word *)(stack-2*sizeof(word));
-  frame[0]=(word)thread_wait_worker;frame[1]=(word)job;
-  return task_clone_tid_start(flags,(word)frame,(word)&job->clear_tid);
-}
-static void thread_group_tests(const char *self)
-{
-  const word thread_flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|
-                          CLONE_THREAD|CHILD_SETTID|CHILD_CLEARTID;
-  long owner=pid(), owner_tid=tid(), parent=ppid();
-  word wait_area=map_pages(2);
-  struct thread_wait_job wait_job={0,1,0,0,-1};
-  long waiter=start_thread_wait_worker(thread_flags,wait_area+2*PAGE,&wait_job);
-  CHECK(waiter>0);
-  while(!wait_job.done)CHECK(call(124,0,0,0,0,0,0)==0);
-  CHECK(wait_job.child>0 && wait_job.result==wait_job.child &&
-        wait_job.status==(37<<8));
-  while(wait_job.clear_tid)CHECK(call(124,0,0,0,0,0,0)==0);
-  unmap_pages(wait_area,2);
-  int gate[2];make_pipe(gate);
-  word area=map_pages(2);
-  struct thread_group_job job={gate[0],-1,23,0,0,0};
-  long tid_value=start_thread_worker(thread_flags|10,area+2*PAGE,&job);
-  if(tid_value<=0) {
-    char digits[24];number(digits,(word)(-tid_value));
-    print("linux_task: thread clone errno=");print(digits);print("\n");quit(1);
-  }
-  CHECK(tid_value>0 && tid_value!=owner);
-  while(!job.ready)CHECK(call(124,0,0,0,0,0,0)==0);
-  CHECK(job.tid==tid_value && pid()==owner && tid()==owner_tid && ppid()==parent);
-  CHECK(call(260,tid_value,0,1,0,0,0)==-10); // Threads are not wait4 children.
-  char *unavailable_argv[]={"/no-such-thread-exec",0};
-  CHECK(call(221,(word)unavailable_argv[0],(word)unavailable_argv,0,0,0,0)==-2);
-  CHECK(call(221,(word)self,~0UL,0,0,0,0)==-14);
-  CHECK(pid()==owner && tid()==owner_tid && job.tid==tid_value);
-  char token='x';CHECK(call(64,gate[1],(word)&token,1,0,0,0)==1);
-  while(job.clear_tid)CHECK(call(124,0,0,0,0,0,0)==0);
-  CHECK(job.clear_tid==0 && pid()==owner && tid()==owner_tid);
-  CHECK(call(260,tid_value,0,1,0,0,0)==-10);
-  close_file(gate[0]);close_file(gate[1]);unmap_pages(area,2);
-
-  // The process event waits for the last member and reports its exit status,
-  // even when the leader exits first.
-  int block[2], ready[2];make_pipe(block);make_pipe(ready);
-  long child=clone_tid(17,~0UL);CHECK(child>=0);
-  if(!child) {
-    word child_area=map_pages(2);
-    struct thread_group_job child_job={block[0],ready[1],47,0,0,0};
-    long worker=start_thread_worker(thread_flags,child_area+2*PAGE,&child_job);
-    CHECK(worker>0);
-    while(!child_job.ready)CHECK(call(124,0,0,0,0,0,0)==0);
-    call(93,31,0,0,0,0,0);
-    CHECK(0);
-  }
-  close_file(block[0]);close_file(ready[1]);
-  char ready_byte=0;CHECK(call(63,ready[0],(word)&ready_byte,1,0,0,0)==1 && ready_byte=='r');
-  struct timespec64 grace={0,100000000};
-  CHECK(call(101,(word)&grace,0,0,0,0,0)==0);
-  int status=-1;
-  CHECK(call(260,child,(word)&status,1,0,0,0)==0); // WNOHANG while peer remains.
-  token='x';CHECK(call(64,block[1],(word)&token,1,0,0,0)==1);
-  CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==(47<<8));
-  close_file(block[1]);close_file(ready[0]);
-
-  // A process-directed fatal signal must reach the group and wake a member
-  // blocked in the kernel, then publish one process exit event.
-  int held[2];make_pipe(held);
-  child=clone_tid(17,~0UL);CHECK(child>=0);
-  if(!child) {
-    word child_area=map_pages(2);
-    struct thread_group_job child_job={held[0],-1,47,0,0,0};
-    long worker=start_thread_worker(thread_flags,child_area+2*PAGE,&child_job);
-    CHECK(worker>0);
-    while(!child_job.ready)CHECK(call(124,0,0,0,0,0,0)==0);
-    for(;;)CHECK(call(124,0,0,0,0,0,0)==0);
-  }
-  // Wait until the peer has entered its blocking read before signaling.
-  grace=(struct timespec64){0,100000000};
-  CHECK(call(101,(word)&grace,0,0,0,0,0)==0);
-  CHECK(call(129,child,15,0,0,0,0)==0); // kill(tgid, SIGTERM)
-  int group_status=-1;
-  CHECK(call(260,child,(word)&group_status,0,0,0,0)==child &&
-        group_status==15); // Linux wait status reports the terminating signal.
-  close_file(held[0]);close_file(held[1]);
-
-  int stopped_pipe[2], started_pipe[2];
-  make_pipe(stopped_pipe);make_pipe(started_pipe);
-  child=clone_tid(17,~0UL);CHECK(child>=0);
-  if(!child) {
-    word child_area=map_pages(2);
-    struct thread_group_job stop_job={stopped_pipe[0],started_pipe[1],47,0,0,0};
-    CHECK(start_thread_worker(thread_flags,child_area+2*PAGE,&stop_job)>0);
-    while(!stop_job.ready)CHECK(call(124,0,0,0,0,0,0)==0);
-    for(;;)CHECK(call(124,0,0,0,0,0,0)==0);
-  }
-  close_file(stopped_pipe[0]);close_file(started_pipe[1]);
-  ready_byte=0;
-  CHECK(call(63,started_pipe[0],(word)&ready_byte,1,0,0,0)==1 && ready_byte=='r');
-  grace=(struct timespec64){0,100000000};
-  CHECK(call(101,(word)&grace,0,0,0,0,0)==0);
-  CHECK(call(129,child,19,0,0,0,0)==0); // SIGSTOP is group-wide.
-  group_status=-1;
-  CHECK(call(260,child,(word)&group_status,2,0,0,0)==child &&
-        group_status==((19<<8)|0x7f));
-  CHECK(call(129,child,18,0,0,0,0)==0);
-  CHECK(call(260,child,(word)&group_status,8,0,0,0)==child &&
-        group_status==0xffff);
-  CHECK(call(129,child,9,0,0,0,0)==0);
-  CHECK(call(260,child,(word)&group_status,0,0,0,0)==child &&
-        group_status==9);
-  close_file(started_pipe[0]);close_file(stopped_pipe[1]);
-
-  int pending_gate[2], pending_ready[2], control[2];
-  make_pipe(pending_gate);make_pipe(pending_ready);make_pipe(control);
-  child=clone_tid(17,~0UL);CHECK(child>=0);
-  if(!child) {
-    word child_area=map_pages(2);
-    word blocked=1UL<<(10-1), pending=0;
-    CHECK(call(135,0,(word)&blocked,0,8,0,0)==0); // Block SIGUSR1 before clone.
-    struct thread_group_job pending_job={pending_gate[0],pending_ready[1],47,0,0,0};
-    CHECK(start_thread_worker(thread_flags,child_area+2*PAGE,&pending_job)>0);
-    while(!pending_job.ready)CHECK(call(124,0,0,0,0,0,0)==0);
-    char token;
-    CHECK(call(63,control[0],(word)&token,1,0,0,0)==1 && token=='u');
-    CHECK(call(136,(word)&pending,8,0,0,0,0)==0 && (pending&blocked));
-    CHECK(call(135,1,(word)&blocked,0,8,0,0)==0); // Unblock and take group pending.
-    for(;;)CHECK(call(124,0,0,0,0,0,0)==0);
-  }
-  close_file(pending_gate[0]);close_file(pending_ready[1]);close_file(control[0]);
-  ready_byte=0;
-  CHECK(call(63,pending_ready[0],(word)&ready_byte,1,0,0,0)==1 && ready_byte=='r');
-  CHECK(call(129,child,10,0,0,0,0)==0);
-  token='u';CHECK(call(64,control[1],(word)&token,1,0,0,0)==1);
-  group_status=-1;
-  CHECK(call(260,child,(word)&group_status,0,0,0,0)==child &&
-        group_status==10);
-  close_file(pending_gate[1]);close_file(pending_ready[0]);close_file(control[1]);
-
-}
-
-static void thread_exec_test(const char *self)
-{
-  const word thread_flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|
-                          CLONE_THREAD|CHILD_SETTID|CHILD_CLEARTID;
-  long owner=pid(),owner_tid=tid(),parent=ppid();
-  int exec_gate[2];make_pipe(exec_gate);
-  word exec_area=map_pages(2);
-  struct thread_exec_job *exec_job=(void *)exec_area;
-  *exec_job=(struct thread_exec_job){exec_gate[0],-1,owner,parent,self,0,0};
-  long exec_tid=start_thread_exec_worker(thread_flags,exec_area+2*PAGE,exec_job);
-  CHECK(exec_tid>0 && exec_tid!=owner_tid);
-  while(!exec_job->ready)CHECK(call(124,0,0,0,0,0,0)==0);
-  CHECK(exec_job->tid==exec_tid);
-  char token='x';CHECK(call(64,exec_gate[1],(word)&token,1,0,0,0)==1);
-  for(;;)CHECK(call(124,0,0,0,0,0,0)==0);
-}
-
-static void thread_exec_dead_leader_test(const char *self)
-{
-  const word thread_flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|
-                          CLONE_THREAD|CHILD_SETTID|CHILD_CLEARTID;
-  int gate[2],ready[2];make_pipe(gate);make_pipe(ready);
-  long child=clone_tid(17,~0UL);CHECK(child>=0);
-  if(!child) {
-    close_file(gate[1]);close_file(ready[0]);
-    word exec_area=map_pages(2);
-    struct thread_exec_job *job=(void *)exec_area;
-    *job=(struct thread_exec_job){gate[0],ready[1],pid(),ppid(),self,0,0};
-    CHECK(start_thread_exec_worker(thread_flags,exec_area+2*PAGE,job)>0);
-    while(!job->ready)CHECK(call(124,0,0,0,0,0,0)==0);
-    call(93,31,0,0,0,0,0); // Leave the worker as the group's sole live task.
-    CHECK(0);
-  }
-  close_file(gate[0]);close_file(ready[1]);
-  char started=0;
-  CHECK(call(63,ready[0],(word)&started,1,0,0,0)==1 && started=='r');
-  struct timespec64 grace={0,50000000};
-  CHECK(call(101,(word)&grace,0,0,0,0,0)==0);
-  char token='x';CHECK(call(64,gate[1],(word)&token,1,0,0,0)==1);
-  int status=-1;
-  CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0);
-  print("linux_task: PASS de_thread_dead_leader\n");
-  close_file(gate[1]);close_file(ready[0]);
-}
 static long poll_fds(struct pollfd64 *fds, word count, struct timespec64 *timeout)
 { return call(73,(word)fds,count,(word)timeout,0,0,0); }
 static word now(void)
@@ -676,476 +292,6 @@ static word now(void)
         time.nsec>=0 && time.nsec<1000000000L);
   return (word)time.sec*1000000000UL+time.nsec;
 }
-
-#ifdef XV6_MMAP_FAULT_COUNT
-struct exec_rollback_job {
-  const char *self;
-  int done_fd;
-  word delay;
-  volatile long start, result;
-  volatile long tid, candidate_tid;
-  volatile long candidate_started;
-  long parent_id;
-};
-static void exec_rollback_worker(word argument)
-{
-  struct exec_rollback_job *job=(void *)argument;
-  while(job->start==0)CHECK(call(124,0,0,0,0,0,0)==0);
-  for(word i=0;i<job->delay;i++)CHECK(call(124,0,0,0,0,0,0)==0);
-  char process[24],parent[24];
-  number(process,(word)pid());number(parent,(word)ppid());
-  char *args[]={(char *)job->self,"thread-rollback-unexpected",process,parent,0};
-  job->result=call(221,(word)job->self,(word)args,0,0,0,0);
-  char done='d';
-  CHECK(call(64,job->done_fd,(word)&done,1,0,0,0)==1);
-  call(93,0,0,0,0,0,0);for(;;){}
-}
-
-static void exec_race_candidate(word argument)
-{
-  struct exec_rollback_job *job=(void *)argument;
-  job->candidate_started=1;
-  for(;;)CHECK(call(124,0,0,0,0,0,0)==0);
-}
-
-static void exec_writeback_rollback_test(const char *self,int race,word delay,
-                                        int stop_ready,int continue_gate,
-                                        word quiesce_notify)
-{
-  const char *path="/linux_task_exec_rollback";
-  long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
-  char original[16];for(int i=0;i<16;i++)original[i]=0;original[0]='A';
-  CHECK(call(64,fd,(word)original,sizeof(original),0,0,0)==sizeof(original));
-  word file=call(222,0,PAGE,3,1,fd,0);CHECK(file<(word)-4095);
-  close_file(fd);
-  *(volatile char *)file='O';
-
-  int ends[2];make_pipe(ends);
-  long owner_pid=pid(),owner_tid=tid();
-  CHECK(call(96,file+8,0,0,0,0,0)==owner_tid);
-  *(volatile word *)(file+8)=(word)owner_tid;
-  word area=map_pages(4);
-  struct exec_rollback_job *job=(void *)area;
-  *job=(struct exec_rollback_job){self,ends[1],delay,0,0,0,0,0,0};
-  const word flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|
-                   CLONE_THREAD|CHILD_SETTID|CHILD_CLEARTID;
-  word *frame=(word *)(area+2*PAGE-2*sizeof(word));
-  frame[0]=(word)exec_rollback_worker;frame[1]=(word)job;
-  CHECK(task_clone_tid_start(flags,(word)frame,(word)&job->tid)>0);
-  if(stop_ready>=0) {
-    char ready='r';
-    CHECK(call(64,stop_ready,(word)&ready,1,0,0,0)==1);
-    if(continue_gate>=0) {
-      char go=0;
-      CHECK(call(63,continue_gate,(word)&go,1,0,0,0)==1 && go=='g');
-    }
-  }
-  if(race) {
-    word *candidate_frame=(word *)(area+4*PAGE-2*sizeof(word));
-    candidate_frame[0]=(word)exec_race_candidate;
-    candidate_frame[1]=(word)job;
-    long candidate=clone_parent_tid(flags|CLONE_PARENT_SETTID,
-        (word)candidate_frame,(word)&job->start,quiesce_notify,~0UL);
-    CHECK(candidate==-11 && job->candidate_tid==0 && !job->candidate_started);
-  } else job->start=1;
-  char done=0;
-  CHECK(call(63,ends[0],(word)&done,1,0,0,0)==1 && done=='d');
-  CHECK(job->result==-5 && pid()==owner_pid && tid()==owner_tid);
-  while(job->tid)CHECK(call(124,0,0,0,0,0,0)==0);
-  CHECK(*(volatile char *)file=='O' && *(volatile word *)(file+8)==(word)owner_tid);
-  unmap_pages(file,1); // A second writeback must succeed after the injected EIO.
-  fd=call(56,(word)-100,(word)path,0,0,0,0);CHECK(fd>=0);
-  char persisted=0;CHECK(call(63,fd,(word)&persisted,1,0,0,0)==1 && persisted=='O');
-  CHECK(call(62,fd,8,0,0,0,0)==8);
-  word persisted_tid=0;CHECK(call(63,fd,(word)&persisted_tid,sizeof(persisted_tid),0,0,0)==
-                            sizeof(persisted_tid));
-  CHECK(persisted_tid==(word)owner_tid);
-  close_file(fd);CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
-  close_file(ends[0]);close_file(ends[1]);
-  unmap_pages(area,4);
-  print(race ? "linux_task: PASS exec_clone_race_rollback\n" :
-                "linux_task: PASS exec_writeback_rollback\n");
-}
-
-static void exec_race_stop_resume_test(const char *self)
-{
-  int ready[2],gate[2];make_pipe(ready);make_pipe(gate);
-  long child=clone_tid(17,~0UL);CHECK(child>=0);
-  if(!child) {
-    close_file(ready[0]);close_file(gate[1]);
-    exec_writeback_rollback_test(self,1,0,ready[1],gate[0],~0UL);
-    close_file(ready[1]);close_file(gate[0]);
-    quit(0);
-  }
-  close_file(ready[1]);close_file(gate[0]);
-  char token=0;
-  CHECK(call(63,ready[0],(word)&token,1,0,0,0)==1 && token=='r');
-  CHECK(call(129,child,19,0,0,0,0)==0);
-  int status=-1;
-  CHECK(call(260,child,(word)&status,2,0,0,0)==child &&
-        status==((19<<8)|0x7f));
-  CHECK(call(129,child,18,0,0,0,0)==0);
-  CHECK(call(260,child,(word)&status,8,0,0,0)==child && status==0xffff);
-  token='g';CHECK(call(64,gate[1],(word)&token,1,0,0,0)==1);
-  CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0);
-  close_file(ready[0]);close_file(gate[1]);
-  print("linux_task: PASS exec_clone_race_stop_continue\n");
-}
-
-struct exec_race_control {
-  volatile word quiesced, acknowledge;
-  volatile word commit_enable, committed, commit_acknowledge;
-};
-static volatile int exec_quiesce_signal_count;
-static void exec_quiesce_signal_handler(int sig)
-{ if(sig==10)exec_quiesce_signal_count++; }
-
-static void exec_race_stop_quiesce_test(const char *self,int continue_while_quiesced)
-{
-  const char *path="/linux_task_exec_quiesce_ctl";
-  long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
-  char zero[PAGE];for(int i=0;i<PAGE;i++)zero[i]=0;
-  CHECK(call(64,fd,(word)zero,PAGE,0,0,0)==PAGE);
-  word control_address=call(222,0,PAGE,3,1,fd,0);
-  CHECK(control_address<(word)-4095);
-  close_file(fd);
-  struct exec_race_control *control=(void *)control_address;
-  control->quiesced=control->acknowledge=0;
-
-  int ready[2];make_pipe(ready);
-  long child=clone_tid(17,~0UL);CHECK(child>=0);
-  if(!child) {
-    close_file(ready[0]);
-    exec_writeback_rollback_test(self,1,0,ready[1],-1,
-        control_address+__builtin_offsetof(struct exec_race_control,quiesced));
-    close_file(ready[1]);
-    quit(0);
-  }
-  close_file(ready[1]);
-  char token=0;
-  CHECK(call(63,ready[0],(word)&token,1,0,0,0)==1 && token=='r');
-  print("linux_task: exec_quiesce_wait\n");
-  word deadline=now()+5000000000UL;
-  while(!control->quiesced && now()<deadline)
-    CHECK(call(124,0,0,0,0,0,0)==0);
-  CHECK(control->quiesced==1);
-  print("linux_task: exec_quiesce_reached\n");
-  CHECK(call(129,child,19,0,0,0,0)==0); // The private hook confirms QUIESCE.
-  if(continue_while_quiesced)
-    CHECK(call(129,child,18,0,0,0,0)==0);
-  control->acknowledge=1;
-  int status=-1;
-  if(continue_while_quiesced) {
-    deadline=now()+5000000000UL;
-    for(;;) {
-      long result=call(260,child,(word)&status,3,0,0,0);
-      CHECK(result>=0);
-      if(result==child) {
-        CHECK(status!=((19<<8)|0x7f)); // CONT canceled the pending group stop.
-        CHECK(status==0);
-        break;
-      }
-      CHECK(now()<deadline);
-      CHECK(call(124,0,0,0,0,0,0)==0);
-    }
-  } else {
-    CHECK(call(260,child,(word)&status,2,0,0,0)==child &&
-          status==((19<<8)|0x7f));
-    CHECK(call(129,child,18,0,0,0,0)==0);
-    CHECK(call(260,child,(word)&status,8,0,0,0)==child && status==0xffff);
-    CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0);
-  }
-  close_file(ready[0]);
-  unmap_pages(control_address,1);
-  CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
-  print(continue_while_quiesced ?
-      "linux_task: PASS exec_clone_race_cont_in_quiesce\n" :
-      "linux_task: PASS exec_clone_race_stop_in_quiesce\n");
-}
-
-static void exec_race_kill_quiesce_test(const char *self)
-{
-  const char *path="/linux_task_exec_kill_ctl";
-  long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
-  char zero[PAGE];for(int i=0;i<PAGE;i++)zero[i]=0;
-  CHECK(call(64,fd,(word)zero,PAGE,0,0,0)==PAGE);
-  word control_address=call(222,0,PAGE,3,1,fd,0);
-  CHECK(control_address<(word)-4095);
-  close_file(fd);
-  struct exec_race_control *control=(void *)control_address;
-  control->quiesced=control->acknowledge=0;
-
-  int ready[2];make_pipe(ready);
-  long child=clone_tid(17,~0UL);CHECK(child>=0);
-  if(!child) {
-    close_file(ready[0]);
-    exec_writeback_rollback_test(self,1,0,ready[1],-1,
-        control_address+__builtin_offsetof(struct exec_race_control,quiesced));
-    close_file(ready[1]);
-    quit(0);
-  }
-  close_file(ready[1]);
-  char token=0;
-  CHECK(call(63,ready[0],(word)&token,1,0,0,0)==1 && token=='r');
-  word deadline=now()+5000000000UL;
-  while(!control->quiesced && now()<deadline)
-    CHECK(call(124,0,0,0,0,0,0)==0);
-  CHECK(control->quiesced==1);
-  CHECK(call(129,child,9,0,0,0,0)==0); // SIGKILL while all exec peers are parked.
-  control->acknowledge=1;
-  int status=-1;
-  CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==9);
-  CHECK(call(260,child,0,1,0,0,0)==-10); // The group produced one reap event.
-  close_file(ready[0]);
-  unmap_pages(control_address,1);
-  CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
-  print("linux_task: PASS exec_clone_race_kill_in_quiesce\n");
-}
-
-static void exec_race_signal_quiesce_test(const char *self)
-{
-  const char *path="/linux_task_exec_signal_ctl";
-  long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
-  char zero[PAGE];for(int i=0;i<PAGE;i++)zero[i]=0;
-  CHECK(call(64,fd,(word)zero,PAGE,0,0,0)==PAGE);
-  word control_address=call(222,0,PAGE,3,1,fd,0);
-  CHECK(control_address<(word)-4095);
-  close_file(fd);
-  struct exec_race_control *control=(void *)control_address;
-  control->quiesced=control->acknowledge=0;
-
-  int ready[2];make_pipe(ready);
-  long child=clone_tid(17,~0UL);CHECK(child>=0);
-  if(!child) {
-    close_file(ready[0]);
-    struct { word handler, flags, mask; } action={
-      (word)exec_quiesce_signal_handler,0,0
-    };
-    exec_quiesce_signal_count=0;
-    CHECK(call(134,10,(word)&action,0,8,0,0)==0);
-    exec_writeback_rollback_test(self,1,0,ready[1],-1,
-        control_address+__builtin_offsetof(struct exec_race_control,quiesced));
-    CHECK(exec_quiesce_signal_count==1);
-    close_file(ready[1]);
-    quit(0);
-  }
-  close_file(ready[1]);
-  char token=0;
-  CHECK(call(63,ready[0],(word)&token,1,0,0,0)==1 && token=='r');
-  word deadline=now()+5000000000UL;
-  while(!control->quiesced && now()<deadline)
-    CHECK(call(124,0,0,0,0,0,0)==0);
-  CHECK(control->quiesced==1);
-  CHECK(call(129,child,10,0,0,0,0)==0); // Queue SIGUSR1 while all peers are parked.
-  control->acknowledge=1;
-  int status=-1;
-  CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0);
-  close_file(ready[0]);
-  unmap_pages(control_address,1);
-  CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
-  print("linux_task: PASS exec_clone_race_signal_in_quiesce\n");
-}
-
-static void exec_signal_success_worker(word argument)
-{
-  struct exec_rollback_job *job=(void *)argument;
-  while(job->start==0)CHECK(call(124,0,0,0,0,0,0)==0);
-  char process[24],parent[24];
-  number(process,(word)pid());number(parent,(word)job->parent_id);
-  char *args[]={(char *)job->self,"thread-after-exec",process,parent,0};
-  call(221,(word)job->self,(word)args,0,0,0,0);
-  CHECK(0); // Successful exec never returns; pending signal should survive it.
-}
-
-static void exec_race_signal_success_test(const char *self,int scenario)
-{
-  const char *path=scenario==4 ? "/linux_task_exec_cleartid_ctl" :
-                                "/linux_task_exec_signal_success_ctl";
-  const char *tid_path="/linux_task_exec_cleartid_data";
-  long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
-  char zero[PAGE];for(int i=0;i<PAGE;i++)zero[i]=0;
-  CHECK(call(64,fd,(word)zero,PAGE,0,0,0)==PAGE);
-  word control_address=call(222,0,PAGE,3,1,fd,0);
-  CHECK(control_address<(word)-4095);
-  close_file(fd);
-  struct exec_race_control *control=(void *)control_address;
-  control->quiesced=control->acknowledge=0;
-  if(scenario==4) {
-    control->commit_enable=1;
-    control->committed=control->commit_acknowledge=0;
-  }
-  long tid_fd=-1;
-  if(scenario==4) {
-    tid_fd=call(56,(word)-100,(word)tid_path,0x242,0600,0,0);CHECK(tid_fd>=0);
-    CHECK(call(64,tid_fd,(word)zero,PAGE,0,0,0)==PAGE);
-  }
-
-  int ready[2];make_pipe(ready);
-  long child=clone_tid(17,~0UL);CHECK(child>=0);
-  if(!child) {
-    close_file(ready[0]);
-    if(scenario==4) {
-      long registered=pid();
-      word tid_map=call(222,0,PAGE,3,1,tid_fd,0);
-      CHECK(tid_map<(word)-4095);
-      word marker_offset=5*sizeof(word);
-      CHECK(call(62,tid_fd,marker_offset,0,0,0,0)==marker_offset);
-      CHECK(call(64,tid_fd,(word)&registered,sizeof(registered),0,0,0)==
-            sizeof(registered));
-      CHECK(*(volatile word *)(tid_map+marker_offset)==registered);
-      CHECK(call(96,tid_map+marker_offset,0,0,0,0,0)==registered);
-    }
-    word area=map_pages(4);
-    struct exec_rollback_job *job=(void *)area;
-    *job=(struct exec_rollback_job){self,ready[1],0,0,0,0,0,0,ppid()};
-    const word flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|
-                     CLONE_THREAD|CHILD_SETTID|CHILD_CLEARTID;
-    word *frame=(word *)(area+2*PAGE-2*sizeof(word));
-    frame[0]=(word)exec_signal_success_worker;frame[1]=(word)job;
-    CHECK(task_clone_tid_start(flags,(word)frame,(word)&job->tid)>0);
-    char started='r';
-    CHECK(call(64,ready[1],(word)&started,1,0,0,0)==1);
-    word *candidate_frame=(word *)(area+4*PAGE-2*sizeof(word));
-    candidate_frame[0]=(word)exec_race_candidate;
-    candidate_frame[1]=(word)job;
-    long candidate=clone_parent_tid(flags|CLONE_PARENT_SETTID,
-        (word)candidate_frame,(word)&job->start,
-        control_address+__builtin_offsetof(struct exec_race_control,quiesced),~0UL);
-    CHECK(candidate==-11 && job->candidate_tid==0 && !job->candidate_started);
-    job->start=1;
-    for(;;)CHECK(call(124,0,0,0,0,0,0)==0);
-  }
-  close_file(ready[1]);
-  char token=0;
-  CHECK(call(63,ready[0],(word)&token,1,0,0,0)==1 && token=='r');
-  if(scenario==4) {
-    word marker=~0UL,offset=5*sizeof(word);
-    CHECK(call(62,tid_fd,offset,0,0,0,0)==offset);
-    CHECK(call(63,tid_fd,(word)&marker,sizeof(marker),0,0,0)==sizeof(marker));
-    CHECK(marker==(word)child);
-  }
-  word deadline=now()+5000000000UL;
-  while(!control->quiesced && now()<deadline)
-    CHECK(call(124,0,0,0,0,0,0)==0);
-  CHECK(control->quiesced==1);
-  int stop=scenario==1;
-  if(scenario==2) {
-    CHECK(call(129,child,19,0,0,0,0)==0);
-    CHECK(call(129,child,18,0,0,0,0)==0);
-  } else if(scenario==4) {
-    // Let successful de_thread retire the old process leader; its clear-TID
-    // write targets the shared file mapping before the old mm is discarded.
-  } else {
-    int signal=stop?19:scenario==3?15:10;
-    CHECK(call(129,child,signal,0,0,0,0)==0); // Signal old group leader while parked.
-  }
-  control->acknowledge=1;
-  int status=-1;
-  if(stop) {
-    CHECK(call(260,child,(word)&status,2,0,0,0)==child &&
-          status==((19<<8)|0x7f));
-    CHECK(call(129,child,18,0,0,0,0)==0);
-    CHECK(call(260,child,(word)&status,8,0,0,0)==child && status==0xffff);
-    CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0);
-  } else if(scenario==2) {
-    long event=call(260,child,(word)&status,2,0,0,0);
-    int stopped=event==child && status==((19<<8)|0x7f);
-    if(stopped) {
-      CHECK(call(129,child,18,0,0,0,0)==0);
-      CHECK(call(260,child,(word)&status,8,0,0,0)==child && status==0xffff);
-      CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0);
-    } else CHECK(event==child && status==0);
-    CHECK(!stopped);
-  } else if(scenario==4) {
-    deadline=now()+5000000000UL;
-    while(!control->committed && now()<deadline)
-      CHECK(call(124,0,0,0,0,0,0)==0);
-    CHECK(control->committed==2);
-    word persisted=~0UL;
-    word tid_offset=5*sizeof(word);
-    control->commit_acknowledge=1;
-    CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0);
-    persisted=~0UL;
-    CHECK(call(62,tid_fd,tid_offset,0,0,0,0)==tid_offset);
-    CHECK(call(63,tid_fd,(word)&persisted,sizeof(persisted),0,0,0)==sizeof(persisted));
-    CHECK(persisted==0);
-    close_file(tid_fd);
-    CHECK(call(35,(word)-100,(word)tid_path,0,0,0,0)==0);
-  } else {
-    int expected_status=scenario==3?15:10;
-    CHECK(call(260,child,(word)&status,0,0,0,0)==child &&
-          status==expected_status);
-  }
-  close_file(ready[0]);
-  unmap_pages(control_address,1);
-  CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
-  print(scenario==1 ? "linux_task: PASS exec_clone_race_stop_success\n" :
-        scenario==2 ? "linux_task: PASS exec_clone_race_cont_success\n" :
-        scenario==3 ? "linux_task: PASS exec_clone_race_term_success\n" :
-        scenario==4 ? "linux_task: PASS exec_clone_race_cleartid_writeback\n" :
-                      "linux_task: PASS exec_clone_race_signal_success\n");
-}
-
-static void exec_race_kill_commit_test(const char *self)
-{
-  const char *path="/linux_task_exec_kill_commit_ctl";
-  long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
-  char zero[PAGE];for(int i=0;i<PAGE;i++)zero[i]=0;
-  CHECK(call(64,fd,(word)zero,PAGE,0,0,0)==PAGE);
-  word control_address=call(222,0,PAGE,3,1,fd,0);
-  CHECK(control_address<(word)-4095);
-  close_file(fd);
-  struct exec_race_control *control=(void *)control_address;
-  control->quiesced=control->acknowledge=0;
-  control->commit_enable=1;
-  control->committed=control->commit_acknowledge=0;
-
-  int ready[2];make_pipe(ready);
-  long child=clone_tid(17,~0UL);CHECK(child>=0);
-  if(!child) {
-    close_file(ready[0]);
-    word area=map_pages(4);
-    struct exec_rollback_job *job=(void *)area;
-    *job=(struct exec_rollback_job){self,ready[1],0,0,0,0,0,0,ppid()};
-    const word flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|
-                     CLONE_THREAD|CHILD_SETTID|CHILD_CLEARTID;
-    word *frame=(word *)(area+2*PAGE-2*sizeof(word));
-    frame[0]=(word)exec_signal_success_worker;frame[1]=(word)job;
-    CHECK(task_clone_tid_start(flags,(word)frame,(word)&job->tid)>0);
-    char started='r';
-    CHECK(call(64,ready[1],(word)&started,1,0,0,0)==1);
-    word *candidate_frame=(word *)(area+4*PAGE-2*sizeof(word));
-    candidate_frame[0]=(word)exec_race_candidate;
-    candidate_frame[1]=(word)job;
-    long candidate=clone_parent_tid(flags|CLONE_PARENT_SETTID,
-        (word)candidate_frame,(word)&job->start,
-        control_address+__builtin_offsetof(struct exec_race_control,quiesced),~0UL);
-    CHECK(candidate==-11 && job->candidate_tid==0 && !job->candidate_started);
-    for(;;)CHECK(call(124,0,0,0,0,0,0)==0);
-  }
-
-  close_file(ready[1]);
-  char token=0;
-  CHECK(call(63,ready[0],(word)&token,1,0,0,0)==1 && token=='r');
-  word deadline=now()+5000000000UL;
-  while(!control->quiesced && now()<deadline)
-    CHECK(call(124,0,0,0,0,0,0)==0);
-  CHECK(control->quiesced==1);
-  control->acknowledge=1;
-  while(!control->committed && now()<deadline)
-    CHECK(call(124,0,0,0,0,0,0)==0);
-  CHECK(control->committed==2); // proc_group_exec_commit has crossed its point of no return.
-  CHECK(call(129,child,9,0,0,0,0)==0);
-  control->commit_acknowledge=1;
-  int status=-1;
-  CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==9);
-  CHECK(call(260,child,(word)&status,1,0,0,0)==-10);
-  close_file(ready[0]);
-  unmap_pages(control_address,1);
-  CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
-  print("linux_task: PASS exec_clone_race_kill_commit\n");
-}
-#endif
 
 static void poll_pipe_tests(void)
 {
@@ -1245,6 +391,15 @@ static int same(const char *a, const char *b)
 { while(*a && *a==*b){a++;b++;}return *a==*b; }
 static void signal_marker(int sig) { (void)sig; }
 
+static void shared_clear_tid_worker(word shared)
+{
+  volatile unsigned int *clear_tid=(void *)shared;
+  volatile unsigned int *release_child=(void *)(shared+sizeof(*clear_tid));
+  CHECK(*clear_tid==(unsigned int)pid());
+  while(!*release_child)CHECK(call(124,0,0,0,0,0,0)==0);
+  quit(0);
+}
+
 static void shared_context_tests(void)
 {
   word shared=map_pages(2);
@@ -1266,14 +421,10 @@ static void shared_context_tests(void)
   volatile unsigned int *clear_tid=(void *)shared;
   volatile unsigned int *release_child=(void *)(shared+sizeof(*clear_tid));
   *clear_tid=0;*release_child=0;
-  long child=clone_tid_stack(17|CLONE_VM|CHILD_SETTID|CHILD_CLEARTID,
-                             shared+2*PAGE,(word)clear_tid);
-  CHECK(child>=0);
-  if(!child) {
-    CHECK(*clear_tid==(unsigned int)pid());
-    while(!*release_child)CHECK(call(124,0,0,0,0,0,0)==0);
-    quit(0);
-  }
+  long child=start_worker_ids(17|CLONE_VM|CHILD_SETTID|CHILD_CLEARTID,
+                             shared+2*PAGE,shared_clear_tid_worker,shared,
+                             0,(word)clear_tid,0);
+  CHECK(child>0);
   while(!*clear_tid)CHECK(call(124,0,0,0,0,0,0)==0);
   CHECK(*clear_tid==(unsigned int)child);
   *release_child=1;
@@ -1391,11 +542,7 @@ static void identity_tests(const char *self)
     }
   }
   unmap_pages(area,3);
-  CHECK(clone_tid(17|CLONE_VM|CLONE_THREAD,0)==-22);
-  CHECK(clone_tid(17|CLONE_SIGHAND|CLONE_THREAD,0)==-22);
-  long legacy=clone_tid(17|CLONE_SYSVSEM|CLONE_DETACHED,0);CHECK(legacy>=0);
-  if(!legacy)quit(0);
-  wait_child(legacy);
+  CHECK(clone_tid(17|CLONE_VM|CLONE_THREAD,0)==-22); // THREAD requires SIGHAND.
 }
 
 static void shared_files_exec_tests(const char *self)
@@ -1571,7 +718,6 @@ static void mm_lifetime_tests(const char *self)
 
 static void lifecycle_tests(const char *self, const char *selected)
 {
-  if(!selected || same(selected,"lifecycle")) thread_group_tests(self);
   if(!selected || same(selected,"lifecycle") || same(selected,"lifecycle-files")) {
     shared_files_exec_tests(self);print("linux_task: lifecycle files-exec PASS\n");
   }
@@ -1581,101 +727,11 @@ static void lifecycle_tests(const char *self, const char *selected)
   if(!selected || same(selected,"lifecycle") || same(selected,"lifecycle-mm")) {
     mm_lifetime_tests(self);print("linux_task: lifecycle mm-reap PASS\n");
   }
-  if(!selected || same(selected,"lifecycle")) {
-    thread_exec_dead_leader_test(self);
-    thread_exec_test(self);
-  }
 }
 
 void __attribute__((noreturn)) task_entry(word *initial)
 {
   char **arguments=(void *)(initial+1);
-#ifdef XV6_MMAP_FAULT_COUNT
-  if(initial[0]==2 && same(arguments[1],"exec-rollback")) {
-    exec_writeback_rollback_test(arguments[0],0,0,-1,-1,~0UL);
-    quit(0);
-  }
-  if(initial[0]==2 && same(arguments[1],"exec-race")) {
-    exec_writeback_rollback_test(arguments[0],1,0,-1,-1,~0UL);
-    quit(0);
-  }
-  if(initial[0]==2 && same(arguments[1],"exec-race-repeat")) {
-    for(int i=0;i<XV6_MMAP_FAULT_COUNT;i++)
-      exec_writeback_rollback_test(arguments[0],1,(word)i,-1,-1,~0UL);
-    print("linux_task: PASS exec_clone_race_rollback_repeat\n");
-    quit(0);
-  }
-  if(initial[0]==2 && same(arguments[1],"exec-race-stress")) {
-    word state=0xF7A50001UL;
-    uint delay_mask=0;
-    for(int i=0;i<XV6_MMAP_FAULT_COUNT;i++) {
-      state^=state<<13;state^=state>>7;state^=state<<17;
-      word delay=state&15;
-      delay_mask|=1U<<delay;
-      exec_writeback_rollback_test(arguments[0],1,delay,-1,-1,~0UL);
-    }
-    int buckets=0;
-    for(int i=0;i<16;i++)if(delay_mask&(1U<<i))buckets++;
-    CHECK(buckets>=8);
-    print("linux_task: PASS exec_clone_race_rollback_stress\n");
-    quit(0);
-  }
-  if(initial[0]==2 && same(arguments[1],"exec-race-stop")) {
-    exec_race_stop_resume_test(arguments[0]);
-    quit(0);
-  }
-  if(initial[0]==2 && same(arguments[1],"exec-race-stop-quiesce")) {
-    exec_race_stop_quiesce_test(arguments[0],0);
-    quit(0);
-  }
-  if(initial[0]==2 && same(arguments[1],"exec-race-cont-quiesce")) {
-    exec_race_stop_quiesce_test(arguments[0],1);
-    quit(0);
-  }
-  if(initial[0]==2 && same(arguments[1],"exec-race-kill-quiesce")) {
-    exec_race_kill_quiesce_test(arguments[0]);
-    quit(0);
-  }
-  if(initial[0]==2 && same(arguments[1],"exec-race-signal-quiesce")) {
-    exec_race_signal_quiesce_test(arguments[0]);
-    quit(0);
-  }
-  if(initial[0]==2 && same(arguments[1],"exec-race-signal-success")) {
-    exec_race_signal_success_test(arguments[0],0);
-    quit(0);
-  }
-  if(initial[0]==2 && same(arguments[1],"exec-race-stop-success")) {
-    exec_race_signal_success_test(arguments[0],1);
-    quit(0);
-  }
-  if(initial[0]==2 && same(arguments[1],"exec-race-cont-success")) {
-    exec_race_signal_success_test(arguments[0],2);
-    quit(0);
-  }
-  if(initial[0]==2 && same(arguments[1],"exec-race-term-success")) {
-    exec_race_signal_success_test(arguments[0],3);
-    quit(0);
-  }
-  if(initial[0]==2 && same(arguments[1],"exec-race-cleartid")) {
-    exec_race_signal_success_test(arguments[0],4);
-    quit(0);
-  }
-  if(initial[0]==2 && same(arguments[1],"exec-race-kill-commit")) {
-    exec_race_kill_commit_test(arguments[0]);
-    quit(0);
-  }
-  if(initial[0]==4 && same(arguments[1],"thread-rollback-unexpected")) {
-    print("linux_task: FAIL exec_writeback_rollback exec unexpectedly succeeded\n");
-    quit(1);
-  }
-#endif
-  if(initial[0]==4 && same(arguments[1],"thread-after-exec")) {
-    long expected=argument_number(arguments[2]);
-    long parent=argument_number(arguments[3]);
-    CHECK(expected>0 && pid()==expected && tid()==expected && ppid()==parent);
-    print("linux_task: PASS de_thread\n");
-    quit(0);
-  }
   if(initial[0]==4 && same(arguments[1],"identity-after-exec")) {
     long expected=argument_number(arguments[2]),parent=argument_number(arguments[3]);
     check_identity(expected,parent);

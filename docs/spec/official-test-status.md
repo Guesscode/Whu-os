@@ -1,10 +1,13 @@
 # 官方测试集最新通过情况
 
-维护日期：2026-11-17（Asia/Singapore）；最近内核实测：2026-11-17。
+维护日期：2026-11-17（Asia/Shanghai）；最近内核实测：2026-11-17。
 用户确认服务器与本地使用相同测试集；环境、源码绑定和原评分器仍需分别核对。
 **当前完整libctest未全通过，线上最新回执仍为587分。**
-本轮G1已接入单成员组与稳定task身份，证据E68；完整多成员组及futex仍未支持。
-QEMU10.0.2与9.2.1均已完成本轮平台回归，与各自E66旧PASS逐项对照零退化。
+原PR #3已在P2基线上修复并合入`xv6-test`，交付提交`aa26609`。
+最新完整实测为快照J（E71）的QEMU9.2.1串行平台：718/868，150个真实FAIL保留，
+相对E70的1252个原身份及原评分断言均零退化、零增益。每项原5秒预算保持，未拼接窄测成绩。
+按用户要求，本轮新增验证仅使用QEMU9；10.0.2数据保留为E70历史，不代表新源码已验证。
+历史首轮超时及LA137失败的首因仍未证实；本轮未将它们改写成已修复。futex仍归P3。
 
 ## 最新本地结果
 
@@ -12,12 +15,12 @@ RV=RISC-V，LA=LoongArch。每个组合为一架构×一libc，各套件单位�
 
 | 测试集 / 单位 | RV musl | RV glibc | LA musl | LA glibc | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| basic / 32程序、102原断言 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | 两版平台及原评分重放，E68 |
-| BusyBox / 55条原记录 | 完整55条+语义通过 | 同左 | 同左 | 同左 | E68；本轮原评分各54/55，见下文 |
-| Lua / 9脚本 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | 两版平台，E68 |
-| libctest平台10.0.2 / static107+dynamic110 | 192/217 | 154/217 | 192/217 | 154/217 | E68；692通过/176失败/0未运行，旧PASS零退化 |
-| libctest平台9.2.1 / 同上 | 192/217 | 154/217 | 192/217 | 154/217 | E68；692通过/176失败/0未运行，旧PASS零退化 |
-| libcbench / 27项多项基准 | 未通过：15项输出计时，12项子进程访问故障；parent exit 0 | 未通过：set_robust_list/tgkill缺失并有子进程fault；parent exit 0 | 未通过：多个子进程fault；parent exit 0 | 未通过：set_robust_list缺失并有子进程fault；parent exit 0 | E69，官方二进制原样直接运行；不计完整套件通过 |
+| basic / 32程序、102原断言 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | QEMU9平台及原评分重放，E71 |
+| BusyBox / 55条原记录 | 完整55条+语义通过 | 同左 | 同左 | 同左 | E71；原评分各54/55，见下文 |
+| Lua / 9脚本 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | QEMU9平台，E71 |
+| libctest平台9.2.1 / static107+dynamic110 | 205/217 | 154/217 | 205/217 | 154/217 | E71；完整718通过/150失败/0未运行，较E70逐身份零退化 |
+| 历史libctest平台10.0.2 / 同上 | 205/217 | 154/217 | 205/217 | 154/217 | E70旧快照；本轮未运行，不计J的新验收 |
+| libcbench / 1次多项基准 | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | iozone / 8次工具调用 | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | lmbench / 24次顶层调用 | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | UnixBench / 27次调用 | 未运行 | 未运行 | 未运行 | 未运行 | — |
@@ -26,17 +29,22 @@ RV=RISC-V，LA=LoongArch。每个组合为一架构×一libc，各套件单位�
 | cyclictest / 4场景+hackbench | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | LTP / musl2820、glibc2840候选普通文件 | 未运行 | 未运行 | 未运行 | 未运行 | 候选含辅助程序，非有效用例分母 |
 
-本轮两版平台均1CPU/1GiB，
+本轮QEMU9平台两架构均1CPU/1GiB，
 官方盘x0/原生辅助盘x1、无输入执行后关机。不同轮不拼成最好成绩。
-原shell/launcher0及harness通过不等于功能通过；两版平台严格CLI均保留1。
+原shell/launcher0及harness通过不等于功能通过；本轮严格CLI保留1。
 旧独立full（E55）为QEMU10.0.2、1CPU、RV128MiB/LA256MiB，四组合为192/154/192/153，
 合691/868；本轮未重跑该独立配置，不把平台成绩回填为新独立full结果。
 
 ### 剩余失败与评分差异
 
-musl每组合25失败=23线程/futex+2socket；glibc通常63失败=25线程/futex、4额外futex
+最新J与I相同，musl每组合12项FAIL，包含取消、robust、cond_smasher、socket和动态TLS；
+每架构13个原musl身份由FAIL转PASS是P2既有增益，非本轮文件修复带来；完整pthread/futex仍未实现。
+G1时musl每组合25失败=23线程/TLS/futex+2socket；S时glibc的63失败=25线程/futex、4额外futex
 消费者、2socket、24libc契约差异、6locale资源/libc、2会话模型。用户将线程/futex/robust/
-取消与socket留到下一阶段；仍执行原清单并计真实失败，未跳过。
+取消与socket的完整模型留到后续阶段；仍执行原清单并计真实失败，未跳过。
+首轮I在此基础上还有setvbuf的2/1个超时；同环境I/S原5秒冷暖窄对照12/12通过（2.321—3.189秒）。
+随后固定I源码、原预算和资源，单工作负载串行完成两版原完整清单，均718通过；原超时未回填。
+首轮full曾与压力回归并发，尚未通过profile证实其超时原因。
 
 历史独立LA glibc dynamic printf_fmt_g_zeros、旧平台9.2.1 RV glibc dynamic setvbuf_unget
 各有一次原5秒timeout。E66平台9.2.1的后者通过，比更早轮多1个PASS；
@@ -53,9 +61,103 @@ gconv数据与真实futex98缺口分开；daemon_failure同时涉及setsid157和
 参考libctest每组合220身份，盘仅217，缺static crypt/pleval、dynamic crypt；不补造。
 BusyBox55记录含提示及重复命令，原wrapper未记录的逐命令exit仍未知；参考评分期待盘中
 没有的busybox kill 10，故各54/55。补充false/追加/后台/回收语义另计。
-本轮原参考评分器从完整原字节日志重放，两版均1352：basic408+BusyBox216+Lua36+libctest692。
-E66的两版重放也均为1352；更早平台为10.0.2总1352、9.2.1总1351。
+J本轮完整原字节日志的参考评分器重放为1378/1544：basic408+BusyBox216+Lua36+libctest718；
+与E70 QEMU9的逐case及basic逐断言一致，原身份未删改。I历史两版完整重放也均1378。
+首轮I的10.0.2为1376、9.2.1为1377；历史S两版均1378。各批原日志与评分分别保留。
+G1及E66两版均为1352；更早平台为10.0.2总1352、9.2.1总1351。
 各批次分别记录，均不是新线上得分。
+
+## 本轮PR #3文件同步整合（E71，快照J）
+
+交付提交`aa26609`，产品243项内容及权限归档SHA-256：
+`3990322d24be92fe130580e94e775b96440f289d42c0a7e86156870dfd60c5e4`。
+原PR已合并到`xv6-test`；本轮用户明确免除队友review，保留提交历史及指定身份，本轮未强推或删除分支。
+修复跨mm的SHARED缓存同步、稀疏截断与P2无分配exec预检适配，以及只读fd/负length错误分支。
+
+所有新增实跑仅使用QEMU9.2.1及Docker镜像
+`sha256:85dec949df7cef41fd03d30c6ad69f952204540e18d2c62bced9d2e262fef12d`。
+专项为双架构4CPU、RV128MiB/LA256MiB；持久化/错误场景为4CPU/256MiB；平台为1CPU/1GiB。
+完整入口使用既有单/多核矩阵与原240秒usertests预算。源盘只读、增量四产物等价、原5秒用例预算均核验。
+
+| 验证 | 本轮实际结果 |
+| --- | --- |
+| 文件/映射/线程专项 | 两架构各16/16（含启动）；原mount/pread、跨mm同步、RO稀疏、mprotect/exec及P2线程模式 |
+| 完整入口 | 19/19；含双架构默认盘usertests、启动/服务、负例及既有性能采样，不作性能提升结论 |
+| 冷盘持久化 | 两架构通过；另一mm持有脏映射时fsync，SIGKILL本QEMU，新进程读同一私有可写盘逐字节一致 |
+| 因果负例 | 同测试ELF仅移除inode缓存同步，两架构均在预期字节断言真实FAIL并exit1；不计官方PASS |
+| FLUSH错误 | 真实QEMU blkdebug注入flush_to_disk EIO，未改内核；fsync/fdatasync均真实返回-5 |
+| 写回失败与回收 | 真实填满native盘后重复EIO/失败munmap保留内容；释放空间重试成功，Cached与临时引用回到基线 |
+| 完整平台与原评分 | 718/868 libctest、1252身份零退化/零增益；原评分1378/1544，basic各102/102、BusyBox各54/55、Lua各9/9 |
+
+持久化是QEMU进程冷重启证据，不外推主机断电；当前设备均协商FLUSH，未协商特性分支仅静态核对。
+native底层数据I/O沿用原故障模型，不能宣称所有设备错误均转errno。纯只读缓存不分配块，
+`may_dirty`是生命周期内的保守标记；同步不提供并发写的原子文件快照。
+入口旧脚本的运行时散列清单漏记未改动mkfs.c；实际tar输入包含它，冻结归档及执行前后源码绑定补齐，未伪称清单全覆盖。
+
+复现按[平台契约](platform-submission.md)选择QEMU9卷与两个二进制，并设置实际Docker客户端：
+`bash scripts/boot/docker-submission.sh <RV官方盘> <LA官方盘>`；
+专项使用`SMOKE_TEST_PROGRAMS='linux_pread linux_preadtest linux_mounttest linux_synctest linux_threadtest'`
+配合`docker-smoke.sh`、4CPU和对应只读官方盘，完整命令/资源/日志见E71收据。
+冷盘/FLUSH/ENOSPC及逐身份评分对照使用同证据目录的私有runner，未改官方盘或评分器。
+
+## 历史整合回归（E70，快照I）
+
+该历史快照242项产品源码归档SHA-256为`f158701aadb75e663b1513bf5f415d8bae17af3c73f24114833e037bc7dc861c`。
+远程清TID helper按P2合同统一用于退出和成功exec；新增68与mount专项已接入，不接入stage/p1—p6链。
+所有实跑绑定I源内容/权限、固定Docker镜像ID、CPU/RAM与真实磁盘；环境启动失败单独记录，未当内核失败。
+
+| 验证 | 本轮结果与边界 |
+| --- | --- |
+| pwrite/native/FAT/raw与原linux_task | 双架构8/8，含启动；新clear-TID子入口安全调用，原断言保留 |
+| 官方mount/umount专项 | 双架构8/8，同guest重复挂卸；不代替真实后端专项 |
+| G4/映射故障、晚清TID、PID1 | 110/110、24/24、2/2；原资源/磁盘断言保留 |
+| 同mm真正并行 | 双架构新纯版/见证均64轮且低于50ms；历史同ELF负例另列 |
+| 功能机制70项 | 同源分组复核70项通过；首轮LA137真实失败未回填，根因未证实 |
+| 默认原生/入口 | RV通过；LA原生及入口首轮均240秒超时，入口首轮18/19 |
+| LA同配置原预算复核 | 4CPU I228.873秒、S232.391秒；12CPU I221.318秒，均在240秒内通过 |
+| 完整平台 | 最新串行两版均718/868；首轮716/717另存，原5秒预算/CLI1/源盘SHA检查均保留 |
+
+LA137首轮在500ms等待后的mask/pending断言失败，初次未采到具体数值；原ELF复核、
+私有时序诊断与新跑旧S控制均未重现，不能称已修复。复测保留500ms与1.5秒原守卫。
+LA usertests首轮最后unlinkcwd已OK，但未在240秒内打印总通过；4/12CPU同预算隔离复测通过。
+输出区间与源码表明countfree的统计发布开销值得后续测量，未证明它就是首轮超时根因，未实施性能优化。
+setvbuf窄诊断之后，两版完整平台在无其他guest/build并发时串行实跑并各获718/868；
+两架构内核及辅助盘四产物与首轮I的SHA全部相同。新完整结果单列，不回填首轮FAIL。
+这些项目复核、窄诊断与官方整轮分开，不用局部PASS提高正式成绩。
+
+## 历史P2项目回归（E69，最终S）
+
+本节记录最终S的raw ABI/项目诊断，不加入上表官方分母。241项产品源码归档SHA-256为
+`b2036795de4067ec30e32f4dd41a0bbce08e3d538e38f0ea5da2fa1d7b8c676b`。
+最后三文件修复后重新运行专项、原生、入口和两版平台；没有借用B/R的通过数。
+每份诊断保留固定源码、私有补丁、实际命令和镜像ID；插桩未进入产品。
+
+| 验证项 | RISC-V | LoongArch | 证据 |
+| --- | --- | --- | --- |
+| 单/四核10模式raw线程 | 20/20模式+2启动 | 20/20模式+2启动 | E69；clone、清TID、退出、exec、耗尽、信号、VM及组统计 |
+| 同地址用户复制/撤映射竞态 | 通过 | 通过 | E69；短前缀、EFAULT及逐次字节守恒 |
+| USED发布取消与回收 | 32组/64次取消 | 32组/64次取消 | E69；空闲页/进程数稳定，三轮槽容量恢复60 |
+| 文件SHARED组exec及故障回滚 | 40/40 | 40/40 | E69；零空闲磁盘块、晚清TID、预提交EIO与尾页append |
+| 外组内核晚清TID因果对照 | 新S12/12；旧R2个真实FAIL | 新S12/12；旧R2个真实FAIL | E69；同一用户ELF、独立mm/OFD落盘读回、跨块/跨页/alias及资源恢复 |
+| FIXED三类原故障断言 | 15/15 | 15/15 | E69；各5轮，页/PTE/VMA/引用/偏移/重试断言保留 |
+| PID1非leaderexec与孤儿回收 | 通过 | 通过 | E69；最终S双架构4CPU、旧init槽复用及孤儿wait |
+| 六类等待的exec续接/真实信号/COMMIT | 单/四核通过 | 单/四核通过 | E69；原期限、remaining、mask及poll保存页回收 |
+| 同mm真正并行 | 通过 | 通过 | E69；S新纯版/见证均64轮且小于50ms，CPU/cookie/TF/CSR正确 |
+| 原133/137/prlimit/proc专项 | 4/4 | 4/4 | E69；原消费者及运行器未改，时限和load断言保留 |
+| 原生usertests | 4/8CPU通过 | 4/12CPU通过 | E69；默认盘保留writebig，完整入口19/19 |
+| 完整NX故障投递 | S通过 | 未重跑已知环境阻塞 | E69；本轮LA覆盖mapping；历史B的PNX寄存器证据另存 |
+
+功能机制统一70/70（56模式+14启动），G4/FIXED统一110/110；外组晚清TID另计24个S场景。
+旧R因果负例在资源/guards稳定后读到真实非零TID并失败，S复核copy_seq后重刷并读到0。
+并行旧75b内核约11秒的负例是历史R执行，按每架构用户ELF字节相同明确复用；S正例/见证为新跑。
+E59派生归档的tar头不同，但241项内容及权限相同，不能据此声称所有tar字节相同。
+
+旧候选保留真实失败：native收缩边界曾使lazy_copy失败，修复后按原断言通过；
+旧THREAD拒绝、OOM错误折算及exec执行者清TID预期已按冻结契约精确更新。
+历史B的LA稀疏专项初次60秒预算超时，隔离延长诊断预算后通过且空闲页64541前后一致；
+S默认原生已重新通过，未延长官方libctest的5秒预算。完整LA保护的历史B环境取证显示
+实际PC停在NX页，沿用已有PNX限制，不计S的完整NX通过；本轮LA使用现有mapping范围。
+历史mapping初跑遗漏官方盘导致资源缺失，补挂只读盘后通过；S原生也挂只读官方盘重新通过。
 
 ## 最新线上回执
 
@@ -162,172 +264,6 @@ Docker：zhouzhouyi/os-contest:20260510，ID
 旧worktree的HEAD dbf2172不包含当时未提交阶段9/10，归档manifest才是历史实测依据。
 本次发布提交见Git与交付回执；整合到主目录后不把同一证据冒充主目录新实测。
 
-### E69：libcbench 首轮诊断与 madvise(233)
-
-按官方盘核对，四份 `/musl/libcbench_testcode.sh`、`/glibc/libcbench_testcode.sh`
-均在对应 libc 目录运行 `./libc-bench`。为避开 native shell 无法 chdir 到只读 ext4
-下层目录的命名空间限制，诊断通过 `linux_run /<libc>/libc-bench` 直接执行同一份
-官方 ELF；这不是原 shell 包装器的完整成绩。官方盘以只读方式挂载，native盘为 QEMU
-snapshot；运行器要求真实 parent exit 记录，并把 child `usertrap` 列为失败。
-
-RISC-V musl 原始运行发现 syscall 233 未分派；在实现匿名私有 `MADV_DONTNEED` 零页
-语义后重跑，未再出现该 ENOSYS。该轮 27 个基准标签中 15 个输出时间，12 个子进程
-访问故障；外层程序虽然 exit 0，仍判为未通过。glibc 观察到 set_robust_list(99)、
-tgkill(131) 缺失及 `free(): invalid pointer`；LoongArch 两 libc 也有子进程访问故障，
-glibc 同样有 robust-list 缺口。对应日志：
-
-- RISC-V musl：`logs/run/smoke-docker-riscv-qemu-Kzq5GtXI/`
-- RISC-V glibc：`logs/run/smoke-docker-riscv-qemu-1ximlwN6/`
-- LoongArch musl：`logs/run/smoke-docker-loongarch-qemu-ipRJ9HUn/`
-- LoongArch glibc：`logs/run/smoke-docker-loongarch-qemu-JpgLG6rk/`
-
-新增的 `linux_vm` MADV_DONTNEED 零页断言及 `linux_vm,linux_task,usertests -q`
-双架构回归通过，日志为 `logs/run/smoke-docker-riscv-qemu-JpRiIyXt/` 和
-`logs/run/smoke-docker-loongarch-qemu-gAsa495U/`。这些结果只完成首轮定位；
-线程组、robust/futex 和完整 libcbench 验收仍未通过。
-
-### E70：G2 clone 首片回归
-
-实现`CLONE_PARENT_SETTID`父地址空间4字节写入及坏地址不阻止创建，并接受当前空sem-undo
-模型中的`CLONE_SYSVSEM`和旧式无效果`CLONE_DETACHED`；`CLONE_THREAD`仍拒绝。RISC-V与
-LoongArch的`linux_task,usertests -q`均通过。首轮失败来自新测试未在clone子进程先检查返回值0，
-修正测试分支后重跑通过。该证据仅覆盖G2首片，不代表线程组发布屏障、完整clone矩阵或G2完成。
-
-- RISC-V：`logs/run/smoke-docker-riscv-qemu-MiXYwCX4/`
-- LoongArch：`logs/run/smoke-docker-loongarch-qemu-79296oVs/`
-
-### E71：parent TID 错误地址矩阵
-
-扩充`linux_task`验证`CLONE_PARENT_SETTID`对NULL、地址1、未映射、只读页及跨入
-`PROT_NONE`页的目标均不阻止有效子进程创建；测试不依赖跨页写入的原子性。RISC-V与
-LoongArch的`linux_task,usertests -q`均通过。本项沿用E70实现，仅增加ABI边界覆盖。
-
-- RISC-V：`logs/run/smoke-docker-riscv-qemu-CIrRiaWG/`
-- LoongArch：`logs/run/smoke-docker-loongarch-qemu-ZDjYJhL2/`
-
-### E72：clone exit_signal 与 wait 类型
-
-拆分低8位`exit_signal`和clone功能flag；当前仅接受0和SIGCHLD。零信号子进程不生成SIGCHLD，
-普通wait4返回ECHILD，`__WCLONE`与`__WALL`均可回收；其他退出信号保持EINVAL。RISC-V与
-LoongArch的`linux_task,usertests -q`均通过。该结果覆盖零信号等待类别，不代表其他信号或
-`CLONE_THREAD`支持。
-
-- RISC-V：`logs/run/smoke-docker-riscv-qemu-J8LGTiqq/`
-- LoongArch：`logs/run/smoke-docker-loongarch-qemu-KEOa1jFk/`
-
-### E73：clone 进程槽高水位回收
-
-`linux_task`使用独立栈与共享mm创建至少48个并发子task（NPROC=64），持续到clone不能再创建；
-通过共享门闩让子task退出，逐一wait并核对完成标记，最后再成功创建/回收普通fork型子进程。
-RISC-V与LoongArch的`linux_task,usertests -q`均通过。它验证进程槽高水位、共享mm task退出和
-槽位复用，不是分配器故障注入；部分构造候选中的OOM引用回滚仍未验证。
-
-- RISC-V：`logs/run/smoke-docker-riscv-qemu-hFU7ThEZ/`
-- LoongArch：`logs/run/smoke-docker-loongarch-qemu-fpbEir6i/`
-
-### E74：clone EAGAIN/ENOMEM 与匿名 VMA OOM 回滚
-
-按进程槽耗尽返回EAGAIN、按task/mm资源分配失败返回ENOMEM；native fork的外部-1合同不变。
-`linux_task`保留大规模匿名源映射，在预留task初始化空间后触发fork型clone的ENOMEM，随后
-读写源映射、解除全部压力并成功重建子进程。RISC-V与LoongArch的`linux_task,usertests -q`
-均通过。此项覆盖候选mm匿名VMA复制失败及恢复；不覆盖文件VMA引用失败注入或线程组发布屏障。
-
-- RISC-V：`logs/run/smoke-docker-riscv-qemu-YrQIlYqx/`
-- LoongArch：`logs/run/smoke-docker-loongarch-qemu-FKainYNh/`
-
-### E75：候选 clone OOM 后释放文件 VMA 引用
-
-在大匿名映射之前创建并映射native文件的私有VMA。fork型clone先持有/复制该文件VMA，随后在
-匿名映射复制中返回ENOMEM。父文件映射保持有效；解除父VMA后重新打开文件并成功`ftruncate`，
-验证失败候选释放inode `mmap_refs`。RISC-V与LoongArch的`linux_task,usertests -q`均通过。
-这不覆盖ext4映射对象回收，也不验证线程组候选发布屏障。
-
-- RISC-V：`logs/run/smoke-docker-riscv-qemu-Hrg8EFYw/`
-- LoongArch：`logs/run/smoke-docker-loongarch-qemu-s5pqKapi/`
-
-### E76：G3 exit / exit_group syscall 分流首片
-
-`linux_task` 通过 raw syscall 分别让子进程以 syscall 93 `exit(37)` 与 syscall 94
-`exit_group(41)` 退出，父进程 wait4 检查状态分别为 `37<<8` 与 `41<<8`。RISC-V 与
-LoongArch 的 `linux_task,usertests -q` 均通过。当前仍拒绝 `CLONE_THREAD`，因此这只证明
-入口分流和单成员组状态，不证明同组 peer 终止、leader先退、最后成员状态或组级父事件。
-
-- RISC-V：`logs/run/smoke-docker-riscv-qemu-mYP2coWw/`
-- LoongArch：`logs/run/smoke-docker-loongarch-qemu-EGbIsNtg/`
-
-### E77：G3 组退出状态首次请求固定
-
-`kexit_group` 现只允许首次请求设置组退出状态；后续请求读取已固定状态，并据此退出，避免多个成员
-并发调用时后写状态覆盖先写状态。当前 `CLONE_THREAD` 仍关闭，因此双架构四核回归仅证明该改动编译并
-兼容现有行为，不覆盖多成员并发竞态。RISC-V 与 LoongArch 的 `linux_task,usertests -q` 均通过。
-
-- RISC-V：`logs/run/smoke-docker-riscv-qemu-4l5egy1F/`
-- LoongArch：`logs/run/smoke-docker-loongarch-qemu-GJM8MPAh/`
-
-### E78：G3 Linux 致命 task 退出接入组退出路径
-
-Linux signal 默认终止与 Linux trap 中的 `killed` 路径现在调用 `kexit_group`；组状态保存首次退出请求的
-致命信号，父进程 wait 仍可区分信号终止和普通退出。RISC-V、LoongArch 四核的
-`linux_task,linux_signaltest,usertests -q` 均通过。`CLONE_THREAD` 尚未开放，本项只验证单成员行为和
-兼容性，不证明多成员信号广播、组级pending或组级wait事件。
-
-- RISC-V：`logs/run/smoke-docker-riscv-qemu-cESkeXig/`
-- LoongArch：`logs/run/smoke-docker-loongarch-qemu-VAHuBQB7/`
-
-### E79：G3 首片多成员线程组退出、wait 与内部回收
-
-新增集成覆盖受限 `CLONE_THREAD` 创建：线程共享TGID、TID独立、exit_signal=10接受且不单独wait4；
-线程clear-TID退出清零。leader先以31退出时父进程WNOHANG仍为0，阻塞peer最后以47退出后父wait一次回收TGID且状态为`47<<8`。
-另验证leader调用`exit_group(41)`可唤醒阻塞读的peer，并只向父进程发布`41<<8`；多成员中exec返回EAGAIN保护旧组。
-四核guest的`linux_task,linux_signaltest,usertests -q`在双架构通过。该证据不覆盖进程级信号组pending/广播、
-robust/futex join、组级wait普通子进程的所有竞态或多成员exec。
-
-- RISC-V：`logs/run/smoke-docker-riscv-qemu-6HlYHvh8/`
-- LoongArch：`logs/run/smoke-docker-loongarch-qemu-SIICPMEJ/`
-
-### E80：G3 线程组定向信号首片
-
-新增`kill(tgid, SIGTERM)`集成场景：向含有阻塞读线程的线程组发送默认致命信号，
-验证线程组退出、阻塞成员被唤醒、父进程只收到一次wait事件且wait状态报告SIGTERM。
-同时回归init对默认致命信号/SIGSTOP的保护。RISC-V与LoongArch四核
-`linux_task lifecycle,linux_signaltest,usertests -q`均通过。当前普通进程定向信号只排入一个成员的task队列；
-独立组pending、待处理信号在成员退出时迁移及SIGSTOP/SIGCONT全组状态尚未验收。
-
-- RISC-V：`logs/run/smoke-docker-riscv-qemu-CntBD236/`
-- LoongArch：`logs/run/smoke-docker-loongarch-qemu-YhNKQGIO/`
-
-### E81：G3 组 pending 与 STOP/CONT 状态
-
-新增全组屏蔽SIGUSR1场景：父进程以TGID发送信号，子组通过`rt_sigpending`观察组pending，
-解除屏蔽后按预期以SIGUSR1终止；新增多成员SIGSTOP场景，wait只在全组停止后收到一个停止状态，
-SIGCONT恢复组并报告继续状态，随后SIGKILL能结束全组。双架构四核
-`linux_task lifecycle,linux_signaltest,usertests -q`通过。task退出迁移逻辑已实现，
-但没有专门制造“已选task在交付前退出”的竞态；clone与组停止交错、SIGTSTP/TTIN/TTOU handler组合及
-组级`rt_sigtimedwait`专门用例也未覆盖。
-
-- RISC-V：`logs/run/smoke-docker-riscv-qemu-BibXKEWk/`
-- LoongArch：`logs/run/smoke-docker-loongarch-qemu-NrzItud0/`
-
-### E82：G3 同组线程等待普通子进程
-
-新增集成场景由一个`CLONE_THREAD`成员创建普通子进程，再由另一个同组成员执行`wait4`并检查退出状态；
-随后等待该线程自身通过clear-TID完成退出。RISC-V与LoongArch四核
-`linux_task lifecycle,linux_signaltest,usertests -q`通过。这验证了共享父组关系的常规路径，
-不覆盖多个同组waiter竞争、leader退出/reparent交错及autoreap组合。
-
-- RISC-V：`logs/run/smoke-docker-riscv-qemu-L1rVLbrD/`
-- LoongArch：`logs/run/smoke-docker-loongarch-qemu-io4i6gO1/`
-
-### E83：G4 多成员 exec 的失败语义前置
-
-多成员线程组内验证：缺失可执行路径返回ENOENT、坏argv返回EFAULT；有效ELF完成候选镜像及共享
-files/sighand准备后返回EAGAIN，并确认TGID/TID与组成员仍存活。双架构四核
-`linux_task lifecycle,linux_signaltest,usertests -q`通过。此项仅验证拒绝前的准备和回滚；
-peer可恢复静止、成功de_thread及leader/TGID移交仍未实现。
-
-- RISC-V：`logs/run/smoke-docker-riscv-qemu-8UvRnHXz/`
-- LoongArch：`logs/run/smoke-docker-loongarch-qemu-ZaU8SNiU/`
-
 ## 项目回归与证据入口
 
 本轮E66：双架构4CPU的`linux_task lifecycle`、`linux_fd`、`linux_vm`、`linux_signaltest`与
@@ -371,59 +307,10 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E66 | logs/run/lifecycle-evidence-o4tk4dtc/verification.json：本轮源码/补丁绑定、单/多核生命周期、入口19/19、双QEMU平台、逐身份比较及原评分器重放 |
 | E67 | logs/run/g0-contract-82sj6y4o/verification.json：四组合原ELF/库ABI矩阵、Linux参考、当前消费者、状态/引用/锁序合同；非WHU成绩 |
 | E68 | logs/run/g1-identity-ku9epbmg/verification.json：G1身份/锁/生命周期、单/多核、入口与平台回归；A/B及旧专项失败复现分别绑定 |
-| E70 | logs/run/smoke-docker-riscv-qemu-MiXYwCX4/ 与 logs/run/smoke-docker-loongarch-qemu-79296oVs/：G2首片`linux_task,usertests -q`双架构回归 |
-| E71 | logs/run/smoke-docker-riscv-qemu-CIrRiaWG/ 与 logs/run/smoke-docker-loongarch-qemu-ZDjYJhL2/：parent TID无效地址矩阵及双架构`linux_task,usertests -q` |
-| E72 | logs/run/smoke-docker-riscv-qemu-J8LGTiqq/ 与 logs/run/smoke-docker-loongarch-qemu-KEOa1jFk/：clone exit_signal与wait类型双架构集成回归 |
-| E73 | logs/run/smoke-docker-riscv-qemu-hFU7ThEZ/ 与 logs/run/smoke-docker-loongarch-qemu-fpbEir6i/：clone进程槽高水位、wait/reap与槽位复用回归 |
-| E74 | logs/run/smoke-docker-riscv-qemu-YrQIlYqx/ 与 logs/run/smoke-docker-loongarch-qemu-FKainYNh/：clone错误分级及匿名VMA OOM回滚双架构回归 |
-| E75 | logs/run/smoke-docker-riscv-qemu-Hrg8EFYw/ 与 logs/run/smoke-docker-loongarch-qemu-s5pqKapi/：候选clone在匿名VMA OOM后的native文件VMA引用释放与双架构回归 |
-| E76 | logs/run/smoke-docker-riscv-qemu-mYP2coWw/ 与 logs/run/smoke-docker-loongarch-qemu-EGbIsNtg/：G3 syscall 93/94分流、单成员退出状态及双架构`linux_task,usertests -q` |
-| E77 | logs/run/smoke-docker-riscv-qemu-4l5egy1F/ 与 logs/run/smoke-docker-loongarch-qemu-GJM8MPAh/：G3组退出状态首次请求固定改动的四核兼容性回归；不覆盖多成员竞态 |
-| E78 | logs/run/smoke-docker-riscv-qemu-cESkeXig/ 与 logs/run/smoke-docker-loongarch-qemu-VAHuBQB7/：Linux致命task退出接入`kexit_group`及四核`linux_task,linux_signaltest,usertests -q` |
-| E79 | logs/run/smoke-docker-riscv-qemu-6HlYHvh8/ 与 logs/run/smoke-docker-loongarch-qemu-SIICPMEJ/：多成员THREAD共享TGID、leader先退/末成员wait回收、exit_group唤醒peer及四核集成回归 |
-| E80 | logs/run/smoke-docker-riscv-qemu-CntBD236/ 与 logs/run/smoke-docker-loongarch-qemu-YhNKQGIO/：`kill(tgid,SIGTERM)`唤醒线程组阻塞成员、SIGTERM wait状态及双架构四核集成回归 |
-| E81 | logs/run/smoke-docker-riscv-qemu-BibXKEWk/ 与 logs/run/smoke-docker-loongarch-qemu-NrzItud0/：组pending屏蔽/查询/解除屏蔽、SIGSTOP全组停止/单次wait事件、SIGCONT恢复及SIGKILL回归 |
-| E82 | logs/run/smoke-docker-riscv-qemu-L1rVLbrD/ 与 logs/run/smoke-docker-loongarch-qemu-io4i6gO1/：同组线程等待并回收另一成员创建的普通子进程，双架构四核集成回归 |
-| E83 | logs/run/smoke-docker-riscv-qemu-8UvRnHXz/ 与 logs/run/smoke-docker-loongarch-qemu-ZaU8SNiU/：多成员exec错误分类、有效候选准备后回滚与双架构四核集成回归 |
-| E84 | logs/run/smoke-docker-riscv-qemu-k1udvzST/ 与 logs/run/smoke-docker-loongarch-qemu-yMNpRvOS/：映射写回/销毁接口拆分后的双架构四核 `linux_task,linux_signaltest,usertests -q` 兼容性回归 |
-| E85 | logs/run/smoke-docker-riscv-qemu-mVh9VkcF/ 与 logs/run/smoke-docker-loongarch-qemu-IuRPe0YP/：exec PREP发布门闩改动后的双架构四核 `linux_task,linux_signaltest,usertests -q` 兼容性回归；未覆盖定向exec/clone并发竞态 |
-| E86 | logs/run/smoke-docker-riscv-qemu-uV1dpKV8/ 与 logs/run/smoke-docker-loongarch-qemu-xapTqcfZ/：QUIESCE checkpoint/阻塞syscall重启原语后的双架构四核构建及 `linux_task,linux_signaltest,usertests -q` 兼容回归；exec尚未接入该路径 |
-| E87 | logs/run/smoke-docker-riscv-qemu-HUa0urxQ/ 与 logs/run/smoke-docker-loongarch-qemu-0yvgloKM/：非leader线程成功exec并验证TGID/TID与PPID移交，`linux_run`退出码为0；双架构四核 `linux_task,linux_signaltest,usertests -q` 集成回归 |
-| E88 | logs/run/smoke-docker-riscv-qemu-ixJgbn6k/ 与 logs/run/smoke-docker-loongarch-qemu-PlqldOdB/：线程组leader已退出后，存活非leader成功exec；验证 `de_thread_dead_leader` 标记、原父进程wait状态为0及 `linux_run` 退出码为0 |
-| E89 | logs/run/smoke-docker-riscv-qemu-xVGxOnEy/ 与 logs/run/smoke-docker-loongarch-qemu-K60lviTN/：`XV6_MMAP_FAULT=once` 私有构建注入首次共享映射写回EIO；`linux_task exec-rollback`验证exec返回EIO、peer从阻塞read恢复、旧映射可用、后续munmap写回和文件读回成功。不是产品构建测试 |
-| E90 | logs/run/smoke-docker-riscv-qemu-ORjrvrrd/ 与 logs/run/smoke-docker-loongarch-qemu-tcaTkDcQ/：当前源码注入关闭的默认构建，双架构四核 `linux_task,linux_signaltest,usertests -q` 回归 |
-| E91 | logs/run/smoke-docker-riscv-qemu-AdGIMGCx/ 与 logs/run/smoke-docker-loongarch-qemu-ewkW3SCQ/：parent-TID标记选择私有调度切点，使THREAD候选在准备完成后遇到exec PREP门闩；断言clone返回EAGAIN且候选未运行/未写child TID，exec共享映射写回注入EIO后peer恢复并保留旧组 |
-| E92 | logs/run/smoke-docker-riscv-qemu-s3V3hBm1/ 与 logs/run/smoke-docker-loongarch-qemu-mOejrRpJ/：当前源码关闭私有fault/hook的默认构建，双架构四核 `linux_task,linux_signaltest,usertests -q` 回归 |
-| E93 | logs/run/smoke-docker-riscv-qemu-f3Jf7M0P/ 与 logs/run/smoke-docker-loongarch-qemu-UIcHMXbh/：当前源码 `XV6_MMAP_FAULT=once` 私有构建重跑 `linux_run /linux_task exec-race`，双架构均输出 `PASS exec_clone_race_rollback` 且guest退出码为0；每份快照含源码SHA256、镜像ID、命令与guest结果 |
-| E94 | logs/run/smoke-docker-riscv-qemu-j7nRZI6R/ 与 logs/run/smoke-docker-loongarch-qemu-sdUM29Sh/：`XV6_MMAP_FAULT=four`私有构建重复四轮受控clone发布/exec回滚；每轮均完成EIO、候选撤销、旧组恢复、munmap及文件读回，guest退出码为0 |
-| E95 | logs/run/smoke-docker-riscv-qemu-JSzqx4Eh/ 与 logs/run/smoke-docker-loongarch-qemu-ORxrgKYp/：新私有故障模式代码对应的默认无注入双架构四核`linux_task,linux_signaltest,usertests -q`集成回归 |
-| E96 | logs/run/smoke-docker-riscv-qemu-Z8WQQy55/ 与 logs/run/smoke-docker-loongarch-qemu-7qI0u8fu/：固定seed伪随机yield延迟（0—15次、至少8档）下16轮受控exec/clone发布竞态与写回EIO回滚；两架构guest均以0退出，每轮验证候选不发布、旧组恢复、文件读回与映射清理 |
-| E97 | logs/run/smoke-docker-riscv-qemu-ayEf0s04/ 与 logs/run/smoke-docker-loongarch-qemu-Fm3AVl2H/：E96代码后的默认无注入双架构四核`linux_task,linux_signaltest,usertests -q`集成回归 |
-| E98 | logs/run/smoke-docker-riscv-qemu-HGi8EffG/ 与 logs/run/smoke-docker-loongarch-qemu-oGNFyOJA/：多成员子组中exec worker就绪后，外部父进程触发SIGSTOP并收WUNTRACED事件、SIGCONT并收WCONTINUED事件，再放行exec/clone写回失败回滚竞态；双架构guest通过。STOP/CONT不在QUIESCE内部并发注入 |
-| E99 | logs/run/smoke-docker-riscv-qemu-M7kNwPKj/ 与 logs/run/smoke-docker-loongarch-qemu-JR7f7xsK/：E98代码后的默认无注入双架构四核`linux_task,linux_signaltest,usertests -q`集成回归 |
-| E100 | logs/run/smoke-docker-riscv-qemu-VZkWSdes/ 与 logs/run/smoke-docker-loongarch-qemu-TpErIfDe/：私有QUIESCE屏障通知外部父组，父组仅在全部peer静止后发送SIGSTOP并确认；exec继续遇写回EIO、回滚并唤醒peer，随后验证WUNTRACED、SIGCONT/WCONTINUED及子组正常退出。guest日志含`exec_quiesce_reached`和`PASS exec_clone_race_stop_in_quiesce`，退出码0 |
-| E101 | logs/run/smoke-docker-riscv-qemu-ISvjQjv5/ 与 logs/run/smoke-docker-loongarch-qemu-MiuxqVZ4/：E100代码后的默认无注入双架构四核`linux_task,linux_signaltest,usertests -q`集成回归 |
-| E102 | logs/run/smoke-docker-riscv-qemu-x8NS4pTe/ 与 logs/run/smoke-docker-loongarch-qemu-5nFoDDL1/：加入私有QUIESCE barrier后的当前源码重跑16轮固定seed伪随机yield exec/clone回滚压力，两架构均覆盖至少8种延迟档位并以guest退出码0结束 |
-| E103 | logs/run/smoke-docker-riscv-qemu-I8ZCzOkp/ 与 logs/run/smoke-docker-loongarch-qemu-U8J0MoKl/：屏障确认exec仍在QUIESCE后，父进程依次发送SIGSTOP、SIGCONT，再确认并放行；`WNOHANG|WUNTRACED`轮询确认没有停止事件，写回EIO回滚后子组正常退出。guest含`PASS exec_clone_race_cont_in_quiesce`且退出码0 |
-| E104 | logs/run/smoke-docker-riscv-qemu-G3rt1xpm/ 与 logs/run/smoke-docker-loongarch-qemu-Rln4ARIb/：E103代码后的默认无注入双架构四核`linux_task,linux_signaltest,usertests -q`集成回归 |
-| E105 | logs/run/smoke-docker-riscv-qemu-kIHNTXUS/ 与 logs/run/smoke-docker-loongarch-qemu-tmLB2UgO/：仅启用QUIESCE测试屏障、不注入写回故障；全部peer静止时父进程发SIGKILL并放行exec，验证线程组以signal 9退出且只可wait/reap一次；双架构guest通过 |
-| E106 | logs/run/smoke-docker-riscv-qemu-pjrc6XeB/ 与 logs/run/smoke-docker-loongarch-qemu-ALZQBnTw/：E105代码后的默认无注入双架构四核`linux_task,linux_signaltest,usertests -q`集成回归 |
-| E107 | logs/run/smoke-docker-riscv-qemu-GY87J7Lx/ 与 logs/run/smoke-docker-loongarch-qemu-afN6JOwF/：在exec QUIESCE屏障等待外部确认时向线程组发SIGUSR1，再放行并注入exec写回EIO；失败后原自定义handler仍有效且只执行一次，被中断peer恢复，线程组正常退出；双架构guest退出0 |
-| E108 | logs/run/smoke-docker-riscv-qemu-kFhIo4eJ/ 与 logs/run/smoke-docker-loongarch-qemu-EWlJ6P6d/：E107代码后的默认无注入双架构四核`linux_task,linux_signaltest,usertests -q`集成回归 |
-| E109 | logs/run/smoke-docker-riscv-qemu-wn153rIW/ 与 logs/run/smoke-docker-loongarch-qemu-NDikec0v/：仅启用私有QUIESCE屏障的`exec-race-signal-success`；全部peer静止后向旧组leader发送SIGUSR1，非leader exec成功并退休leader，父进程最终观察到signal-10状态。两架构专项通过，guest均输出`PASS exec_clone_race_signal_success`；两份输入清单SHA-256相同，为`267e174ea6c4d57216ed2cdd490b5085fb2d6b63d70a9b60d9da1d9b9cc2c6f1`，Docker镜像ID均为`sha256:85dec949df7cef41fd03d30c6ad69f952204540e18d2c62bced9d2e262fef12d`。 |
-| E110 | logs/run/smoke-docker-riscv-qemu-TakWNZAX/ 与 logs/run/smoke-docker-loongarch-qemu-8NJ6sAPJ/：f29dd93代码后的默认无注入四核`linux_run /linux_task,linux_run /linux_signaltest,usertests -q`回归，两架构三项全部通过；源码清单SHA-256为`267e174ea6c4d57216ed2cdd490b5085fb2d6b63d70a9b60d9da1d9b9cc2c6f1`，Docker镜像ID同E109。 |
-| E111 | logs/run/smoke-docker-riscv-qemu-z2SPNtqy/ 与 logs/run/smoke-docker-loongarch-qemu-STO6WyMJ/：仅启用私有QUIESCE屏障，连续运行`exec-race-signal-success`与`exec-race-stop-success`；SIGUSR1穿过成功de_thread后以signal-10退出，SIGSTOP场景验证exec后WUNTRACED、SIGCONT后WCONTINUED及最终退出0，检查TGID/TID/父关系。两架构均通过；输入清单SHA-256为`ef386f471f12fd60bc6efba8787e5e620fdc89e568ed6f8b84d2d2bb6bb3c4a0`，Docker镜像ID均为`sha256:85dec949df7cef41fd03d30c6ad69f952204540e18d2c62bced9d2e262fef12d`。 |
-| E112 | logs/run/smoke-docker-riscv-qemu-D1WDhuYN/ 与 logs/run/smoke-docker-loongarch-qemu-moH5UZJE/：3d6af86代码后的默认无注入四核`linux_run /linux_task,linux_run /linux_signaltest,usertests -q`回归，两架构三项全部通过；源码清单SHA-256及Docker镜像ID同E111。 |
-| E113 | logs/run/smoke-docker-riscv-qemu-c07H5eQQ/ 与 logs/run/smoke-docker-loongarch-qemu-Zq1Rl6Yb/：仅启用QUIESCE屏障，连续运行SIGUSR1成功迁移、SIGSTOP成功exec后父进程停止/继续回收、QUIESCE内STOP再CONT后成功exec且无停止事件三个场景；双架构全部通过。源码清单SHA-256为`903257de476e0e5a71671b9982412700f40e22723b9c790cb246fe8b78a3513f`，Docker镜像ID均为E111记录的固定镜像。 |
-| E114 | logs/run/smoke-docker-riscv-qemu-3wdrv9xv/ 与 logs/run/smoke-docker-loongarch-qemu-kqQuIYbS/：c2d7a7c代码后的默认无注入四核`linux_run /linux_task,linux_run /linux_signaltest,usertests -q`回归，两架构三项全部通过；源码清单SHA-256及Docker镜像ID同E113。 |
-| E115 | logs/run/smoke-docker-riscv-qemu-i9867DLa/ 与 logs/run/smoke-docker-loongarch-qemu-Nn4V52Fp/：仅启用QUIESCE屏障，同一源码快照连续运行SIGUSR1、exec后SIGSTOP/CONT、QUIESCE内STOP/CONT取消和SIGTERM四种成功exec场景；两架构全部通过，SIGTERM以signal-15状态结束。源码清单SHA-256为`5217f642c2e04c427c3c9ca058b347b931f97d218cf79d58762af10b887a3e34`，Docker镜像ID均为固定镜像`sha256:85dec949df7cef41fd03d30c6ad69f952204540e18d2c62bced9d2e262fef12d`。 |
-| E116 | logs/run/smoke-docker-riscv-qemu-RejpZOyC/ 与 logs/run/smoke-docker-loongarch-qemu-1a6DjXFb/：686f504代码后的默认无注入四核`linux_run /linux_task,linux_run /linux_signaltest,usertests -q`回归，两架构三项全部通过；源码清单SHA-256及Docker镜像ID同E115。 |
-| E117 | logs/run/smoke-docker-riscv-qemu-ATKEnqTP/ 与 logs/run/smoke-docker-loongarch-qemu-mAzgBqQR/：`XV6_MMAP_FAULT=barrier`仅测试构建在QUIESCE与COMMIT后提供分阶段屏障；精确COMMIT屏障后发SIGKILL并放行，父进程观察signal-9且第二次wait为ECHILD；同批重跑QUIESCE SIGKILL、SIGUSR1/SIGTERM迁移及STOP/CONT成功提交场景。双架构全部通过；源码清单SHA-256为`f8be5b68f0885039e1d7a29529e511ebce28a782f732bd65226d2c7bed70ed35`，镜像ID为固定测试镜像。 |
-| E118 | logs/run/smoke-docker-riscv-qemu-VRwl1NxZ/、logs/run/smoke-docker-loongarch-qemu-AdooFoun/、logs/run/smoke-docker-riscv-qemu-xjpWbjD8/ 与 logs/run/smoke-docker-loongarch-qemu-SO9uucTG/：`XV6_MMAP_FAULT=once`分别独立启动`exec-race`和`exec-rollback`，避免一次性EIO预算被前一个场景消费；两架构四份guest均通过。源码清单SHA-256及镜像ID同E117。 |
-| E119 | logs/run/smoke-docker-riscv-qemu-ycXSo8Zm/ 与 logs/run/smoke-docker-loongarch-qemu-wrZbEH7B/：eeeb624代码后的默认无注入四核`linux_run /linux_task,linux_run /linux_signaltest,usertests -q`回归，两架构三项全部通过；源码清单SHA-256及镜像ID同E117。 |
-| E120 | logs/run/smoke-docker-riscv-qemu-mM1l3CAW/ 与 logs/run/smoke-docker-loongarch-qemu-zluJwuQT/：同一源码快照分别运行`exec-race-cleartid`、COMMIT后SIGKILL、SIGUSR1/SIGTERM及STOP/CONT成功exec场景；clear-child-TID位于仅由旧mm映射的共享文件页，成功de_thread后从文件重新读取为0。双架构全部通过。源码清单SHA-256为`f6ff435af902cbe47f3d5e16c19695e209153f9280f46070467a5ec3b66476d8`，Docker镜像为固定测试镜像`sha256:85dec949df7cef41fd03d30c6ad69f952204540e18d2c62bced9d2e262fef12d`。 |
-| E121 | logs/run/smoke-docker-riscv-qemu-yFFhuCqK/、logs/run/smoke-docker-loongarch-qemu-hrCj9L8f/、logs/run/smoke-docker-riscv-qemu-5ZBI8LL6/ 与 logs/run/smoke-docker-loongarch-qemu-7t6nBRAC/：`XV6_MMAP_FAULT=once`分别独立验证`exec-rollback`与`exec-race`写回EIO回滚，clear-child-TID原值在失败后保持并可再次写回；四份guest均通过。源码清单SHA-256及镜像ID同E120。 |
-| E122 | logs/run/smoke-docker-riscv-qemu-SCSxOsfX/ 与 logs/run/smoke-docker-loongarch-qemu-JZsifTkI/：E120代码后的默认无注入四核`linux_run /linux_task,linux_run /linux_signaltest,usertests -q`集成回归，两架构三项全部通过；源码清单SHA-256及Docker镜像ID同E120。 |
+| E69 | logs/run/p2-thread-groups-j0nrradn/verification.json：P2最终S同源汇总、70功能/110映射/24因果场景、入口/原生/双QEMU逐身份与原评分、并行正例和历史同ELF负例；241项内容及权限绑定 |
+| E70 | logs/run/p2-remote-integration-5nvo19ji/verification.json：远程c24与P2整合、I242源码/权限、最新串行平台718/718及首轮716/717、原评分、核心专项及首轮失败/独立复核；窄诊断不替代整轮 |
+| E71 | logs/run/pr3-fs-integration-OUoR35dw/verification.json：J243源码、QEMU9专项/入口、冷盘/同ELF因果负例、真实FLUSH-EIO/ENOSPC与完整平台逐身份及原评分；已合并原PR #3 |
+| E69-B/R | logs/run/p2-thread-groups-j0nrradn/B-platform-verification.json、R-platform-verification.json：保留中间平台记录；不代替最终S |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。

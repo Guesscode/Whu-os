@@ -2,12 +2,22 @@
 #define WHU_MM_H
 #include "linux_mmap.h"
 struct proc;
+struct trapframe;
 // ASID=0; root, accounting, brk and VMA ownership move together with the mm.
 struct mm_context {
   int ref;
   int live;
   pagetable_t root;
-  uint64 active, next_ticket, serving_ticket, generation, seen[NCPU];
+  // PT lock is innermost: never acquire task/relationship/FS locks under it.
+  struct spinlock pt_lock;
+  // Sleepable VM transaction lock, implemented with a separate wait guard.
+  struct spinlock vm_guard;
+  int vm_busy;
+  uint64 vm_owner;
+  uint user_gate; // Nested pauses by the VM transaction owner.
+  uint64 active, user_active, generation, copy_seq;
+  // Shared published process-info snapshot, protected by pt_lock.
+  uint64 published_vm_bytes,published_resident_pages;
   uint64 sz, linux_brk_min, linux_brk;
   struct linux_vma vma[LINUX_VMAS];
 };
@@ -18,6 +28,19 @@ struct tlb_gather {
   void *retired[32];
   uint count;
 };
+void mm_publish_vm(struct mm_context *,int linux_abi);
+void mm_pt_lock(struct mm_context *);
+void mm_pt_unlock(struct mm_context *);
+int mm_pt_holding(struct mm_context *);
+void mm_vm_lock(struct mm_context *);
+void mm_vm_unlock(struct mm_context *);
+int mm_vm_holding(struct mm_context *);
+void mm_user_pause(struct mm_context *);
+void mm_user_resume(struct mm_context *);
+void mm_user_enter(struct mm_context *);
+void mm_user_leave(struct mm_context *);
+int mm_trapframe_map(struct mm_context *, uint64, struct trapframe *);
+void mm_trapframe_unmap(struct mm_context *, uint64);
 void aspace_init(struct mm_context *,pagetable_t);
 void mm_get(struct mm_context *);
 void mm_put(struct mm_context *);

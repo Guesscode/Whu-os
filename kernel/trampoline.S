@@ -28,15 +28,10 @@ uservec:
         # user page table.
         #
 
-        # save user a0 in sscratch so
-        # a0 can be used to get at TRAPFRAME.
-        csrw sscratch, a0
+        # sscratch contains this task's supervisor-only trapframe slot.
+        # Swap user a0 into sscratch while obtaining the slot address.
+        csrrw a0, sscratch, a0
 
-        # each process has a separate p->trapframe memory area,
-        # but it's mapped to the same virtual address
-        # (TRAPFRAME) in every process's user page table.
-        li a0, TRAPFRAME
-        
         # save the user registers in TRAPFRAME
         sd ra, 40(a0)
         sd sp, 48(a0)
@@ -147,7 +142,7 @@ userret:
         csrw satp, a0
         sfence.vma zero, zero
 
-        li a0, TRAPFRAME
+        csrr a0, sscratch
 
         ld t0, TF_FCSR(a0)
         fscsr t0

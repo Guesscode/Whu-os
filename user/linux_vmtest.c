@@ -67,6 +67,7 @@ file_tests(void)
   close_file(rd);
   word a=file_map(fd,length,3,1,0), b=file_map(fd,PAGE,3,1,0);
   CHECK(valid(a) && valid(b));
+  CHECK(call(233,a,PAGE,4,0,0,0)==-22); // File mappings are outside this slice.
   volatile char *p=(void *)a,*q=(void *)b;
   p[0]='S'; p[PAGE]='M'; p[2*PAGE]='T';
   CHECK(q[0]=='S' && p[length]==0);
@@ -180,9 +181,104 @@ cache_limit_tests(void)
   message("linux_vmtest: cache limit/recovery PASS\n");
 }
 
+struct vm_snapshot {word bytes,rss,free_pages;};
+static struct vm_snapshot
+vm_snapshot(void)
+{
+  struct vm_snapshot view={0};
+  long fd=open_file("/proc/self/stat",0);CHECK(fd>=0);
+  long n=call(63,fd,(word)buffer,sizeof(buffer)-1,0,0,0);
+  CHECK(n>0 && n<(long)sizeof(buffer));buffer[n]=0;close_file(fd);
+  char *end=0;
+  for(char *q=buffer;*q;q++)if(*q==')')end=q;
+  CHECK(end && end[1]==' ' && end[2] && end[3]==' ');
+  char *q=end+3;
+  for(int field=4;field<=24;field++) {
+    while(*q==' ')q++;
+    if(*q=='-')q++;
+    CHECK(*q>='0' && *q<='9');word value=0;
+    while(*q>='0' && *q<='9')value=value*10+*q++-'0';
+    if(field==23)view.bytes=value;
+    if(field==24)view.rss=value;
+  }
+  fd=open_file("/proc/meminfo",0);CHECK(fd>=0);
+  n=call(63,fd,(word)buffer,sizeof(buffer)-1,0,0,0);
+  CHECK(n>0 && n<(long)sizeof(buffer));buffer[n]=0;close_file(fd);
+  const char key[]="MemFree:";int found=0;
+  for(long i=0;i+8<n;i++) {
+    if(i && buffer[i-1]!='\n')continue;
+    int match=1;for(int j=0;j<8;j++)if(buffer[i+j]!=key[j])match=0;
+    if(!match)continue;
+    q=buffer+i+8;while(*q==' ')q++;
+    CHECK(*q>='0' && *q<='9');word kib=0;
+    while(*q>='0' && *q<='9')kib=kib*10+*q++-'0';
+    CHECK(kib%(PAGE/1024)==0);view.free_pages=kib/(PAGE/1024);found=1;break;
+  }
+  CHECK(found && view.bytes && view.rss);return view;
+}
+
+static void
+discard_tests(void)
+{
+  word a=anon(4*PAGE,3);CHECK(valid(a));volatile char *p=(void *)a;
+  for(word i=0;i<4*PAGE;i++)p[i]='D';
+  struct vm_snapshot before=vm_snapshot();
+  CHECK(call(233,a+1,PAGE,4,0,0,0)==-22);
+  CHECK(call(233,a,PAGE,0,0,0,0)==-22);
+  CHECK(call(233,a,~0UL,4,0,0,0)==-22);
+  CHECK(call(233,a,0,4,0,0,0)==0 && p[0]=='D');
+  // The non-page length rounds up. Query before touching either discarded
+  // page: RSS and real allocator free pages prove physical release.
+  CHECK(call(233,a+PAGE,PAGE+1,4,0,0,0)==0);
+  struct vm_snapshot after=vm_snapshot();
+  CHECK(after.bytes==before.bytes && after.rss+2==before.rss &&
+        after.free_pages==before.free_pages+2);
+  int gate[2];CHECK(call(59,(word)gate,0,0,0,0,0)==0);
+  CHECK(call(64,gate[1],a+PAGE,1,0,0,0)==1); // copyin must restore a zero page.
+  char byte='!';CHECK(call(63,gate[0],(word)&byte,1,0,0,0)==1 && byte==0);
+  CHECK(call(64,gate[1],(word)"Z",1,0,0,0)==1);
+  CHECK(call(63,gate[0],a+2*PAGE,1,0,0,0)==1); // copyout restores original RW.
+  CHECK(p[2*PAGE]=='Z' && p[2*PAGE+1]==0 && p[0]=='D' && p[3*PAGE]=='D');
+  close_file(gate[0]);close_file(gate[1]);
+  after=vm_snapshot();CHECK(after.bytes==before.bytes && after.rss==before.rss &&
+                          after.free_pages==before.free_pages);
+  CHECK(call(233,a+PAGE,PAGE,4,0,0,0)==0 && p[PAGE]==0); // User read fault.
+  CHECK(call(233,a+2*PAGE,PAGE,4,0,0,0)==0);
+  p[2*PAGE]='W';CHECK(p[2*PAGE]=='W' && p[2*PAGE+1]==0); // User write fault.
+  CHECK(unmap(a+PAGE,PAGE)==0);
+  CHECK(call(233,a,3*PAGE,4,0,0,0)==-12 && p[0]=='D' && p[2*PAGE]=='W');
+  CHECK(unmap(a,4*PAGE)==0); // Failed range must not discard its valid prefix.
+
+  a=anon(2*PAGE,0);CHECK(valid(a));
+  CHECK(call(233,a,2*PAGE,4,0,0,0)==0); // Resident NONE pages may be discarded.
+  CHECK(call(169,a,0,0,0,0,0)==-14); // The hole must keep NONE permissions.
+  CHECK(call(226,a,PAGE,1,0,0,0)==0);
+  CHECK(call(226,a+PAGE,PAGE,3,0,0,0)==0);
+  long pid=clone();CHECK(pid>=0);
+  if(!pid) {
+    CHECK(*(volatile char *)a==0 && *(volatile char *)(a+PAGE)==0);
+    *(volatile char *)(a+PAGE)='C';quit(0);
+  }
+  CHECK(wait_child(pid)==0 && *(volatile char *)(a+PAGE)==0);
+  CHECK(call(169,a,0,0,0,0,0)==-14); // A restored read-only page still rejects W.
+  CHECK(call(233,a,PAGE,4,0,0,0)==0);
+  CHECK(call(226,a,2*PAGE,3,0,0,0)==0 && *(volatile char *)a==0);
+  CHECK(unmap(a,2*PAGE)==0);
+
+  word executable=anon(PAGE,5);CHECK(valid(executable));
+  CHECK(call(233,executable,PAGE,4,0,0,0)==0);
+  pid=clone();CHECK(pid>=0);
+  if(!pid){((void (*)(void))executable)();quit(0);}
+  // Zero bytes are an illegal instruction on both architectures. SIGILL,
+  // rather than SIGSEGV, proves an instruction fault restored the RX page.
+  CHECK(wait_child(pid)==4 && unmap(executable,PAGE)==0);
+  message("linux_vmtest: DONTNEED release/refault/copy/protection/fork/RX PASS\n");
+}
+
 static void
 anonymous_tests(void)
 {
+  discard_tests();
   CHECK(anon(0,3)==(word)-22);
   word none=anon(PAGE,0); CHECK(valid(none));
   CHECK(call(64,1,none,1,0,0,0)==-14); // Resident NONE must reject kernel copyin.
@@ -190,11 +286,6 @@ anonymous_tests(void)
   CHECK(call(222,0,PAGE,3,0x32,-1,0)==-22);
   word a=anon(3*PAGE,3); CHECK(valid(a));
   volatile char *p=(void *)a;
-  word discard=anon(2*PAGE,3); CHECK(valid(discard));
-  volatile char *d=(void *)discard; d[0]='X'; d[PAGE]='Y';
-  CHECK(call(233,discard,2*PAGE,4,0,0,0)==0 && d[0]==0 && d[PAGE]==0);
-  CHECK(call(233,discard,2*PAGE,0,0,0,0)==-22);
-  CHECK(unmap(discard,2*PAGE)==0);
   p[0]='A'; p[PAGE]='B'; p[2*PAGE]='C';
   CHECK(unmap(a+1,PAGE)==-22 && unmap(a,0)==-22);
   CHECK(unmap(a+PAGE,1)==0);
@@ -248,7 +339,9 @@ memory_rollback_tests(void)
   long pid=clone();
   if (!pid)quit(0);
   if (pid>0)wait_child(pid);
-  CHECK(pid==-11 && *(volatile char *)shared=='Q');
+  // The task slot can be allocated; copying this large private mm exhausts
+  // physical pages. Preserve ENOMEM rather than the former generic EAGAIN.
+  CHECK(pid==-12 && *(volatile char *)shared=='Q');
   for(int i=0;i<count;i++) {
     CHECK(*(volatile char *)memory[i]=='A');
     CHECK(unmap(memory[i],32*1024*1024)==0);
