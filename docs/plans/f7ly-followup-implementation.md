@@ -278,10 +278,10 @@ ext4，并在 FAT `linux_mounttest` 中覆盖两个同步入口；`519e4a3` 补�
 断言。RISC-V、LoongArch 均通过
 `linux_mounttest,linux_pread,linux_task,usertests -q`；最终日志为
 `logs/run/smoke-docker-riscv-qemu-EDeqLYUK/` 与
-`logs/run/smoke-docker-loongarch-qemu-Ph0yjyhJ/`。P4 的 libcbench、重启读回和
-故障注入验收仍未完成。
+`logs/run/smoke-docker-loongarch-qemu-Ph0yjyhJ/`。当时P4的libcbench、重启读回和
+故障注入尚未验收；本轮重启与错误路径已在下节收口，libcbench仍待后续。
 
-#### PR #3：在当前 P2 基线上修复文件同步（实施中）
+#### PR #3：在当前 P2 基线上修复文件同步（已完成并合并）
 
 本轮按用户批准的评审建议推进：先交付P2，再修复原PR #3；#8保留为后续P3候选，
 不整包接入#4—#7的旧线程模型。P2共同基线为`485ac67`，产品与E70快照一致，
@@ -299,13 +299,16 @@ ext4，并在 FAT `linux_mounttest` 中覆盖两个同步入口；`519e4a3` 补�
 - 原PR验证和当前整合验证分别记录；新结果绑定新源码快照，不借用E70成绩。
   用户本轮明确免除队友review并授权直接合并。验证完成后更新原PR并整合目标分支；
   保留串联分支历史与指定提交身份，不强推或删除下游依赖分支。
-  当前尚未合并，P4 libcbench与完整P3不在本批范围。
+  原PR #3现已合并到`xv6-test`，交付`aa26609`；P4 libcbench与完整P3不在本批范围。
 
 专项已完成：243项产品快照`3990322d24be92fe130580e94e775b96440f289d42c0a7e86156870dfd60c5e4`，
 QEMU9.2.1双架构四核各16/16，完整入口19/19；独立可写盘SIGKILL后冷启动读回两架构均通过。
 同测试ELF、仅移除inode缓存同步的两项因果负例均在真实字节断言失败并exit1。
 真实QEMU blkdebug FLUSH-EIO与真实ENOSPC后的失败/重试/页pin及租约回收均通过。
-完整平台清单仍在运行，尚不把本专项记作整轮成绩；最终统一见测试表E71。
+完整QEMU9平台已结束：718/868，1252个原身份及原评分断言零退化、零增益；150个真实FAIL保留。
+源码与约定验收均完成，正式结果和限制统一见测试表E71。
+下一步保留P3：#8先适配当前P2的映射生命周期、futex key、内部暂停与原期限；
+#4/#7仅提取错误码/运行器/额外测试等独立增量，#5/#6旧模型不整包合并。本轮不自动开始P3。
 
 ### P5：lwext4 后端与真实辅助盘
 

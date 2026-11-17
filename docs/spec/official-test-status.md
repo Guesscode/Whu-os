@@ -3,10 +3,11 @@
 维护日期：2026-11-17（Asia/Shanghai）；最近内核实测：2026-11-17。
 用户确认服务器与本地使用相同测试集；环境、源码绑定和原评分器仍需分别核对。
 **当前完整libctest未全通过，线上最新回执仍为587分。**
-本次已整合`c24bbac`与P2，最新完整实测为快照I的串行复核，两版QEMU均718/868，
-相对整合前S的1252个原身份零回退。源码及四个交付产物与首轮I逐字节相同，未改原5秒预算。
-首轮与压力回归并发时为716/717，三个原超时保留；最新值来自两次完整串行实跑，未拼接窄测成绩。
-这证明当前完整复核通过历史基线，尚未证明首轮超时根因。futex仍归P3。
+原PR #3已在P2基线上修复并合入`xv6-test`，交付提交`aa26609`。
+最新完整实测为快照J（E71）的QEMU9.2.1串行平台：718/868，150个真实FAIL保留，
+相对E70的1252个原身份及原评分断言均零退化、零增益。每项原5秒预算保持，未拼接窄测成绩。
+按用户要求，本轮新增验证仅使用QEMU9；10.0.2数据保留为E70历史，不代表新源码已验证。
+历史首轮超时及LA137失败的首因仍未证实；本轮未将它们改写成已修复。futex仍归P3。
 
 ## 最新本地结果
 
@@ -14,11 +15,11 @@ RV=RISC-V，LA=LoongArch。每个组合为一架构×一libc，各套件单位�
 
 | 测试集 / 单位 | RV musl | RV glibc | LA musl | LA glibc | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| basic / 32程序、102原断言 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | 两版平台及原评分重放，E70 |
-| BusyBox / 55条原记录 | 完整55条+语义通过 | 同左 | 同左 | 同左 | E70；原评分各54/55，见下文 |
-| Lua / 9脚本 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | 两版平台，E70 |
-| libctest平台10.0.2 / static107+dynamic110 | 205/217 | 154/217 | 205/217 | 154/217 | E70；串行完整718通过/150失败/0未运行，较S零回退 |
-| libctest平台9.2.1 / 同上 | 205/217 | 154/217 | 205/217 | 154/217 | E70；串行完整718通过/150失败/0未运行，较S零回退 |
+| basic / 32程序、102原断言 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | QEMU9平台及原评分重放，E71 |
+| BusyBox / 55条原记录 | 完整55条+语义通过 | 同左 | 同左 | 同左 | E71；原评分各54/55，见下文 |
+| Lua / 9脚本 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | QEMU9平台，E71 |
+| libctest平台9.2.1 / static107+dynamic110 | 205/217 | 154/217 | 205/217 | 154/217 | E71；完整718通过/150失败/0未运行，较E70逐身份零退化 |
+| 历史libctest平台10.0.2 / 同上 | 205/217 | 154/217 | 205/217 | 154/217 | E70旧快照；本轮未运行，不计J的新验收 |
 | libcbench / 1次多项基准 | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | iozone / 8次工具调用 | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | lmbench / 24次顶层调用 | 未运行 | 未运行 | 未运行 | 未运行 | — |
@@ -28,16 +29,16 @@ RV=RISC-V，LA=LoongArch。每个组合为一架构×一libc，各套件单位�
 | cyclictest / 4场景+hackbench | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | LTP / musl2820、glibc2840候选普通文件 | 未运行 | 未运行 | 未运行 | 未运行 | 候选含辅助程序，非有效用例分母 |
 
-本轮两版平台均1CPU/1GiB，
+本轮QEMU9平台两架构均1CPU/1GiB，
 官方盘x0/原生辅助盘x1、无输入执行后关机。不同轮不拼成最好成绩。
-原shell/launcher0及harness通过不等于功能通过；两版平台严格CLI均保留1。
+原shell/launcher0及harness通过不等于功能通过；本轮严格CLI保留1。
 旧独立full（E55）为QEMU10.0.2、1CPU、RV128MiB/LA256MiB，四组合为192/154/192/153，
 合691/868；本轮未重跑该独立配置，不把平台成绩回填为新独立full结果。
 
 ### 剩余失败与评分差异
 
-最新I实测musl每组合12项FAIL，包含取消、robust、cond_smasher、socket和动态TLS；
-每架构13个原musl身份由FAIL转PASS，不能据此宣称完整pthread或futex已实现。
+最新J与I相同，musl每组合12项FAIL，包含取消、robust、cond_smasher、socket和动态TLS；
+每架构13个原musl身份由FAIL转PASS是P2既有增益，非本轮文件修复带来；完整pthread/futex仍未实现。
 G1时musl每组合25失败=23线程/TLS/futex+2socket；S时glibc的63失败=25线程/futex、4额外futex
 消费者、2socket、24libc契约差异、6locale资源/libc、2会话模型。用户将线程/futex/robust/
 取消与socket的完整模型留到后续阶段；仍执行原清单并计真实失败，未跳过。
@@ -60,14 +61,48 @@ gconv数据与真实futex98缺口分开；daemon_failure同时涉及setsid157和
 参考libctest每组合220身份，盘仅217，缺static crypt/pleval、dynamic crypt；不补造。
 BusyBox55记录含提示及重复命令，原wrapper未记录的逐命令exit仍未知；参考评分期待盘中
 没有的busybox kill 10，故各54/55。补充false/追加/后台/回收语义另计。
-I最新串行完整原字节日志的参考评分器重放均1378：basic408+BusyBox216+Lua36+libctest718。
+J本轮完整原字节日志的参考评分器重放为1378/1544：basic408+BusyBox216+Lua36+libctest718；
+与E70 QEMU9的逐case及basic逐断言一致，原身份未删改。I历史两版完整重放也均1378。
 首轮I的10.0.2为1376、9.2.1为1377；历史S两版均1378。各批原日志与评分分别保留。
 G1及E66两版均为1352；更早平台为10.0.2总1352、9.2.1总1351。
 各批次分别记录，均不是新线上得分。
 
-## 本次整合回归（E70，快照I）
+## 本轮PR #3文件同步整合（E71，快照J）
 
-当前242项产品源码归档SHA-256为`f158701aadb75e663b1513bf5f415d8bae17af3c73f24114833e037bc7dc861c`。
+交付提交`aa26609`，产品243项内容及权限归档SHA-256：
+`3990322d24be92fe130580e94e775b96440f289d42c0a7e86156870dfd60c5e4`。
+原PR已合并到`xv6-test`；本轮用户明确免除队友review，保留原分支历史及提交身份，未强推或删除分支。
+修复跨mm的SHARED缓存同步、稀疏截断与P2无分配exec预检适配，以及只读fd/负length错误分支。
+
+所有新增实跑仅使用QEMU9.2.1及Docker镜像
+`sha256:85dec949df7cef41fd03d30c6ad69f952204540e18d2c62bced9d2e262fef12d`。
+专项为双架构4CPU、RV128MiB/LA256MiB；持久化/错误场景为4CPU/256MiB；平台为1CPU/1GiB。
+完整入口使用既有单/多核矩阵与原240秒usertests预算。源盘只读、增量四产物等价、原5秒用例预算均核验。
+
+| 验证 | 本轮实际结果 |
+| --- | --- |
+| 文件/映射/线程专项 | 两架构各16/16（含启动）；原mount/pread、跨mm同步、RO稀疏、mprotect/exec及P2线程模式 |
+| 完整入口 | 19/19；含双架构默认盘usertests、启动/服务、负例及既有性能采样，不作性能提升结论 |
+| 冷盘持久化 | 两架构通过；另一mm持有脏映射时fsync，SIGKILL本QEMU，新进程读同一私有可写盘逐字节一致 |
+| 因果负例 | 同测试ELF仅移除inode缓存同步，两架构均在预期字节断言真实FAIL并exit1；不计官方PASS |
+| FLUSH错误 | 真实QEMU blkdebug注入flush_to_disk EIO，未改内核；fsync/fdatasync均真实返回-5 |
+| 写回失败与回收 | 真实填满native盘后重复EIO/失败munmap保留内容；释放空间重试成功，Cached与临时引用回到基线 |
+| 完整平台与原评分 | 718/868 libctest、1252身份零退化/零增益；原评分1378/1544，basic各102/102、BusyBox各54/55、Lua各9/9 |
+
+持久化是QEMU进程冷重启证据，不外推主机断电；当前设备均协商FLUSH，未协商特性分支仅静态核对。
+native底层数据I/O沿用原故障模型，不能宣称所有设备错误均转errno。纯只读缓存不分配块，
+`may_dirty`是生命周期内的保守标记；同步不提供并发写的原子文件快照。
+入口旧脚本的运行时散列清单漏记未改动mkfs.c；实际tar输入包含它，冻结归档及执行前后源码绑定补齐，未伪称清单全覆盖。
+
+复现按[平台契约](platform-submission.md)选择QEMU9卷与两个二进制，并设置实际Docker客户端：
+`bash scripts/boot/docker-submission.sh <RV官方盘> <LA官方盘>`；
+专项使用`SMOKE_TEST_PROGRAMS='linux_pread linux_preadtest linux_mounttest linux_synctest linux_threadtest'`
+配合`docker-smoke.sh`、4CPU和对应只读官方盘，完整命令/资源/日志见E71收据。
+冷盘/FLUSH/ENOSPC及逐身份评分对照使用同证据目录的私有runner，未改官方盘或评分器。
+
+## 历史整合回归（E70，快照I）
+
+该历史快照242项产品源码归档SHA-256为`f158701aadb75e663b1513bf5f415d8bae17af3c73f24114833e037bc7dc861c`。
 远程清TID helper按P2合同统一用于退出和成功exec；新增68与mount专项已接入，不接入stage/p1—p6链。
 所有实跑绑定I源内容/权限、固定Docker镜像ID、CPU/RAM与真实磁盘；环境启动失败单独记录，未当内核失败。
 
@@ -274,6 +309,7 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E68 | logs/run/g1-identity-ku9epbmg/verification.json：G1身份/锁/生命周期、单/多核、入口与平台回归；A/B及旧专项失败复现分别绑定 |
 | E69 | logs/run/p2-thread-groups-j0nrradn/verification.json：P2最终S同源汇总、70功能/110映射/24因果场景、入口/原生/双QEMU逐身份与原评分、并行正例和历史同ELF负例；241项内容及权限绑定 |
 | E70 | logs/run/p2-remote-integration-5nvo19ji/verification.json：远程c24与P2整合、I242源码/权限、最新串行平台718/718及首轮716/717、原评分、核心专项及首轮失败/独立复核；窄诊断不替代整轮 |
+| E71 | logs/run/pr3-fs-integration-OUoR35dw/verification.json：J243源码、QEMU9专项/入口、冷盘/同ELF因果负例、真实FLUSH-EIO/ENOSPC与完整平台逐身份及原评分；已合并原PR #3 |
 | E69-B/R | logs/run/p2-thread-groups-j0nrradn/B-platform-verification.json、R-platform-verification.json：保留中间平台记录；不代替最终S |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
