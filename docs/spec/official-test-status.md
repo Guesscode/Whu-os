@@ -426,6 +426,7 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E122 | logs/run/smoke-docker-riscv-qemu-SCSxOsfX/ 与 logs/run/smoke-docker-loongarch-qemu-JZsifTkI/：E120代码后的默认无注入四核`linux_run /linux_task,linux_run /linux_signaltest,usertests -q`集成回归，两架构三项全部通过；源码清单SHA-256及Docker镜像ID同E120。 |
 | E123 | logs/run/smoke-docker-riscv-qemu-oRTW68N9/ 与 logs/run/smoke-docker-loongarch-qemu-tsHlC5zl/：`linux_task`定向集成覆盖CLONE_THREAD上的FUTEX_WAIT_PRIVATE/FUTEX_WAKE_PRIVATE、值不匹配的EAGAIN、未对齐地址EFAULT，以及线程退出清零child-TID并通过共享key唤醒WAIT；两架构guest均通过。源码清单SHA-256为`d1c9d91e0305cce337747172a161d70d2b8e3e04003a4484e932dc51f37c0d33`，Docker镜像为固定测试镜像`sha256:85dec949df7cef41fd03d30c6ad69f952204540e18d2c62bced9d2e262fef12d`。 |
 | E124 | logs/run/smoke-docker-riscv-qemu-B3ctmUC6/ 与 logs/run/smoke-docker-loongarch-qemu-jcPjpdv1/：E123代码后的默认无注入四核`linux_run /linux_task,linux_run /linux_signaltest,usertests -q`集成回归，两架构三项全部通过；源码清单SHA-256为`03720a2cc00251bdf7fecfe1cd550eeba1eacb6292c56ac58c1b905df5b3221f`，Docker镜像ID同E123。 |
+| E125 | logs/run/smoke-docker-riscv-qemu-gqkPAhjI/ 与 logs/run/smoke-docker-loongarch-qemu-LaUFQ4b4/：`linux_task`定向集成覆盖FUTEX_WAIT_BITSET空超时（含PRIVATE与CLOCK_REALTIME flags）、WAKE_BITSET不匹配/匹配掩码、非空timeout明确返回ENOSYS、零bitset返回EINVAL；双架构通过。源码清单SHA-256为`90de5196312d3120af0ae5d8bb2c0d9a864b1271e3b1c02823ed163fdd76c0f2`，Docker镜像为固定测试镜像`sha256:85dec949df7cef41fd03d30c6ad69f952204540e18d2c62bced9d2e262fef12d`。 |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。
