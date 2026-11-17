@@ -83,6 +83,7 @@ uint64 clock_tick_interval(void);
 void boot_realtime_init(void);
 int boot_realtime_ns(uint64 *);
 void boot_clock_init(void);
+void boot_clock_rearm(void);
 uint64 timer_next_deadline(void);
 void boot_clock_tick(int);
 void kernel_main(void);

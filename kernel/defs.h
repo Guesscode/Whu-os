@@ -38,6 +38,8 @@ int             kexec(char*, char**, char**, char*);
 // futex.c
 void            futex_init(void);
 int             linux_futex_wake_address(struct mm_context *, uint64, uint);
+void            futex_clock_tick(uint64);
+uint64          futex_next_deadline(void);
 
 // exec_random.c: boot seed; independent AT_RANDOM and public-byte domains.
 void            exec_random_init(const uchar*);

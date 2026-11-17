@@ -102,6 +102,7 @@ static long tid(void)
 { return call(178,0,0,0,0,0,0); }
 static long ppid(void)
 { return call(173,0,0,0,0,0,0); }
+static word now(void);
 static void check_identity(long expected, long parent)
 { CHECK(expected>0 && parent>0 && pid()==expected && tid()==expected && ppid()==parent); }
 static void wait_child(long child)
@@ -544,7 +545,10 @@ static void thread_group_tests(const char *self)
   CHECK(call(98,(word)&futex_job.clear_tid,0,futex_tid,0,0,0)==0);
   CHECK(futex_job.clear_tid==0);
   CHECK(call(98,(word)&futex_job.word,128,7,0,0,0)==-11);
-  CHECK(call(98,(word)&futex_job.word,128,8,1,0,0)==-38); // Timed WAIT remains unsupported.
+  struct timespec64 timeout={0,20000000};
+  word start=now();
+  CHECK(call(98,(word)&futex_job.word,128,8,(word)&timeout,0,0)==-110);
+  CHECK(now()-start>=10000000UL && now()-start<1000000000UL);
   CHECK(call(98,(word)&futex_job.word+1,128,8,0,0,0)==-14);
   CHECK(call(98,(word)&futex_job.word,1,1,0,0,0)==0);
 
@@ -563,7 +567,19 @@ static void thread_group_tests(const char *self)
   futex_job.release_exit=1;
   CHECK(call(98,(word)&futex_job.clear_tid,0,futex_tid,0,0,0)==0);
   CHECK(futex_job.clear_tid==0);
-  CHECK(call(98,(word)&futex_job.word,137,18,1,0,4)==-38);
+  word absolute=now()+20000000UL;
+  timeout=(struct timespec64){absolute/1000000000UL,absolute%1000000000UL};
+  start=now();
+  CHECK(call(98,(word)&futex_job.word,137,18,(word)&timeout,0,4)==-110);
+  CHECK(now()-start>=10000000UL && now()-start<1000000000UL);
+  CHECK(call(113,0,(word)&timeout,0,0,0,0)==0);
+  timeout.sec+=1;
+  start=now();
+  CHECK(call(98,(word)&futex_job.word,393,18,(word)&timeout,0,4)==-110);
+  CHECK(now()-start>=900000000UL && now()-start<2000000000UL);
+  timeout=(struct timespec64){0,1000000000L};
+  CHECK(call(98,(word)&futex_job.word,128,18,(word)&timeout,0,0)==-22);
+  CHECK(call(98,(word)&futex_job.word,128,18,1,0,0)==-14);
   CHECK(call(98,(word)&futex_job.word,137,18,0,0,0)==-22);
   unmap_pages(futex_area,2);
 
