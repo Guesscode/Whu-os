@@ -4,7 +4,8 @@
 先读完汇编；先看问题、图和例子，再顺着链接看代码即可。第 01—14 讲比较 Git 提交
 `c2f2dc8` 中的单 RISC-V 内核与双架构入口实现；第 15 讲另有其历史教学基线。
 第 16—20 讲接续 Linux 兼容性阶段 0—10，结合历史问题与当前源码解释真实接口。
-第 21 讲解释后续目标的动机与接线，不表示目标已经实现。
+第 21 讲串起文件同步、内存回收、线程组与初始futex的已交付实现，并解释已审阅后续路线；
+robust、取消、lwext4及新套件仍按待实施目标阅读。
 早期讲义里的“尚未支持”应按该讲版本理解，最新能力和成绩查[状态表](../spec/official-test-status.md)。
 
 ## 先回答：到底改了什么
@@ -45,7 +46,7 @@
 | [18 basic 与完整 BusyBox](18-basic-and-busybox.md) | 一个 shell 命令怎样依赖 fd、进程、信号、文件、时间、设备和真实挂载？ |
 | [19 Lua、exec 与测试证据](19-lua-exec-and-test-evidence.md) | 为什么单项能跑而原脚本失败？错误号、shebang 和真实时钟怎样影响结果？ |
 | [20 libctest、线上反馈与完整提交](20-libctest-and-online-feedback.md) | 信号/随机/映射/文件身份如何接通原runner？怎样测热点并如实解释完整成绩？ |
-| [21 libctest、futex 与 lwext4](21-libctest-futex-and-lwext4.md) | pread/rename 做什么？为何共享 VMA 与 clone 先于 futex？如何把 lwext4 接入真实磁盘与 Linux 接口？ |
+| [21 libctest、futex 与 lwext4](21-libctest-futex-and-lwext4.md) | 各PR分别改了什么？内存回收、线程与futex如何配合？为何接下来补robust/取消并并行建设lwext4？ |
 
 第一次阅读建议只顺着 01→04，弄明白“机器怎样走到 `kernel_main()`”；
 第二次读 05→09，理解“内核怎样安全地使用机器”；最后读用户态和测试。
@@ -57,7 +58,7 @@
 
 若你正在理解兼容性工作，建议按 **16→17→18→19→20→21** 阅读；前四讲解释阶段0—7，
 第20讲接续阶段8—10的普通信号等待、随机域、线上热点、glibc映射、真实exe和完整libctest；
-第21讲解释后续线程、futex与可写文件系统的目标和依赖。
+第21讲解释已合并PR的文件、内存与线程同步改动，再按已审阅分工说明robust/取消、libcbench诊断与可写文件系统的后续依赖。
 例如第17讲最初拒绝NONE、第19讲阶段7缺proc exe都属于历史，当前实现及后果在第20讲说明。
 
 完成内容看[统一阶段总结](../plans/README.md)，
