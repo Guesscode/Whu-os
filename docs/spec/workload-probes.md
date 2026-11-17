@@ -70,6 +70,7 @@ musl解释器普通链接、/tmp、/bin/sh只能借用正确旧对象或创建�
 | linux_fd / linux_entry | OFD/CLOEXEC/管道/向量I/O及clone/TID/ppoll | 默认 |
 | linux_exe + linux_exetest | 当前执行对象、rename/unlink/替换、fork/exec/引用回收 | 选装 |
 | linux_pread + linux_preadtest | native真实位置读写、truncate/ftruncate、共享位置不变、64位seek及溢出/EOF | 选装；带官方盘 |
+| linux_synctest | 跨mm共享缓存同步、只读稀疏页、mprotect/exec、截断与退出回收；prepare/verify冷盘持久化 | 选装；仅私有可写辅助盘 |
 | linux_devtest / linux_mounttest / linux_systemtest | zero/设备、FAT定位写/截断/挂载/统计、proc/系统观察 | 选装 |
 | linux_rlimittest / linux_timedwaittest / linux_sigwaittest | NOFILE/固定STACK/身份、137/133/信号/错误/guard | 选装 |
 | linux_randomtest | 278参数/short read、fork/exec和AT_RANDOM域、资源回收 | 选装；样本不重复不是熵证明 |
@@ -85,4 +86,7 @@ SMOKE_TEST_PROGRAMS='linux_exe linux_exetest linux_pread linux_preadtest linux_r
 
 无官方盘参数的normal专项不证明ext4；mapping原输入依赖匹配盘，按实际运行器带盘取证。
 故障注入仅私有快照，补丁/ABI差异另记，不能提交私有诊断syscall或计入官方成绩。
+`linux_synctest prepare`在另一个mm仍持有脏映射时打印PREPARED并保持父子阻塞；
+host终止本QEMU后，在同一私有盘的新QEMU中运行`linux_synctest verify`逐字节读回。
+该流程必须禁用snapshot并保留私有磁盘，普通pread命中缓存或丢弃snapshot不能证明持久化。
 host脚本的协议反例/算法模型不替代真实页表、架构或客体EINTR/确定跨CPU迁移验证。

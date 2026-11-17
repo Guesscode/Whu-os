@@ -8,7 +8,89 @@
 #include "memlayout.h"
 
 void aspace_init(struct mm_context *mm,pagetable_t root)
-{ memset(mm,0,sizeof(*mm));mm->ref=mm->live=1;mm->root=root;mm->generation=1; }
+{
+  memset(mm,0,sizeof(*mm));
+  mm->ref=mm->live=1;mm->root=root;mm->generation=1;
+  initlock(&mm->pt_lock,"user page table");
+  initlock(&mm->vm_guard,"VM transaction");
+}
+void mm_pt_lock(struct mm_context *mm) { acquire(&mm->pt_lock); }
+void mm_pt_unlock(struct mm_context *mm) { release(&mm->pt_lock); }
+int mm_pt_holding(struct mm_context *mm)
+{
+  push_off();int held=holding(&mm->pt_lock);pop_off();return held;
+}
+int mm_vm_holding(struct mm_context *mm)
+{
+  return __atomic_load_n(&mm->vm_owner,__ATOMIC_ACQUIRE)==proc_task_cookie(myproc());
+}
+void mm_vm_lock(struct mm_context *mm)
+{
+  if(mm_vm_holding(mm))panic("recursive VM transaction");
+  acquire(&mm->vm_guard);
+  while(mm->vm_busy) {
+    sleep_prepare(&mm->vm_busy);
+    release(&mm->vm_guard);sleep();acquire(&mm->vm_guard);
+  }
+  mm->vm_busy=1;
+  __atomic_store_n(&mm->vm_owner,proc_task_cookie(myproc()),__ATOMIC_RELEASE);
+  release(&mm->vm_guard);
+}
+void mm_vm_unlock(struct mm_context *mm)
+{
+  if(!mm_vm_holding(mm) || mm->user_gate)panic("VM transaction release");
+  acquire(&mm->vm_guard);
+  __atomic_store_n(&mm->vm_owner,0,__ATOMIC_RELEASE);mm->vm_busy=0;
+  wakeup(&mm->vm_busy);
+  release(&mm->vm_guard);
+}
+// Only user execution is paused. Kernel copies may hold inode/pipe locks and
+// must remain able to finish; copy_seq makes their writes visible to commit.
+void mm_user_pause(struct mm_context *mm)
+{
+  if(!mm_vm_holding(mm))panic("pause without VM transaction");
+  mm_pt_lock(mm);mm->user_gate++;
+  uint64 targets=__atomic_load_n(&mm->user_active,__ATOMIC_ACQUIRE);
+  mm_pt_unlock(mm);
+  for(uint i=0;i<boot_info.cpu_count;i++)
+    if(targets&(1UL<<i))arch_cpu_kick(i);
+  while(__atomic_load_n(&mm->user_active,__ATOMIC_ACQUIRE))arch_tlb_poll();
+}
+void mm_user_resume(struct mm_context *mm)
+{
+  if(!mm_vm_holding(mm))panic("resume without VM transaction");
+  mm_pt_lock(mm);
+  if(!mm->user_gate)panic("user gate underflow");
+  int open=!--mm->user_gate;
+  mm_pt_unlock(mm);
+  if(open)wakeup(&mm->user_gate); // Never PT -> task lock.
+}
+void mm_user_leave(struct mm_context *mm)
+{
+  __atomic_fetch_and(&mm->user_active,~(1UL<<cpuid()),__ATOMIC_RELEASE);
+}
+void mm_user_enter(struct mm_context *mm)
+{
+  struct proc *p=myproc();
+  for(;;) {
+    intr_off();
+    // Register before the condition check; wakeup can clear a prepared chan
+    // before sleep(), so opening the gate cannot be lost between the two.
+    sleep_prepare(&mm->user_gate);
+    mm_pt_lock(mm);
+    int open=!mm->user_gate;
+    if(open)__atomic_fetch_or(&mm->user_active,1UL<<cpuid(),__ATOMIC_RELEASE);
+    mm_pt_unlock(mm);
+    if(open) {
+      acquire(&p->lock);
+      if(p->chan==&mm->user_gate)p->chan=0;
+      release(&p->lock);
+      intr_off();return;
+    }
+    sleep();
+    proc_user_checkpoint();
+  }
+}
 void mm_get(struct mm_context *mm)
 { __atomic_add_fetch(&mm->ref,1,__ATOMIC_RELAXED); }
 void mm_put(struct mm_context *mm)
@@ -16,9 +98,7 @@ void mm_put(struct mm_context *mm)
   int previous=__atomic_fetch_sub(&mm->ref,1,__ATOMIC_ACQ_REL);
   if(previous<=0)panic("mm reference underflow");
   if(previous!=1)return;
-  // Last live task clears VMAs in sleepable context. A cancelled scheduler
-  // reservation may be the final reference, so destruction here cannot sleep.
-  if(mm->live || mm->active || mm->next_ticket!=mm->serving_ticket)
+  if(mm->live || mm->active || mm->user_active || mm->vm_busy || mm->user_gate)
     panic("free active mm");
   for(int i=0;i<LINUX_VMAS;i++)
     if(mm->vma[i].end || mm->vma[i].file)panic("free mapped mm");
@@ -33,60 +113,51 @@ int mm_live_put(struct mm_context *mm)
   if(previous<=0)panic("mm live underflow");
   return previous==1;
 }
-void aspace_wait_turn(struct mm_context *mm)
-{
-  push_off();
-  uint64 ticket=__atomic_fetch_add(&mm->next_ticket,1,__ATOMIC_RELAXED);
-  // A task holding the turn may need a remote TLB/icache acknowledgement.
-  // Waiting CPUs have IRQs off, so they must service the existing mailbox.
-  while(__atomic_load_n(&mm->serving_ticket,__ATOMIC_ACQUIRE)!=ticket)arch_tlb_poll();
-  pop_off();
-}
-void aspace_cancel_turn(struct mm_context *mm)
-{ __atomic_add_fetch(&mm->serving_ticket,1,__ATOMIC_RELEASE); }
+// Scheduler reservations retain their reference/cookie validation, but no
+// longer serialize execution of a shared address space.
+void aspace_wait_turn(struct mm_context *mm) { (void)mm; }
+void aspace_cancel_turn(struct mm_context *mm) { (void)mm; }
 void aspace_enter_reserved(struct mm_context *mm,struct proc *p)
 {
-  // One task at a time may execute a shared root: TRAPFRAME has one fixed VA.
-  // The scheduler reserves a turn before taking p->lock, so a waiter never
-  // blocks another task that needs this lock while it owns the mm turn.
-  push_off();
-  uint slot=cpuid();
-  uint64 bit=1UL<<slot;
-  uint64 previous=__atomic_fetch_or(&mm->active,bit,__ATOMIC_ACQ_REL);
-  if(previous)panic("concurrent execution of shared mm");
-  pte_t *trap=walk(mm->root,TRAPFRAME,0);
-  if(!trap || !(*trap&PTE_V))panic("mm trapframe mapping");
-  uint64 trap_pa=kva_to_pa((uint64)p->trapframe);
-  if(PTE2PA(*trap)!=trap_pa) {
-    __atomic_store_n(trap,PA2PTE(trap_pa)|PTE_FLAGS(*trap),__ATOMIC_RELEASE);
-    __atomic_add_fetch(&mm->generation,1,__ATOMIC_RELEASE);
-    arch_tlb_flush_local_all();
-  }
-  uint64 generation=__atomic_load_n(&mm->generation,__ATOMIC_ACQUIRE);
-  if(mm->seen[slot]!=generation){arch_tlb_flush_local_all();mm->seen[slot]=generation;}
-  pop_off();
+  (void)p;
+  uint64 bit=1UL<<cpuid();
+  if(__atomic_fetch_or(&mm->active,bit,__ATOMIC_ACQ_REL)&bit)
+    panic("duplicate mm CPU entry");
+  arch_tlb_flush_local_all();
 }
 void aspace_enter(struct mm_context *mm,struct proc *p)
-{
-  aspace_wait_turn(mm);
-  aspace_enter_reserved(mm,p);
-}
+{ aspace_enter_reserved(mm,p); }
 void aspace_leave(struct mm_context *mm)
 {
-  push_off();
   uint64 bit=1UL<<cpuid();
-  uint64 previous=__atomic_fetch_and(&mm->active,~bit,__ATOMIC_RELEASE);
-  if(!(previous&bit))panic("mm leave without entry");
-  __atomic_add_fetch(&mm->serving_ticket,1,__ATOMIC_RELEASE);
-  pop_off();
+  if(!(__atomic_fetch_and(&mm->active,~bit,__ATOMIC_RELEASE)&bit))
+    panic("mm leave without entry");
+}
+int mm_trapframe_map(struct mm_context *mm,uint64 va,struct trapframe *tf)
+{
+  if(va<TF_BANK_BASE || va>=TRAMPOLINE || va%PGSIZE)return -1;
+  mm_pt_lock(mm);
+  pte_t *pte=walk(mm->root,va,1);
+  int result=-1;
+  if(pte && !(*pte&PTE_V)) {
+    *pte=pte_leaf(kva_to_pa((uint64)tf),PTE_R|PTE_W);
+    tlb_flush_mm_range(mm,va,PGSIZE);result=0;
+  }
+  mm_pt_unlock(mm);return result;
+}
+void mm_trapframe_unmap(struct mm_context *mm,uint64 va)
+{
+  if(va<TF_BANK_BASE || va>=TRAMPOLINE || va%PGSIZE)panic("trapframe slot");
+  if(!mm->root)return; // allocproc may fail before publishing a page-table root.
+  mm_pt_lock(mm);
+  pte_t *pte=walk(mm->root,va,0);
+  if(pte && (*pte&PTE_V)) { *pte=0;tlb_flush_mm_range(mm,va,PGSIZE); }
+  mm_pt_unlock(mm);
 }
 void tlb_flush_mm_range(struct mm_context *mm,uint64 va,uint64 size)
 {
-  push_off();
   __atomic_add_fetch(&mm->generation,1,__ATOMIC_RELEASE);
   arch_tlb_flush(mm->root,va,size);
-  if(mm->active&(1UL<<cpuid()))mm->seen[cpuid()]=mm->generation;
-  pop_off();
 }
 void tlb_gather_begin(struct tlb_gather *g,pagetable_t root)
 { memset(g,0,sizeof(*g));g->root=root;g->first=~0UL; }

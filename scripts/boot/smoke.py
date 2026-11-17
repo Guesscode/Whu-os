@@ -79,10 +79,10 @@ def main():
             raise RuntimeError('service selftest did not finish')
         results.append({'test':'boot','status':'passed','mask':online,'boot_hwid':primary})
         for c in filter(None,a.commands.split(',')):
+            start=len(g.data)
             g.send(c)
             if c.startswith('linux_run '):
                 path=c.split()[1]
-                start=len(g.data)
                 g.expect(f'linux-run: {path} exit='.encode(),300)
                 g.expect(b'\n',5)
                 body=bytes(g.data[start:])

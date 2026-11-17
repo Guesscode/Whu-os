@@ -22,6 +22,9 @@ done
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 docker=${DOCKER_BIN:-docker}
 image=${F7LY_DEV_IMAGE:-zhouzhouyi/os-contest:20260510}
+if [[ -n ${SUBMISSION_QEMU_VOLUME:-} ]]; then
+  docker_args+=(--mount "type=volume,src=$SUBMISSION_QEMU_VOLUME,dst=/submission-qemu,readonly")
+fi
 mkdir -p "$root/logs/run"
 out=$(mktemp -d "$root/logs/run/smoke-docker-${profile}-XXXXXXXX")
 "$docker" image inspect "$image" --format '{{.Id}}' > "$out/docker-image-id.txt"
@@ -35,13 +38,17 @@ tar -C "$root" --exclude='*.o' --exclude='*.d' --exclude='*.asm' \
   --exclude='user/_*' --exclude='user/usys.S' \
   -cf - Makefile README kernel user mkfs scripts mk | \
   "$docker" run "${docker_args[@]}" --name "$name" --network none -i \
-    -e TEST_PROGRAMS="${SMOKE_TEST_PROGRAMS:-}" "$image" sh -eu -c '
+    -e TEST_PROGRAMS="${SMOKE_TEST_PROGRAMS:-}" \
+    -e QEMU_RISCV="${QEMU_RISCV:-qemu-system-riscv64}" \
+    -e QEMU_LOONGARCH="${QEMU_LOONGARCH:-qemu-system-loongarch64}" "$image" sh -eu -c '
       profile=$1; shift
       mkdir /tmp/work
       tar -C /tmp/work -xf -
       cd /tmp/work
       mkdir -p logs/run/smoke
       printf "TEST_PROGRAMS=%s\n" "$TEST_PROGRAMS" > logs/run/smoke/test-programs.txt
+      "$QEMU_RISCV" --version > logs/run/smoke/qemu-riscv.version
+      "$QEMU_LOONGARCH" --version > logs/run/smoke/qemu-loongarch.version
       find kernel user mk scripts mkfs -type f -print0 | sort -z | xargs -0 sha256sum > logs/run/smoke/source.sha256
       sha256sum Makefile README >> logs/run/smoke/source.sha256
       make -j4 build PROFILE="$profile" > logs/run/smoke/build.log 2>&1

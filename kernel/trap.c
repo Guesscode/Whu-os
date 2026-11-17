@@ -42,6 +42,8 @@ usertrap(void)
   w_stvec((uint64)kernelvec); //DOC: kernelvec
 
   struct proc *p = myproc();
+  // Atomic before any PT lock: a shootdown owner may be waiting for us.
+  mm_user_leave(p->mm);
 
   // save user program counter.
   p->trapframe->epc = r_sepc();
@@ -63,10 +65,10 @@ usertrap(void)
     syscall();
   } else if ((which_dev = devintr()) != 0) {
     // ok
-  } else if ((r_scause() == 15 || r_scause() == 13) &&
-             vmfault(p->mm->root, p->mm->sz, r_stval(),
-                     (r_scause() == 13) ? 1 : 0) != 0) {
-    // page fault on lazily-allocated page
+  } else if ((r_scause() == 15 || r_scause() == 13 || r_scause() == 12) &&
+             vmfault_access(p->mm->root, p->mm->sz, r_stval(),
+                            r_scause() == 12 ? 4 : r_scause() == 13 ? 1 : 2) != 0) {
+    // Native lazy sbrk or a discarded anonymous VMA, with original permissions.
   } else {
     printk("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
     printk("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
@@ -79,9 +81,11 @@ usertrap(void)
       else if (cause == 3) { sig = 5; code = 1; }
       else if (cause == 12 || cause == 13 || cause == 15) {
         address = r_stval(); sig = 11; code = 1;
+        mm_pt_lock(p->mm);
         pte_t *pte = address < MAXVA ? walk(p->mm->root, address, 0) : 0;
         if (pte && (*pte & PTE_V) && (pte_is_user(*pte) || (*pte & PTE_NONE)))
           code = 2;
+        mm_pt_unlock(p->mm);
         uint access = cause == 12 ? 4 : cause == 15 ? 2 : 1;
         int mapped_signal = linux_mmap_fault_signal(p, address, access);
         if (mapped_signal) { sig = mapped_signal; code = 2; }
@@ -114,12 +118,16 @@ prepare_return(void)
 {
   struct proc *p = myproc();
 
+  proc_user_checkpoint();
   linux_signal_deliver(p);
+  proc_user_checkpoint();
 
   // we're about to switch the destination of traps from
   // kerneltrap() to usertrap(). because a trap from kernel
   // code to usertrap would be a disaster, turn off interrupts.
   intr_off();
+  mm_user_enter(p->mm);
+  asm volatile("csrw sscratch, %0"::"r"(proc_trapframe_va(p)):"memory");
 
   // send syscalls, interrupts, and exceptions to uservec in trampoline.S
   uint64 trampoline_uservec = TRAMPOLINE + (uservec - trampoline);

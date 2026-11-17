@@ -1,5 +1,7 @@
 #include "syscall_arch.h"
+#include "kernel/types.h"
 #include "kernel/param.h"
+#include "kernel/fs.h"
 typedef unsigned long word;
 #define PAGE 4096UL
 #define MAXIMUM 0x7fffffffffffffffUL
@@ -136,6 +138,27 @@ static void backend_edges(const char *directory)
   CHECK(seek(fd,0,1)==3&&preadfile(fd,buffer,8,0x100000001UL)==0&&seek(fd,0,1)==3);
   closefile(fd);
 }
+static void truncate_boundaries(long fd,const char *path)
+{
+  long ro=openfile(path,0);CHECK(ro>=0);
+  CHECK(call(46,ro,0,0,0,0,0)==-22&&call(46,ro,~0UL,0,0,0,0)==-22);
+  closefile(ro);
+  CHECK(call(46,-1,~0UL,0,0,0,0)==-22);
+  CHECK(call(46,fd,MAXFILE*BSIZE+1UL,0,0,0,0)==-27);
+  word size=5*PAGE,keep=NDIRECT*BSIZE+37;
+  long position=seek(fd,0,1);
+  CHECK(call(46,fd,size,0,0,0,0)==0&&seek(fd,0,1)==position);
+  CHECK(pwritefile(fd,data,sizeof(data),0)==sizeof(data));
+  for(word i=0;i<2*PAGE;i++)buffer[i]=pattern(3*PAGE+i);
+  CHECK(pwritefile(fd,buffer,2*PAGE,3*PAGE)==2*PAGE);
+  CHECK(call(46,fd,keep,0,0,0,0)==0&&call(46,fd,size,0,0,0,0)==0);
+  CHECK(preadfile(fd,buffer,10,keep-5)==10);
+  for(int i=0;i<10;i++)CHECK(buffer[i]==(i<5?pattern(keep-5+i):0));
+  CHECK(preadfile(fd,buffer,size-keep,keep)==(long)(size-keep));
+  for(word i=0;i<size-keep;i++)CHECK(buffer[i]==0);
+  CHECK(seek(fd,0,1)==position&&call(46,fd,0,0,0,0,0)==0);
+  CHECK(preadfile(fd,buffer,1,0)==0&&seek(fd,0,2)==0);
+}
 void __attribute__((noreturn)) pread_entry(word *stack)
 {
   CHECK(stack[0]==2);const char *directory=(char *)stack[2];char path[MAXPATH];
@@ -162,8 +185,10 @@ void __attribute__((noreturn)) pread_entry(word *stack)
   CHECK(call(45,(word)path,96,0,0,0,0)==0&&seek(fd,0,2)==96);
   CHECK(preadfile(fd,buffer,1,96)==0&&call(45,(word)path,~0UL,0,0,0,0)==-22);
   CHECK(call(45,(word)"/musl/busybox",0,0,0,0,0)==-30);
-  long rofd=openfile("/musl/busybox",0);CHECK(rofd>=0&&call(46,rofd,0,0,0,0,0)==-9);
+  long rofd=openfile("/musl/busybox",0);CHECK(rofd>=0&&call(46,rofd,0,0,0,0,0)==-22);
+  CHECK(call(46,rofd,~0UL,0,0,0,0)==-22);
   CHECK(call(82,rofd,0,0,0,0,0)==0);closefile(rofd);
+  truncate_boundaries(fd,path);
   closefile(fd);CHECK(call(35,-100,(word)path,0,0,0,0)==0);
   print("linux_preadtest: pread/pwrite/truncate/fsync/fdatasync/offsets/dup/fork/EOF/short/EFAULT/limits/backends PASS\n");quit(0);
 }

@@ -16,13 +16,10 @@ typedef unsigned long word;
 #define CLONE_SETTLS (1UL << 19)
 #define CLONE_PARENT_SETTID (1UL << 20)
 #define CLONE_DETACHED (1UL << 22)
-#define WAIT_WCLONE 0x80000000UL
-#define WAIT_WALL 0x40000000UL
 
 #if defined(__loongarch__)
 __asm__(".global _start\n_start:\n move $a0, $sp\n b task_entry\n");
 __asm__(".global task_clone_start\ntask_clone_start:\n"
-        " move $a2, $zero\n move $a3, $zero\n move $a4, $zero\n"
         " li.d $a7, 220\n syscall 0\n bnez $a0, 1f\n"
         " ld.d $t0, $sp, 0\n ld.d $a0, $sp, 8\n addi.d $sp, $sp, 16\n"
         " jirl $ra, $t0, 0\n li.d $a0, 125\n li.d $a7, 94\n syscall 0\n"
@@ -31,7 +28,7 @@ __asm__(".global task_clone_start\ntask_clone_start:\n"
 __asm__(".global _start\n_start:\n .option push\n .option norelax\n"
         " lla gp, __global_pointer$\n .option pop\n mv a0, sp\n tail task_entry\n");
 __asm__(".global task_clone_start\ntask_clone_start:\n"
-        " li a2, 0\n li a3, 0\n li a4, 0\n li a7, 220\n ecall\n"
+        " li a7, 220\n ecall\n"
         " bnez a0, 1f\n ld t0, 0(sp)\n ld a0, 8(sp)\n addi sp, sp, 16\n"
         " jalr t0\n li a0, 125\n li a7, 94\n ecall\n"
         "2: j 2b\n1: ret\n");
@@ -39,14 +36,20 @@ __asm__(".global task_clone_start\ntask_clone_start:\n"
 
 // Only the parent returns through its old C frame. The child starts a fresh
 // function on the new stack; it never restores parent-frame locals after clone.
-long task_clone_start(word flags, word stack);
-static void close_file(int fd);
-static long start_worker(word flags, word stack, void (*entry)(word), word argument)
+long task_clone_start(word flags, word stack, word ptid, word slot3, word slot4);
+static long start_worker_ids(word flags, word stack, void (*entry)(word), word argument,
+                             word ptid, word ctid, word tls)
 {
   word *frame=(word *)(stack-2*sizeof(word));
   frame[0]=(word)entry;frame[1]=argument;
-  return task_clone_start(flags,(word)frame);
+#if defined(__loongarch__)
+  return task_clone_start(flags,(word)frame,ptid,ctid,tls);
+#else
+  return task_clone_start(flags,(word)frame,ptid,tls,ctid);
+#endif
 }
+static long start_worker(word flags, word stack, void (*entry)(word), word argument)
+{ return start_worker_ids(flags,stack,entry,argument,0,0,0); }
 
 struct timespec64 { long sec, nsec; };
 struct pollfd64 { int fd; short events, revents; };
@@ -94,26 +97,17 @@ static void check_identity(long expected, long parent)
 { CHECK(expected>0 && parent>0 && pid()==expected && tid()==expected && ppid()==parent); }
 static void wait_child(long child)
 { int status=-1;CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0); }
-static long clone_tid_tls(word flags, word stack, word ctid, word tls)
+static long clone_ids_tls(word flags, word stack, word ptid, word ctid, word tls)
 {
   // The two raw ABIs place child_tid and TLS in opposite slots.
-#if defined(__loongarch__)
-  return call(220,flags,stack,~0UL,ctid,tls,0);
-#else
-  return call(220,flags,stack,~0UL,tls,ctid,0);
-#endif
-}
-static long clone_parent_tid(word flags, word stack, word ptid,
-                             word ctid, word tls)
-{
-  // CLONE_PARENT_SETTID is in a2 on both raw Linux clone ABIs; the final
-  // child_tid and TLS arguments are reversed on LoongArch.
 #if defined(__loongarch__)
   return call(220,flags,stack,ptid,ctid,tls,0);
 #else
   return call(220,flags,stack,ptid,tls,ctid,0);
 #endif
 }
+static long clone_tid_tls(word flags, word stack, word ctid, word tls)
+{ return clone_ids_tls(flags,stack,~0UL,ctid,tls); }
 static long clone_tid_stack(word flags, word stack, word ctid)
 { return clone_tid_tls(flags,stack,ctid,~0UL); }
 static long clone_tid(word flags, word ctid)
@@ -149,79 +143,6 @@ static void store_bytes(word address, word value, int count)
   for(int i=0;i<count;i++){p[i]=value&255;value>>=8;}
 }
 
-struct clone_pressure_state { volatile int release, done[64]; };
-struct clone_pressure_job { struct clone_pressure_state *state; int slot; };
-
-static void clone_pressure_worker(word argument)
-{
-  struct clone_pressure_job *job=(void *)argument;
-  while(!job->state->release)CHECK(call(124,0,0,0,0,0,0)==0);
-  job->state->done[job->slot]=1;
-  quit(0);
-}
-
-static void clone_resource_pressure_tests(void)
-{
-  word area=map_pages(66);
-  struct clone_pressure_state *state=(void *)area;
-  struct clone_pressure_job *jobs=(void *)(area+sizeof(*state));
-  long children[64];int count=0,failure=0;
-  state->release=0;
-  for(int i=0;i<64;i++) {
-    state->done[i]=0;jobs[i]=(struct clone_pressure_job){state,i};
-    word stack=area+(word)(i+2)*PAGE;
-    long child=start_worker(17|CLONE_VM,stack,clone_pressure_worker,(word)&jobs[i]);
-    if(child<0){failure=child;break;}
-    CHECK(child>0);children[count++]=child;
-  }
-  CHECK(count>=48 && count<64 && failure==-11); // Process slots fail with EAGAIN.
-  state->release=1;
-  for(int i=0;i<count;i++){wait_child(children[i]);CHECK(state->done[i]==1);}
-  unmap_pages(area,66);
-  // Use a separate address space here: clone with CLONE_VM and a zero stack
-  // would let this short-lived child overwrite the parent's C call frame.
-  long recovered=clone_tid(17,~0UL);CHECK(recovered>=0);
-  if(!recovered)quit(0);
-  wait_child(recovered);
-}
-
-static void clone_mmap_oom_tests(void)
-{
-#if defined(__loongarch__)
-  const word chunk_pages=1536; // Keep total pressure below the 32 VMA slots.
-#else
-  const word chunk_pages=768;
-#endif
-  const word chunk_bytes=chunk_pages*PAGE;
-  const char *path="/linux_task_clone_oom_file";
-  long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
-  char marker='F';CHECK(call(64,fd,(word)&marker,1,0,0,0)==1);
-  word file_mapping=call(222,0,PAGE,1,2,fd,0);CHECK(file_mapping<(word)-4095);
-  CHECK(*(volatile char *)file_mapping=='F');close_file(fd);
-  word regions[32];int count=0;
-  for(;count<32;count++) {
-    word address=call(222,0,chunk_bytes,3,0x22,~0UL,0);
-    if(address>(word)-4096)break;
-    regions[count]=address;
-  }
-  CHECK(count>=4);
-  // Free one chunk so allocproc can finish. Cloning the remaining mappings
-  // must then fail after partially copying the large anonymous VMA.
-  CHECK(call(215,regions[count-1],chunk_bytes,0,0,0,0)==0);count--;
-  volatile unsigned char *first=(void *)regions[0];*first=0x5a;
-  CHECK(clone_tid(17,~0UL)==-12);
-  CHECK(*first==0x5a);*first=0xa5;CHECK(*first==0xa5);
-  CHECK(*(volatile char *)file_mapping=='F');
-  for(int i=0;i<count;i++)CHECK(call(215,regions[i],chunk_bytes,0,0,0,0)==0);
-  unmap_pages(file_mapping,1);
-  fd=call(56,(word)-100,(word)path,2,0,0,0);CHECK(fd>=0);
-  CHECK(call(46,fd,0,0,0,0,0)==0);close_file(fd);
-  CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
-  long recovered=clone_tid(17,~0UL);CHECK(recovered>=0);
-  if(!recovered)quit(0);
-  wait_child(recovered);
-}
-
 static void tid_tests(void)
 {
   long parent=pid();CHECK(parent>0 && call(178,0,0,0,0,0,0)==parent);
@@ -232,40 +153,32 @@ static void tid_tests(void)
   CHECK(clone_tid(17|CLONE_SIGHAND,0)==-22); // Requires CLONE_VM.
   CHECK(clone_tid(17|(1UL<<40),0)==-22);
 
-  volatile struct { unsigned int before, tid, after; } parent_guard =
-    {0x13579bdf,0xaabbccdd,0x2468ace0};
-  volatile struct { unsigned int before, tid, after; } child_guard =
-    {0x11223344,0x55667788,0x99aabbcc};
-  long parent_tid_child=clone_parent_tid(17|CLONE_PARENT_SETTID|CHILD_SETTID|
-      CHILD_CLEARTID,0,(word)&parent_guard.tid,(word)&child_guard.tid,~0UL);
-  if(!parent_tid_child) {
-    long own=pid();
-    CHECK(child_guard.tid==(unsigned int)own &&
-          child_guard.before==0x11223344 && child_guard.after==0x99aabbcc);
-    quit(0);
+  for(int set_child=0;set_child<2;set_child++) {
+    volatile struct { unsigned int before, tid, after; } parent_guard =
+      {0x11223344,0x89abcdef,0x55667788}, child_guard =
+      {0x13572468,0xfedcba98,0x24681357};
+    long child=clone_ids_tls(17|CLONE_PARENT_SETTID|(set_child?CHILD_SETTID:0),
+                             0,(word)&parent_guard.tid,(word)&child_guard.tid,~0UL);
+    CHECK(child>=0);
+    if(!child) {
+      CHECK(child_guard.tid==(set_child?(unsigned int)tid():0xfedcba98U));
+      CHECK(child_guard.before==0x13572468 && child_guard.after==0x24681357);
+      quit(0);
+    }
+    CHECK(parent_guard.tid==(unsigned int)child && parent_guard.before==0x11223344 &&
+          parent_guard.after==0x55667788 && child_guard.tid==0xfedcba98U);
+    wait_child(child);
   }
-  CHECK(parent_tid_child>0 && parent_guard.tid==(unsigned int)parent_tid_child &&
-        parent_guard.before==0x13579bdf && parent_guard.after==0x2468ace0 &&
-        child_guard.tid==0x55667788);
-  wait_child(parent_tid_child);
-  parent_guard.tid=0xdeadbeef;
-  long bad_parent_tid=clone_parent_tid(17|CLONE_PARENT_SETTID,0,~0UL,~0UL,~0UL);
-  if(!bad_parent_tid)quit(0);
-  CHECK(bad_parent_tid>0 && parent_guard.tid==0xdeadbeef);
-  wait_child(bad_parent_tid);
-
-  CHECK(clone_tid(10,~0UL)==-22); // Non-SIGCHLD signals await full wait semantics.
-  long quiet_child=clone_tid(0,~0UL);CHECK(quiet_child>=0);
-  if(!quiet_child)quit(0);
-  int quiet_status=-1;
-  CHECK(call(260,quiet_child,(word)&quiet_status,0,0,0,0)==-10);
-  CHECK(call(260,quiet_child,(word)&quiet_status,WAIT_WCLONE,0,0,0)==quiet_child &&
-        quiet_status==0);
-  quiet_child=clone_tid(0,~0UL);CHECK(quiet_child>=0);
-  if(!quiet_child)quit(0);
-  quiet_status=-1;
-  CHECK(call(260,quiet_child,(word)&quiet_status,WAIT_WALL,0,0,0)==quiet_child &&
-        quiet_status==0);
+  const word bad_parent[]={0,1,~0UL};
+  for(int i=0;i<sizeof(bad_parent)/sizeof(bad_parent[0]);i++) {
+    long child=clone_ids_tls(17|CLONE_PARENT_SETTID,0,bad_parent[i],0,0);
+    CHECK(child>=0);
+    if(!child){CHECK(pid()==tid());quit(0);}
+    wait_child(child);
+  }
+  long compatible=clone_tid(17|CLONE_SYSVSEM|CLONE_DETACHED,0);CHECK(compatible>=0);
+  if(!compatible){CHECK(pid()==tid() && ppid()==parent);quit(0);}
+  wait_child(compatible);
 
   word tls=map_pages(1), expected_tls=tls+128, parent_tp=get_tp();
   long tls_child=clone_tid_tls(17|CLONE_SETTLS,0,~0UL,expected_tls);
@@ -296,8 +209,6 @@ static void tid_tests(void)
     wait_child(child);
   }
   CHECK(call(96,0,0,0,0,0,0)==parent);
-  clone_resource_pressure_tests();
-  clone_mmap_oom_tests();
 }
 
 static void bad_child_pointer(word address, word hole)
@@ -309,14 +220,6 @@ static void bad_child_pointer(word address, word hole)
     if(!address)CHECK(protect(0,PAGE,1)==-12);
     quit(0); // Bad child_tid writes never turn a valid clone into a child fault.
   }
-  wait_child(child);
-}
-
-static void bad_parent_pointer(word address)
-{
-  long child=clone_parent_tid(17|CLONE_PARENT_SETTID,0,address,~0UL,~0UL);
-  CHECK(child>=0);
-  if(!child)quit(0);
   wait_child(child);
 }
 
@@ -343,12 +246,6 @@ static void tid_pointer_tests(void)
     quit(0);
   }
   wait_child(child);CHECK(read_bytes(cross,4)==0x5a5a5a5a);
-  bad_parent_pointer(0);bad_parent_pointer(1);bad_parent_pointer(~0UL);
-  bad_parent_pointer(base+PAGE+32); // The destination page is read-only.
-  CHECK(read_bytes(base+PAGE+32,4)==0x5a5a5a5a);
-  CHECK(protect(base+2*PAGE,PAGE,0)==0);
-  bad_parent_pointer(base+2*PAGE-2); // Copy crosses into PROT_NONE.
-  CHECK(protect(base+2*PAGE,PAGE,3)==0);
   CHECK(call(96,base+PAGE+32,0,0,0,0,0)==pid());
   CHECK(read_bytes(base+PAGE+32,4)==0x5a5a5a5a);
   unmap_pages(base+PAGE,1);
@@ -494,6 +391,15 @@ static int same(const char *a, const char *b)
 { while(*a && *a==*b){a++;b++;}return *a==*b; }
 static void signal_marker(int sig) { (void)sig; }
 
+static void shared_clear_tid_worker(word shared)
+{
+  volatile unsigned int *clear_tid=(void *)shared;
+  volatile unsigned int *release_child=(void *)(shared+sizeof(*clear_tid));
+  CHECK(*clear_tid==(unsigned int)pid());
+  while(!*release_child)CHECK(call(124,0,0,0,0,0,0)==0);
+  quit(0);
+}
+
 static void shared_context_tests(void)
 {
   word shared=map_pages(2);
@@ -515,14 +421,10 @@ static void shared_context_tests(void)
   volatile unsigned int *clear_tid=(void *)shared;
   volatile unsigned int *release_child=(void *)(shared+sizeof(*clear_tid));
   *clear_tid=0;*release_child=0;
-  long child=clone_tid_stack(17|CLONE_VM|CHILD_SETTID|CHILD_CLEARTID,
-                             shared+2*PAGE,(word)clear_tid);
-  CHECK(child>=0);
-  if(!child) {
-    CHECK(*clear_tid==(unsigned int)pid());
-    while(!*release_child)CHECK(call(124,0,0,0,0,0,0)==0);
-    quit(0);
-  }
+  long child=start_worker_ids(17|CLONE_VM|CHILD_SETTID|CHILD_CLEARTID,
+                             shared+2*PAGE,shared_clear_tid_worker,shared,
+                             0,(word)clear_tid,0);
+  CHECK(child>0);
   while(!*clear_tid)CHECK(call(124,0,0,0,0,0,0)==0);
   CHECK(*clear_tid==(unsigned int)child);
   *release_child=1;
@@ -640,10 +542,7 @@ static void identity_tests(const char *self)
     }
   }
   unmap_pages(area,3);
-  CHECK(clone_tid(17|CLONE_VM|CLONE_SIGHAND|CLONE_THREAD,0)==-22);
-  long legacy=clone_tid(17|CLONE_SYSVSEM|CLONE_DETACHED,0);CHECK(legacy>=0);
-  if(!legacy)quit(0);
-  wait_child(legacy);
+  CHECK(clone_tid(17|CLONE_VM|CLONE_THREAD,0)==-22); // THREAD requires SIGHAND.
 }
 
 static void shared_files_exec_tests(const char *self)

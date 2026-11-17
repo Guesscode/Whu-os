@@ -3,24 +3,20 @@
 本文定义[ADR 0007](../adr/0007-follow-f7ly-sequence.md)选定路线的验收契约。
 当前行为仍以[ABI](syscall-abi.md)、[映射](linux-memory-mapping.md)、
 [挂载](mount-resources.md)和[状态表](official-test-status.md)为准。
-目标以真实 libc/官方程序的调用参数核对。当前已有基础 `CLONE_VM`、共享
-files/fs/sighand，以及独立 clone 子 task 的 `CLONE_SETTLS` 初步支持；完整
-多成员线程组、futex 与 robust 仍未实现。G1已接入普通进程的单成员组及稳定task身份，
-已完成本片约定回归，结果见[状态表E68](official-test-status.md)；不支持的组合保持明确错误。
+目标以真实 libc/官方程序的调用参数核对。基础 `CLONE_VM`、共享files/fs/sighand、
+TLS及G1单成员组与稳定身份的已验收基线见[状态表E68](official-test-status.md)。
+G2—G6现已完成多成员线程组、组exec及共享mm并行的实现与约定回归，见[状态表E69](official-test-status.md)；
+完整pthread同步仍需后续接口。futex与robust仍归P3，未支持的组合保持明确错误。
 
 ## 1. 共享资源、线程组与 clone
 
-- `clone(220)` 逐步从独立 mm 的 fork 子集扩展。当前接受 SIGCHLD、
-  PARENT_SETTID、CHILD_SETTID/CLEARTID、SETTLS、VM、FILES、FS、SIGHAND、
-  SYSVSEM、DETACHED 的受限组合；SYSVSEM在当前没有sem-undo操作的模型中无额外状态，
-  DETACHED为旧式无效果flag。PARENT_SETTID按4字节写父地址空间，写入失败不撤销创建；
-  低8位exit_signal现分开解析，仅接受0或SIGCHLD；0不发送SIGCHLD，只能通过`__WCLONE`
-  或`__WALL`等待。其它非SIGCHLD退出信号暂拒绝，避免与未实现的wait选择/通知语义不符；
-  进程槽/ID耗尽返回EAGAIN，候选进程或mm分配失败返回ENOMEM；
-  SIGHAND 要求 VM。`THREAD`/多成员组语义尚未实现。每个 task 有独立内核栈、
+- `clone(220)` 接受CHILD_SETTID/CLEARTID、PARENT_SETTID、SETTLS、VM、FILES、FS、
+  SIGHAND、THREAD及当前空sem-undo模型的SYSVSEM、旧DETACHED兼容位。
+  THREAD要求SIGHAND，SIGHAND要求VM；非THREAD的退出信号限17，THREAD限0/10/17。
+  每个 task 有独立内核栈、
   trapframe 和 TID；SETTLS 初始化子 task 的 TP。共享 mm、files、fs、sighand
   分别持引用。
-  G1中`getpid`读取组TGID、`gettid`读取task TID；当前单成员组两者数值相同，
+  `getpid`读取组TGID、`gettid`读取task TID；多成员组中两者可以不同，
   普通fork及无THREAD的共享mm子task仍各建独立组。
   内部稳定task身份与用户可见ID的转换须分离，睡眠锁不能因TGID或de_thread改号而混淆拥有者。
 - fd 表内获取 OFD 引用后才解锁；close 先摘槽再释放，最后 put 可睡眠。
@@ -36,14 +32,9 @@ files/fs/sighand，以及独立 clone 子 task 的 `CLONE_SETTLS` 初步支持�
 验收：两个 task 共享内存与 fd，独立 TID/TLS 正确；并发 close/dup/read、
 fork/exec/exit、坏指针、OOM 和失败回滚无悬挂引用；RV/LA 多核反复运行。
 
-`madvise(233)` 当前仅实现 `MADV_DONTNEED` 对匿名私有 VMA 的可观察零页语义；
-由于现有 Linux 映射为 eager population，该操作暂不回收物理页。其他 advice 和文件映射
-明确返回错误，不计为完整 `madvise` 支持。
-
 ### 1.1 G0 原调用矩阵与证据边界
 
-G0 已完成取证和目标合同冻结；G1单成员身份已完成约定验收，G2首片已实现；
-G2其余发布/回滚和flag矩阵，以及G3—G6尚未完成。
+G0 已完成取证和目标合同冻结；G1单成员身份已完成约定验收，G2—G6已完成约定验收。
 本节保留G0取证时的输入与观察，不把G1后续运行倒填为G0成绩。依据是四组合原盘的
 8 份 static/dynamic ELF、所链接的原 libc/解释器指令，以及单独记录的 Linux
 参考运行；完整输入 SHA、反汇编、命令和轨迹见[状态表 E67](official-test-status.md)。
@@ -100,7 +91,7 @@ RV 原 musl 注册点为 TP−80、offset=−28，glibc为 TP−1792、offset=�
 沿用 kill 的 code=0 或填目标 TID 会被忽略。musl 的33与glibc的32已是实际消费者；
 musl定向34、glibc定向33另有静态路径，本次未触达，不自动承诺完整实时信号队列。
 
-G0冻结时 WHU 的差距如下，除G1已迁移单成员组身份外仍保留：clone 仅允许旧 SIGCHLD 子集，拒绝 THREAD、
+G0冻结时WHU的历史差距如下：clone仅允许旧SIGCHLD子集，拒绝THREAD、
 PARENT_SETTID、SYSVSEM、DETACHED；syscall 表没有98/99/100/130/131，getpid/gettid
 当时共用 task pid（G1已分别读取TGID/TID），exit/exit_group仍共用单 task 退出。set_tid_address96 已登记地址，
 但 exit 只重置内核字段，没有用户清零或 futex wake；CHILD_SETTID 已在首次子返回
@@ -108,6 +99,8 @@ PARENT_SETTID、SYSVSEM、DETACHED；syscall 表没有98/99/100/130/131，getpid
 发送/入队及 timedwait 仍拒绝；仅查询处置与存储高位 mask 不等于内部信号已可用。
 对应实现见 [clone 分派](../../kernel/sysproc.c)、[task 生命周期](../../kernel/proc.c)、
 [syscall 表](../../kernel/syscall.c)和[信号路径](../../kernel/linux_signal.c)。
+G1后已有独立TGID/TID；P2进一步补齐THREAD组合、组退出/exec、清TID及普通130/131。
+98/99/100、内部32/33与futex唤醒仍属P3，不能把历史缺口整表写成当前缺口。
 
 资源与工具缺口单列：原盘已核对的 `/glibc`、`/glibc/lib` 和默认库搜索目录没有
 提供 libgcc_s.so.1，glibc dynamic 的取消参考因此 abort，不能用其 SIGABRT(6)
@@ -138,47 +131,46 @@ G2 首批目标接受1.1节的原 flags；DETACHED按旧式无效果flag处理�
 未来引入SEM_UNDO须重新交付其所有权。THREAD的0/17/10按上述legacy规则处理，
 其他退出信号的支持范围随信号合同明确列出，不以本次有限参考宣称所有组合兼容。
 创建资源失败/OOM须回收尚未发布的全部引用；TID写入失败与资源分配失败不是同一类错误。
-上述均是目标，G0不改变当前EINVAL/ENOSYS边界。
+上述为G0冻结的目标；G0自身没有改变当时EINVAL/ENOSYS边界，P2实现与验收另行记录。
 
 ### 1.3 task/group 所有权与锁序（G1 起实施）
 
-G1当前实现见本节正文；表中的多成员、父组关系及延后回收仍为G2—G4目标。
+本节保留G1历史并描述P2所有权合同；当前验收进度以计划和状态表为准。
 
 | 对象 / 身份 | 所有权与存活合同 | 当前消费者 / 后续改动位置 |
 | --- | --- | --- |
 | task、用户TID、内部cookie | 每task独立栈/trapframe/TLS；TID可因de_thread改号，cookie在一次proc槽分配期保持稳定，复用须换cookie | `proc.*`的分配/调度ABA复核、`sleeplock.*`拥有者用内部身份；不能只改两个syscall分派 |
 | group / TGID | 成员、USED创建候选及待回收锚点均有明确持有者；TGID保留到组回收，live数与创建中/待离场数分开 | 父组/子组/成员关系受wait_lock保护；关系不形成父子双向强引用环，父组销毁前先reparent |
 | group等待/退出锚点 | leader先退仅保留有界ID/退出元数据；实际上下文按其引用释放；父组wait/autoreap只消费一次组事件 | `wait_common`、SIGCHLD、init保护与reparent迁到组关系；非leader离场后内部回收 |
-| mm | 每task持引用与live归属，scheduler预留另pin；最后live清映射，最后ref只作无睡眠析构 | 沿用`mm.*`和当前ticket；组结束不保证无THREAD共享者也结束 |
+| mm | 每task持引用与live归属，scheduler预留另pin；最后live清映射，最后ref只作无睡眠析构 | `mm.*`以VM事务/PT锁替代永久ticket；组结束不保证无THREAD共享者也结束 |
 | files、fs、sighand | 每task分别持引用，按flag共享；组对象不替代这些引用 | fdget/close/CLOEXEC、cwd、处置、exec候选及错误回收沿用现有接缝 |
 | exe、VMA、OFD和后端对象 | 按现有对象分别pin，不能由leader或group提前销毁 | `exec.c`、`linux_mmap.c`、`file.*`与各后端 |
 
-G1已让普通fork/clone进程使用单成员组，每task单独分配一页TGID/ref对象，
-构建失败和最终freeproc做纯内存put，zombie期间保留附件。没有group_get的共享消费者，
-不预建该接口。getpid→TGID、gettid→用户TID、
+G1曾让普通fork/clone进程使用单成员组，每task单独分配一页TGID/ref对象，
+构建失败和最终freeproc做纯内存put，zombie期间保留附件；当时没有group_get共享消费者。
+getpid→TGID、gettid→用户TID、
 getppid→父组TGID；无THREAD的CLONE_VM仍新建组。同步审计 `/proc/self`/exe、
 prlimit64的self检查、进程信息枚举、kill/wait、SIGCHLD发送者与init身份。
 用户可见ID与内部cookie都应有真实调用者，不在G0增加空接口或task引用框架。
-G1保留p.parent作为单成员阶段唯一关系真值，在wait_lock下导出父TGID；
-G3接通同组wait/reparent时整体迁移父组关系，不长期维护两套可独立改变的parent字段。
-G1先沿用proc槽扫描与group附件，只加入真实消费者所需TGID/ref/单成员状态，
-不预建成员位图或第二套调度队列。G3再交付组级进程pending与task定向pending的分离，
+G1曾保留p.parent作为单成员阶段唯一关系真值；P2整体迁移到group.parent，
+同组wait/reparent使用同一关系，不保留第二套可变parent。继续沿用proc槽扫描，
+未引入成员位图或另一调度队列。组级进程pending与task定向pending分离，
 blocked mask仍按task，处置仍由独立sighand持有；停止/继续及父通知按组去重。
 
 锁序先复用现有 **wait_lock → p->lock**：group状态、父子关系与成员发布在同一
-关系锁下串行化，不新增与其互相嵌套的group自旋锁。组遍历逐个锁task，不制造无序
+关系锁下串行化；独立组pending锁位于内层，顺序为wait_lock→p.lock→group.sig_lock→sighand.lock。
+组遍历逐个锁task，不制造无序
 双task锁；现有files→ftable仅用于pin OFD，不能在槽锁内执行最后fileclose。
-等待mm ticket、可能睡眠的用户拷贝、I/O及可能睡眠/进入FS或pipe的final put均在
-关系/任务自旋锁外；已证明无睡眠的mm/sighand/group纯内存析构及用户拷贝可保持锁内，
-不为这份目标合同重写已验收的freeproc/wait链。将来引入可睡眠缺页或mm锁时，
-须设计pin、锁外复制及事件复核，保留wait的EFAULT不消费事件语义。
+可睡眠VM事务、I/O及进入FS或pipe的final put均在关系/任务自旋锁外。
+用户复制只取PT短锁，不等待VM事务或用户gate；纯内存析构可保持锁内。
+进程观察者先pin mm再锁外读取同mm已发布统计，不扫描他人的可变页表；wait的EFAULT不消费事件。
 
-scheduler持p锁离场时不能反向直接取wait_lock。G3须先标记不可回收的retire归属，
+scheduler持p锁离场时不能反向直接取wait_lock。P2先标记不可回收的retire归属，
 pin所需group/mm，释放p锁后按wait_lock→p锁重查cookie/state/group再摘成员；
-仅pin group不能阻止静态proc槽复用。G1单成员切片先使用既有锁和cookie快照；
-不假定当前已有proc_get/proc_put，延后释放由G3的真实消费者交付。
+仅pin group不能阻止静态proc槽复用。不引入proc_get/proc_put框架，
+延后释放由scheduler离场路径实际消费。
 
-### 1.4 创建、退出与exec状态转移（目标）
+### 1.4 创建、退出与exec状态转移（P2合同）
 
 下表为逻辑状态，不要求新增同名枚举；每个阶段实施时以调用点与失败路径复核。
 
@@ -189,7 +181,7 @@ pin所需group/mm，释放p锁后按wait_lock→p锁重查cookie/state/group再�
 | LIVE→EXITING→组ZOMBIE | exit_group/致命信号固定一次组原因并阻止新成员；唤醒SLEEPING/STOPPED，覆盖USED候选；候选已撤销且最后成员离场后才向父发布一次事件 | G3 |
 | LIVE→普通最后成员退出→组ZOMBIE | 未有组致命/exit_group原因时按普通raw-exit合同保存退出码；leader自身Z不等于组可wait | G3 |
 | 组ZOMBIE→REAPED | 父组wait或真实autoreap释放等待锚点；同组线程可wait普通子组，线程本身不由wait4充当join | G3 |
-| LIVE→EXEC_PREP→可恢复QUIESCING | 先准备ELF/mm/files/sighand，冻结创建并静止peer；所有可返回失败的工作完成后才提交；失败解除静止并保留原组 | G4 |
+| LIVE→EXEC_PREP→可恢复QUIESCING | 先构建ELF及新mm候选，冻结创建并静止peer，再准备sighand/files及旧mm写回；所有可返回失败的工作完成后才提交；失败解除静止并保留原组 | G4 |
 | QUIESCING→EXEC_COMMIT→单成员LIVE | 不可逆后终止peer并等离场，转移leader/TGID与父子关系，撤旧TID；成功exec重置TID/robust登记及相应信号状态 | G4、G5及P3 |
 
 exec和组退出竞争由同一group状态/关系锁选定归属，退出原因一旦提交不被后来的
@@ -197,11 +189,15 @@ exec和组退出竞争由同一group状态/关系锁选定归属，退出原因�
 最后SHARED VMA写回及peer退出时的robust/clear-TID写页都要纳入预提交设计。
 在终止peer后仍可能失败的方案不得直接实施；G4需先给出可恢复静止与写回协议，
 不能以F7LY尚未完成的非leaderexec路径替代本项目验收。
+可恢复静止包括原阻塞调用：没有真实信号时不能向nanosleep、ppoll或同步信号等待泄漏EINTR，
+不能重置原期限或重读临时mask；内部保存的缓冲在成功exec终止成员时也必须回收。
+提交后的无分配写回须覆盖已在内核退出的外组CLONE_VM共享者：copy_seq稳定复核、
+减少旧mm.live及last时撤映射共用PT临界区；缓存/file引用在锁外释放。
 
 G0冻结上述身份/所有权及顺序约束；G1只交付单成员组和现有消费者迁移，
-实际实现见[ABI身份契约](syscall-abi.md#单成员组与内部身份)。
+实际实现见[ABI身份契约](syscall-abi.md#线程组与内部身份)。
 G2—G5各自需双架构专项及相应原程序回归，G6保留真正同mm并行门槛；
-当前ticket多核轮流执行不能计为并行通过，也不自动满足P3入口。
+旧ticket多核轮流执行不能计为并行通过，也不自动满足P3入口。
 
 ## 2. futex、robust 与取消
 
@@ -220,15 +216,20 @@ G2—G5各自需双架构专项及相应原程序回归，G6保留真正同mm并
 验收：原 libctest 的 create/join、mutex、cond、sem、robust、cancel 身份逐项
 通过；受控交错覆盖“比较后、入队前”、超时与唤醒同时发生、地址重用和线程退出。
 
-
 ## 3. 文件接口补齐
 
 现有 `pread64(67)`、`pwrite64(68)`、`ftruncate(46)`/`truncate(45)`、
 `readv(65)`、`writev(66)` 和原生 rename 保留并回归。pwrite 与截断已接 native/FAT
 可写后端；活跃映射时拒绝截断，native 扩展为稀疏零区。
-`fsync(82)`/`fdatasync(83)` 已接入 native 与 FAT：native 等待日志提交后发送
+`fsync(82)`/`fdatasync(83)` 已接入 native 与 FAT：native先写回同inode的可写SHARED缓存，
+包括其他mm的映射，再等待日志提交并发送
 virtio-blk FLUSH，FAT 在挂载 I/O 锁内发送 FLUSH；未协商设备 flush 特性时返回
 EOPNOTSUPP。只读 ext4 没有可写脏数据，fsync 返回成功。后端范围与不支持对象见 ABI：
+
+同步以inode锁固定有界缓存页及临时映射引用，防止最后munmap/退出回收和并发截断；
+不持PT锁跨I/O，不暂停所有地址空间。缓存的`may_dirty`表示本生命周期曾开放可写映射，
+不是精确硬件脏位，写回后不清零。纯只读稀疏页不因fsync分配块；并发写入不保证原子快照。
+有效但未按写模式打开的fd及负截断长度返回EINVAL，正长度的无效fd返回EBADF。
 
 - 定位写不改变共享 OFD 偏移；append 的 EOF 选择与写入在同一对象锁内完成。
   短写报告真实前缀，坏用户地址不能把未复制的数据写入文件。

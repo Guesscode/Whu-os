@@ -3,20 +3,55 @@
 实现位于 `kernel/linux_mmap.c`，RISC-V 与 LoongArch 共用。本文描述代码契约，
 实际 Docker 验收结果与被测源码快照另行记录，不能用契约代替运行结果。
 
-- 每进程最多 32 个 VMA，单次映射最多 32 MiB；驻留页立即分配，匿名 PRIVATE、
+- 每mm最多 32 个 VMA，单次映射最多 32 MiB；初次映射的驻留页立即分配，匿名 PRIVATE、
   原生普通文件的 PRIVATE/SHARED，以及只读ext4普通文件的PRIVATE。
   全局最多 128 个不同原生文件共享页（512 KiB）。阶段10新增映射已完成双架构专项、
   故障回滚及完整清单验证；libctest仍有其他失败，成绩另见阶段计划。
 - 非固定mmap地址参数仍是可忽略提示；MAP_FIXED限mmap arena内真实替换。
   PROT_NONE和含R的1/3/5/7保护可用；不支持仅写/仅执行保护、
-  匿名 SHARED 和共享地址空间线程。MAP_DENYWRITE作已废弃兼容位忽略，其他未知flags拒绝。
+  匿名 SHARED。CLONE_VM共享同一mm，THREAD另决定组身份，不合并各task的trapframe。
+  MAP_DENYWRITE作已废弃兼容位忽略，其他未知flags拒绝。
   flags/长度/偏移非法返回 EINVAL，
   不支持的保护返回 EOPNOTSUPP，资源不足返回 ENOMEM。
 - brk 保留区与 mmap 区分离。首个空洞优先复用，相邻同保护匿名区间可合并。
 - munmap 地址页对齐、长度非零，长度向上取整；只允许操作 mmap 区，允许
   无映射区间重复解除。中间解除需要额外区间槽位，不足时原映射保持不变。
 - fork 复制私有页；失败 exec 保留旧映射，成功 exec 和退出清理 VMA。
-  Linux 空洞不会触发原生 lazy sbrk 补页。PTE 撤销与回收经过 TLB gather。
+  Linux任意空洞不会触发原生lazy sbrk补页；显式DONTNEED匿名洞的恢复见下节。
+  PTE撤销与回收经过TLB gather。
+
+## MADV_DONTNEED匿名内容丢弃
+
+233仅支持advice=4及匿名PRIVATE VMA。地址必须页对齐，长度按页向上取整；合法零长度成功，
+未知advice、地址/长度溢出及文件映射返回EINVAL，无VMA范围返回ENOMEM。
+先对完整范围预检，失败不修改有效前缀；成功保留VMA/保护及虚拟大小，撤PTE并在远端TLB确认后
+释放数据页/RSS。页表层可作为缓存保留到后续清理，不承诺立即减少所有页表开销。
+
+仅显式discard过的匿名VMA洞可按原R/W/X权限补零；NONE与未登记洞不能获得权限。
+用户load/store/取指及内核copyin/out共用PT短锁恢复，copy路径不等待VM事务或FS锁。
+两个CPU同时首次访问时，后到者核实已有PTE权限后重试，不重复计RSS或误报SIGSEGV。
+RX页公开前同步指令缓存；fork继承非驻留洞，mprotect及部分FIXED替换保留各片段语义。
+`linux_vma`的内部discard标记与flags共用原有32位存储，结构仍40字节，不扩大内核栈上的VMA快照。
+
+## 共享mm同步（P2已完成约定验收）
+
+`mm_context`持可睡眠VM事务锁与独立PT短锁。VMA/brk及文件引用准备由VM事务串行化，
+期间临时暂停该mm的用户执行；事务结束后多个CPU可同时运行同一mm。用户trap入口在任何
+PT锁等待前清除本CPU用户位，远端TLB/IPI应答不等待PT锁或调度锁。
+
+copyin/out/instr只在逐页检查PTE、权限与复制期间持PT锁，绝不等待VM事务或用户gate。
+它们的调用者可能持wait、pipe、OFD或inode锁；在这里睡眠会与VM文件写回形成锁环。
+内核copyout增加PT锁保护的copy_seq。写回在锁外I/O，返回PT锁后复核序号；变化则重写回，
+稳定后同临界区提交PTE/VMA。PT锁内不取task、wait、inode、OFD或VM锁，也不做可睡眠I/O。
+解除映射先撤PTE、等待相关CPU真实TLB确认，再在锁外减少缓存与文件引用。
+
+VM/RSS发布值归mm，多个共享者读取同一对受PT锁保护的快照；观察者先在task锁内pin mm，
+再解关系/task锁读取统计，不扫描他人可变页表。exec在task锁内发布根与ABI之前，
+先离线准备新根统计；旧mm的最后put保持锁外。
+
+各task的supervisor trapframe槽位于保留区`[TF_BANK_BASE,TRAMPOLINE)`，
+native用户上界为TF_BANK_BASE，Linux分配上界为其下方的SIGTRAMP。exec换mm及task最终
+回收先卸本task槽，不能让槽复用者在旧共享页表里继续映射先前trapframe。
 
 ## 固定替换与失败回滚（阶段10）
 
@@ -53,8 +88,8 @@ VMA 独立持有 file 引用。fd 关闭和 unlink 不使映射失效；最后 V
 PRIVATE 在 mmap 时复制当前可见内容，在 fork 时继续复制，修改不写回。
 readi 会读取共享页的最新数据，writei 会更新缓存，因此普通 read/write 和
 exec 读取都能看到共享映射内容；不只在 syscall 外层补一个孤立缓存。
-writei 将源片段限制在单用户页内，校验失败不回填磁盘旧数据到共享页；在
-当前无 CLONE_VM 的模型下，无需额外中转拷贝。Linux write 返回已写前缀，
+writei 将源片段限制在单用户页内，用户复制由PT短锁保护；校验失败不回填磁盘旧数据到共享页。
+Linux write 返回已写前缀，
 原生 xv6 对 inode 短写仍返回 -1，管道与设备的既有返回契约不变。
 
 可写 SHARED 在 munmap、成功 exec 或退出时写回，逐个原生文件系统块进入
@@ -62,6 +97,22 @@ writei 将源片段限制在单用户页内，校验失败不回填磁盘旧数�
 写回失败返回错误并保留旧映射；exec 的旧 a1 也仅在提交后改变。exit 写回
 失败输出诊断并以失败状态退出，再释放资源。没有实现 msync 或后台回写，
 不能宣称完整 Linux 持久化语义。
+
+组exec在可恢复安全点静止peer后，持整个旧mm的VM事务完成可失败flush与native现有块预检。
+提交后peer及执行者按真实旧mm.live规则清TID，再用lookup-only块查找及内核缓冲覆盖写回，
+逐BSIZE事务并按当前EOF裁切；不分配文件块、不访问用户指针、不改OFD位置。
+VMA pin与映射中禁止截断保证预检块不会消失；并发append只增已分配前缀，新尾页按新EOF写回。
+稀疏文件先由可失败的普通flush为映射范围分配块，再做已分配块预检；提交后不再分配。
+该提交协议限当前native后端及既有物理I/O错误模型，不适用于尚未接入的可写ext4。
+
+`fsync`/`fdatasync`通过`linux_mmap_sync_inode`覆盖同inode的跨mm缓存，而非只flush调用者VMA。
+缓存页引用与临时`mmap_refs`租约在inode锁内取得、在所有返回路径释放；它们保证写回期间
+最后VMA退出后缓存仍可由普通I/O更新，截断仍被禁止。共享缓存的sticky `may_dirty`在创建
+可写映射、fork继承及mprotect升W前置位，仅供保守写回筛选，不提供并发写的原子快照。
+提交后写回也复核copy_seq：锁外I/O后若有内核copyout则重刷，稳定复核、mm_live_put与
+last时撤VMA/PTE在同一PT临界区完成。仅暂停用户态不能阻止已进入内核的外组退出清TID；
+若把复核和live归属分开，该清零可能落在最后写回之后而被漏掉。非last只脱离本task，
+其他独立组继续持映射；last先撤映射并完成TLB确认，再锁外释放缓存及文件引用。
 
 操作顺序：先写回→撤销 PTE→TLB gather 完成→减少共享引用→最后引用释放物理页。
 同一 inode 的 sleeplock 保护其缓存项，cache spinlock 仅短暂保护全局索引；
@@ -86,13 +137,13 @@ writei 将源片段限制在单用户页内，校验失败不回填磁盘旧数�
 ## mprotect 页保护
 
 Linux syscall 226 已接入 `linux_mprotect()`。支持 NONE/R/RW/RX/RWX，范围包括 mmap、
-ELF、已映射堆和栈；长度按页向上取整，必须全部为有效用户叶页或合法ext4 EOF映射洞。
+ELF、已映射堆和栈；长度按页向上取整，必须全部为有效用户叶页、合法ext4 EOF洞或匿名discard洞。
 guard和未登记空洞返回ENOMEM；仍不支持非零且不含R的保护。
 
 NONE驻留页使用独立的软件PTE_NONE标记并撤销用户位，保留合法叶和物理页所有权；
 RV标记为bit8，LA为bit9，不把RV有效但RWX全清的条目误作叶。恢复仅认NONE标记，
 不能把原stack guard升级；内核拷贝统一检查叶/用户/读权限和NONE，copyout另查W。
-fork复制NONE页并保留EOF空页；RSS包含NONE驻留页，VM大小包含EOF虚拟洞。
+fork复制NONE页并保留EOF/匿名discard洞；RSS包含NONE驻留页，VM大小包含非驻留VMA范围。
 
 先预检完整范围、文件写许可和拆分槽位，再写回撤销 W 的 SHARED 区间，最后提交
 VMA 与 PTE，并发布 mm generation 和 TLB 失效；新增 X 时同步指令。写回失败返回

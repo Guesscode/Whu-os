@@ -41,6 +41,7 @@ uint64 usertrap(void)
   if((la_prmd()&3)!=3)panic("usertrap: previous PLV is not user");
   la_set_eentry((uint64)kernelvec);
   struct proc *p=myproc();
+  mm_user_leave(p->mm);
   uint64 status=la_estat();
   uint ecode=(status>>16)&0x3f;
   p->trapframe->epc=la_era();
@@ -52,6 +53,7 @@ uint64 usertrap(void)
   } else if((device=devintr(status))!=0)handled=1;
   else if(ecode>=1 && ecode<=7) {
     uint64 va=la_badv();
+    mm_pt_lock(p->mm);
     pte_t *pte=va<MAXVA?walk(p->mm->root,va,0):0;
     if(pte && (*pte&PTE_V) && pte_is_user(*pte)) {
       int allowed=ecode==4 && (*pte&PTE_W) && !(*pte&PTE_D);
@@ -61,7 +63,10 @@ uint64 usertrap(void)
         asm volatile("invtlb 0x6, %0, %1"::"r"(asid),"r"(pair):"memory");
         handled=1;
       }
-    } else if((ecode==1 || ecode==2) && vmfault(p->mm->root,p->mm->sz,va,ecode==1))handled=1;
+    }
+    mm_pt_unlock(p->mm);
+    if(!handled && (ecode==1 || ecode==2 || ecode==3) &&
+       vmfault_access(p->mm->root,p->mm->sz,va,ecode==3?4:ecode==1?1:2))handled=1;
   }
   if(!handled) {
     uint64 pc=la_era();uint instruction=0;
@@ -71,8 +76,10 @@ uint64 usertrap(void)
     if(p->syscall_abi==ABI_LINUX) {
       int sig=11,code=1;uint64 address=la_badv();
       if(ecode>=1 && ecode<=7) {
+        mm_pt_lock(p->mm);
         pte_t *pte=address<MAXVA?walk(p->mm->root,address,0):0;
         if(pte && (*pte&PTE_V) && (pte_is_user(*pte) || (*pte&PTE_NONE)))code=2;
+        mm_pt_unlock(p->mm);
         uint access=ecode==3 || ecode==6?4:ecode==2 || ecode==4?2:1;
         int mapped_signal=linux_mmap_fault_signal(p,address,access);
         if(mapped_signal){sig=mapped_signal;code=2;}
@@ -107,8 +114,11 @@ void prepare_return(void)
 {
   struct proc *p=myproc();
   extern pagetable_t kernel_pagetable;
+  proc_user_checkpoint();
   linux_signal_deliver(p);
+  proc_user_checkpoint();
   intr_off();
+  mm_user_enter(p->mm);
   p->trapframe->kernel_satp=kva_to_pa((uint64)kernel_pagetable);
   p->trapframe->kernel_sp=p->kstack+KSTACK_PAGES*PGSIZE;
   p->trapframe->kernel_trap=(uint64)usertrap;
