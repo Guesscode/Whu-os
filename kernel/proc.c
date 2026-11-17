@@ -243,6 +243,67 @@ proc_group_exec_validate(struct proc *p)
 }
 
 int
+proc_group_exec_stage_clear_tids(struct proc *p,
+    struct exec_clear_tid_snapshot *saved, int *count)
+{
+  uint64 addresses[NPROC];
+  int n = 0;
+  *count = 0;
+
+  acquire(&wait_lock);
+  struct task_group *group = p->group;
+  if (group->exiting || group->exec_owner != p ||
+      group->exec_state != GROUP_EXEC_QUIESCE) {
+    release(&wait_lock);
+    return -11;
+  }
+  for (struct proc *peer = proc; peer < &proc[NPROC]; peer++) {
+    if (peer == p || peer->group != group || !peer->group_member) continue;
+    acquire(&peer->lock);
+    if (peer->state != UNUSED && peer->state != USED &&
+        peer->state != ZOMBIE && peer->clear_child_tid)
+      addresses[n++] = peer->clear_child_tid;
+    release(&peer->lock);
+  }
+  release(&wait_lock);
+
+  for (int i = 0; i < n; i++) {
+    uint value, zero = 0;
+    uint64 address = addresses[i];
+    if (copyin(p->mm->root, p->mm->sz, (char *)&value,
+               address, sizeof(value)) < 0)
+      continue;
+    saved[*count] = (struct exec_clear_tid_snapshot){address, value};
+    if (copyout(p->mm->root, p->mm->sz, address,
+                (char *)&zero, sizeof(zero)) < 0) {
+      // copyout can cross a page boundary; undo any writable prefix.
+      copyout(p->mm->root, p->mm->sz, address,
+              (char *)&value, sizeof(value));
+      continue;
+    }
+    (*count)++;
+  }
+  return 0;
+}
+
+void
+proc_group_exec_restore_clear_tids(struct proc *p,
+    struct exec_clear_tid_snapshot *saved, int count)
+{
+  acquire(&wait_lock);
+  struct task_group *group = p->group;
+  int restore = !group->exiting && group->exec_owner == p &&
+      group->exec_state == GROUP_EXEC_QUIESCE;
+  release(&wait_lock);
+  if (!restore) return;
+  while (count > 0) {
+    count--;
+    copyout(p->mm->root, p->mm->sz, saved[count].address,
+            (char *)&saved[count].value, sizeof(saved[count].value));
+  }
+}
+
+int
 proc_group_exec_commit(struct proc *p)
 {
   acquire(&wait_lock);

@@ -138,6 +138,11 @@ struct proc {
   char name[16];               // Process name (debugging)
 };
 
+struct exec_clear_tid_snapshot {
+  uint64 address;
+  uint value;
+};
+
 // Use the current task or hold the observed task's lock/lifetime protection.
 // The group attachment is immutable after publication until freeproc.
 int proc_tid(const struct proc *);
@@ -152,6 +157,10 @@ int proc_group_exec_wait_quiesced(struct proc *);
 int proc_group_exec_test_barrier(struct proc *, int);
 #endif
 int proc_group_exec_validate(struct proc *);
+int proc_group_exec_stage_clear_tids(struct proc *,
+    struct exec_clear_tid_snapshot *, int *);
+void proc_group_exec_restore_clear_tids(struct proc *,
+    struct exec_clear_tid_snapshot *, int);
 int proc_group_exec_commit(struct proc *);
 int proc_group_exec_wait_retired(struct proc *);
 void proc_group_exec_abort(struct proc *);

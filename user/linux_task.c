@@ -714,13 +714,16 @@ static void exec_writeback_rollback_test(const char *self,int race,word delay,
 {
   const char *path="/linux_task_exec_rollback";
   long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
-  char original='A';CHECK(call(64,fd,(word)&original,1,0,0,0)==1);
+  char original[16];for(int i=0;i<16;i++)original[i]=0;original[0]='A';
+  CHECK(call(64,fd,(word)original,sizeof(original),0,0,0)==sizeof(original));
   word file=call(222,0,PAGE,3,1,fd,0);CHECK(file<(word)-4095);
   close_file(fd);
   *(volatile char *)file='O';
 
   int ends[2];make_pipe(ends);
   long owner_pid=pid(),owner_tid=tid();
+  CHECK(call(96,file+8,0,0,0,0,0)==owner_tid);
+  *(volatile word *)(file+8)=(word)owner_tid;
   word area=map_pages(4);
   struct exec_rollback_job *job=(void *)area;
   *job=(struct exec_rollback_job){self,ends[1],delay,0,0,0,0,0,0};
@@ -749,10 +752,14 @@ static void exec_writeback_rollback_test(const char *self,int race,word delay,
   CHECK(call(63,ends[0],(word)&done,1,0,0,0)==1 && done=='d');
   CHECK(job->result==-5 && pid()==owner_pid && tid()==owner_tid);
   while(job->tid)CHECK(call(124,0,0,0,0,0,0)==0);
-  CHECK(*(volatile char *)file=='O');
+  CHECK(*(volatile char *)file=='O' && *(volatile word *)(file+8)==(word)owner_tid);
   unmap_pages(file,1); // A second writeback must succeed after the injected EIO.
   fd=call(56,(word)-100,(word)path,0,0,0,0);CHECK(fd>=0);
   char persisted=0;CHECK(call(63,fd,(word)&persisted,1,0,0,0)==1 && persisted=='O');
+  CHECK(call(62,fd,8,0,0,0,0)==8);
+  word persisted_tid=0;CHECK(call(63,fd,(word)&persisted_tid,sizeof(persisted_tid),0,0,0)==
+                            sizeof(persisted_tid));
+  CHECK(persisted_tid==(word)owner_tid);
   close_file(fd);CHECK(call(35,(word)-100,(word)path,0,0,0,0)==0);
   close_file(ends[0]);close_file(ends[1]);
   unmap_pages(area,4);
@@ -952,7 +959,9 @@ static void exec_signal_success_worker(word argument)
 
 static void exec_race_signal_success_test(const char *self,int scenario)
 {
-  const char *path="/linux_task_exec_signal_success_ctl";
+  const char *path=scenario==4 ? "/linux_task_exec_cleartid_ctl" :
+                                "/linux_task_exec_signal_success_ctl";
+  const char *tid_path="/linux_task_exec_cleartid_data";
   long fd=call(56,(word)-100,(word)path,0x242,0600,0,0);CHECK(fd>=0);
   char zero[PAGE];for(int i=0;i<PAGE;i++)zero[i]=0;
   CHECK(call(64,fd,(word)zero,PAGE,0,0,0)==PAGE);
@@ -961,11 +970,31 @@ static void exec_race_signal_success_test(const char *self,int scenario)
   close_file(fd);
   struct exec_race_control *control=(void *)control_address;
   control->quiesced=control->acknowledge=0;
+  if(scenario==4) {
+    control->commit_enable=1;
+    control->committed=control->commit_acknowledge=0;
+  }
+  long tid_fd=-1;
+  if(scenario==4) {
+    tid_fd=call(56,(word)-100,(word)tid_path,0x242,0600,0,0);CHECK(tid_fd>=0);
+    CHECK(call(64,tid_fd,(word)zero,PAGE,0,0,0)==PAGE);
+  }
 
   int ready[2];make_pipe(ready);
   long child=clone_tid(17,~0UL);CHECK(child>=0);
   if(!child) {
     close_file(ready[0]);
+    if(scenario==4) {
+      long registered=pid();
+      word tid_map=call(222,0,PAGE,3,1,tid_fd,0);
+      CHECK(tid_map<(word)-4095);
+      word marker_offset=5*sizeof(word);
+      CHECK(call(62,tid_fd,marker_offset,0,0,0,0)==marker_offset);
+      CHECK(call(64,tid_fd,(word)&registered,sizeof(registered),0,0,0)==
+            sizeof(registered));
+      CHECK(*(volatile word *)(tid_map+marker_offset)==registered);
+      CHECK(call(96,tid_map+marker_offset,0,0,0,0,0)==registered);
+    }
     word area=map_pages(4);
     struct exec_rollback_job *job=(void *)area;
     *job=(struct exec_rollback_job){self,ready[1],0,0,0,0,0,0,ppid()};
@@ -989,6 +1018,12 @@ static void exec_race_signal_success_test(const char *self,int scenario)
   close_file(ready[1]);
   char token=0;
   CHECK(call(63,ready[0],(word)&token,1,0,0,0)==1 && token=='r');
+  if(scenario==4) {
+    word marker=~0UL,offset=5*sizeof(word);
+    CHECK(call(62,tid_fd,offset,0,0,0,0)==offset);
+    CHECK(call(63,tid_fd,(word)&marker,sizeof(marker),0,0,0)==sizeof(marker));
+    CHECK(marker==(word)child);
+  }
   word deadline=now()+5000000000UL;
   while(!control->quiesced && now()<deadline)
     CHECK(call(124,0,0,0,0,0,0)==0);
@@ -997,6 +1032,9 @@ static void exec_race_signal_success_test(const char *self,int scenario)
   if(scenario==2) {
     CHECK(call(129,child,19,0,0,0,0)==0);
     CHECK(call(129,child,18,0,0,0,0)==0);
+  } else if(scenario==4) {
+    // Let successful de_thread retire the old process leader; its clear-TID
+    // write targets the shared file mapping before the old mm is discarded.
   } else {
     int signal=stop?19:scenario==3?15:10;
     CHECK(call(129,child,signal,0,0,0,0)==0); // Signal old group leader while parked.
@@ -1018,6 +1056,21 @@ static void exec_race_signal_success_test(const char *self,int scenario)
       CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0);
     } else CHECK(event==child && status==0);
     CHECK(!stopped);
+  } else if(scenario==4) {
+    deadline=now()+5000000000UL;
+    while(!control->committed && now()<deadline)
+      CHECK(call(124,0,0,0,0,0,0)==0);
+    CHECK(control->committed==2);
+    word persisted=~0UL;
+    word tid_offset=5*sizeof(word);
+    control->commit_acknowledge=1;
+    CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0);
+    persisted=~0UL;
+    CHECK(call(62,tid_fd,tid_offset,0,0,0,0)==tid_offset);
+    CHECK(call(63,tid_fd,(word)&persisted,sizeof(persisted),0,0,0)==sizeof(persisted));
+    CHECK(persisted==0);
+    close_file(tid_fd);
+    CHECK(call(35,(word)-100,(word)tid_path,0,0,0,0)==0);
   } else {
     int expected_status=scenario==3?15:10;
     CHECK(call(260,child,(word)&status,0,0,0,0)==child &&
@@ -1029,6 +1082,7 @@ static void exec_race_signal_success_test(const char *self,int scenario)
   print(scenario==1 ? "linux_task: PASS exec_clone_race_stop_success\n" :
         scenario==2 ? "linux_task: PASS exec_clone_race_cont_success\n" :
         scenario==3 ? "linux_task: PASS exec_clone_race_term_success\n" :
+        scenario==4 ? "linux_task: PASS exec_clone_race_cleartid_writeback\n" :
                       "linux_task: PASS exec_clone_race_signal_success\n");
 }
 
@@ -1600,6 +1654,10 @@ void __attribute__((noreturn)) task_entry(word *initial)
   }
   if(initial[0]==2 && same(arguments[1],"exec-race-term-success")) {
     exec_race_signal_success_test(arguments[0],3);
+    quit(0);
+  }
+  if(initial[0]==2 && same(arguments[1],"exec-race-cleartid")) {
+    exec_race_signal_success_test(arguments[0],4);
     quit(0);
   }
   if(initial[0]==2 && same(arguments[1],"exec-race-kill-commit")) {

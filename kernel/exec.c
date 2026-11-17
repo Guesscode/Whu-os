@@ -250,6 +250,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   int group_exec = 0;
   int group_quiesced = 0;
   int group_committed = 0;
+  int clear_tid_count = 0;
   char interp[MAXPATH];
   struct elfhdr elf;
   enum syscall_abi new_abi;
@@ -261,6 +262,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   struct files_context *new_files = 0, *old_files;
   struct file *closing[NOFILE];
   struct proc *p = myproc();
+  struct exec_clear_tid_snapshot clear_tid_snapshot[NPROC];
   struct exec_scripts *scripts = 0;
   struct file *new_exe = 0;
   char *operand = execfn;
@@ -598,8 +600,14 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   oldmm = p->mm;
   if (group_quiesced) {
     if (proc_group_exec_validate(p) < 0) { error = -11; goto bad; }
+    if (proc_group_exec_stage_clear_tids(p, clear_tid_snapshot,
+                                         &clear_tid_count) < 0) {
+      error = -11;
+      goto bad;
+    }
     // Peers are parked, so flush shared mappings before the irreversible
-    // de_thread point. A failure leaves the old mm and all peers recoverable.
+    // de_thread point. Peer clear-TID stores are staged first so the retiring
+    // tasks cannot dirty shared mappings after this is the final old-mm flush.
     if (linux_mmap_writeback(p) < 0) { error = -5; goto bad; }
     if (proc_group_exec_validate(p) < 0 ||
         proc_group_exec_commit(p) < 0) {
@@ -688,6 +696,8 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   return linux_stack ? 0 : argc;
 
 bad:
+  if (!group_committed && clear_tid_count)
+    proc_group_exec_restore_clear_tids(p, clear_tid_snapshot, clear_tid_count);
   if (group_exec && !group_committed) proc_group_exec_abort(p);
   if (pagetable)
     proc_freepagetable(pagetable, sz);
