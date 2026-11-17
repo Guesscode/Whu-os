@@ -5,6 +5,7 @@ struct file;
 struct inode;
 struct pipe;
 struct proc;
+struct mm_context;
 struct spinlock;
 struct sleeplock;
 struct stat;
@@ -33,6 +34,10 @@ void            consputc(int);
 
 // exec.c
 int             kexec(char*, char**, char**, char*);
+
+// futex.c
+void            futex_init(void);
+int             linux_futex_wake_address(struct mm_context *, uint64, uint);
 
 // exec_random.c: boot seed; independent AT_RANDOM and public-byte domains.
 void            exec_random_init(const uchar*);

@@ -138,6 +138,7 @@ extern uint64 sys_linux_madvise(void);
 extern uint64 sys_linux_clone(void);
 extern uint64 sys_linux_wait4(void);
 extern uint64 sys_linux_set_tid_address(void);
+extern uint64 sys_linux_futex(void);
 extern uint64 sys_linux_root_id(void);
 extern uint64 sys_linux_pread64(void);
 extern uint64 sys_linux_pwrite64(void);
@@ -240,6 +241,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_exit] = sys_linux_exit,
   [LINUX_SYS_exit_group] = sys_linux_exit_group,
   [LINUX_SYS_set_tid_address] = sys_linux_set_tid_address,
+  [LINUX_SYS_futex] = sys_linux_futex,
   [LINUX_SYS_getpid] = sys_linux_getpid,
   [LINUX_SYS_getppid] = sys_linux_getppid,
   [LINUX_SYS_gettid] = sys_linux_gettid,

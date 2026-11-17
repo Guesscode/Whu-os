@@ -62,6 +62,7 @@ procinit(void)
   linux_load_init();
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+  futex_init();
   linux_signal_init();
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
@@ -1266,7 +1267,8 @@ linux_clear_child_tid(struct proc *p)
   if (address) {
     uint zero = 0;
     // A stale or invalid registration must not prevent task exit.
-    copyout(p->mm->root, p->mm->sz, address, (char *)&zero, sizeof(zero));
+    if (copyout(p->mm->root, p->mm->sz, address, (char *)&zero, sizeof(zero)) == 0)
+      linux_futex_wake_address(p->mm, address, 1);
   }
 }
 

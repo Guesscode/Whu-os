@@ -419,6 +419,10 @@ struct thread_wait_job {
   long child, result;
   int status;
 };
+struct futex_wait_job {
+  volatile unsigned int word;
+  volatile int ready, result, clear_tid, release_exit;
+};
 static void thread_group_worker(word argument)
 {
   struct thread_group_job *job=(void *)argument;
@@ -443,6 +447,14 @@ static void thread_wait_worker(word argument)
   int status=-1;
   long result=call(260,child,(word)&status,0,0,0,0);
   job->child=child;job->result=result;job->status=status;job->done=1;
+  call(93,0,0,0,0,0,0);for(;;){}
+}
+static void futex_wait_worker(word argument)
+{
+  struct futex_wait_job *job=(void *)argument;
+  job->ready=1;
+  job->result=call(98,(word)&job->word,128,7,0,0,0);
+  while(!job->release_exit)call(124,0,0,0,0,0,0);
   call(93,0,0,0,0,0,0);for(;;){}
 }
 struct thread_exec_job {
@@ -488,6 +500,13 @@ static long start_thread_wait_worker(word flags, word stack,
   frame[0]=(word)thread_wait_worker;frame[1]=(word)job;
   return task_clone_tid_start(flags,(word)frame,(word)&job->clear_tid);
 }
+static long start_futex_wait_worker(word flags, word stack,
+                                    struct futex_wait_job *job)
+{
+  word *frame=(word *)(stack-2*sizeof(word));
+  frame[0]=(word)futex_wait_worker;frame[1]=(word)job;
+  return task_clone_tid_start(flags,(word)frame,(word)&job->clear_tid);
+}
 static void thread_group_tests(const char *self)
 {
   const word thread_flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|
@@ -502,6 +521,30 @@ static void thread_group_tests(const char *self)
         wait_job.status==(37<<8));
   while(wait_job.clear_tid)CHECK(call(124,0,0,0,0,0,0)==0);
   unmap_pages(wait_area,2);
+
+  word futex_area=map_pages(2);
+  struct futex_wait_job futex_job={.word=7,.ready=0,.result=-999,.clear_tid=0,.release_exit=0};
+  long futex_tid=start_futex_wait_worker(thread_flags,futex_area+2*PAGE,&futex_job);
+  CHECK(futex_tid>0);
+  while(!futex_job.ready)CHECK(call(124,0,0,0,0,0,0)==0);
+  // The shared-mm ticket makes the worker either enrolled and asleep here or
+  // still ahead of the parent's next turn; the value check closes that race.
+  futex_job.word=8;
+  CHECK(call(98,(word)&futex_job.word,129,1,0,0,0)==1);
+  while(futex_job.result==-999)CHECK(call(124,0,0,0,0,0,0)==0);
+  CHECK(futex_job.result==0);
+  CHECK(futex_job.clear_tid==futex_tid);
+  // Exit clears child_tid and performs a shared-key futex wake before the
+  // waiter is allowed to observe the now-zero slot.
+  futex_job.release_exit=1;
+  CHECK(call(98,(word)&futex_job.clear_tid,0,futex_tid,0,0,0)==0);
+  CHECK(futex_job.clear_tid==0);
+  CHECK(call(98,(word)&futex_job.word,128,7,0,0,0)==-11);
+  CHECK(call(98,(word)&futex_job.word,128,8,1,0,0)==-38); // Timed WAIT remains unsupported.
+  CHECK(call(98,(word)&futex_job.word+1,128,8,0,0,0)==-14);
+  CHECK(call(98,(word)&futex_job.word,1,1,0,0,0)==0);
+  unmap_pages(futex_area,2);
+
   int gate[2];make_pipe(gate);
   word area=map_pages(2);
   struct thread_group_job job={gate[0],-1,23,0,0,0};
