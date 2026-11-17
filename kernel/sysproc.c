@@ -1,4 +1,6 @@
 #include "types.h"
+#include "futex.h"
+#include "syscall.h"
 #include "arch.h"
 #include "boot/boot.h"
 #include "defs.h"
@@ -7,7 +9,19 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "vm.h"
-#include "linux_mmap.h"
+
+// Internal quiescence unwinds resource-owning syscall frames before parking.
+// This task-owned state survives only that internal retry, never a user return.
+// poll input and a persistent futex waiter each own at most one private page.
+void
+linux_wait_reset(struct proc *p)
+{
+  void *buffer = p->wait_restart.buffer;
+  if (buffer && p->wait_restart.nr == LINUX_SYS_futex) futex_wait_reset(p);
+  memset(&p->wait_restart, 0, sizeof(p->wait_restart));
+  if (buffer) kfree(buffer);
+}
+#include "linux_system.h"
 
 // Native init's completion path; this is not a Linux reboot implementation.
 uint64
@@ -27,6 +41,7 @@ sys_exit(void)
   return 0; // not reached
 }
 
+// raw exit ends only this task; exit_group fixes one reason for the group.
 uint64
 sys_linux_exit(void)
 {
@@ -39,10 +54,7 @@ sys_linux_exit(void)
 uint64
 sys_linux_exit_group(void)
 {
-  int status;
-  argint(0, &status);
-  kexit_group(status & 0xff);
-  return 0;
+  int status;argint(0,&status);proc_exit_group(status&255,0);return 0;
 }
 
 // Linux brk 的失败结果是原 break，不是 -errno。
@@ -50,21 +62,31 @@ sys_linux_exit_group(void)
 uint64
 sys_linux_brk(void)
 {
-  struct proc *p = myproc();
-  uint64 requested, old = p->mm->linux_brk;
-  argaddr(0, &requested);
-  if (!requested || requested < p->mm->linux_brk_min || requested >= SIGTRAMP ||
-      requested - p->mm->linux_brk_min > LINUX_BRK_LIMIT)
-    return old;
-  if (requested > old) {
-    if (!uvmalloc(p->mm->root, old, requested, PTE_W))
-      return old;
-  } else if (requested < old) {
-    uvmdealloc(p->mm->root, old, requested);
-  }
-  p->mm->linux_brk = requested;
-  if (p->mm->sz < requested) p->mm->sz = requested;
-  return requested;
+  struct proc *p=myproc();uint64 requested;
+  argaddr(0,&requested);
+  mm_vm_lock(p->mm);mm_user_pause(p->mm);
+  uint64 old=p->mm->linux_brk,result=old;
+  if(!requested || requested<p->mm->linux_brk_min || requested>=SIGTRAMP ||
+     requested-p->mm->linux_brk_min>LINUX_BRK_LIMIT)goto done;
+  if(requested>old) {
+    if(!uvmalloc(p->mm->root,old,requested,PTE_W))goto done;
+  } else if(requested<old)uvmdealloc(p->mm->root,old,requested);
+  mm_pt_lock(p->mm);p->mm->linux_brk=requested;
+  if(p->mm->sz<requested)p->mm->sz=requested;
+  mm_pt_unlock(p->mm);result=requested;
+done:
+  mm_user_resume(p->mm);mm_vm_unlock(p->mm);return result;
+}
+
+uint64
+sys_linux_madvise(void)
+{
+  uint64 address, length;
+  int advice;
+  argaddr(0, &address);
+  argaddr(1, &length);
+  argint(2, &advice);
+  return linux_madvise(myproc(), address, length, advice);
 }
 
 uint64
@@ -91,15 +113,6 @@ sys_linux_mprotect(void)
   uint64 addr, len, prot;
   argaddr(0, &addr); argaddr(1, &len); argaddr(2, &prot);
   return linux_mprotect(myproc(), addr, len, prot);
-}
-
-uint64
-sys_linux_madvise(void)
-{
-  uint64 addr, len;
-  int advice;
-  argaddr(0, &addr); argaddr(1, &len); argint(2, &advice);
-  return linux_madvise(myproc(), addr, len, advice);
 }
 
 uint64
@@ -190,9 +203,20 @@ linux_clock_sleep(int clock, int absolute, uint64 addr, uint64 rem)
 {
   struct linux_time ts;
   struct proc *p = myproc();
-  if (copyin(p->mm->root, p->mm->sz, (char *)&ts, addr, sizeof(ts)) < 0) return -14;
-  if (ts.sec < 0 || ts.subsec < 0 || ts.subsec >= 1000000000L) return -22;
-  uint64 start = r_time(), hz = clock_frequency();
+  struct linux_wait_restart *saved = &p->wait_restart;
+  if (saved->active && saved->nr != (int)p->trapframe->a7)
+    panic("clock wait restart owner");
+  if (!saved->active) {
+    if (copyin(p->mm->root, p->mm->sz, (char *)&ts, addr, sizeof(ts)) < 0) return -14;
+    if (ts.sec < 0 || ts.subsec < 0 || ts.subsec >= 1000000000L) return -22;
+    saved->active = 1;
+    saved->nr = p->trapframe->a7;
+    saved->start = r_time();
+    saved->sec = ts.sec;
+    saved->nsec = ts.subsec;
+  }
+  ts = (struct linux_time){saved->sec, saved->nsec};
+  uint64 start = saved->start, hz = clock_frequency();
   for (;;) {
     uint64 sec, ns;
     if (absolute) {
@@ -208,7 +232,9 @@ linux_clock_sleep(int clock, int absolute, uint64 addr, uint64 rem)
     }
     if (sec > (uint64)ts.sec ||
         (sec == (uint64)ts.sec && ns >= (uint64)ts.subsec)) return 0;
-    if (linux_signal_pending(p)) {
+    int interrupt = linux_signal_wait_interrupt(p);
+    if (interrupt == -LINUX_EQUIESCE) return interrupt;
+    if (interrupt) {
       if (!absolute && rem) {
         struct linux_time rest = {ts.sec - sec, ts.subsec - (long)ns};
         if (rest.subsec < 0) { rest.sec--; rest.subsec += 1000000000L; }
@@ -220,8 +246,8 @@ linux_clock_sleep(int clock, int absolute, uint64 addr, uint64 rem)
     acquire(&tickslock);
     int error = sleep_prepare_interruptible(&ticks);
     release(&tickslock);
-    if (error < 0) return error;
-    sleep();
+    if (error == -LINUX_EQUIESCE) return error;
+    if (!error) sleep();
   }
 }
 
@@ -250,9 +276,11 @@ sys_linux_times(void)
   uint64 addr;
   argaddr(0, &addr);
   struct proc *p = myproc();
-  // Timer interrupts account in 100 ms intervals; Linux CLOCK_TICK is 10 ms.
-  long tms[4] = { p->user_ticks * 10, p->system_ticks * 10,
-                  p->child_user_ticks * 10, p->child_system_ticks * 10 };
+  // Include retired members and children reaped by any task in this group.
+  struct linux_process_info info;
+  if(linux_process_info(proc_tgid(p),&info))return -3;
+  long tms[4]={info.user_ticks*10,info.system_ticks*10,
+               info.child_user_ticks*10,info.child_system_ticks*10};
   if (addr && copyout(p->mm->root, p->mm->sz, addr, (char *)tms, sizeof(tms)) < 0)
     return -14;
   return r_time() / (clock_frequency()/100);
@@ -294,22 +322,20 @@ sys_linux_clone(void)
   argaddr(LINUX_CLONE_TLS_ARG, &tls);
   // glibc fork also requests child TID lifecycle, without sharing an mm.
   uint64 tid_flags = LINUX_CLONE_CHILD_SETTID | LINUX_CLONE_CHILD_CLEARTID |
-                     LINUX_CLONE_SETTLS;
+                     LINUX_CLONE_SETTLS | LINUX_CLONE_PARENT_SETTID;
   uint64 sharing = LINUX_CLONE_FS | LINUX_CLONE_FILES | LINUX_CLONE_SIGHAND;
-  uint64 legacy_noop = LINUX_CLONE_PARENT_SETTID | LINUX_CLONE_SYSVSEM |
-                       LINUX_CLONE_DETACHED;
-  int exit_signal = flags & LINUX_CLONE_EXIT_SIGNAL_MASK;
-  int thread = (flags & LINUX_CLONE_THREAD) != 0;
-  flags &= ~LINUX_CLONE_EXIT_SIGNAL_MASK;
-  if ((thread ? (exit_signal != 0 && exit_signal != 17 && exit_signal != 10) :
-                (exit_signal != 0 && exit_signal != 17)) ||
-      (flags & ~(tid_flags | sharing | legacy_noop | LINUX_CLONE_VM |
-                 LINUX_CLONE_THREAD)) != 0 ||
+  uint64 ignored = LINUX_CLONE_SYSVSEM | LINUX_CLONE_DETACHED;
+  uint64 exit_signal = flags & 255;
+  uint64 features = flags & ~255UL;
+  int thread=features&LINUX_CLONE_THREAD;
+  if ((!thread && exit_signal!=LINUX_SIGCHLD) ||
+      (thread && exit_signal!=0 && exit_signal!=10 && exit_signal!=LINUX_SIGCHLD) ||
+      (features & ~(tid_flags | sharing | ignored | LINUX_CLONE_VM | LINUX_CLONE_THREAD)) ||
       ((flags & LINUX_CLONE_SIGHAND) && !(flags & LINUX_CLONE_VM)) ||
-      (thread && ((flags & (LINUX_CLONE_VM | LINUX_CLONE_SIGHAND)) !=
-                  (LINUX_CLONE_VM | LINUX_CLONE_SIGHAND)))) return -22;
+      (thread && !(flags&LINUX_CLONE_SIGHAND))) return -22;
   if (stack && (stack & 15)) return -22;
-  return kclone(stack, flags, exit_signal, parent_tid, child_tid, tls);
+  int pid = kclone(stack, flags, parent_tid, child_tid, tls);
+  return pid;
 }
 
 uint64
@@ -358,45 +384,20 @@ sys_wait(void)
 uint64
 sys_sbrk(void)
 {
-  struct proc *p = myproc();
-  uint64 addr;
-  int t;
-  int n;
-
-  argint(0, &n);
-  argint(1, &t);
-  addr = p->mm->sz;
-
-  if (t == SBRK_EAGER || n < 0) {
-    if (growproc(n) < 0) {
-      return -1;
-    }
+  struct proc *p=myproc();int n,t;
+  argint(0,&n);argint(1,&t);
+  mm_vm_lock(p->mm);mm_user_pause(p->mm);
+  uint64 addr=p->mm->sz,result=addr;
+  if(t==SBRK_EAGER || n<0) {
+    if(growproc(n))result=~0UL;
   } else {
-    // Lazily allocate memory for this process: increase its memory
-    // size but don't allocate memory. If the processes uses the
-    // memory, vmfault() will allocate it.
-    if (addr + n < addr)
-      return -1;
-    uint64 upper=p->syscall_abi==ABI_LINUX?SIGTRAMP:TRAPFRAME;
-    if (addr + n > upper)
-      return -1;
-    p->mm->sz += n;
+    uint64 upper=p->syscall_abi==ABI_LINUX?SIGTRAMP:TF_BANK_BASE;
+    if(addr>upper || (uint64)n>upper-addr)result=~0UL;
+    else {mm_pt_lock(p->mm);p->mm->sz=addr+n;mm_pt_unlock(p->mm);}
   }
-  if (n < 0) {
-    // Shrinking can remove a mixture of resident and lazy pages.
-    proc_publish_vm(p);
-  } else if (n > 0) {
-    // Successful eager allocation adds precisely these rounded pages. Lazy
-    // growth changes only the virtual extent; vmfault publishes each new RSS
-    // page. The process owns this unshared address space throughout the call.
-    uint64 bytes = PGROUNDUP(p->mm->sz);
-    uint64 added = t == SBRK_EAGER ? (bytes - PGROUNDUP(addr)) / PGSIZE : 0;
-    acquire(&p->lock);
-    p->vm_bytes = bytes;
-    p->resident_pages += added;
-    release(&p->lock);
-  }
-  return addr;
+  mm_user_resume(p->mm);mm_vm_unlock(p->mm);
+  if(result!=~0UL && n)proc_publish_vm(p);
+  return result;
 }
 
 uint64

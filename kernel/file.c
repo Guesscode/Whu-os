@@ -17,6 +17,7 @@
 #include "linux_device.h"
 #include "linux_system.h"
 #include "linux_mount.h"
+#include "linux_mmap.h"
 #include "disk.h"
 
 struct devsw devsw[NDEV];
@@ -450,8 +451,10 @@ filepwrite(struct file *f, uint64 addr, int n, uint64 position)
 int
 filetruncate(struct file *f, uint64 size)
 {
-  if (!f->writable) return -9;
   if (size > 0x7fffffffffffffffUL) return -22;
+  // The descriptor was already validated by fdget. Linux reports EINVAL for
+  // a valid descriptor that is not open for writing, rather than EBADF.
+  if (!f->writable) return -22;
   if (acquiresleep_interruptible(&f->ext4_lock) < 0) return -LINUX_ERESTARTSYS;
 
   int result;
@@ -482,9 +485,10 @@ int
 filesync(struct file *f)
 {
   if (f->type == FD_INODE) {
-    // Every native inode mutation is logged and committed before its system
-    // call returns. Wait for any concurrent transaction, then flush the
-    // device cache so completed log/home writes reach stable storage.
+    int rc = linux_mmap_sync_inode(f->ip);
+    if (rc) return rc;
+    // The page-cache writeback may share log transactions with other callers.
+    // Wait for their commit before issuing the device's stable-storage flush.
     log_sync();
     return disk_flush(DISK_NATIVE);
   }

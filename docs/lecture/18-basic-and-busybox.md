@@ -85,26 +85,26 @@ fork 继承槽位标志；成功 exec 才关闭标记的槽，失败 exec 仍要
 这避免“readv 的第一个缓冲已经读到数据，第二个缓冲却又睡住”的错误。
 `close` 通过 OFD 引用数影响端点存活，不能把“某一个 fd 关闭”直接当成“所有写者消失”。
 
-## 5. clone 可以支持 fork，却还不是线程
+## 5. clone、线程组与完整pthread的区别
 
-当前[sys_linux_clone](../../kernel/sysproc.c)接受 SIGCHLD、有限 child-TID 标志、
-`CLONE_SETTLS` 及受限的 `CLONE_VM/FILES/FS/SIGHAND` 组合，进入
-[proc.c 的 kclone](../../kernel/proc.c)。普通 fork 仍复制私有地址空间；共享 fd 表时，
-close 对另一 task 可见，普通 read 仍按共享 OFD 推进偏移。共享 mm task 则看到同一用户内存，
-但其用户态通过 ticket 串行进入，尚不是完整并行线程。
+当前[sys_linux_clone](../../kernel/sysproc.c)接受受限的TID/TLS标志和
+`CLONE_VM/FILES/FS/SIGHAND/THREAD`组合，进入[proc.c的kclone](../../kernel/proc.c)。
+普通fork仍复制私有地址空间；共享fd表时，close对另一task可见，普通read按共享OFD推进偏移。
+共享mm的task看到同一用户内存，P2已用独立trapframe槽及VM/PT同步支持多个CPU真正并行。
 
-G1先为每个task建立自己的单成员组。Linux getpid读组TGID，gettid读task TID；
-当前两者数值相同，共享mm的父子也仍是两个组。内核另有不随exec/yield改变的cookie，
-供调度器和睡眠锁识别task；它不作为新syscall暴露。这样以后非leader exec改用户ID时，
-不会把“锁是谁持有的”也一起改掉。此接缝尚未开放CLONE_THREAD或pthread_join。
+G1先把组TGID与task TID分开；当前多成员组的getpid/gettid可以不同。
+没有THREAD的共享mm父子仍是两个组，带THREAD才加入同一组。内核另有不随exec/yield改变的cookie，
+供调度器和睡眠锁识别task；它不作为新syscall暴露。这样非leader exec改用户ID时，
+不会把锁拥有者身份也一起改掉。futex初始切片已接入等待与唤醒，完整pthread仍需后续robust与取消协议。
 
 glibc 的 fork 可能请求 `CLONE_CHILD_SETTID`。这里写入的是4字节 PID，位置在子进程地址空间；
 子进程进入用户态前，`forkret()` 才执行该写入。坏指针按当前契约忽略写入错误，
 不能为了写 TID 擅自把原本未映射的洞补成内存。
-`set_tid_address` 和 `CLONE_CHILD_CLEARTID` 登记清理地址；`exit` 在释放 mm 前尝试把
-该用户地址写成4字节零，坏地址或只读地址会忽略写入失败。当前没有 futex 等待队列，
-所以清零不会唤醒 `pthread_join` 的等待者。`CLONE_SETTLS` 为子 task 设置架构 TP。
-它们仍不是完整线程退出协议：没有 `CLONE_THREAD`/多成员组，也没有 futex 等待队列。
+`set_tid_address` 和 `CLONE_CHILD_CLEARTID` 登记清理地址；退出和成功exec在旧mm仍有
+其他live使用者时尝试写4字节零，坏地址或只读地址会忽略写入失败。futex初始切片把清零与
+普通key的唤醒接在同一个页表锁保护区间内，避免清零和选key之间发生映射变化。它已能唤醒
+等待此TID字的task；这项底层协议通过仍不等于完整`pthread_join`及取消/robust已完成。
+`CLONE_SETTLS`为子task设置TP；P2的THREAD和多成员组详见[第21讲](21-libctest-futex-and-lwext4.md)。
 
 `CLONE_VM` 与文件映射 `MAP_SHARED` 是不同机制：前者共享整张页表和 VMA 元数据，后者只
 让独立地址空间中的映射共享后端物理页。相关边界见[ABI契约](../spec/syscall-abi.md)，

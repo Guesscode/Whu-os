@@ -99,8 +99,9 @@ linux_proc_lookup(const char *path, int *kind, int *pid)
   return 0;
 }
 
-// Only the current single-member process is supported. Its exec/exit cannot
-// race this syscall, so no proc spinlock is held over a final fileclose.
+// Self-only lookup uses the current task's executable pin. A group peer
+// cannot replace this attachment before the current task reaches a safe point;
+// no proc spinlock is held over a final fileclose.
 int
 linux_proc_exe_get(int pid, struct file **out)
 {
@@ -249,7 +250,7 @@ proc_stat_text(char *data, const struct linux_process_info *p)
   fields[12] = p->child_user_ticks * 10;
   fields[13] = p->child_system_ticks * 10;
   fields[14] = 20; // default normal-task priority
-  fields[16] = 1;  // num_threads
+  fields[16] = p->num_threads;
   uint64 hz = clock_frequency();
   if (!hz) return -5;
   uint64 fraction = clock_ticks_to_ns(p->start_clock % hz) / 10000000;

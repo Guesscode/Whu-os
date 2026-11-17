@@ -284,6 +284,7 @@ sys_linux_ftruncate(void)
   int fd;
   uint64 size;
   argint(0, &fd); argaddr(1, &size);
+  if (size > 0x7fffffffffffffffUL) return -22;
   struct file *f = proc_fdget(myproc(), fd);
   if (!f) return -9;
   int result = filetruncate(f, size);
@@ -607,8 +608,9 @@ sys_linux_truncate(void)
 {
   char path[MAXPATH];
   uint64 size;
-  if (argstr(0, path, sizeof(path)) < 0) return -14;
   argaddr(1, &size);
+  if (size > 0x7fffffffffffffffUL) return -22;
+  if (argstr(0, path, sizeof(path)) < 0) return -14;
 
   struct file metadata;
   int result = linux_metadata_at(LINUX_AT_FDCWD, path, 0, &metadata);

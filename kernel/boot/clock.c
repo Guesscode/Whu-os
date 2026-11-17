@@ -3,6 +3,7 @@
 #include "kernel/spinlock.h"
 #include "kernel/proc.h"
 #include "kernel/defs.h"
+#include "kernel/futex.h"
 #include "boot.h"
 #include "kernel/linux_system.h"
 struct spinlock tickslock;
@@ -12,16 +13,18 @@ void trapinit(void) { initlock(&tickslock,"time"); }
 void boot_clock_init(void)
 {
   deadlines[cpuid()]=r_time()+clock_tick_interval();
-  boot_clock_rearm();
+  arch_timer_set_deadline(deadlines[cpuid()]);
 }
 uint64 timer_next_deadline(void) { return deadlines[cpuid()]; }
 void boot_clock_rearm(void)
 {
+  push_off(); // Keep the CPU-local timer/periodic slot stable against migration.
   uint slot=cpuid();
   uint64 next=deadlines[slot],futex=futex_next_deadline(),now=r_time();
   if(futex && futex<next)next=futex;
   if(next<=now)next=now+4;
   arch_timer_set_deadline(next);
+  pop_off();
 }
 void boot_clock_tick(int user)
 {

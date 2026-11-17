@@ -249,6 +249,8 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_clock_gettime] = sys_linux_clock_gettime,
   [LINUX_SYS_sched_yield] = sys_linux_sched_yield,
   [LINUX_SYS_kill] = sys_linux_kill,
+  [LINUX_SYS_tkill] = sys_linux_tkill,
+  [LINUX_SYS_tgkill] = sys_linux_tgkill,
   [LINUX_SYS_rt_sigsuspend] = sys_linux_rt_sigsuspend,
   [LINUX_SYS_rt_sigaction] = sys_linux_rt_sigaction,
   [LINUX_SYS_rt_sigprocmask] = sys_linux_rt_sigprocmask,
@@ -289,8 +291,19 @@ syscall(void)
   if (p->syscall_abi == ABI_LINUX) {
     linux_signal_syscall_enter(p);
     // 不得回退到 xv6 表：相同编号可能代表完全不同的调用。
-    if (num < NELEM(linux_syscalls) && linux_syscalls[num])
-      p->trapframe->a0 = linux_syscalls[num]();
+    if (num < NELEM(linux_syscalls) && linux_syscalls[num]) {
+      for (;;) {
+        uint64 result = linux_syscalls[num]();
+        if (result != (uint64)-LINUX_EQUIESCE) {
+          linux_wait_reset(p);
+          p->trapframe->a0 = result;
+          break;
+        }
+        // All resource-owning frames have unwound. COMMIT can now retire the
+        // task; ABORT retries with unchanged registers and original deadline.
+        proc_user_checkpoint();
+      }
+    }
     else {
 #ifndef PLATFORM_SUBMISSION
       // Keep loader diagnostics out of the submission test's ordered output.

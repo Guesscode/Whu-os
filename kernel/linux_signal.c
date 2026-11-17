@@ -6,12 +6,13 @@
 #include "proc.h"
 #include "defs.h"
 #include "linux_signal.h"
+#include "syscall.h"
 #include "boot/boot.h"
 
 #define SIGNAL_BIT(sig) (1UL << ((sig) - 1))
 #define UNBLOCKABLE (SIGNAL_BIT(LINUX_SIGKILL) | SIGNAL_BIT(LINUX_SIGSTOP))
 #define STOP_SIGNALS (SIGNAL_BIT(19) | SIGNAL_BIT(20) | SIGNAL_BIT(21) | SIGNAL_BIT(22))
-#define SIGNAL_USER_TOP (TRAPFRAME - PGSIZE)
+#define SIGNAL_USER_TOP SIGTRAMP
 #define SS_DISABLE 2
 
 // 固定映像只实现普通信号；实时信号不能用一个 pending 位冒充排队语义。
@@ -152,12 +153,6 @@ ignored(struct linux_signals *s, int sig)
   return handler == LINUX_SIG_IGN || (handler == LINUX_SIG_DFL && default_ignored(sig));
 }
 
-int
-linux_signal_ignored(struct proc *p, int sig)
-{
-  return ignored(&p->signals, sig);
-}
-
 struct linux_sigaction
 linux_signal_disposition(struct proc *p, int sig)
 {
@@ -172,17 +167,41 @@ linux_signal_disposition(struct proc *p, int sig)
 static int
 pending_locked(struct proc *p)
 {
-  uint64 ready = p->signals.pending & ~p->signals.blocked;
+  acquire(&p->group->sig_lock);
+  uint64 ready = (p->signals.pending | p->group->pending) & ~p->signals.blocked;
+  release(&p->group->sig_lock);
   for (int sig = 1; sig <= LAST_ORDINARY_SIGNAL; sig++)
     if ((ready & SIGNAL_BIT(sig)) && !ignored(&p->signals, sig))
       return 1;
   return 0;
 }
 
-int
-linux_signal_pending_locked(struct proc *p)
+// Caller holds p.lock; a group signal is claimed only by an eligible task.
+// Moving that one instance into private pending lets stop/delivery keep their
+// existing p.lock recheck, without assigning blocked process signals to a task.
+static uint64
+claim_pending_locked(struct proc *p, uint64 wanted)
 {
-  return pending_locked(p);
+  acquire(&p->group->sig_lock);
+  uint64 ready = (p->signals.pending | p->group->pending) & wanted;
+  uint64 synchronous = ready & (SIGNAL_BIT(4) | SIGNAL_BIT(5) | SIGNAL_BIT(7) |
+                                SIGNAL_BIT(8) | SIGNAL_BIT(11) | SIGNAL_BIT(31));
+  if (ready & SIGNAL_BIT(LINUX_SIGKILL)) ready = SIGNAL_BIT(LINUX_SIGKILL);
+  else if (synchronous) ready = synchronous;
+  for (int sig = 1; sig <= LAST_ORDINARY_SIGNAL; sig++) {
+    uint64 bit = SIGNAL_BIT(sig);
+    if (!(ready & bit)) continue;
+    if (!(p->signals.pending & bit)) {
+      p->signals.pending |= bit;
+      p->signals.info[sig - 1] = p->group->info[sig - 1];
+      p->group->pending &= ~bit;
+      memset(&p->group->info[sig - 1], 0, sizeof(p->group->info[0]));
+    }
+    release(&p->group->sig_lock);
+    return bit;
+  }
+  release(&p->group->sig_lock);
+  return 0;
 }
 
 int
@@ -223,8 +242,10 @@ linux_signal_fork(struct proc *parent, struct proc *child, int share_sighand)
   child->signals.legacy32 = parent->signals.legacy32;
   release(&parent->lock);
   if (share_sighand) {
+    acquire(&child->lock);
     linux_signal_proc_destroy(child);
     child->signals.sighand=h;
+    release(&child->lock);
   }
 }
 
@@ -258,6 +279,7 @@ linux_signal_exec(struct proc *p, int new_linux_abi, struct linux_sighand *prepa
 {
   // 原生/私有/标准 ELF 都重置旧 handler；忽略处置和 mask/pending 继续继承。
   (void)new_linux_abi;
+  proc_signal_lock();
   acquire(&p->lock);
   if (prepared) {
     struct linux_sighand *old=p->signals.sighand;
@@ -278,6 +300,7 @@ linux_signal_exec(struct proc *p, int new_linux_abi, struct linux_sighand *prepa
   p->signals.syscall_active = 0;
   p->signals.mask_active = p->signals.restore_mask = 0;
   release(&p->lock);
+  proc_signal_unlock();
 }
 
 static void
@@ -289,7 +312,7 @@ wake_signal_locked(struct proc *p)
 }
 
 int
-linux_signal_queue_locked(struct proc *p, int sig, int sender, int code, int status)
+linux_signal_can_queue_locked(struct proc *p, int sig)
 {
   if (sig < 1 || sig > LINUX_NSIG)
     return -22;
@@ -299,10 +322,18 @@ linux_signal_queue_locked(struct proc *p, int sig, int sender, int code, int sta
     return -3;
   if (p->state == ZOMBIE)
     return 0;
-  struct linux_signals *s = &p->signals;
   if (proc_tgid(p) == 1 && (sig == LINUX_SIGKILL || sig == LINUX_SIGSTOP ||
                       linux_signal_disposition(p, sig).handler == LINUX_SIG_DFL))
     return -1;
+  return 0;
+}
+
+int
+linux_signal_queue_locked(struct proc *p, int sig, int sender, int code, int status)
+{
+  int error=linux_signal_can_queue_locked(p,sig);
+  if(error || p->state==ZOMBIE)return error;
+  struct linux_signals *s = &p->signals;
   if (sig == LINUX_SIGCONT) {
     s->pending &= ~STOP_SIGNALS;
     if (p->state == STOPPED) {
@@ -329,9 +360,30 @@ linux_signal_queue_locked(struct proc *p, int sig, int sender, int code, int sta
 }
 
 int
+linux_signal_group_queue_locked(struct proc *p, int sig, int sender, int code, int status)
+{
+  int error=linux_signal_can_queue_locked(p,sig);
+  if(error || p->state==ZOMBIE)return error;
+  // A group instance remains pending until some unblocked member consumes it.
+  uint64 bit = SIGNAL_BIT(sig);
+  // A blocked ignored signal still has a real sigpending/sigtimedwait consumer.
+  if (!(p->signals.blocked & bit) && ignored(&p->signals, sig)) return 0;
+  acquire(&p->group->sig_lock);
+  if (!(p->group->pending & bit)) {
+    p->group->pending |= bit;
+    p->group->info[sig - 1] = (struct linux_signal_info){
+      .sender = sender, .code = code, .status = status
+    };
+  }
+  release(&p->group->sig_lock);
+  wake_signal_locked(p);
+  return 0;
+}
+
+int
 linux_signal_notify_parent(struct proc *child, int code, int status)
 {
-  struct proc *parent = child->parent;
+  struct proc *parent = proc_parent_anchor_locked(child);
   if (!parent)
     return 0;
   acquire(&parent->lock);
@@ -342,14 +394,19 @@ linux_signal_notify_parent(struct proc *child, int code, int status)
   if (parent->chan == parent)
     wake_signal_locked(parent);
   if (exiting || !(action.flags & LINUX_SA_NOCLDSTOP)) {
-    int pending = (parent->signals.pending & SIGNAL_BIT(LINUX_SIGCHLD)) != 0;
-    linux_signal_queue_locked(parent, LINUX_SIGCHLD, proc_tgid(child), code, status);
-    if (!pending && (parent->signals.pending & SIGNAL_BIT(LINUX_SIGCHLD))) {
-      parent->signals.info[LINUX_SIGCHLD - 1].utime = child->user_ticks * 10;
-      parent->signals.info[LINUX_SIGCHLD - 1].stime = child->system_ticks * 10;
+    acquire(&parent->group->sig_lock);
+    int pending = (parent->group->pending & SIGNAL_BIT(LINUX_SIGCHLD)) != 0;
+    release(&parent->group->sig_lock);
+    linux_signal_group_queue_locked(parent, LINUX_SIGCHLD, proc_tgid(child), code, status);
+    acquire(&parent->group->sig_lock);
+    if (!pending && (parent->group->pending & SIGNAL_BIT(LINUX_SIGCHLD))) {
+      parent->group->info[LINUX_SIGCHLD - 1].utime = child->user_ticks * 10;
+      parent->group->info[LINUX_SIGCHLD - 1].stime = child->system_ticks * 10;
     }
+    release(&parent->group->sig_lock);
   }
   release(&parent->lock);
+  proc_group_wake_locked(parent->group);
   return autoreap;
 }
 
@@ -358,6 +415,7 @@ linux_signal_force(struct proc *p, int sig, int code, uint64 address)
 {
   if (sig < 1 || sig > LAST_ORDINARY_SIGNAL)
     return;
+  proc_signal_lock();
   acquire(&p->lock);
   uint64 bit = SIGNAL_BIT(sig);
   if ((p->signals.blocked & bit) ||
@@ -372,15 +430,34 @@ linux_signal_force(struct proc *p, int sig, int code, uint64 address)
   if (linux_signal_queue_locked(p, sig, 0, code, 0) == 0)
     p->signals.info[sig - 1].address = address;
   release(&p->lock);
+  proc_signal_unlock();
 }
 
 int
 linux_signal_pending(struct proc *p)
 {
   acquire(&p->lock);
-  int ready = p->killed || pending_locked(p);
+  int ready = p->killed || p->exec_interrupt || pending_locked(p);
   release(&p->lock);
   return ready;
+}
+
+// Caller holds p.lock. Ordinary interruption keeps its original ABI result;
+// a lifecycle-only pause is handled by the dispatcher before user return.
+static int
+wait_interrupt_locked(struct proc *p)
+{
+  if(p->killed || pending_locked(p))return -4;
+  return p->exec_interrupt?-LINUX_EQUIESCE:0;
+}
+
+int
+linux_signal_wait_interrupt(struct proc *p)
+{
+  acquire(&p->lock);
+  int error=wait_interrupt_locked(p);
+  release(&p->lock);
+  return error;
 }
 
 int
@@ -390,15 +467,9 @@ sleep_prepare_interruptible(void *chan)
     return -22;
   struct proc *p = myproc();
   acquire(&p->lock);
-  if (p->killed || pending_locked(p)) {
+  int error=wait_interrupt_locked(p);
+  if (error) {
     p->chan = 0;
-    release(&p->lock);
-    return -4;
-  }
-  if (p->exec_quiesce_requested) {
-    p->exec_interrupted_syscall = 1;
-    p->chan = 0;
-    int error = p->syscall_abi == ABI_LINUX ? -LINUX_ERESTARTSYS : -1;
     release(&p->lock);
     return error;
   }
@@ -418,7 +489,7 @@ linux_signal_syscall_enter(struct proc *p)
 static int
 user_range(uint64 addr, uint64 size)
 {
-  return addr < TRAPFRAME && size <= TRAPFRAME - addr;
+  return addr < TF_BANK_BASE && size <= TF_BANK_BASE - addr;
 }
 
 static int
@@ -452,7 +523,6 @@ linux_signal_mask_begin(struct proc *p, uint64 usermask, uint64 sigsetsize)
   p->signals.mask_active = 1;
   p->signals.blocked = clean_mask(mask);
   release(&p->lock);
-  proc_group_signal_promote(p);
   return 0;
 }
 
@@ -468,8 +538,6 @@ linux_signal_mask_end(struct proc *p, int interrupted)
       p->signals.blocked = p->signals.saved_mask;
   }
   release(&p->lock);
-  if (!interrupted)
-    proc_group_signal_promote(p);
 }
 
 static int
@@ -481,10 +549,13 @@ user_pc(struct proc *p, uint64 pc)
   if (pc & 3)
 #endif
     return 0;
-  if (pc >= TRAPFRAME)
+  if (pc >= SIGTRAMP + PGSIZE)
     return 0;
+  mm_pt_lock(p->mm);
   pte_t *pte = walk(p->mm->root, pc, 0);
-  return pte && (*pte & PTE_V) && pte_is_user(*pte) && (*pte & PTE_X);
+  int valid = pte && (*pte & PTE_V) && pte_is_user(*pte) && (*pte & PTE_X);
+  mm_pt_unlock(p->mm);
+  return valid;
 }
 
 static int
@@ -492,8 +563,11 @@ user_sp(struct proc *p, uint64 sp)
 {
   if (sp < 16 || sp > SIGNAL_USER_TOP || (sp & 15))
     return 0;
+  mm_pt_lock(p->mm);
   pte_t *pte = walk(p->mm->root, sp - 1, 0);
-  return pte && (*pte & PTE_V) && pte_is_user(*pte) && (*pte & PTE_W);
+  int valid = pte && (*pte & PTE_V) && pte_is_user(*pte) && (*pte & PTE_W);
+  mm_pt_unlock(p->mm);
+  return valid;
 }
 
 static void __attribute__((noreturn))
@@ -502,7 +576,7 @@ signal_die(struct proc *p, int sig)
   acquire(&p->lock);
   p->signals.fatal_signum = sig;
   release(&p->lock);
-  kexit_group(-1);
+  proc_exit_group(-1, sig);
   __builtin_unreachable();
 }
 
@@ -612,25 +686,34 @@ sys_linux_rt_sigtimedwait(void)
   argaddr(2, &timeaddr); argaddr(3, &size);
   if (size != sizeof(wanted)) return -22;
   struct proc *p = myproc();
-  if (read_user(p, &wanted, setaddr, sizeof(wanted)) < 0) return -14;
+  struct linux_wait_restart *wait=&p->wait_restart;
   struct signal_wait_time requested = {0};
-  if (timeaddr) {
-    if (read_user(p, &requested, timeaddr, sizeof(requested)) < 0) return -14;
-    if (requested.sec < 0 || requested.nsec < 0 || requested.nsec >= 1000000000L)
-      return -22;
+  if(wait->active) {
+    if(wait->nr!=LINUX_SYS_rt_sigtimedwait)panic("sigtimedwait restart owner");
+    wanted=wait->wanted;
+    requested.sec=wait->sec;requested.nsec=wait->nsec;
+  } else {
+    if (read_user(p, &wanted, setaddr, sizeof(wanted)) < 0) return -14;
+    if (timeaddr) {
+      if (read_user(p, &requested, timeaddr, sizeof(requested)) < 0) return -14;
+      if (requested.sec < 0 || requested.nsec < 0 || requested.nsec >= 1000000000L)
+        return -22;
+    }
+    // A bit per ordinary signal cannot represent realtime queued instances.
+    if (wanted >> LAST_ORDINARY_SIGNAL) return -95;
+    wanted = clean_mask(wanted);
+    wait->active=1;wait->nr=LINUX_SYS_rt_sigtimedwait;
+    wait->timed=timeaddr!=0;wait->start=r_time();wait->wanted=wanted;
+    wait->sec=requested.sec;wait->nsec=requested.nsec;
   }
-  // A bit per ordinary signal cannot represent realtime queued instances.
-  if (wanted >> LAST_ORDINARY_SIGNAL) return -95;
-  wanted = clean_mask(wanted);
-  uint64 start = r_time();
+  int timed=wait->timed;
+  uint64 start = wait->start;
   for (;;) {
-    uint64 group_ready = proc_group_signal_pending_mask(p);
     // The clock wakes &ticks under tickslock, then p.lock. Signal enqueue
     // already clears chan under p.lock even for blocked wanted signals.
-    if (timeaddr) acquire(&tickslock);
+    if (timed) acquire(&tickslock);
     acquire(&p->lock);
-    uint64 ready = p->signals.pending & wanted;
-    ready |= group_ready & wanted;
+    uint64 ready = claim_pending_locked(p, wanted);
     // Linux next_signal prioritizes its synchronous ordinary-signal set.
     uint64 synchronous = ready & (SIGNAL_BIT(4) | SIGNAL_BIT(5) | SIGNAL_BIT(7) |
                                   SIGNAL_BIT(8) | SIGNAL_BIT(11) | SIGNAL_BIT(31));
@@ -640,23 +723,11 @@ sys_linux_rt_sigtimedwait(void)
       if (ready & SIGNAL_BIT(n)) { sig = n; break; }
     if (sig) {
       struct linux_signal_info pending = p->signals.info[sig - 1];
-      if (p->signals.pending & SIGNAL_BIT(sig)) {
-        pending = p->signals.info[sig - 1];
-        p->signals.pending &= ~SIGNAL_BIT(sig);
-        p->signals.process_pending &= ~SIGNAL_BIT(sig);
-        memset(&p->signals.info[sig - 1], 0, sizeof(pending));
-        p->chan = 0;
-        release(&p->lock);
-        if (timeaddr) release(&tickslock);
-      } else {
-        release(&p->lock);
-        if (timeaddr) release(&tickslock);
-        if (!proc_group_signal_take(p, SIGNAL_BIT(sig), &pending))
-          continue;
-        acquire(&p->lock);
-        p->chan = 0;
-        release(&p->lock);
-      }
+      p->signals.pending &= ~SIGNAL_BIT(sig);
+      memset(&p->signals.info[sig - 1], 0, sizeof(pending));
+      p->chan = 0;
+      release(&p->lock);
+      if (timed) release(&tickslock);
       // Like Linux, output EFAULT occurs after consumption. Do not discard
       // wait4's independent child-state event when consuming SIGCHLD here.
       if (infoaddr) {
@@ -669,23 +740,23 @@ sys_linux_rt_sigtimedwait(void)
     int error = 0;
     // A zero timeout is a poll, not an interruptible sleep: Linux returns
     // EAGAIN when no wanted signal is ready, even if another is deliverable.
-    if (timeaddr && !requested.sec && !requested.nsec) error = -11;
-    else if (p->killed || pending_locked(p)) error = -4;
-    else if (timeaddr && signal_wait_expired(start, &requested)) error = -11;
+    if (timed && !requested.sec && !requested.nsec) error = -11;
+    else {
+      error=wait_interrupt_locked(p);
+      if (!error && timed && signal_wait_expired(start, &requested)) error = -11;
+    }
     if (error) {
       p->chan = 0;
       release(&p->lock);
-      if (timeaddr) release(&tickslock);
+      if (timed) release(&tickslock);
       return error;
     }
+    // Check wanted pending and register the wait in one p.lock interval.
+    // Reusing sleep_prepare_interruptible would miss a blocked SIGCHLD in
+    // the gap and could overwrite a wakeup. sleep checks the registered chan.
+    p->chan = timed ? (void *)&ticks : (void *)&p->signals;
     release(&p->lock);
-    // Atomically check task and group pending while registering under the
-    // canonical wait_lock -> p.lock order. Keep tickslock across registration
-    // so the timeout cannot expire in the check/register gap.
-    int retry = proc_group_signal_wait_prepare(p, wanted,
-        timeaddr ? (void *)&ticks : (void *)&p->signals);
-    if (timeaddr) release(&tickslock);
-    if (retry) continue;
+    if (timed) release(&tickslock);
     sleep();
   }
 }
@@ -709,19 +780,78 @@ syscall_restart(struct proc *p, const struct linux_sigaction *action)
   s->syscall_active = 0;
 }
 
+// Called with no futex/VM/PT/task lock held.
+// Return 1 after a default stop, internal checkpoint, or vanished/ignored
+// interrupt; a real user handler/fatal pending signal returns 0 for normal
+// syscall unwinding. Do not modify syscall_active or build a user frame here.
+int
+linux_signal_futex_stop(struct proc *p)
+{
+  for (;;) {
+    proc_signal_lock();
+    acquire(&p->lock);
+    if (p->killed) {
+      release(&p->lock);
+      proc_signal_unlock();
+      return 0;
+    }
+    if (p->exec_interrupt) {
+      release(&p->lock);
+      proc_signal_unlock();
+      proc_user_checkpoint();
+      return 1;
+    }
+    struct linux_signals *s = &p->signals;
+    uint64 ready = claim_pending_locked(p, ~s->blocked);
+    int sig = 0;
+    for (int n = 1; n <= LAST_ORDINARY_SIGNAL; n++)
+      if (ready & SIGNAL_BIT(n)) { sig = n; break; }
+    if (!sig) {
+      release(&p->lock);
+      proc_signal_unlock();
+      return 1;
+    }
+    struct linux_sigaction action = linux_signal_disposition(p, sig);
+    if (ignored(s, sig)) {
+      s->pending &= ~SIGNAL_BIT(sig);
+      release(&p->lock);
+      proc_signal_unlock();
+      continue;
+    }
+    int stop = action.handler == LINUX_SIG_DFL &&
+               (STOP_SIGNALS & SIGNAL_BIT(sig));
+    release(&p->lock);
+    proc_signal_unlock();
+    if (stop) linux_proc_stop(p, sig);
+    return stop;
+  }
+}
+
 void
 linux_signal_deliver(struct proc *p)
 {
   struct signal_frame frame;
   for (;;) {
-    proc_group_signal_promote(p);
+    // Serialize shared-disposition selection/RESETHAND with action updates
+    // and their cross-task pending discard. No user copy spans this guard.
+    proc_signal_lock();
     acquire(&p->lock);
     if (p->killed) {
       release(&p->lock);
-      kexit_group(-1);
+      proc_signal_unlock();
+      kexit(-1);
+    }
+    if (p->exec_interrupt) {
+      release(&p->lock);
+      proc_signal_unlock();
+      // The request may arrive after the caller's first checkpoint. Resolve
+      // delivery/restart again after a recoverable pause; returning here could
+      // leave ERESTARTSYS/NOHAND unresolved after the caller's second park.
+      proc_user_checkpoint();
+      continue;
     }
     struct linux_signals *s = &p->signals;
-    uint64 ready = s->pending & ~s->blocked;
+    uint64 ready = claim_pending_locked(p, ~s->blocked);
     int sig = 0;
     if (ready & SIGNAL_BIT(LINUX_SIGKILL))
       sig = LINUX_SIGKILL;
@@ -740,28 +870,31 @@ linux_signal_deliver(struct proc *p)
         s->blocked = s->saved_mask;
         s->restore_mask = 0;
         release(&p->lock);
+        proc_signal_unlock();
         continue;
       }
       release(&p->lock);
+      proc_signal_unlock();
       return;
     }
     struct linux_sigaction action = linux_signal_disposition(p, sig);
     if (ignored(s, sig)) {
       s->pending &= ~SIGNAL_BIT(sig);
-      s->process_pending &= ~SIGNAL_BIT(sig);
       release(&p->lock);
+      proc_signal_unlock();
       continue;
     }
     if (action.handler == LINUX_SIG_DFL && (STOP_SIGNALS & SIGNAL_BIT(sig))) {
       // stop 服务在 wait_lock -> p.lock 下复核并消费该位，避免与 CONT 丢唤醒。
       release(&p->lock);
+      proc_signal_unlock();
       linux_proc_stop(p, sig);
       continue;
     }
     s->pending &= ~SIGNAL_BIT(sig);
-    s->process_pending &= ~SIGNAL_BIT(sig);
     if (action.handler == LINUX_SIG_DFL) {
       release(&p->lock);
+      proc_signal_unlock();
       signal_die(p, sig);
     }
     struct linux_signal_info info = s->info[sig - 1];
@@ -773,6 +906,7 @@ linux_signal_deliver(struct proc *p)
       release(&s->sighand->lock);
     }
     release(&p->lock);
+    proc_signal_unlock();
 
     uint64 restorer = (action.flags & LINUX_SA_RESTORER) ? action.restorer : SIGNAL_USER_TOP;
     if (!user_pc(p, action.handler) || !user_pc(p, restorer) ||
@@ -883,6 +1017,10 @@ sys_linux_rt_sigaction(void)
       action.mask = clean_mask(wire.mask);
     }
   }
+  // Serialize the old result, disposition update and this group's pending
+  // discard. Shared dispositions do not merge independent groups' pending.
+  // User copies take only PT locks.
+  proc_signal_lock();
   acquire(&p->lock);
   old = linux_signal_disposition(p, sig);
   int oldlegacy = newaddr ? legacy : p->signals.legacy32;
@@ -896,8 +1034,10 @@ sys_linux_rt_sigaction(void)
       struct signal_action24 wire = { old.handler, old.flags, old.mask };
       error = write_user(p, oldaddr, &wire, sizeof(wire));
     }
-    if (error < 0)
+    if (error < 0) {
+      proc_signal_unlock();
       return -14;
+    }
   }
   if (newaddr) {
     acquire(&p->lock);
@@ -906,15 +1046,14 @@ sys_linux_rt_sigaction(void)
     release(&p->signals.sighand->lock);
     if (legacy)
       p->signals.legacy32 = 1;
-    if (ignored(&p->signals, sig)) {
-      p->signals.pending &= ~SIGNAL_BIT(sig);
-      p->signals.process_pending &= ~SIGNAL_BIT(sig);
-    }
+    int discard=ignored(&p->signals,sig);
     release(&p->lock);
+    if(discard)proc_signal_discard_locked(p->group,SIGNAL_BIT(sig));
     if (sig == LINUX_SIGCHLD &&
         (action.handler == LINUX_SIG_IGN || (action.flags & LINUX_SA_NOCLDWAIT)))
-      linux_reap_ignored_children(p);
+      linux_reap_ignored_children_locked(p);
   }
+  proc_signal_unlock();
   return 0;
 }
 
@@ -942,7 +1081,6 @@ sys_linux_rt_sigprocmask(void)
       mask = p->signals.blocked & ~mask;
     p->signals.blocked = clean_mask(mask);
     release(&p->lock);
-    proc_group_signal_promote(p);
   }
   return 0;
 }
@@ -958,10 +1096,10 @@ sys_linux_rt_sigpending(void)
     return 0;
   struct proc *p = myproc();
   acquire(&p->lock);
-  uint64 blocked = p->signals.blocked;
-  mask = p->signals.pending & blocked;
+  acquire(&p->group->sig_lock);
+  mask = (p->signals.pending | p->group->pending) & p->signals.blocked;
+  release(&p->group->sig_lock);
   release(&p->lock);
-  mask |= proc_group_signal_pending_mask(p) & blocked;
   return write_user(p, addr, &mask, size) < 0 ? -14 : 0;
 }
 
@@ -976,15 +1114,25 @@ sys_linux_rt_sigsuspend(void)
   if (!addr)
     return -14;
   struct proc *p = myproc();
-  int error = linux_signal_mask_begin(p, addr, size);
-  if (error < 0)
-    return error;
+  struct linux_wait_restart *wait=&p->wait_restart;
+  if(wait->active && wait->nr!=LINUX_SYS_rt_sigsuspend)
+    panic("sigsuspend restart owner");
+  if(!wait->active) {
+    int error = linux_signal_mask_begin(p, addr, size);
+    if (error < 0) return error;
+    wait->active=1;wait->nr=LINUX_SYS_rt_sigsuspend;wait->mask_installed=1;
+  }
   // Registration and pending checks share p.lock with signal enqueue. A
   // signal between registration and sleep clears chan, preventing lost wake.
   // Blocked/ignored signals and unrelated wakeups do not complete this call.
-  while (sleep_prepare_interruptible(&p->signals) == 0)
+  for(;;) {
+    int error=sleep_prepare_interruptible(&p->signals);
+    if(error==-LINUX_EQUIESCE)return error;
+    if(error)break;
     sleep();
+  }
   linux_signal_mask_end(p, 1);
+  wait->mask_installed=0;
   return -LINUX_ERESTARTNOHAND;
 }
 
@@ -998,4 +1146,24 @@ sys_linux_kill(void)
   if (sig > LAST_ORDINARY_SIGNAL)
     return -95;
   return linux_kill(pid, sig);
+}
+
+uint64
+sys_linux_tkill(void)
+{
+  int tid, sig;
+  argint(0, &tid); argint(1, &sig);
+  if (tid <= 0 || sig < 0 || sig > LINUX_NSIG) return -22;
+  if (sig > LAST_ORDINARY_SIGNAL) return -95;
+  return linux_tkill(0, tid, sig);
+}
+
+uint64
+sys_linux_tgkill(void)
+{
+  int tgid, tid, sig;
+  argint(0, &tgid); argint(1, &tid); argint(2, &sig);
+  if (tgid <= 0 || tid <= 0 || sig < 0 || sig > LINUX_NSIG) return -22;
+  if (sig > LAST_ORDINARY_SIGNAL) return -95;
+  return linux_tkill(tgid, tid, sig);
 }

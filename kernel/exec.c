@@ -247,10 +247,6 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   int linux_stack = 0, entry_ok = 0, has_interp = 0, has_dynamic = 0;
   int error = -8;
   int in_op = 1;
-  int group_exec = 0;
-  int group_quiesced = 0;
-  int group_committed = 0;
-  int clear_tid_count = 0;
   char interp[MAXPATH];
   struct elfhdr elf;
   enum syscall_abi new_abi;
@@ -258,11 +254,11 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   struct proghdr ph;
   pagetable_t pagetable = 0;
   struct mm_context *newmm = 0, *oldmm;
+  int group_prepared = 0, old_vm_locked = 0;
   struct linux_sighand *new_sighand = 0;
   struct files_context *new_files = 0, *old_files;
   struct file *closing[NOFILE];
   struct proc *p = myproc();
-  struct exec_clear_tid_snapshot clear_tid_snapshot[NPROC];
   struct exec_scripts *scripts = 0;
   struct file *new_exe = 0;
   char *operand = execfn;
@@ -347,7 +343,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
     // Keep the existing fixed ET_DYN bias; sparse LOADs retain ELF addresses.
     bias = 0x200000;
   }
-  uint64 user_top=new_abi==ABI_LINUX?SIGTRAMP:TRAPFRAME;
+  uint64 user_top=new_abi==ABI_LINUX?SIGTRAMP:TF_BANK_BASE;
   if (elf.entry > user_top - bias)
     goto bad;
   entry = elf.entry + bias;
@@ -565,76 +561,37 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   // leaves the old address space intact, and the new image is discarded.
   newmm = (struct mm_context *)kalloc();
   if (!newmm) { error = -12; goto bad; }
+  // Abort is cookie-checked and harmless when another exec owns the group.
+  // Also unwind our preparation if a fatal request interrupts its wait.
+  group_prepared = 1;
+  error = proc_group_exec_prepare(p);
+  if (error) goto bad;
+  if (linux_signal_exec_prepare(p,&new_sighand) < 0) { error = -12; goto bad; }
+  // Snapshot a shared descriptor table without changing its slots or flags.
+  // Until all preparation succeeds, a failed exec still uses the old table.
+  if (proc_files_exec_prepare(p, &new_files) < 0) { error = -12; goto bad; }
 
-  // Hold the group publication gate while validating and committing exec.
-  // A concurrent CLONE_THREAD candidate may prepare in parallel, but its
-  // final publication check will fail while this gate is held.
-  int gate_error = proc_group_exec_begin(p);
-  if (gate_error) { error = gate_error; goto bad; }
-  group_exec = 1;
-
-  int dethread = p->syscall_abi == ABI_LINUX &&
-                 proc_group_exec_requires_dethread(p);
-  if (dethread) {
-    if (proc_group_exec_quiesce(p) < 0) { error = -11; goto bad; }
-    group_quiesced = 1;
-    if (proc_group_exec_wait_quiesced(p) < 0) { error = -11; goto bad; }
-#ifdef XV6_MMAP_FAULT_COUNT
-    if (proc_group_exec_test_barrier(p, 0) < 0) { error = -14; goto bad; }
-#endif
-  }
-
-  // Shared tables are snapshotted only after every peer is parked, so close,
-  // dup, and signal disposition changes cannot race the candidate state.
-  if (linux_signal_exec_prepare(p, &new_sighand) < 0) {
-    error = -12;
-    goto bad;
-  }
-  if (proc_files_exec_prepare(p, &new_files) < 0) {
-    error = -12;
-    goto bad;
-  }
-
-  // Preparation may sleep while another task exits the old mm. Sample its
-  // live count only now, holding our mm turn without timer-driven scheduling.
+  // Peers are parked at safe return boundaries before acquiring the VM
+  // transaction: a peer may itself be completing a VM operation. The lock
+  // also stabilizes VMA structure against independent groups sharing this mm.
   oldmm = p->mm;
-  if (group_quiesced) {
-    if (proc_group_exec_validate(p) < 0) { error = -11; goto bad; }
-    if (proc_group_exec_stage_clear_tids(p, clear_tid_snapshot,
-                                         &clear_tid_count) < 0) {
-      error = -11;
-      goto bad;
-    }
-    // Peers are parked, so flush shared mappings before the irreversible
-    // de_thread point. Peer clear-TID stores are staged first so the retiring
-    // tasks cannot dirty shared mappings after this is the final old-mm flush.
-    if (linux_mmap_writeback(p) < 0) { error = -5; goto bad; }
-    if (proc_group_exec_validate(p) < 0 ||
-        proc_group_exec_commit(p) < 0) {
-      error = -11;
-      goto bad;
-    }
-    group_committed = 1;
-#ifdef XV6_MMAP_FAULT_COUNT
-    if (proc_group_exec_test_barrier(p, 1) < 0) { error = -14; goto bad; }
-#endif
-    if (proc_group_exec_wait_retired(p) < 0) { error = -11; goto bad; }
-  }
-  push_off();
-  if (__atomic_load_n(&oldmm->live, __ATOMIC_ACQUIRE) == 1) {
-    // With no other live owner, nobody can clone this mm while writeback sleeps.
-    pop_off();
-    if (!group_quiesced && linux_mmap_writeback(p) < 0) {
-      error = -5;
-      goto bad;
-    }
-    linux_mmap_clear(p, 0);
-    push_off();
-  }
+  mm_vm_lock(oldmm);
+  mm_user_pause(oldmm);
+  old_vm_locked = 1;
+  if (linux_mmap_exec_prepare(p) < 0) { error = -5; goto bad; }
 
+  // This is the irreversible point. All errno-producing image/writeback work
+  // has finished. Peers now perform real exit/clear-TID and retire off-CPU.
+  error = proc_group_exec_commit(p);
+  if (error) goto bad;
+  linux_wait_reset(p);
+  p->set_child_tid = 0;
+  linux_clear_child_tid(p);
+  linux_mmap_exec_release(p);
+
+  push_off();
   old_files = proc_files_exec_commit(p, new_files);
   new_files = 0;
-  p->set_child_tid = p->clear_child_tid = 0;
   linux_signal_exec(p, new_abi == ABI_LINUX, new_sighand);
   new_sighand = 0;
 
@@ -661,22 +618,26 @@ kexec(char *path, char **argv, char **envp, char *execfn)
 #if defined(__loongarch__)
   p->trapframe->fcc = 0;
 #endif
-  // Drop live ownership before releasing the old turn, so its next task sees
-  // the right count when deciding whether it must flush the last mappings.
-  mm_live_put(oldmm);
+  // A task's supervisor trapframe slot must leave the old shared table before
+  // its proc slot can eventually be reused by another owner of that table.
+  mm_trapframe_unmap(oldmm, proc_trapframe_va(p));
   aspace_leave(oldmm);
-  p->mm = newmm;
-  aspace_init(p->mm,pagetable);
+  aspace_init(newmm,pagetable);
+  newmm->sz=sz;newmm->linux_brk_min=sz;newmm->linux_brk=sz;
+  mm_publish_vm(newmm,new_abi==ABI_LINUX);
+  acquire(&p->lock);
+  p->mm=newmm;
+  // The ABI and root become one observable attachment at the commit point.
+  p->syscall_abi=new_abi;
+  release(&p->lock);
   aspace_enter(p->mm,p);
-  newmm = 0;
-  // 只有新镜像提交成功时才切换 ABI。
-  p->syscall_abi = new_abi;
-  p->mm->sz = sz;
-  p->mm->linux_brk_min = sz;
-  p->mm->linux_brk = sz;
+  newmm=0;
   p->trapframe->epc = entry;     // 动态程序先进入解释器
   p->trapframe->sp = sp;         // initial stack pointer
   pop_off();
+  mm_user_resume(oldmm);
+  mm_vm_unlock(oldmm);
+  old_vm_locked = 0;
   mm_put(oldmm);
   for (i = 0; i < nclosing; i++) fileclose(closing[i]);
   proc_files_exec_discard(old_files);
@@ -685,8 +646,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   new_exe = 0;
   if (old_exe) fileclose(old_exe);
   proc_group_exec_finish(p);
-  group_exec = 0;
-  group_committed = 0;
+  group_prepared = 0;
 
   // syscall() writes this into the new image's a0. Standard ELF takes argc
   // from its stack; a0 is the optional rtld finalizer and must start null.
@@ -696,9 +656,11 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   return linux_stack ? 0 : argc;
 
 bad:
-  if (!group_committed && clear_tid_count)
-    proc_group_exec_restore_clear_tids(p, clear_tid_snapshot, clear_tid_count);
-  if (group_exec && !group_committed) proc_group_exec_abort(p);
+  if (old_vm_locked) {
+    mm_user_resume(p->mm);
+    mm_vm_unlock(p->mm);
+  }
+  if (group_prepared) proc_group_exec_abort(p);
   if (pagetable)
     proc_freepagetable(pagetable, sz);
   if (newmm) kfree(newmm);

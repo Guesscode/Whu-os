@@ -26,6 +26,7 @@
 #define LINUX_CLD_STOPPED 5
 #define LINUX_CLD_CONTINUED 6
 #define LINUX_ERESTARTSYS 512
+#define LINUX_EQUIESCE 513 // Internal safe-point retry; never a user errno.
 #define LINUX_ERESTARTNOHAND 514
 
 // 内核规范化表示；用户 raw24/raw32 的字段顺序不能直接套用此结构。
@@ -44,7 +45,7 @@ struct linux_sighand;
 struct linux_signals {
   struct linux_sighand *sighand;
   struct linux_signal_info info[LINUX_NSIG];
-  uint64 blocked, pending, process_pending;
+  uint64 blocked, pending;
   int legacy32;
   int fatal_signum;
   int stop_signum, stop_pending, continued_pending;
@@ -69,15 +70,23 @@ struct linux_sigaction linux_signal_disposition(struct proc *, int);
 // queue 持目标 proc.lock；CONT 的恢复/父通知调用者还须持 wait_lock。
 // 返回 0 或负 errno；CONT 实际恢复时设置 continued_pending。
 int linux_signal_queue_locked(struct proc *, int, int, int, int);
+// Same existing permission/state checks, without publishing a pending signal.
+// Caller holds target proc.lock; STOP callers use this before discarding CONT.
+int linux_signal_can_queue_locked(struct proc *, int);
+// wait_lock and representative p.lock held. Pending belongs to the group;
+// caller wakes all members after enqueue so any eligible task can consume it.
+int linux_signal_group_queue_locked(struct proc *, int, int, int, int);
 // 调用者持 wait_lock；返回是否应自动回收，实际回收由 proc 生命周期负责。
 int linux_signal_notify_parent(struct proc *, int, int);
 void linux_signal_force(struct proc *, int, int, uint64);
 void linux_signal_deliver(struct proc *);
 int linux_signal_pending(struct proc *);
-// Caller holds p->lock.
-int linux_signal_pending_locked(struct proc *);
-int linux_signal_ignored(struct proc *, int);
-// 成功登记返回 0；可交付信号/原生 killed 返回 -EINTR，尚未登记 chan。
+// Real killed/deliverable signal wins over an internal safe-point request.
+int linux_signal_wait_interrupt(struct proc *);
+// Futex retains its queue/deadline across default STOP and internal checkpoints.
+// No futex/VM/PT/task/relationship lock may be held by the caller.
+int linux_signal_futex_stop(struct proc *);
+// 成功登记返回0；真实信号/killed为-EINTR，内部静止为-EQUIESCE；失败不登记chan。
 int sleep_prepare_interruptible(void *);
 
 // epc 已越过 syscall 指令，a0 尚未被分派结果覆盖。
@@ -92,10 +101,14 @@ uint64 sys_linux_rt_sigsuspend(void);
 uint64 sys_linux_rt_sigtimedwait(void);
 uint64 sys_linux_rt_sigreturn(void);
 uint64 sys_linux_kill(void);
+uint64 sys_linux_tkill(void);
+uint64 sys_linux_tgkill(void);
 
 // proc.c 提供：stop 完成 wait 事件/父通知并调度；kill 负责 PID/权限选择。
 void linux_proc_stop(struct proc *, int);
 int linux_kill(int, int);
+int linux_tkill(int, int, int);
 void linux_reap_ignored_children(struct proc *);
+void linux_reap_ignored_children_locked(struct proc *);
 
 #endif

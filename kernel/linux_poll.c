@@ -84,33 +84,50 @@ sys_linux_ppoll(void)
   if (bytes && address > ~0UL - bytes) return -14;
 
   struct proc *p = myproc();
+  struct linux_wait_restart *saved = &p->wait_restart;
+  if (saved->active && saved->nr != (int)p->trapframe->a7)
+    panic("poll restart owner");
   struct poll_time requested = {0}, left;
-  if (timeaddr) {
-    if (timeaddr > ~0UL - sizeof(requested) ||
-        copyin(p->mm->root, p->mm->sz, (char *)&requested, timeaddr,
-               sizeof(requested)) < 0) return -14;
-    if (requested.sec < 0 || requested.nsec < 0 ||
-        requested.nsec >= 1000000000L) return -22;
-  }
-  uint64 start = r_time();
-  int result = linux_signal_mask_begin(p, maskaddr, masksize);
-  if (result < 0) return result;
-
-  struct linux_pollfd *fds = 0;
-  if (bytes) {
-    fds = kalloc();
-    if (!fds) { result = -12; goto out; }
-    if (copyin(p->mm->root, p->mm->sz, (char *)fds, address, bytes) < 0) {
-      result = -14;
-      goto out;
+  uint64 start;
+  int result = 0;
+  struct linux_pollfd *fds;
+  if (!saved->active) {
+    if (timeaddr) {
+      if (timeaddr > ~0UL - sizeof(requested) ||
+          copyin(p->mm->root, p->mm->sz, (char *)&requested, timeaddr,
+                 sizeof(requested)) < 0) return -14;
+      if (requested.sec < 0 || requested.nsec < 0 ||
+          requested.nsec >= 1000000000L) return -22;
+    }
+    start = r_time();
+    result = linux_signal_mask_begin(p, maskaddr, masksize);
+    if (result < 0) return result;
+    saved->active = 1;
+    saved->nr = p->trapframe->a7;
+    saved->start = start;
+    saved->sec = requested.sec;
+    saved->nsec = requested.nsec;
+    saved->timed = timeaddr != 0;
+    saved->mask_installed = 1;
+    if (bytes) {
+      saved->buffer = kalloc();
+      if (!saved->buffer) { result = -12; goto out; }
+      if (copyin(p->mm->root, p->mm->sz, saved->buffer, address, bytes) < 0) {
+        result = -14;
+        goto out;
+      }
     }
   }
+  start = saved->start;
+  requested = (struct poll_time){saved->sec, saved->nsec};
+  fds = saved->buffer;
 
   for (;;) {
     result = poll_scan(p, fds, (uint)count);
     if (result || (timeaddr && !poll_time_left(start, &requested, &left)))
       break;
-    if (linux_signal_pending(p)) { result = -4; break; }
+    result = linux_signal_wait_interrupt(p);
+    if (result) break;
 
     // Readiness is sampled without tickslock. Tick wakeups bound observation
     // latency to one existing tick; signals wake the interruptible channel
@@ -122,9 +139,14 @@ sys_linux_ppoll(void)
     }
     int error = sleep_prepare_interruptible(&ticks);
     release(&tickslock);
-    if (error < 0) { result = -4; break; }
+    if (error < 0) { result = error; break; }
     sleep();
   }
+
+  // Preserve the copied input, temporary mask and deadline until an internal
+  // exec/stop pause is resolved. The dispatcher retries after ABORT; exit
+  // releases the saved page if COMMIT terminates this task.
+  if (result == -LINUX_EQUIESCE) return result;
 
   // Preserve every input slot, including negative and duplicate descriptors.
   // Only revents is an output; a bad slot is POLLNVAL, a bad array is EFAULT.
@@ -139,7 +161,9 @@ sys_linux_ppoll(void)
   }
 
 out:
-  if (fds) kfree(fds);
+  // linux_wait_reset owns the saved page on normal return and task exit.
+  start = saved->start;
+  requested = (struct poll_time){saved->sec, saved->nsec};
   // Raw Linux ppoll updates nonzero timeouts; libc hides that with a copy.
   // As in Linux poll_select_finish(), this special writeback may fail without
   // replacing the syscall result (for example, a read-only timeout object).
@@ -148,7 +172,8 @@ out:
     copyout(p->mm->root, p->mm->sz, timeaddr, (char *)&left, sizeof(left));
   }
   // EINTR retains the temporary mask until signal delivery selects a handler.
-  // ppoll never returns the internal restart code, regardless of SA_RESTART.
-  linux_signal_mask_end(p, result == -4);
+  // Real signals return EINTR regardless of SA_RESTART. Internal quiescence
+  // has already returned above and never reaches userspace.
+  if (saved->mask_installed) linux_signal_mask_end(p, result == -4);
   return result;
 }

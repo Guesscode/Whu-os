@@ -3,55 +3,154 @@
 #include "arch.h"
 #include "memlayout.h"
 #include "spinlock.h"
+#include "sleeplock.h"
 #include "fs.h"
+#include "file.h"
 #include "proc.h"
 #include "mm.h"
 #include "defs.h"
+#include "syscall.h"
 #include "boot/boot.h"
+#include "futex.h"
+#include "linux_signal.h"
 
 #define FUTEX_WAIT 0
 #define FUTEX_WAKE 1
+#define FUTEX_REQUEUE 3
 #define FUTEX_WAIT_BITSET 9
 #define FUTEX_WAKE_BITSET 10
-#define FUTEX_PRIVATE_FLAG 128
-#define FUTEX_CLOCK_REALTIME 256
-#define FUTEX_CMD_MASK 0x7f
+#define FUTEX_PRIVATE_FLAG 128U
+#define FUTEX_CLOCK_REALTIME 256U
+#define FUTEX_CMD_MASK 0x7fU
 #define FUTEX_BITSET_MATCH_ANY 0xffffffffU
 #define FUTEX_WAIT_PENDING 0x7fffffff
 
-struct futex_timespec {
-  long sec, nsec;
-};
-
+struct futex_timespec { long sec, nsec; };
+enum futex_key_kind { FUTEX_PRIVATE_MM, FUTEX_SHARED_MM, FUTEX_SHARED_INODE };
 struct futex_key {
-  struct mm_context *mm;
+  void *owner;
   uint64 word;
+  enum futex_key_kind kind;
 };
 
+// One page at most per blocked task. The queue entry survives an internal
+// exec/STOP quiescence, including a wake with an unchanged user word. A stack
+// entry removed before the checkpoint would lose that event on exec ABORT.
 struct futex_waiter {
   struct futex_waiter *next;
   struct proc *proc;
   struct futex_key key;
-  uint bitset;
-  int queued, result;
-  int timed, realtime;
-  uint64 deadline;
+  struct file *file_pin;
+  struct mm_context *mm_pin;
+  uint64 address, deadline;
+  uint operation, expected, bitset;
+  int queued, enrolled, result, timed, realtime;
 };
+_Static_assert(sizeof(struct futex_waiter) <= PGSIZE, "futex waiter fits one page");
 
 static struct spinlock futex_lock;
 static struct futex_waiter *waiters;
 
-static uint64
-timespec_ns(const struct futex_timespec *ts)
+static uint64 timespec_ns(struct futex_timespec *ts)
 {
   if ((uint64)ts->sec > (~0UL - (uint64)ts->nsec) / 1000000000UL)
     return ~0UL;
   return (uint64)ts->sec * 1000000000UL + ts->nsec;
 }
 
-static int
-waiter_expired(struct futex_waiter *waiter, uint64 now, uint64 realtime_ns,
-               int realtime_valid)
+void futex_init(void)
+{
+  initlock(&futex_lock, "futex");
+  waiters = 0;
+}
+
+static int address_error(uint64 address)
+{
+  if (address & 3) return -22;
+  return address > MAXVA - sizeof(uint32) ? -14 : 0;
+}
+
+// Published VMA/PTE changes use the PT lock. No returned user pointer may
+// escape that lock. Private WAKE needs only access_ok, not a resident PTE.
+// A WAIT pins the key's file outside PT while holding its short VM transaction;
+// WAKE selects existing pinned entries before dropping PT and needs no pin.
+static int key_locked(struct mm_context *mm, uint64 address, int private,
+                      int read_word, struct futex_key *key,
+                      struct file **file, uint32 **word)
+{
+  if (!mm_pt_holding(mm)) panic("futex key without PT lock");
+  int error = address_error(address);
+  if (error) return error;
+  *file = 0;
+  *word = 0;
+  *key = (struct futex_key){mm, address,
+                          private ? FUTEX_PRIVATE_MM : FUTEX_SHARED_MM};
+  if (private && !read_word) return 0;
+
+  pte_t *pte = walk(mm->root, address, 0);
+  if (!pte || !(*pte & PTE_V) || !pte_is_leaf(*pte) ||
+      !pte_is_user(*pte) || !(*pte & PTE_R) || (*pte & PTE_NONE))
+    return -14;
+  *word = (uint32 *)(pa_to_kva(PTE2PA(*pte)) + address % PGSIZE);
+  if (private) return 0;
+  for (int i = 0; i < LINUX_VMAS; i++) {
+    struct linux_vma *v = &mm->vma[i];
+    if (!v->end || address < v->start || address >= v->end ||
+        !v->file || v->flags != LINUX_MAP_SHARED) continue;
+    if (v->file->type != FD_INODE) return -95;
+    *key = (struct futex_key){v->file->ip,
+                             v->offset + address - v->start,
+                             FUTEX_SHARED_INODE};
+    *file = v->file;
+    break;
+  }
+  // Like Linux's PageAnon read-only case, a non-private anonymous/COW word
+  // needs writable backing. A read-only native SHARED alias still names the
+  // common inode object and can rendezvous with another writable mapping.
+  if (key->kind == FUTEX_SHARED_MM && !(*pte & PTE_W)) return -14;
+  return 0;
+}
+
+static int same_key(struct futex_key a, struct futex_key b)
+{
+  return a.kind == b.kind && a.owner == b.owner && a.word == b.word;
+}
+
+static void unlink_waiter(struct futex_waiter *waiter)
+{
+  if (!waiter->queued) return;
+  struct futex_waiter **link = &waiters;
+  while (*link && *link != waiter) link = &(*link)->next;
+  if (*link != waiter) panic("missing queued futex waiter");
+  *link = waiter->next;
+  waiter->next = 0;
+  waiter->queued = 0;
+}
+
+void futex_wait_reset(struct proc *p)
+{
+  struct futex_waiter *waiter = p->wait_restart.buffer;
+  if (!waiter) return;
+  if (p->wait_restart.nr != LINUX_SYS_futex || waiter->proc != p)
+    panic("futex reset owner");
+  push_off();
+  int task_locked = holding(&p->lock);
+  pop_off();
+  if (task_locked || (p->mm && mm_pt_holding(p->mm)))
+    panic("futex reset under task/PT lock");
+  acquire(&futex_lock);
+  unlink_waiter(waiter);
+  release(&futex_lock);
+  struct file *file = waiter->file_pin;
+  struct mm_context *mm = waiter->mm_pin;
+  waiter->file_pin = 0;
+  waiter->mm_pin = 0;
+  if (file) fileclose(file);
+  if (mm) mm_put(mm);
+}
+
+static int expired(struct futex_waiter *waiter, uint64 now,
+                   uint64 realtime_ns, int realtime_valid)
 {
   if (!waiter->timed) return 0;
   if (waiter->realtime)
@@ -59,222 +158,442 @@ waiter_expired(struct futex_waiter *waiter, uint64 now, uint64 realtime_ns,
   return now >= waiter->deadline;
 }
 
-void
-futex_init(void)
-{
-  initlock(&futex_lock, "futex");
-  waiters = 0;
-}
-
-// Resolve a futex key while the caller's address space is active. Private
-// futexes are keyed by (mm, virtual word); shared futexes use the mapped page
-// identity and in-page offset so aliases of the same page rendezvous.
-static int
-futex_key(struct mm_context *mm, uint64 address, int private,
-          struct futex_key *key, volatile uint32 **word)
-{
-  if ((address & 3) || address >= MAXVA) return -14;
-  pte_t *pte = walk(mm->root, address, 0);
-  if (!pte || !(*pte & PTE_V) || !pte_is_leaf(*pte) ||
-      !pte_is_user(*pte) || !(*pte & PTE_R) || (*pte & PTE_NONE))
-    return -14;
-  uint64 offset = address & (PGSIZE - 1);
-  if (offset > PGSIZE - sizeof(uint32)) return -14;
-  uint64 kva = pa_to_kva(PTE2PA(*pte)) + offset;
-  key->mm = private ? mm : 0;
-  key->word = private ? address : PTE2PA(*pte) + offset;
-  *word = (volatile uint32 *)kva;
-  return 0;
-}
-
-static int
-key_equal(struct futex_key a, struct futex_key b)
-{
-  return a.mm == b.mm && a.word == b.word;
-}
-
-static int
-futex_wait(struct proc *p, uint64 address, uint expected, int private,
-           uint bitset, int timed, int realtime, uint64 deadline)
-{
-  struct futex_waiter waiter = {
-    .proc = p, .bitset = bitset, .result = FUTEX_WAIT_PENDING,
-    .timed = timed, .realtime = realtime, .deadline = deadline
-  };
-  volatile uint32 *word;
-  int error = futex_key(p->mm, address, private, &waiter.key, &word);
-  if (error < 0) return error;
-
-  acquire(&futex_lock);
-  if (__atomic_load_n(word, __ATOMIC_ACQUIRE) != expected) {
-    release(&futex_lock);
-    return -11; // EAGAIN: the value changed before the wait was enrolled.
-  }
-  uint64 now = r_time(), realtime_ns = 0;
-  int realtime_valid = !realtime || boot_realtime_ns(&realtime_ns) == 0;
-  if (waiter_expired(&waiter, now, realtime_ns, realtime_valid)) {
-    release(&futex_lock);
-    return -110;
-  }
-  waiter.queued = 1;
-  waiter.next = waiters;
-  waiters = &waiter;
-  error = sleep_prepare_interruptible(&waiter);
-  if (error < 0) {
-    waiters = waiter.next;
-    waiter.queued = 0;
-    release(&futex_lock);
-    return error == -4 ? -4 : -LINUX_ERESTARTSYS;
-  }
-  release(&futex_lock);
-
-  if (timed) boot_clock_rearm();
-
-  sleep();
-
-  acquire(&futex_lock);
-  if (waiter.queued) {
-    struct futex_waiter **link = &waiters;
-    while (*link && *link != &waiter) link = &(*link)->next;
-    if (*link) *link = waiter.next;
-    waiter.queued = 0;
-  }
-  int result = waiter.result;
-  release(&futex_lock);
-  if (result != FUTEX_WAIT_PENDING) return result;
-  return -LINUX_ERESTARTSYS;
-}
-
-void
-futex_clock_tick(uint64 now)
+void futex_clock_tick(uint64 now)
 {
   uint64 realtime_ns = 0;
-  int realtime_valid = boot_realtime_ns(&realtime_ns) == 0;
+  int valid = boot_realtime_ns(&realtime_ns) == 0;
   acquire(&futex_lock);
   struct futex_waiter **link = &waiters;
   while (*link) {
     struct futex_waiter *waiter = *link;
-    if (!waiter_expired(waiter, now, realtime_ns, realtime_valid)) {
+    if (!expired(waiter, now, realtime_ns, valid)) {
       link = &waiter->next;
       continue;
     }
     *link = waiter->next;
+    waiter->next = 0;
     waiter->queued = 0;
     waiter->result = -110;
+    // An internally parked peer has a different channel. Keep its result;
+    // the group's ABORT/COMMIT will release that checkpoint separately.
     wakeup(waiter);
   }
   release(&futex_lock);
 }
 
-uint64
-futex_next_deadline(void)
+uint64 futex_next_deadline(void)
 {
   uint64 now = r_time(), realtime_ns = 0, earliest = 0;
-  int realtime_valid = boot_realtime_ns(&realtime_ns) == 0;
+  int valid = boot_realtime_ns(&realtime_ns) == 0;
   acquire(&futex_lock);
   for (struct futex_waiter *waiter = waiters; waiter; waiter = waiter->next) {
     if (!waiter->timed) continue;
-    uint64 candidate;
+    uint64 candidate = waiter->deadline;
     if (waiter->realtime) {
-      if (!realtime_valid) continue;
+      if (!valid) continue;
       uint64 delta = waiter->deadline > realtime_ns ?
                      waiter->deadline - realtime_ns : 0;
       uint64 ticks = clock_ns_to_ticks(delta);
       candidate = ticks > ~0UL - now ? ~0UL : now + ticks;
-    } else candidate = waiter->deadline;
+    }
     if (!earliest || candidate < earliest) earliest = candidate;
   }
   release(&futex_lock);
   return earliest;
 }
 
-static int
-futex_wake(struct mm_context *mm, uint64 address, uint count, int private,
-           uint bitset)
+// Select with futex_lock and (for non-private keys) PT held. Queue entries
+// cannot be freed until futex_lock is released. Wake only after releasing PT.
+static int select_wake(struct futex_key key, int count, uint bitset,
+                       struct futex_waiter **ready)
 {
-  futex_clock_tick(r_time());
-  struct futex_key key;
-  volatile uint32 *word;
-  int error = futex_key(mm, address, private, &key, &word);
-  if (error < 0) return error;
-  (void)word;
-
-  uint woke = 0;
-  acquire(&futex_lock);
+  int woke = 0;
   struct futex_waiter **link = &waiters;
-  while (*link && woke < count) {
+  while (*link) {
     struct futex_waiter *waiter = *link;
-    if (!key_equal(waiter->key, key) || !(waiter->bitset & bitset)) {
+    if (!same_key(waiter->key, key) || !(waiter->bitset & bitset)) {
       link = &waiter->next;
       continue;
     }
     *link = waiter->next;
     waiter->queued = 0;
     waiter->result = 0;
-    wakeup(waiter);
-    woke++;
+    waiter->next = *ready;
+    *ready = waiter;
+    // Linux tests the count after selecting a match. Zero/negative int val
+    // therefore select at most one existing waiter; an empty queue returns 0.
+    if (++woke >= count) break;
   }
+  return woke;
+}
+
+static void wake_selected(struct futex_waiter *ready)
+{
+  while (ready) {
+    struct futex_waiter *next = ready->next;
+    ready->next = 0;
+    wakeup(ready);
+    ready = next;
+  }
+}
+
+static int futex_wake(struct mm_context *mm, uint64 address, int count,
+                      int private, uint bitset)
+{
+  int error = address_error(address);
+  if (error) return error;
+  // Non-private keys need a real backing identity. Materialize a legitimate
+  // anonymous discard hole without holding futex/VM locks; recheck under PT.
+  if (!private) {
+    uint32 ignored;
+    if (copyin(mm->root, mm->sz, (char *)&ignored, address, sizeof(ignored)))
+      return -14;
+  }
+  struct futex_waiter *ready = 0;
+  struct futex_key key;
+  struct file *file;
+  uint32 *word;
+  acquire(&futex_lock);
+  mm_pt_lock(mm);
+  error = key_locked(mm, address, private, 0, &key, &file, &word);
+  int woke = error ? error : select_wake(key, count, bitset, &ready);
+  mm_pt_unlock(mm);
+  wake_selected(ready);
   release(&futex_lock);
   return woke;
 }
 
-int
-linux_futex_wake_address(struct mm_context *mm, uint64 address, uint count)
+// The caller holds its VM transaction, so the VMA owns the returned file
+// until target pins have been obtained outside the PT/futex locks.
+static int requeue_key(struct mm_context *mm, uint64 address, int private,
+                       struct futex_key *key, struct file **file)
 {
-  return futex_wake(mm, address, count, 0, FUTEX_BITSET_MATCH_ANY);
+  int error = address_error(address);
+  if (error) return error;
+  if (!private) {
+    uint32 ignored;
+    if (copyin(mm->root, mm->sz, (char *)&ignored, address, sizeof(ignored)))
+      return -14;
+  }
+  uint32 *word;
+  mm_pt_lock(mm);
+  error = key_locked(mm, address, private, 0, key, file, &word);
+  mm_pt_unlock(mm);
+  return error;
 }
 
-uint64
-sys_linux_futex(void)
+static int futex_requeue(struct mm_context *mm, uint64 source, uint64 target,
+                         int nr_wake, int nr_requeue, int private)
+{
+  // Unlike WAKE, zero selects no waiter. Counts precede address validation;
+  // a3 is an integer here, never a pointer to a timeout.
+  if (nr_wake < 0 || nr_requeue < 0) return -22;
+  struct futex_key from, to;
+  struct file *source_file, *target_file;
+  mm_vm_lock(mm);
+  int error = requeue_key(mm, source, private, &from, &source_file);
+  if (!error) error = requeue_key(mm, target, private, &to, &target_file);
+  if (error) {
+    mm_vm_unlock(mm);
+    return error;
+  }
+
+  int different = !same_key(from, to);
+  int credits = different ? (nr_requeue < NPROC ? nr_requeue : NPROC) : 0;
+  for (int i = 0; i < credits; i++) {
+    if (target_file) filedup(target_file);
+    else mm_get(mm);
+  }
+  // Each task owns at most one waiter. Copy references, never waiter pointers,
+  // into this bounded release list: another CPU can free a node after unlock.
+  struct { struct file *file; struct mm_context *mm; } retired[NPROC];
+  int retired_count = 0, woke = 0, moved = 0;
+  struct futex_waiter *ready = 0;
+  struct file *ignored_file;
+  uint32 *ignored_word;
+  struct futex_key actual_from, actual_to;
+  acquire(&futex_lock);
+  mm_pt_lock(mm);
+  error = key_locked(mm, source, private, 0, &actual_from,
+                     &ignored_file, &ignored_word);
+  if (!error) error = key_locked(mm, target, private, 0, &actual_to,
+                                 &ignored_file, &ignored_word);
+  if (!error && (!same_key(from, actual_from) || !same_key(to, actual_to)))
+    panic("futex requeue VM key changed");
+  if (!error) {
+    struct futex_waiter **link = &waiters;
+    while (*link && (woke < nr_wake || moved < nr_requeue)) {
+      struct futex_waiter *waiter = *link;
+      if (!same_key(waiter->key, from)) {
+        link = &waiter->next;
+        continue;
+      }
+      if (woke < nr_wake) {
+        *link = waiter->next;
+        waiter->queued = 0;
+        waiter->result = 0;
+        waiter->next = ready;
+        ready = waiter;
+        woke++;
+        continue;
+      }
+      if (different) {
+        if (!credits || retired_count == NPROC) panic("futex requeue pins");
+        retired[retired_count].file = waiter->file_pin;
+        retired[retired_count++].mm = waiter->mm_pin;
+        waiter->file_pin = target_file;
+        waiter->mm_pin = target_file ? 0 : mm;
+        waiter->key = to;
+        credits--;
+      }
+      // Original WAIT arguments, channel, mask and deadline survive migration,
+      // including an exec/STOP checkpoint. It is not a completed/restarted WAIT.
+      moved++;
+      link = &waiter->next;
+    }
+  }
+  mm_pt_unlock(mm);
+  wake_selected(ready);
+  release(&futex_lock);
+  mm_vm_unlock(mm);
+  for (int i = 0; i < retired_count; i++) {
+    if (retired[i].file) fileclose(retired[i].file);
+    if (retired[i].mm) mm_put(retired[i].mm);
+  }
+  for (; credits > 0; credits--) {
+    if (target_file) fileclose(target_file);
+    else mm_put(mm);
+  }
+  return error ? error : woke + moved;
+}
+
+int linux_futex_clear_tid(struct mm_context *mm, uint64 address)
+{
+  uint zero = 0, ignored;
+  // Preserve the existing attempted four-byte clear for an invalid/misaligned
+  // registration; it is not a valid futex key and must never prevent teardown.
+  if (address & 3)
+    return copyout(mm->root, mm->sz, address, (char *)&zero, sizeof(zero)) ? -14 : 0;
+  if (address_error(address)) return -14;
+  if (copyin(mm->root, mm->sz, (char *)&ignored, address, sizeof(ignored)))
+    return -14;
+
+  struct futex_waiter *ready = 0;
+  struct futex_key key;
+  struct file *file;
+  uint32 *word;
+  acquire(&futex_lock);
+  mm_pt_lock(mm);
+  int error = key_locked(mm, address, 0, 1, &key, &file, &word);
+  pte_t *pte = error ? 0 : walk(mm->root, address, 0);
+  if (!error && (!pte || !(*pte & PTE_W))) error = -14;
+  if (!error) {
+    __atomic_store_n(word, 0, __ATOMIC_RELEASE);
+    mm->copy_seq++;
+    select_wake(key, 1, FUTEX_BITSET_MATCH_ANY, &ready);
+  }
+  mm_pt_unlock(mm);
+  wake_selected(ready);
+  release(&futex_lock);
+  return error;
+}
+
+static int interrupt_result(struct futex_waiter *waiter, int error)
+{
+  if (error == -LINUX_EQUIESCE) return error;
+  // Restarting a relative timed WAIT in user mode would extend its deadline.
+  // This slice returns EINTR for timed waits; restart_block is not provided.
+  return waiter->timed ? -4 : -LINUX_ERESTARTSYS;
+}
+
+// Do not allocate a retained wait page for an already mismatching word or an
+// expired timeout. The final compare in enroll still closes the allocation
+// gap with WAKE; only that final compare and queue publication are atomic.
+static int initial_value(struct proc *p, uint64 address, uint operation,
+                         uint expected)
+{
+  uint32 ignored;
+  if (copyin(p->mm->root, p->mm->sz, (char *)&ignored, address, sizeof(ignored)))
+    return -14;
+  struct futex_key key;
+  struct file *file;
+  uint32 *word;
+  mm_pt_lock(p->mm);
+  int error = key_locked(p->mm, address, operation & FUTEX_PRIVATE_FLAG,
+                         1, &key, &file, &word);
+  if (!error && __atomic_load_n(word, __ATOMIC_ACQUIRE) != expected) error = -11;
+  mm_pt_unlock(p->mm);
+  return error;
+}
+
+// The only VM transaction is the initial key pin + compare/enqueue. Never
+// acquire it on internal resume or when waking/exiting an exec peer.
+static int enroll(struct proc *p, struct futex_waiter *waiter)
+{
+  struct mm_context *mm = p->mm;
+  int error;
+  mm_vm_lock(mm);
+  uint32 ignored;
+  if (copyin(mm->root, mm->sz, (char *)&ignored, waiter->address, sizeof(ignored))) {
+    mm_vm_unlock(mm);
+    return -14;
+  }
+  struct file *file;
+  uint32 *word;
+  mm_pt_lock(mm);
+  error = key_locked(mm, waiter->address, waiter->operation & FUTEX_PRIVATE_FLAG,
+                     1, &waiter->key, &file, &word);
+  mm_pt_unlock(mm);
+  if (error) {
+    mm_vm_unlock(mm);
+    return error;
+  }
+  if (file) waiter->file_pin = filedup(file);
+  else { mm_get(mm); waiter->mm_pin = mm; }
+
+  acquire(&futex_lock);
+  mm_pt_lock(mm);
+  struct futex_key actual;
+  error = key_locked(mm, waiter->address, waiter->operation & FUTEX_PRIVATE_FLAG,
+                     1, &actual, &file, &word);
+  if (!error && !same_key(actual, waiter->key)) panic("futex VM key changed");
+  if (!error && __atomic_load_n(word, __ATOMIC_ACQUIRE) != waiter->expected)
+    error = -11;
+  mm_pt_unlock(mm);
+  if (!error) {
+    uint64 realtime_ns = 0;
+    int valid = !waiter->realtime || boot_realtime_ns(&realtime_ns) == 0;
+    if (expired(waiter, r_time(), realtime_ns, valid)) error = -110;
+  }
+  if (!error) {
+    waiter->enrolled = waiter->queued = 1;
+    waiter->next = waiters;
+    waiters = waiter;
+  }
+  release(&futex_lock);
+  mm_vm_unlock(mm);
+  return error;
+}
+
+static int wait_for_result(struct proc *p, struct futex_waiter *waiter)
+{
+  if (!waiter->enrolled) {
+    int error = enroll(p, waiter);
+    if (error) return error;
+  }
+  for (;;) {
+    acquire(&futex_lock);
+    if (waiter->result != FUTEX_WAIT_PENDING) {
+      int result = waiter->result;
+      release(&futex_lock);
+      return result;
+    }
+    if (!waiter->queued) panic("unregistered futex resume");
+    int error = sleep_prepare_interruptible(waiter);
+    release(&futex_lock);
+    // Enrolled-but-parked waits remain timed, even if no CPU sleeps on this
+    // channel until exec ABORT. Their result is retained in the heap entry.
+    if (waiter->timed) boot_clock_rearm();
+    if (error == -LINUX_EQUIESCE) return error;
+    if (error) {
+      // The initial target of SIGSTOP has a pending default signal before
+      // group stop publishes exec_interrupt. Stop without delivering a user
+      // handler or dropping the original queue entry/deadline.
+      if (linux_signal_futex_stop(p)) continue;
+      acquire(&futex_lock);
+      if (waiter->result != FUTEX_WAIT_PENDING) {
+        int result = waiter->result;
+        release(&futex_lock);
+        return result;
+      }
+      unlink_waiter(waiter);
+      release(&futex_lock);
+      return interrupt_result(waiter, error);
+    }
+    sleep();
+  }
+}
+
+uint64 sys_linux_futex(void)
 {
   struct proc *p = myproc();
-  uint64 address, operation, value, timeout, address2, value3;
-  argaddr(0, &address); argaddr(1, &operation); argaddr(2, &value);
+  uint64 address, operation_arg, value, timeout, address2, value3;
+  argaddr(0, &address); argaddr(1, &operation_arg); argaddr(2, &value);
   argaddr(3, &timeout); argaddr(4, &address2); argaddr(5, &value3);
-  (void)address2; (void)value3;
-  uint64 flags = operation & ~FUTEX_CMD_MASK;
-  int command = operation & FUTEX_CMD_MASK;
-  uint64 allowed = FUTEX_PRIVATE_FLAG;
+  uint operation = (uint)operation_arg;
+  uint flags = operation & ~FUTEX_CMD_MASK;
+  uint command = operation & FUTEX_CMD_MASK;
+  uint allowed = FUTEX_PRIVATE_FLAG;
   if (command == FUTEX_WAIT_BITSET) allowed |= FUTEX_CLOCK_REALTIME;
+  if (command == FUTEX_REQUEUE && (flags & FUTEX_CLOCK_REALTIME) &&
+      !(flags & ~(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME))) return -38;
   if (flags & ~allowed) return -22;
-  int private = (flags & FUTEX_PRIVATE_FLAG) != 0;
-  if (command == FUTEX_WAIT || command == FUTEX_WAIT_BITSET) {
-    uint bitset = command == FUTEX_WAIT_BITSET ? value3 : FUTEX_BITSET_MATCH_ANY;
+  int private = !!(flags & FUTEX_PRIVATE_FLAG);
+  if (command == FUTEX_REQUEUE)
+    return futex_requeue(p->mm, address, address2, (int)(uint)value,
+                         (int)(uint)timeout, private);
+  if (command == FUTEX_WAKE || command == FUTEX_WAKE_BITSET) {
+    uint bitset = command == FUTEX_WAKE_BITSET ? (uint)value3 : FUTEX_BITSET_MATCH_ANY;
     if (!bitset) return -22;
+    return futex_wake(p->mm, address, (int)(uint)value, private, bitset);
+  }
+  if (command != FUTEX_WAIT && command != FUTEX_WAIT_BITSET) return -38;
+  uint bitset = command == FUTEX_WAIT_BITSET ? (uint)value3 : FUTEX_BITSET_MATCH_ANY;
+  if (!bitset) return -22;
+  int error = address_error(address);
+  if (error) return error;
+  struct linux_wait_restart *saved = &p->wait_restart;
+  if (saved->active && saved->nr != LINUX_SYS_futex) panic("futex restart owner");
+  struct futex_waiter *waiter = saved->buffer;
+  if (!saved->active) {
+    struct futex_timespec ts = {0, 0};
     int timed = timeout != 0;
-    int realtime = command == FUTEX_WAIT_BITSET &&
-                   (flags & FUTEX_CLOCK_REALTIME) != 0;
-    uint64 deadline = 0;
+    int realtime = command == FUTEX_WAIT_BITSET && (flags & FUTEX_CLOCK_REALTIME);
+    uint64 start = r_time(), deadline = 0;
     if (timed) {
-      struct futex_timespec ts;
-      if (copyin(p->mm->root, p->mm->sz, (char *)&ts, timeout, sizeof(ts)) < 0)
-        return -14;
+      if (copyin(p->mm->root, p->mm->sz, (char *)&ts, timeout, sizeof(ts))) return -14;
       if (ts.sec < 0 || ts.nsec < 0 || ts.nsec >= 1000000000L) return -22;
       uint64 ns = timespec_ns(&ts);
       if (realtime) {
+        uint64 now;
+        error = boot_realtime_ns(&now);
+        if (error) return error;
         deadline = ns;
-        uint64 now_realtime;
-        int error = boot_realtime_ns(&now_realtime);
-        if (error < 0) return error;
-      } else if (command == FUTEX_WAIT_BITSET) {
-        deadline = clock_ns_to_ticks(ns);
-      } else {
-        uint64 delta = clock_ns_to_ticks(ns), now = r_time();
-        deadline = delta > ~0UL - now ? ~0UL : now + delta;
+      } else if (command == FUTEX_WAIT_BITSET) deadline = clock_ns_to_ticks(ns);
+      else {
+        uint64 ticks = clock_ns_to_ticks(ns);
+        deadline = ticks > ~0UL - start ? ~0UL : start + ticks;
       }
-    } else if (realtime) {
-      uint64 now_realtime;
-      int error = boot_realtime_ns(&now_realtime);
-      if (error < 0) return error;
     }
-    return futex_wait(p, address, value, private, bitset,
-                      timed, realtime, deadline);
-  }
-  if (command == FUTEX_WAKE)
-    return futex_wake(p->mm, address, value, private, FUTEX_BITSET_MATCH_ANY);
-  if (command == FUTEX_WAKE_BITSET) {
-    if (!value3) return -22;
-    return futex_wake(p->mm, address, value, private, value3);
-  }
-  return -38;
+    error = initial_value(p, address, operation, (uint)value);
+    if (error) return error;
+    struct futex_waiter timing = {.timed = timed, .realtime = realtime,
+                                  .deadline = deadline};
+    uint64 realtime_ns = 0;
+    int valid = !realtime || boot_realtime_ns(&realtime_ns) == 0;
+    if (expired(&timing, r_time(), realtime_ns, valid)) return -110;
+    waiter = (struct futex_waiter *)kalloc();
+    if (!waiter) return -12;
+    memset(waiter, 0, sizeof(*waiter));
+    waiter->proc = p;
+    waiter->address = address;
+    waiter->operation = operation;
+    waiter->expected = (uint)value;
+    waiter->bitset = bitset;
+    waiter->result = FUTEX_WAIT_PENDING;
+    waiter->timed = timed;
+    waiter->realtime = realtime;
+    waiter->deadline = deadline;
+    saved->active = 1;
+    saved->nr = LINUX_SYS_futex;
+    saved->timed = timed;
+    saved->start = start;
+    saved->wanted = deadline;
+    saved->sec = ts.sec;
+    saved->nsec = ts.nsec;
+    saved->buffer = waiter;
+  } else if (!waiter || waiter->proc != p || waiter->address != address ||
+             waiter->operation != operation || waiter->expected != (uint)value ||
+             waiter->bitset != bitset) panic("futex resume arguments changed");
+  return wait_for_result(p, waiter);
 }
