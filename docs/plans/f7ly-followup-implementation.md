@@ -225,7 +225,7 @@ I最新两版串行完整均718/868、旧S原身份零回退；未改内核/原5
 当前PR #8初始切片已有WAIT/WAKE/BITSET及clear-TID唤醒，专项结果见本页剩余PR批次；
 C250完整平台存在旧PASS回退；用户批准的最小REQUEUE3/131现已在D250实现，
 双架构专项、原条件变量窄测及完整平台约定验收已完成；交付`5021055`已合入`xv6-test`。
-完整robust、内部取消信号、bench/lwext4合作方案仍待审阅；
+robust、内部取消信号、libcbench诊断与lwext4合作方案已审阅确认，按[两线分工与检查点](next-stage-linux-compatibility.md)推进，当前尚未实施；
 以下完整P3总门槛不因本次小范围增补而降低。
 
 主要文件：新增有实际调用者的 futex 模块，`kernel/syscall.*`、`sysproc.c`、
