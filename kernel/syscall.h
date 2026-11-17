@@ -63,6 +63,8 @@
 #define LINUX_SYS_clock_nanosleep 115
 #define LINUX_SYS_sched_yield 124
 #define LINUX_SYS_kill        129
+#define LINUX_SYS_tkill       130
+#define LINUX_SYS_tgkill      131
 #define LINUX_SYS_rt_sigsuspend 133
 #define LINUX_SYS_rt_sigaction 134
 #define LINUX_SYS_rt_sigprocmask 135

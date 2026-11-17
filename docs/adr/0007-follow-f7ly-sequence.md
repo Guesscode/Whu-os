@@ -4,8 +4,8 @@
 
 ## 背景
 
-WHU-OS 已接入双架构 basic、BusyBox、Lua 与完整 libctest 脚本；当前 libctest
-未全通过，主要缺少共享地址空间线程、futex 和 socket。可写文件容量与语义还不足以
+WHU-OS已接入双架构basic、BusyBox、Lua与完整libctest脚本；本路线开始时的
+主要缺口是共享地址空间线程、futex和socket。P2已完成约定验收；可写文件容量与语义仍不足以
 承载 iozone、lmbench、UnixBench。实际通过数只见[状态表](../spec/official-test-status.md)。
 
 查看本机 F7LY Git 历史，选择其**推进顺序**作为参考：2025-06-15 的
@@ -45,7 +45,7 @@ F7LY 的 C++/EASTL、内存分配、VFS、网络模型和可疑的早期 futex �
 
 ## 被保留的边界
 
-P1/P2生命周期收口采用以下实现约束：exec准备files副本，只有成功提交才脱离共享表；
+P1/P2早期生命周期收口采用以下实现约束：exec准备files副本，只有成功提交才脱离共享表；
 pipe在用户结果复制完成前仅预留槽位，避免发布后按fd回滚与并发复用发生ABA。
 调度预留持有mm引用，最后live task负责可睡眠的映射清理，最后引用仅做不可睡眠析构。
 exec最后live判断与换mm在不可调度区衔接，OFD/旧files释放延后；等ticket时服务既有远端fence应答。
@@ -68,14 +68,35 @@ G0取证后冻结线程组路线的进一步约束，详见[目标规格§1](../
 这份决策增加后续必须验证的错误/生命周期路径，没有改变当前ABI。Linux-user工具限制与
 原盘默认布局缺libgcc_s的资源问题单列，参考运行不计WHU成绩，也不借工具链库补官方盘。
 
-G1采用最小单成员组：每个task持一页TGID/ref附件，失败构建及最终回收做纯内存put，
+G1当时采用最小单成员组：每个task持一页TGID/ref附件，失败构建及最终回收做纯内存put，
 exec不换group；父关系仍由p.parent/wait_lock唯一维护。共享mm/files/fs/sighand不共享group。
 用户TID保留在p.pid，64位cookie独立单调分配，供scheduler复核与sleep owner实际消费，
 不新增成员索引、group自旋锁或task引用框架。代价是每个存活/待回收task增加一页；
-后续多成员计数、发布屏障及延后摘除仍在G2/G3，不能把此次附件当作完整线程组。
+当时将多成员计数、发布屏障及延后摘除留在G2/G3，不能把G1附件当作完整线程组。
 Linux身份查询与proc/prlimit/信号来源迁移访问器，原self-only权限和clone拒绝组合不变。
 组与cookie的生命周期由失败、exec、槽复用、原生及多核实际消费者共同验收；
 host锁模型仅验证生产锁代码的拥有者和等待机制，不代替guest与平台回归。
+
+P2后续采用每task独立supervisor trapframe槽，不再在固定TRAPFRAME上重绑不同task。
+页表短锁只保护PTE、权限和逐页用户复制；可睡眠VM事务锁串行VMA/brk/快照及I/O，
+事务期间临时暂停同mm用户执行。用户复制不等待VM事务或用户暂停门，避免与pipe、
+OFD及inode锁形成环；可失败写回以复制序号复核后才提交撤映射，远端TLB确认后回收。
+代价是保留有界trapframe虚拟地址区及显式双层锁序；真正并行的效果必须经双架构guest验证。
+
+组exec先在安全返回边界可恢复地静止peer，再稳定整个旧mm，覆盖无THREAD的外组共享者。
+当前native映射引用禁止截断，已存在文件块不会消失；因此提交前执行可失败flush与
+lookup-only预检，提交后真实清TID，再对现有块做无分配覆盖写回。这保留失败exec的旧组，
+也不遗漏清TID对文件SHARED页的晚写入。外组可在内核中继续退出，因此无分配写回仍须
+复核copy_seq，并在同一PT临界区减少live、判定最后归属及撤映射；仅持VM锁和用户gate不够。
+文件/缓存最后put继续放在PT锁外。稀疏扩展在可失败flush时为映射区分配块，再预检，
+因此提交后仍仅覆盖已存在块。该证明限当前native后端及既有物理I/O错误模型，
+不自动扩展到未来可写ext4。上述P2源码与约定验收均已完成，实际覆盖及限制分别见计划和状态表。
+
+可恢复静止还须区分内部生命周期请求和真实信号。等待调用释放栈帧资源后用内部重入续接，
+保留原期限、临时mask及必要的私有poll输入；正常返回或task退出统一回收保存状态。
+因此失败exec不会把内部暂停变成用户EINTR，真实信号原有SA_RESTART与remaining规则保持。
+进程统计也迁移到组/mm真实归属：线程数来自组，VM/RSS从pin住的mm已发布值读取，
+新exec根在公开前准备统计。它们是现有消费者的正确性收口，不开放P3接口。
 
 旧[ADR 0006](0006-linux-compatibility.md)描述阶段 0—10 的实际行为；本 ADR
 记录后续路线、P1/P2生命周期与G0合同决策。未验收能力在spec中均标为目标，不写入当前ABI能力表。

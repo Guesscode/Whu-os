@@ -15,8 +15,9 @@
 #define TRAMPOLINE (MAXVA - PGSIZE)
 #define KSTACK_PAGES 2
 #define KSTACK(p) (TRAMPOLINE - ((p) + 1) * (KSTACK_PAGES + 1) * PGSIZE)
-#define TRAPFRAME (TRAMPOLINE - PGSIZE)
-#define SIGTRAMP (TRAPFRAME - PGSIZE) // Shared user RX rt_sigreturn code only
+#define TRAPFRAME (TRAMPOLINE - PGSIZE) // Slot zero; each task has its own slot.
+#define TF_BANK_BASE (TRAMPOLINE - NPROC * PGSIZE)
+#define SIGTRAMP (TF_BANK_BASE - PGSIZE) // Shared user RX rt_sigreturn code only
 #ifndef __ASSEMBLER__
 extern unsigned long platform_uart_base, platform_plic_base;
 extern unsigned long platform_virtio_base[2];

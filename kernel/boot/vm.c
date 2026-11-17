@@ -83,11 +83,9 @@ static void remote_sync(uint op,uint64 mask,uint64 va,uint64 size)
 void arch_tlb_flush(pagetable_t root,uint64 va,uint64 size)
 {
   push_off();
-  extern pagetable_t kernel_pagetable;
-  // A shared user mm is serialized to one CPU; inactive CPUs flush on their
-  // next entry through the mm generation. The shared kernel root is global.
-  struct proc *p=myproc();
-  if(root!=kernel_pagetable && (!p || p->mm->root!=root)){pop_off();return;}
+  // ASID zero is shared. Broadcast even for a just-detached root: its final
+  // trapframe/table release must not depend on myproc() still using that root.
+  (void)root;
   io_fence(); // PTE stores must be globally visible before remote invalidation.
 #if defined(__riscv)
   if(size && size<=16*4096 && va<=~0UL-size)
@@ -96,8 +94,7 @@ void arch_tlb_flush(pagetable_t root,uint64 va,uint64 size)
 #else
   arch_tlb_flush_local_all();
 #endif
-  if(root==kernel_pagetable)
-    remote_sync(1,__atomic_load_n(&boot_online_mask,__ATOMIC_ACQUIRE)&~(1UL<<boot_cpu_id()),va,size);
+  remote_sync(1,__atomic_load_n(&boot_online_mask,__ATOMIC_ACQUIRE)&~(1UL<<boot_cpu_id()),va,size);
   pop_off();
 }
 void arch_icache_sync(void)

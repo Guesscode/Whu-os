@@ -109,6 +109,7 @@ extern uint64 sys_close(void);
 extern uint64 sys_sync(void);
 extern uint64 sys_poweroff(void);
 extern uint64 sys_linux_exit(void);
+extern uint64 sys_linux_exit_group(void);
 extern uint64 sys_linux_writev(void);
 extern uint64 sys_linux_write(void);
 extern uint64 sys_linux_read(void);
@@ -236,7 +237,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_fstat] = sys_linux_fstat,
   [LINUX_SYS_statx] = sys_linux_statx,
   [LINUX_SYS_exit] = sys_linux_exit,
-  [LINUX_SYS_exit_group] = sys_linux_exit,
+  [LINUX_SYS_exit_group] = sys_linux_exit_group,
   [LINUX_SYS_set_tid_address] = sys_linux_set_tid_address,
   [LINUX_SYS_getpid] = sys_linux_getpid,
   [LINUX_SYS_getppid] = sys_linux_getppid,
@@ -245,6 +246,8 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_clock_gettime] = sys_linux_clock_gettime,
   [LINUX_SYS_sched_yield] = sys_linux_sched_yield,
   [LINUX_SYS_kill] = sys_linux_kill,
+  [LINUX_SYS_tkill] = sys_linux_tkill,
+  [LINUX_SYS_tgkill] = sys_linux_tgkill,
   [LINUX_SYS_rt_sigsuspend] = sys_linux_rt_sigsuspend,
   [LINUX_SYS_rt_sigaction] = sys_linux_rt_sigaction,
   [LINUX_SYS_rt_sigprocmask] = sys_linux_rt_sigprocmask,
@@ -284,8 +287,19 @@ syscall(void)
   if (p->syscall_abi == ABI_LINUX) {
     linux_signal_syscall_enter(p);
     // 不得回退到 xv6 表：相同编号可能代表完全不同的调用。
-    if (num < NELEM(linux_syscalls) && linux_syscalls[num])
-      p->trapframe->a0 = linux_syscalls[num]();
+    if (num < NELEM(linux_syscalls) && linux_syscalls[num]) {
+      for (;;) {
+        uint64 result = linux_syscalls[num]();
+        if (result != (uint64)-LINUX_EQUIESCE) {
+          linux_wait_reset(p);
+          p->trapframe->a0 = result;
+          break;
+        }
+        // All resource-owning frames have unwound. COMMIT can now retire the
+        // task; ABORT retries with unchanged registers and original deadline.
+        proc_user_checkpoint();
+      }
+    }
     else {
 #ifndef PLATFORM_SUBMISSION
       // Keep loader diagnostics out of the submission test's ordered output.
