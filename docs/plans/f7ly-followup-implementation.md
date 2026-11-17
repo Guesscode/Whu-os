@@ -404,6 +404,13 @@ clear-child-TID对应的futex唤醒尚未实现，仍属于P3；G4及G5整体仍
 压力测试；无 task/mm/等待节点泄漏。F7LY 的 `1b03e5a0` 是历史起点，
 不作为本批实现模板或验收门槛。
 
+P3首片新增`futex(98)`的无期限WAIT/WAKE：WAIT在比较用户32位值后于同一队列锁内登记睡眠，
+WAKE按操作数唤醒匹配key；PRIVATE key为(mm, virtual word)，共享key使用当前映射页的物理身份与
+页内偏移。task退出成功清零child-TID后用共享key唤醒一个等待者。双架构`linux_task`专项覆盖
+线程内私有WAIT/WAKE、EAGAIN/EFAULT和clear-child-TID唤醒，见E123；随后双架构
+`linux_task,linux_signaltest,usertests -q`通过，见E124。此首片还没有WAIT_BITSET、超时、
+REQUEUE、映射撤销时的等待节点生命周期处理，也未开始robust链和完整libctest验收，不能计P3完成。
+
 ### P4：文件接口与 libcbench
 
 主要文件：`kernel/file.*`、`sysfile.c`、`syscall.*`、`fs.c`、`fat16.c`，
