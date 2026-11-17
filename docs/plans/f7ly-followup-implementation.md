@@ -1,6 +1,6 @@
 # 参照 F7LY 节奏的后续代码编写计划
 
-状态：实施中（P1 的 fd 引用与文件上下文共享已交付；P2 已接通受限共享 mm、sighand 与 TLS，生命周期收口及 G0/G1 已完成；G2—G6 和完整线程组仍未完成）。决策见[ADR 0007](../adr/0007-follow-f7ly-sequence.md)，
+状态：实施中（P1、P2及G0—G6已完成约定实现与验收；P3尚未启动）。决策见[ADR 0007](../adr/0007-follow-f7ly-sequence.md)，
 目标行为见[下一阶段规格](../spec/next-stage-functional-contract.md)。
 本计划以已交付共享上下文源码为起点；每批开始先核对 HEAD、差异、官方盘与
 固定 Docker/QEMU 画像。F7LY 提交只提示推进顺序，不作为可复用测试结果。
@@ -94,13 +94,13 @@ RV/LA 各自 syscall 参数槽读取 TLS，并只为带 flag 的子 task 初始�
 双架构执行 `linux_task,usertests -q` 均记录为通过。调试迭代中曾出现等候
 `linux_task: PASS` 的超时；移除阶段诊断输出后，两架构最终整合回归通过。
 
-该切片仍缺 `CLONE_THREAD`及多成员组、`exec`/`exit_group` 对同组 task 的语义、并行执行
-同一 mm（当前以 ticket 串行化）、坏指针与 OOM 交错的原始 pthread 负载门槛；
-P2 尚未完成，P3 暂不开放。
+该早期切片当时仍缺 `CLONE_THREAD`及多成员组、`exec`/`exit_group` 对同组 task 的语义、
+同mm并行及坏指针/OOM交错验证；当时以ticket串行化，不能据此标记P2完成。
+后续线程组和真正并行由G2—G6收口，完整原pthread同步负载还依赖P3。
 
 后续集成复核定位到共享 mm ticket 等待与 wait4 的锁依赖：调度器原先持有排队 task
 的 `p->lock` 等 ticket，正在运行的父 task 若检查该 child 会阻塞，无法离开当前 mm。
-现已改为先释放 task 锁再等 ticket，获得轮次后重新检查 task 状态；取消失效预留时
+该历史修复改为先释放 task 锁再等 ticket，获得轮次后重新检查 task 状态；取消失效预留时
 推进队列。task 返回调度器时按当前 `p->mm` 释放轮次，兼容运行期间成功 exec 换 mm。
 该提交文档记载两架构多核guest连续两次`linux_task`和完整`usertests -q`通过。
 初次重构验证曾捕获 `panic: mm leave`，
@@ -131,23 +131,36 @@ P2 尚未完成，P3 暂不开放。
 双架构单/多核生命周期及原生回归、完整入口19/19、QEMU10.0.2/9.2.1无输入平台均已实跑；
 两版各692/868个libctest PASS，旧PASS逐身份零退化，剩余真实FAIL保留。
 源码、实际命令、资源及日志见[测试表E66](../spec/official-test-status.md)。
-这些是生命周期切片验收，P2线程组与原同mm并行门槛仍未完成。
+这些是当时的生命周期切片验收，尚未覆盖P2线程组与原同mm并行门槛；后续G2—G6结果见下节。
 
-#### P2线程组细化方案：G0/G1已完成，G2—G6待实施
+#### P2线程组细化方案：G0—G6已完成
 
-本方案接在生命周期收口之后。当前G1已接入单成员组TGID/TID和稳定cookie，仍拒绝CLONE_THREAD，
-不提供多成员组退出、组exec或futex；后续状态机均为目标。沿用C与双架构接口，
-同mm串行模型的功能验证与真正并行验收分别记账。
+本批已按G2—G6完成clone准备/发布、组退出/回收、组exec与真正同mm并行，
+并以最终241项产品源码完成专项、双架构原生、完整入口与两版平台回归。
+创建切片不单独等于pthread可用；futex/robust、内部取消信号仍归P3。
+本批停止于P2，不自动开始P3、文件系统或网络新目标。最终证据见[测试表E69](../spec/official-test-status.md)。
+
+G4写回方案：Linux源码及raw-clone参考确认，exec终止peer会清其clear-child-TID，
+文件SHARED页也不例外。当前可写SHARED仅native inode；VMA引用与禁止映射中截断
+保证已存在块不被删除。实施lookup-only块预检和内核缓冲的无分配覆盖写回，先完成
+可失败flush与全部预检，再提交组终止、真实清TID及覆盖写回。保留前置EIO时旧组不变
+的合同；提交后复核copy_seq，并在同一PT临界区减少live及last时撤映射，覆盖已经在内核
+退出的外组CLONE_VM晚清零。不新增此组合的EOPNOTSUPP限制，不引入新缓存队列。该证明不自动适用于未来
+可写ext4后端；实现、锁序、故障注入和实际落盘验收现均已完成，见E69。
+
+本方案接在生命周期收口之后。G1交付时只有单成员组TGID/TID和稳定cookie；
+本轮G2—G6已开放约定THREAD组合、组退出/exec与共享mm并行，约定回归已完成。
+沿用C与双架构接口，创建/生命周期、真正并行及原功能回归分别记账；futex仍归P3。
 
 | 小阶段 | 范围与依赖 | 验收及停止条件 |
 | --- | --- | --- |
 | G0：调用矩阵与状态机（已完成） | 四组合8份原ELF/库的clone/TID/TLS、futex/robust和内部信号矩阵；Linux参考与task/group所有权、状态/锁序合同已冻结，见目标规格§1.1—1.4 | E67仅为合同取证；产品源码未变，不计WHU成绩，不开放flag或信号号 |
 | G1：组对象与身份（已完成） | 普通进程使用单成员组附件，TGID与mm引用分离；父关系仍由p.parent唯一维护，不预建成员表；独立TID及稳定task cookie | 身份、失败/成功exec及真实消费者验收完成；sleep owner/scheduler用cookie；无THREAD的CLONE_VM仍独立可wait，证据E68 |
-| G2：clone准备与发布 | 分离flags与exit_signal，THREAD要求SIGHAND、SIGHAND要求VM；FILES/FS仍按各自flag共享。候选USED先参与组终止屏障，发布前重查组exec/exit状态 | 合法组合、TLS、4字节parent/child TID、坏地址及OOM逐项核验；失败无组/mm/files/fs/sighand引用遗留，不向父组发送每线程SIGCHLD |
-| G3：退出、回收、wait与信号 | 区分task exit与exit_group；定义leader先退、最后成员、组状态/退出码、外部父事件、同组wait普通子进程及定向/进程信号 | 组结束只通知一次，leader退出不提前让外部wait返回；非leader在scheduler离场后内部回收；SLEEPING/STOPPED和USED成员均不会漏过组终止 |
-| G4：leader/非leader exec | 候选镜像/files/sighand准备、可恢复的成员静止及失败回滚、不可逆提交点、de_thread与TGID/父子关系移交 | 成功只保留执行者且身份正确；可返回失败保留旧组/映射/fd/处置。不得先杀peer，再因最后写回失败返回普通exec错误 |
-| G5：原功能回归与P3接缝 | 固定clear-child-tid登记/重置/退出顺序，列明futex唤醒和robust依赖；回归原ABI/文件/VM/信号与平台入口 | raw clone/TID探针不计pthread通过；无futex时join仍未支持；每次成绩绑定实际源码与输入 |
-| G6：保留原并行门槛 | 独立解决同mm同时用户执行所需trapframe映射、页表同步、远端TLB与延后回收 | 双架构多CPU同mm真正同时执行与撤映射压力；多核上的ticket轮流执行不能替代此项 |
+| G2：clone准备与发布（已完成） | 分离flags与exit_signal，THREAD要求SIGHAND、SIGHAND要求VM；FILES/FS仍按各自flag共享。候选USED先参与组终止屏障，发布前重查组exec/exit状态 | 合法组合、TLS、4字节parent/child TID、坏地址、OOM及真实USED取消已核验；失败回收与空闲页/槽容量稳定 |
+| G3：退出、回收、wait与信号（已完成） | task exit与exit_group分开；leader早退保留锚点、offCPU回收、同组wait普通子组；组/定向pending与真实组/mm统计 | 单/四核组事件、SLEEPING/STOPPED/USED终止、IGN/STOP丢弃、原信号/统计消费者通过；G5已完成整体回归 |
+| G4：leader/非leader exec（已完成） | 可恢复安全点、新候选与预备写回、不可逆提交、de_thread/init锚点移交；阻塞调用保留期限与mask | SHARED晚清落盘、前置EIO、六类等待续接、真实EINTR、COMMIT资源回收通过；不先杀peer再返回普通exec错误 |
+| G5：原功能回归与P3接缝（已完成） | 固定clear-child-tid登记/重置/退出顺序，列明futex唤醒和robust依赖；回归原ABI/文件/VM/信号与平台入口 | raw探针不计完整pthread通过；无futex时join仍不支持；最终源码的入口/原功能/两版平台已归档，P2结束 |
+| G6：原并行门槛（已完成） | 每task trapframe槽、VM/PT同步、远端TLB与延后回收 | 最终同一测试ELF双架构64轮/50ms正对照及CPU/TF见证通过；历史同ELF旧ticket内核约11秒真实失败，撤映射/复制竞态通过 |
 
 G0的首轮交付是参数/错误矩阵、状态转移和引用/锁序表，不先新增无调用者框架。
 G0交付已写入[目标规格§1](../spec/next-stage-functional-contract.md#1-共享资源线程组与-clone)，
@@ -175,9 +188,10 @@ P2固定TID注册、exec重置及退出清理次序；实际clear-TID须在mm映
 robust先于clear-TID，地址错误不能打断资源回收。正确futex key上的唤醒、join、超时/
 信号竞争归P3闭环，不能因只登记或清零一个地址就标为完成。
 
-G1—G5可以先在当前串行mm上分片验证身份、共享可见性及生命周期；G6保留为未完成项。
-本规划不降低原P2总验收，也不自动开放P3。若建议先交付串行线程组再推进futex，
-必须明确提出入口门槛拆分，保留并行验收并经阶段决定后执行。
+G1—G5曾允许先在串行mm上分片验证生命周期；本轮保留并已实际执行G6真正并行门槛，
+不把历史ticket轮流执行当作当前并行证据。最终评审又补组/proc统计、普通pending丢弃、
+内部quiesce与真实EINTR区分；这些修复和最终回归现均已收口。
+本规划保留原P2总验收门槛；P3已具前置条件，本轮尚未启动。
 
 G1已完成：在`proc.*`建立有实际消费者的单成员组与稳定cookie，
 迁移getpid/gettid/getppid及现有/proc、prlimit、kill/wait、SIGCHLD/init、
@@ -191,16 +205,20 @@ G1不开放CLONE_THREAD，不实现组退出/组exec/futex，不把单成员组�
 槽复用与资源耗尽回归，双架构单/多核及干净源码入口19/19通过。
 QEMU10.0.2/9.2.1平台各692/868、旧PASS逐项零退化，完整libctest仍有176项真实FAIL；
 源码A/B、原评分和失败专项的基线复现分别绑定，见[测试表E68](../spec/official-test-status.md)。
-本片源码及约定验收均完成，P2整体仍未完成。下一步G2准备/发布与合法组合尚未实施，
-不自动推进多成员退出/exec、futex或真正同mm并行。
+G1本片源码及约定验收均完成；本轮已继续G2—G6，不将G1历史成绩计入新候选。
+最终快照S的241项产品源码完成70项功能机制、110项映射/故障、24个外组晚清TID场景，
+另有PID1非leaderexec/孤儿回收双架构专项；旧R的4个因果负例保留真实FAIL。
+双架构原生与完整入口19/19通过，同mm纯用户并行/TF见证满足原64轮/50ms门槛。
+两版平台各718/868个libctest通过，旧1252个原身份零回退、26增益；150个真实FAIL保留。
+原评分重放、源码/权限/磁盘绑定、历史同ELF负例与固定QEMU的LA NX限制均见E69。
+P2源码与约定验收分别完成；P3的futex/robust/取消仍待实施，不能把raw线程当作完整pthread。
 
-`CLONE_CHILD_CLEARTID`/`set_tid_address` 的退出清零已接通：task 在释放 mm 前尝试向
-登记地址写入4字节零，坏地址写入失败被忽略；尚不唤醒 futex，成功 exec 仍只重置登记。
-`linux_task` 的共享 mm 父子退出场景验证父 task 能观察 TID 写入及退出清零。RISC-V 和
-LoongArch 多核 guest 均通过 `linux_task,usertests -q`，日志分别为
-`logs/run/smoke-docker-riscv-qemu-FXqbEkXQ/` 与
-`logs/run/smoke-docker-loongarch-qemu-sznnH8cX/`。
-
+本次整合以`c24bbac`的远程提交为基础，保留P2的线程组/并行合同，将远程清TID helper统一为
+旧mm还有其他live使用者时的4字节清零；退出及成功exec提交后共同调用，失败exec保留登记。
+远程新增共享mm清TID断言保留，子task使用独立入口/新栈，避免raw clone回到旧C栈帧。
+P2最终S的E69是整合前证据；整合后I的242项源码/权限、全部专项及新完整平台另行绑定于E70。
+I最新两版串行完整均718/868、旧S原身份零回退；未改内核/原5秒预算，也未以窄测拼接成绩。
+首轮716/717、LA137一次未复现失败及LA usertests240秒超时保留，原预算隔离复核通过但首因未证实。
 
 ### P3：futex、robust 与 pthread 原用例
 
@@ -213,7 +231,8 @@ LoongArch 多核 guest 均通过 `linux_task,usertests -q`，日志分别为
    共享key按实际映射身份分别验收，只有WAIT/WAKE不能计本批完成。
 2. `clear_child_tid` 清值并唤醒；实现get_robust_list100的真实查询、99注册/
    注销及robust链与OWNER_DIED，再处理原cancel/detach/once的信号和退出顺序。
-   tkill/tgkill和内部信号32/33需满足原siginfo来源；库资源缺口单独记录。
+   P2已接通普通信号的tkill/tgkill与SI_TKILL来源，P3在该路径扩展内部32/33及
+   相应处置/等待，不重复另造定向接口；库资源缺口单独记录。
 3. 原 libctest 四组合逐身份重跑，记录仍缺的 socket、glibc 契约、locale
    与超时；不能用单个 pthread 探针代替完整原断言。
 
@@ -235,6 +254,10 @@ LoongArch 多核 guest 均通过 `linux_task,usertests -q`，日志分别为
 
 通过门槛：位置与链接/重命名专项、重启读回、故障注入、双架构原 ABI 回归。
 同步能力须核实设备 flush 才能计为实现。
+
+实施进展：`c24bbac`的`pwrite64(68)`已接入，复用OFD锁和现有后端写入并恢复共享偏移；
+原`linux_preadtest`增加定位写/坏指针/边界/只写fd断言。整合后的实测与源码见状态表；
+truncate/ftruncate、fsync/fdatasync、libcbench仍按后续P4范围实施，不因定位写接通而标P4完成。
 
 ### P5：lwext4 后端与真实辅助盘
 

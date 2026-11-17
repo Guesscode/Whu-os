@@ -504,6 +504,71 @@ bmap(struct inode *ip, uint bn)
   panic("bmap: out of range");
 }
 
+// Look up an existing block without allocating either data or indirect blocks.
+// Caller holds ip->lock. A zero result also covers a missing indirect block.
+static uint
+bmap_existing(struct inode *ip, uint bn)
+{
+  if (bn < NDIRECT)
+    return ip->addrs[bn];
+  bn -= NDIRECT;
+  if (bn >= NINDIRECT || !ip->addrs[NDIRECT])
+    return 0;
+  struct buf *bp = bread(ip->dev, ip->addrs[NDIRECT]);
+  uint addr = ((uint *)bp->data)[bn];
+  brelse(bp);
+  return addr;
+}
+
+// Exec prepares an overwrite while it can still return an error. The caller
+// holds ip->lock and a native mmap reference until the final overwrite. Mapped
+// truncation is forbidden, and ordinary writes only extend an allocated prefix,
+// so blocks found here cannot disappear between preparation and commit.
+int
+inode_overwrite_prepare(struct inode *ip, uint off, uint n)
+{
+  if (!holdingsleep(&ip->lock)) panic("overwrite prepare lock");
+  if (ip->type != T_FILE || !ip->mmap_refs || off > ip->size ||
+      n > ip->size - off || off > MAXFILE * BSIZE || n > MAXFILE * BSIZE - off)
+    return -5;
+  while (n) {
+    uint count = min(n, BSIZE - off % BSIZE);
+    if (!bmap_existing(ip, off / BSIZE)) return -5;
+    off += count;
+    n -= count;
+  }
+  return 0;
+}
+
+// Caller has begun one transaction and holds ip->lock. Copy at most one
+// existing block from a stable kernel buffer: no allocation, user access, size
+// growth or OFD offset change is possible here. Current native I/O and buffer
+// exhaustion already use panic rather than a recoverable errno. These checks
+// assert the prepared lifetime/range contract; they do not convert an ordinary
+// allocating writei short write into an unconditional-success operation.
+void
+inode_overwrite_commit(struct inode *ip, const void *src, uint off, uint n)
+{
+  if (!holdingsleep(&ip->lock)) panic("overwrite commit lock");
+  if (ip->type != T_FILE || !ip->mmap_refs || off > ip->size ||
+      n > ip->size - off || off > MAXFILE * BSIZE ||
+      n > MAXFILE * BSIZE - off || n > BSIZE - off % BSIZE)
+    panic("overwrite commit range");
+  if (!n) return;
+  uint addr = bmap_existing(ip, off / BSIZE);
+  if (!addr) panic("overwrite prepared block");
+  struct buf *bp = bread(ip->dev, addr);
+  memmove(bp->data + off % BSIZE, src, n);
+  // Preserve the cache-source identity so an older buffer snapshot never
+  // overwrites a concurrent store to the original SHARED cache page.
+  linux_mmap_cached_write(ip, (const char *)bp->data + off % BSIZE,
+                         off, n, (uint64)src);
+  log_write(bp);
+  brelse(bp);
+  inode_time_now(ip, INODE_TIME_MTIME);
+  iupdate(ip);
+}
+
 // Truncate inode (discard contents).
 // Caller must hold ip->lock.
 void

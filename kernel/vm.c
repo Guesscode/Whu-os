@@ -10,6 +10,23 @@
 #include "boot/boot.h"
 #include "page.h"
 
+// Existing copy APIs also build unpublished exec/fork roots. Only the current
+// published mm needs locking; all other roots passed here are caller-private.
+static struct mm_context *
+current_mm(pagetable_t root)
+{
+  struct proc *p=myproc();
+  return p && p->mm && p->mm->root==root ? p->mm : 0;
+}
+static struct mm_context *
+pt_enter(pagetable_t root)
+{
+  struct mm_context *mm=current_mm(root);
+  if(!mm || mm_pt_holding(mm))return 0;
+  mm_pt_lock(mm);return mm;
+}
+static void pt_leave(struct mm_context *mm) { if(mm)mm_pt_unlock(mm); }
+
 /*
  * the kernel's page table.
  */
@@ -118,7 +135,7 @@ walk(pagetable_t pagetable, uint64 va, int alloc)
       if (!alloc || (pagetable = (pde_t *)kalloc()) == 0)
         return 0;
       memset(pagetable, 0, PGSIZE);
-      *pte = PA2PTE(kva_to_pa((uint64)pagetable)) | PTE_V;
+      __atomic_store_n(pte,PA2PTE(kva_to_pa((uint64)pagetable))|PTE_V,__ATOMIC_RELEASE);
     }
   }
   return &pagetable[PX(0, va)];
@@ -185,20 +202,22 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
   if (size == 0)
     panic("mappages: size");
 
+  struct mm_context *locked=pt_enter(pagetable);
+  int result=0;
   a = va;
   last = va + size - PGSIZE;
   for (;;) {
-    if ((pte = walk(pagetable, a, 1)) == 0)
-      return -1;
+    if ((pte = walk(pagetable, a, 1)) == 0) { result=-1;break; }
     if (*pte & PTE_V)
       panic("mappages: remap");
-    *pte = pte_leaf(kva_to_pa(pa),perm);
+    __atomic_store_n(pte,pte_leaf(kva_to_pa(pa),perm),__ATOMIC_RELEASE);
     if (a == last)
       break;
     a += PGSIZE;
     pa += PGSIZE;
   }
-  return 0;
+  pt_leave(locked);
+  return result;
 }
 
 // create an empty user page table.
@@ -226,6 +245,7 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
   if ((va % PGSIZE) != 0)
     panic("uvmunmap: not aligned");
 
+  struct mm_context *locked=pt_enter(pagetable);
   struct tlb_gather gather;
   tlb_gather_begin(&gather,pagetable);
   if(va>=MAXVA || npages>(MAXVA-va)/PGSIZE)panic("uvmunmap: range");
@@ -240,6 +260,7 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
     tlb_gather_add(&gather,a,pa,do_free);
   }
   tlb_gather_finish(&gather);
+  pt_leave(locked);
 }
 
 // Allocate PTEs and physical memory to grow a process from oldsz to
@@ -334,9 +355,10 @@ prune_empty_tables(pagetable_t table, void **retired)
 void
 uvmprune(pagetable_t root)
 {
+  struct mm_context *locked=pt_enter(root);
   void *retired = 0;
   prune_empty_tables(root, &retired);
-  if (!retired) return;
+  if (!retired) { pt_leave(locked);return; }
   struct proc *p = myproc();
   if (p && p->mm->root == root) tlb_flush_mm_range(p->mm, 0, MAXVA);
   else arch_tlb_flush(root, 0, MAXVA);
@@ -345,6 +367,7 @@ uvmprune(pagetable_t root)
     kfree(retired);
     retired = next;
   }
+  pt_leave(locked);
 }
 
 // Free user memory pages,
@@ -364,34 +387,23 @@ uvmfree(pagetable_t pagetable, uint64 sz)
 // returns 0 on success, -1 on failure.
 // frees any allocated pages on failure.
 int
-uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
+uvmcopy(pagetable_t old,pagetable_t new,uint64 sz)
 {
-  pte_t *pte;
-  uint64 pa, i;
-  uint flags;
-  char *mem;
-
-  uint64 next;
-  for (i = 0; i < sz; i = next) {
-    if ((pte = walk_span(old,i,&next)) == 0)
-      continue; // page table entry hasn't been allocated
-    if ((*pte & PTE_V) == 0)
-      continue; // physical page hasn't been allocated
-    pa = PTE2PA(*pte);
-    flags = PTE_FLAGS(*pte);
-    if ((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char *)pa_to_kva(pa), PGSIZE);
-    if (mappages(new, i, PGSIZE, (uint64)mem, flags) != 0) {
-      kfree(mem);
-      goto err;
-    }
+  uint64 i=0,next;
+  for(;i<sz;i=next) {
+    struct mm_context *locked=pt_enter(old);
+    pte_t *pte=walk_span(old,i,&next);
+    if(!pte || !(*pte&PTE_V)) {pt_leave(locked);continue;}
+    uint flags=PTE_FLAGS(*pte);
+    char *mem=kalloc();
+    if(!mem) {pt_leave(locked);goto err;}
+    memmove(mem,(void *)pa_to_kva(PTE2PA(*pte)),PGSIZE);
+    pt_leave(locked);
+    if(mappages(new,i,PGSIZE,(uint64)mem,flags)) {kfree(mem);goto err;}
   }
   return 0;
-
 err:
-  uvmunmap(new, 0, i / PGSIZE, 1);
-  return -1;
+  uvmunmap(new,0,i/PGSIZE,1);return -1;
 }
 
 // mark a PTE invalid for user access.
@@ -401,140 +413,88 @@ uvmclear(pagetable_t pagetable, uint64 va)
 {
   pte_t *pte;
 
+  struct mm_context *locked=pt_enter(pagetable);
   pte = walk(pagetable, va, 0);
   if (pte == 0)
     panic("uvmclear");
   *pte &= ~PTE_U;
   arch_tlb_flush(pagetable,va,PGSIZE);
+  pt_leave(locked);
 }
 
 // Copy from kernel to user.
 // Copy len bytes from src to virtual address dstva in a given page table.
 // Return 0 on success, -1 on error.
 int
-copyout(pagetable_t pagetable, uint64 psz, uint64 dstva, char *src, uint64 len)
+copyout(pagetable_t root,uint64 psz,uint64 dst,char *src,uint64 len)
 {
-  uint64 n, va0, pa0;
-  pte_t *pte;
-
-  while (len > 0) {
-    va0 = PGROUNDDOWN(dstva);
-    if (va0 >= MAXVA)
-      return -1;
-
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) {
-      if ((pa0 = vmfault(pagetable, psz, va0, 0)) == 0) {
-        return -1;
-      }
-    }
-
-    pte = walk(pagetable, va0, 0);
-    // forbid copyout over read-only user text pages.
-    if ((*pte & PTE_W) == 0)
-      return -1;
-
-    n = PGSIZE - (dstva - va0);
-    if (n > len)
-      n = len;
-    memmove((void *)(pa0 + (dstva - va0)), src, n);
-
-    len -= n;
-    src += n;
-    dstva = va0 + PGSIZE;
+  while(len) {
+    struct mm_context *locked=pt_enter(root);
+    uint64 page=PGROUNDDOWN(dst),pa=walkaddr(root,page);
+    if(!pa)pa=vmfault(root,psz,page,0);
+    pte_t *pte=pa?walk(root,page,0):0;
+    if(!pte || !(*pte&PTE_W)) {pt_leave(locked);return -1;}
+    uint64 n=PGSIZE-(dst-page);if(n>len)n=len;
+    memmove((void *)(pa+dst-page),src,n);
+    struct mm_context *mm=current_mm(root);
+    if(mm)mm->copy_seq++;
+    pt_leave(locked);
+    len-=n;src+=n;dst=page+PGSIZE;
   }
   return 0;
 }
 
-// Copy from user to kernel.
-// Copy len bytes to dst from virtual address srcva in a given page table.
-// Return 0 on success, -1 on error.
+// No VM sleep lock or user gate is acquired by a copy. Callers include pipe
+// and wait spinlock paths and inode/OFD-locked file operations.
 int
-copyin(pagetable_t pagetable, uint64 psz, char *dst, uint64 srcva, uint64 len)
+copyin(pagetable_t root,uint64 psz,char *dst,uint64 src,uint64 len)
 {
-  uint64 n, va0, pa0;
-
-  while (len > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) {
-      if ((pa0 = vmfault(pagetable, psz, va0, 1)) == 0) {
-        return -1;
-      }
-    }
-    n = PGSIZE - (srcva - va0);
-    if (n > len)
-      n = len;
-    memmove(dst, (void *)(pa0 + (srcva - va0)), n);
-
-    len -= n;
-    dst += n;
-    srcva = va0 + PGSIZE;
+  while(len) {
+    struct mm_context *locked=pt_enter(root);
+    uint64 page=PGROUNDDOWN(src),pa=walkaddr(root,page);
+    if(!pa)pa=vmfault(root,psz,page,1);
+    if(!pa) {pt_leave(locked);return -1;}
+    uint64 n=PGSIZE-(src-page);if(n>len)n=len;
+    memmove(dst,(void *)(pa+src-page),n);
+    pt_leave(locked);
+    len-=n;dst+=n;src=page+PGSIZE;
   }
   return 0;
 }
-
-// Copy a null-terminated string from user to kernel.
-// Copy bytes to dst from virtual address srcva in a given page table,
-// until a '\0', or max.
-// Return 0 on success, -1 on error.
 int
-copyinstr(pagetable_t pagetable, uint64 psz, char *dst, uint64 srcva,
-          uint64 max)
+copyinstr(pagetable_t root,uint64 psz,char *dst,uint64 src,uint64 max)
 {
-  uint64 n, va0, pa0;
-  int got_null = 0;
-
-  while (got_null == 0 && max > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) {
-      if ((pa0 = vmfault(pagetable, psz, va0, 1)) == 0) {
-        return -1;
-      }
+  while(max) {
+    struct mm_context *locked=pt_enter(root);
+    uint64 page=PGROUNDDOWN(src),pa=walkaddr(root,page);
+    if(!pa)pa=vmfault(root,psz,page,1);
+    if(!pa) {pt_leave(locked);return -1;}
+    uint64 n=PGSIZE-(src-page);if(n>max)n=max;
+    const char *from=(void *)(pa+src-page);
+    while(n--) {
+      char c=*from++;*dst++=c;max--;
+      if(!c) {pt_leave(locked);return 0;}
     }
-    n = PGSIZE - (srcva - va0);
-    if (n > max)
-      n = max;
-
-    char *p = (char *)(pa0 + (srcva - va0));
-    while (n > 0) {
-      if (*p == '\0') {
-        *dst = '\0';
-        got_null = 1;
-        break;
-      } else {
-        *dst = *p;
-      }
-      --n;
-      --max;
-      p++;
-      dst++;
-    }
-
-    srcva = va0 + PGSIZE;
+    pt_leave(locked);src=page+PGSIZE;
   }
-  if (got_null) {
-    return 0;
-  } else {
-    return -1;
-  }
+  return -1;
 }
 
 // allocate and map user memory if process is referencing a page
 // that was lazily allocated in sys_sbrk().
 // returns 0 if va is invalid or already mapped, or if
 // out of physical memory, and physical address if successful.
-uint64
-vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
+static uint64
+vmfault_locked(pagetable_t pagetable, uint64 psz, uint64 va, int read)
 {
   uint64 mem;
-
-  if (va >= psz)
-    return 0;
   // Linux mappings are eagerly populated; holes, including the gap between
   // brk and mmap, must not acquire xv6's lazy-sbrk permissions.
   struct proc *p = myproc();
+  // The caller may have sampled sz before waiting for the PT lock. A shared
+  // sbrk shrink must not be undone by a later lazy fault using that old size.
+  if (p && p->mm->root == pagetable) psz = p->mm->sz;
+  if (va >= psz) return 0;
   if (p && p->mm->root == pagetable && p->syscall_abi == ABI_LINUX)
     return 0;
   va = PGROUNDDOWN(va);
@@ -550,28 +510,32 @@ vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
     return 0;
   }
   if (p && p->mm->root == pagetable) {
-    acquire(&p->lock);
-    p->resident_pages++;
-    release(&p->lock);
+    // vmfault_locked holds this mm's PT lock; all sharers observe one RSS.
+    p->mm->published_resident_pages++;
   }
   return mem;
+}
+
+uint64
+vmfault(pagetable_t root,uint64 psz,uint64 va,int read)
+{
+  struct mm_context *locked=pt_enter(root);
+  uint64 result=vmfault_locked(root,psz,va,read);
+  pt_leave(locked);return result;
 }
 
 int
 ismapped(pagetable_t pagetable, uint64 va)
 {
-  pte_t *pte = walk(pagetable, va, 0);
-  if (pte == 0) {
-    return 0;
-  }
-  if (*pte & PTE_V) {
-    return 1;
-  }
-  return 0;
+  if(va>=MAXVA)return 0;
+  struct mm_context *locked=pt_enter(pagetable);
+  pte_t *pte=walk(pagetable,va,0);
+  int mapped=pte && (*pte&PTE_V);
+  pt_leave(locked);return mapped;
 }
 
-// Called only by the owner of an unshared mm (or before a new child is
-// runnable). Observers read the published counters, never another CPU's PTEs.
+// The PT lock protects the tree scan against shared-mm mapping changes.
+// Observers read published counters, never another CPU's mutable PTEs.
 static uint64
 user_leaf_pages(pagetable_t table, int level, uint64 base, uint64 limit)
 {
@@ -589,15 +553,30 @@ user_leaf_pages(pagetable_t table, int level, uint64 base, uint64 limit)
   return pages;
 }
 
+// A new exec root can prepare this snapshot before its pointer is public.
+// Published roots also use this helper after pinning their mm attachment.
+void
+mm_publish_vm(struct mm_context *mm,int linux_abi)
+{
+  mm_pt_lock(mm);
+  uint64 limit=linux_abi?SIGTRAMP:TF_BANK_BASE;
+  uint64 pages=user_leaf_pages(mm->root,PTLEVELS-1,0,limit);
+  uint64 holes=linux_mmap_hole_pages(mm);
+  mm->published_vm_bytes=linux_abi?(pages+holes)*PGSIZE:PGROUNDUP(mm->sz);
+  mm->published_resident_pages=pages;
+  mm_pt_unlock(mm);
+}
 void
 proc_publish_vm(struct proc *p)
 {
-  uint64 limit=p->syscall_abi==ABI_LINUX?SIGTRAMP:TRAPFRAME;
-  uint64 pages = user_leaf_pages(p->mm->root, PTLEVELS-1, 0, limit);
-  uint64 bytes = p->syscall_abi == ABI_LINUX ?
-    (pages + linux_mmap_hole_pages(p))*PGSIZE : PGROUNDUP(p->mm->sz);
+  // Exec changes the pointer under p.lock. Pin before dropping that lock;
+  // statistics and the page-table scan never carry a relationship/task lock.
   acquire(&p->lock);
-  p->vm_bytes = bytes;
-  p->resident_pages = pages;
+  struct mm_context *mm=p->mm;
+  int linux_abi=p->syscall_abi==ABI_LINUX;
+  if(mm)mm_get(mm);
   release(&p->lock);
+  if(!mm)return;
+  mm_publish_vm(mm,linux_abi);
+  mm_put(mm);
 }

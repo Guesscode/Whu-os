@@ -243,7 +243,9 @@ memory_rollback_tests(void)
   long pid=clone();
   if (!pid)quit(0);
   if (pid>0)wait_child(pid);
-  CHECK(pid==-11 && *(volatile char *)shared=='Q');
+  // The task slot can be allocated; copying this large private mm exhausts
+  // physical pages. Preserve ENOMEM rather than the former generic EAGAIN.
+  CHECK(pid==-12 && *(volatile char *)shared=='Q');
   for(int i=0;i<count;i++) {
     CHECK(*(volatile char *)memory[i]=='A');
     CHECK(unmap(memory[i],32*1024*1024)==0);
