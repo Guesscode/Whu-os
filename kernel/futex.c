@@ -10,8 +10,12 @@
 
 #define FUTEX_WAIT 0
 #define FUTEX_WAKE 1
+#define FUTEX_WAIT_BITSET 9
+#define FUTEX_WAKE_BITSET 10
 #define FUTEX_PRIVATE_FLAG 128
+#define FUTEX_CLOCK_REALTIME 256
 #define FUTEX_CMD_MASK 0x7f
+#define FUTEX_BITSET_MATCH_ANY 0xffffffffU
 
 struct futex_key {
   struct mm_context *mm;
@@ -22,6 +26,7 @@ struct futex_waiter {
   struct futex_waiter *next;
   struct proc *proc;
   struct futex_key key;
+  uint bitset;
   int queued, result;
 };
 
@@ -63,9 +68,10 @@ key_equal(struct futex_key a, struct futex_key b)
 }
 
 static int
-futex_wait(struct proc *p, uint64 address, uint expected, int private)
+futex_wait(struct proc *p, uint64 address, uint expected, int private,
+           uint bitset)
 {
-  struct futex_waiter waiter = { .proc = p, .result = -1 };
+  struct futex_waiter waiter = { .proc = p, .bitset = bitset, .result = -1 };
   volatile uint32 *word;
   int error = futex_key(p->mm, address, private, &waiter.key, &word);
   if (error < 0) return error;
@@ -103,7 +109,8 @@ futex_wait(struct proc *p, uint64 address, uint expected, int private)
 }
 
 static int
-futex_wake(struct mm_context *mm, uint64 address, uint count, int private)
+futex_wake(struct mm_context *mm, uint64 address, uint count, int private,
+           uint bitset)
 {
   struct futex_key key;
   volatile uint32 *word;
@@ -116,7 +123,7 @@ futex_wake(struct mm_context *mm, uint64 address, uint count, int private)
   struct futex_waiter **link = &waiters;
   while (*link && woke < count) {
     struct futex_waiter *waiter = *link;
-    if (!key_equal(waiter->key, key)) {
+    if (!key_equal(waiter->key, key) || !(waiter->bitset & bitset)) {
       link = &waiter->next;
       continue;
     }
@@ -133,7 +140,7 @@ futex_wake(struct mm_context *mm, uint64 address, uint count, int private)
 int
 linux_futex_wake_address(struct mm_context *mm, uint64 address, uint count)
 {
-  return futex_wake(mm, address, count, 0);
+  return futex_wake(mm, address, count, 0, FUTEX_BITSET_MATCH_ANY);
 }
 
 uint64
@@ -146,13 +153,21 @@ sys_linux_futex(void)
   (void)address2; (void)value3;
   uint64 flags = operation & ~FUTEX_CMD_MASK;
   int command = operation & FUTEX_CMD_MASK;
-  if (flags & ~FUTEX_PRIVATE_FLAG) return -22;
+  uint64 allowed = FUTEX_PRIVATE_FLAG;
+  if (command == FUTEX_WAIT_BITSET) allowed |= FUTEX_CLOCK_REALTIME;
+  if (flags & ~allowed) return -22;
   int private = (flags & FUTEX_PRIVATE_FLAG) != 0;
-  if (command == FUTEX_WAIT) {
-    if (timeout) return -38; // Timed WAIT is added with the clock contract.
-    return futex_wait(p, address, value, private);
+  if (command == FUTEX_WAIT || command == FUTEX_WAIT_BITSET) {
+    if (timeout) return -38; // Timed waits need the futex clock/deadline path.
+    uint bitset = command == FUTEX_WAIT_BITSET ? value3 : FUTEX_BITSET_MATCH_ANY;
+    if (!bitset) return -22;
+    return futex_wait(p, address, value, private, bitset);
   }
   if (command == FUTEX_WAKE)
-    return futex_wake(p->mm, address, value, private);
+    return futex_wake(p->mm, address, value, private, FUTEX_BITSET_MATCH_ANY);
+  if (command == FUTEX_WAKE_BITSET) {
+    if (!value3) return -22;
+    return futex_wake(p->mm, address, value, private, value3);
+  }
   return -38;
 }

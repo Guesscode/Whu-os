@@ -422,6 +422,7 @@ struct thread_wait_job {
 struct futex_wait_job {
   volatile unsigned int word;
   volatile int ready, result, clear_tid, release_exit;
+  word operation, expected, mask;
 };
 static void thread_group_worker(word argument)
 {
@@ -453,7 +454,8 @@ static void futex_wait_worker(word argument)
 {
   struct futex_wait_job *job=(void *)argument;
   job->ready=1;
-  job->result=call(98,(word)&job->word,128,7,0,0,0);
+  job->result=call(98,(word)&job->word,job->operation,job->expected,
+                   0,0,job->mask);
   while(!job->release_exit)call(124,0,0,0,0,0,0);
   call(93,0,0,0,0,0,0);for(;;){}
 }
@@ -523,7 +525,9 @@ static void thread_group_tests(const char *self)
   unmap_pages(wait_area,2);
 
   word futex_area=map_pages(2);
-  struct futex_wait_job futex_job={.word=7,.ready=0,.result=-999,.clear_tid=0,.release_exit=0};
+  struct futex_wait_job futex_job={.word=7,.ready=0,.result=-999,.clear_tid=0,
+                                  .release_exit=0,.operation=128,
+                                  .expected=7,.mask=~0UL};
   long futex_tid=start_futex_wait_worker(thread_flags,futex_area+2*PAGE,&futex_job);
   CHECK(futex_tid>0);
   while(!futex_job.ready)CHECK(call(124,0,0,0,0,0,0)==0);
@@ -543,6 +547,24 @@ static void thread_group_tests(const char *self)
   CHECK(call(98,(word)&futex_job.word,128,8,1,0,0)==-38); // Timed WAIT remains unsupported.
   CHECK(call(98,(word)&futex_job.word+1,128,8,0,0,0)==-14);
   CHECK(call(98,(word)&futex_job.word,1,1,0,0,0)==0);
+
+  futex_job.word=17;futex_job.ready=0;futex_job.result=-999;
+  futex_job.clear_tid=0;futex_job.release_exit=0;
+  futex_job.operation=393; // WAIT_BITSET | PRIVATE | CLOCK_REALTIME, NULL timeout.
+  futex_job.expected=17;futex_job.mask=4;
+  futex_tid=start_futex_wait_worker(thread_flags,futex_area+2*PAGE,&futex_job);
+  CHECK(futex_tid>0);
+  while(!futex_job.ready)CHECK(call(124,0,0,0,0,0,0)==0);
+  futex_job.word=18;
+  CHECK(call(98,(word)&futex_job.word,138,1,0,0,2)==0); // Nonmatching bitset.
+  CHECK(call(98,(word)&futex_job.word,138,1,0,0,4)==1);
+  while(futex_job.result==-999)CHECK(call(124,0,0,0,0,0,0)==0);
+  CHECK(futex_job.result==0 && futex_job.clear_tid==futex_tid);
+  futex_job.release_exit=1;
+  CHECK(call(98,(word)&futex_job.clear_tid,0,futex_tid,0,0,0)==0);
+  CHECK(futex_job.clear_tid==0);
+  CHECK(call(98,(word)&futex_job.word,137,18,1,0,4)==-38);
+  CHECK(call(98,(word)&futex_job.word,137,18,0,0,0)==-22);
   unmap_pages(futex_area,2);
 
   int gate[2];make_pipe(gate);
