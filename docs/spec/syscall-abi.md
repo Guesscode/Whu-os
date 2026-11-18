@@ -16,7 +16,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 ## Linux 已分派接口
 
-分派表共 **76个入口**（本批PR #8新增futex98，PR #4新增madvise233；P2新增普通信号tkill/tgkill，PR #3接入truncate/ftruncate、fsync/fdatasync及定位写68；阶段10为67、阶段8为62、A+B为61、
+分派表共 **78个入口**（P3新增robust99/100；PR #8新增futex98，PR #4新增madvise233；P2新增普通信号tkill/tgkill，PR #3接入truncate/ftruncate、fsync/fdatasync及定位写68；阶段10为67、阶段8为62、A+B为61、
 137轮为60、阶段6G为59、阶段5B为32）。阶段10还在既有mmap/mprotect/prlimit等入口
 补真实语义，不因扩展能力重复计算syscall数量；
 历史小集合和最新全量结果分别见[当前状态](official-test-status.md)。P2线程组已完成约定验收（E69）；本节描述接口，不能代替当前快照的guest及官方测试证据。
@@ -45,12 +45,13 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 82、83 | `fsync`、`fdatasync` | native先写回共享映射缓存、等待日志提交，再发送virtio FLUSH；FAT在挂载锁内FLUSH；未协商能力返回EOPNOTSUPP，管道返回EINVAL |
 | 93、94 | `exit`、`exit_group` | raw exit只退当前task；exit_group固定一次组退出原因并终止全部成员，普通状态取低8位 |
 | 96、178 | `set_tid_address`、`gettid` | 登记4字节退出清零目标并返回task TID；旧mm有其他live使用者时真实清零并唤醒一个非PRIVATE futex等待者 |
-| 98 | `futex` | WAIT/WAKE与WAIT_BITSET/WAKE_BITSET、REQUEUE3/131、受限普通/原生SHARED key、原期限及clear-TID唤醒；robust/取消仍未实现，详见下节 |
+| 98 | `futex` | WAIT/WAKE与WAIT_BITSET/WAKE_BITSET、REQUEUE3/131、受限普通/原生SHARED key、原期限及clear-TID唤醒；非PI robust退出接入相同key，详见下节 |
+| 99、100 | `set_robust_list`、`get_robust_list` | 24字节LP64逐task登记/注销及真实TID查询；有界非PI owner-death清理，详见退出协议 |
 | 101、115 | `nanosleep`、`clock_nanosleep` | 真实硬件时钟已逝时间判定，tick调度等待；不提前到期，信号返回EINTR与剩余时间，不随SA_RESTART重启 |
 | 113、169 | `clock_gettime`、`gettimeofday` | 使用启动时钟服务；`clock_gettime` 支持 realtime(0)、monotonic(1)、realtime_coarse(5)；5读取同一真实realtime源，睡眠仍仅0/1 |
 | 116、179 | `syslog`、`sysinfo` | 真实printk ring、进程/内存/时钟/负载；syslog仅READ_ALL3与SIZE_BUFFER10 |
 | 124 | `sched_yield` | 交出当前 CPU |
-| 129—131、133—136、139 | `kill`、`tkill`、`tgkill`、`rt_sigsuspend/action/procmask/pending/return` | 普通信号1—31、组pending与task定向pending、真实用户帧与FP/TLS、组STOP/CONT和阻塞中断；32—64发送/注册不支持 |
+| 129—131、133—136、139 | `kill`、`tkill`、`tgkill`、`rt_sigsuspend/action/procmask/pending/return` | 普通信号1—31、libc定向32/33、组pending与task定向pending、真实用户帧与FP/TLS、组STOP/CONT和阻塞中断；无完整实时队列 |
 | 137 | `rt_sigtimedwait` | 普通1—31同步pending消费、128B info、单调超时及EINTR；高32—64等待集合EOPNOTSUPP，详细顺序见下节 |
 | 153 | `times` | 累计组内存活/已退出成员及任意成员回收的子组tick，转换为Linux时钟单位；精度受调度tick限制 |
 | 160 | `uname` | 返回当前架构及兼容 ABI 标识，不表示内核源自所报 Linux 版本 |
@@ -216,7 +217,7 @@ NONBLOCK 管道无数据 / 空间返回 EAGAIN，至多512字节 pipe writev 作
 action由引用sighand及其锁保护，mask和定向pending归task并由proc.lock保护；
 进程pending归group.sig_lock保护，普通异步交付只由未屏蔽成员领取；137同步等待可按
 wanted集合领取已屏蔽信号。tkill/tgkill不转成组广播。
-定向发送的siginfo记录SI_TKILL=-6及发送者TGID，内部信号32/33仍归P3。
+定向发送的siginfo记录SI_TKILL=-6及发送者TGID；已接入libc内部32/33的处置及定向交付，验收见E74测试表。
 普通fork复制action/mask、pending从空开始，CLONE_SIGHAND仅在VM组合下共享action；
 成功exec重置caught处置、保留ignore/mask/pending、重置方言/临时状态，失败exec不改变它们。
 原生/私有ELF转入时同样清除旧Linux handler，不能按原调用者ABI跳入旧地址。
@@ -232,7 +233,9 @@ raw rt_sigaction标准为24字节handler/flags/mask，size=8；实际官方RV mu
 沿用legacy32，fork继承、exec重置。首次legacy仅查询和混合方言的不可判别情况不保证自动识别；
 不会为兼容向标准24字节对象写32字节。公共libc的152字节struct不是raw syscall结构。
 rt_sigprocmask要求size=8，rt_sigpending允许0—8字节；KILL/STOP不能屏蔽或设置handler。
-普通信号合并，SIGKILL优先；实时32—64的注册/发送返回EOPNOTSUPP，mask仍保留64位。
+普通信号与libc保留的定向32/33采用每task合并pending，SIGKILL优先；
+32/33支持处置、mask、sigreturn和tkill/tgkill，kill的进程定向32—64、34—64的新处置及定向发送
+仍返回EOPNOTSUPP，不提供实时排队；mask仍保留64位，137高位等待集合仍拒绝。
 备用栈未实现，ucontext诚实标为SS_DISABLE，SA_ONSTACK采用无备用栈时的普通栈回退。
 
 两架构信号帧均为siginfo128后接真实ucontext，整数/TP、RV GP及标量FP完整转换。
@@ -254,8 +257,18 @@ clone在子forkret首次回用户前写4字节child_tid，独立或共享mm均�
 跨页失败允许已经写入的前缀。clear-TID在旧mm尚可访问且仍有其他live使用者时清零，
 随后注销；成功exec同样处理旧登记，失败保留。文件SHARED上的晚清零经预备覆盖写回，
 不新增该组合的拒绝条件。有效对齐目标在同一futex→PT临界区完成4字节release清零及
-非PRIVATE key唤醒选择，随后解PT锁再唤醒；坏地址不阻断退出。robust与完整pthread join
-验收仍归P3，原始清零/唤醒探针不是所有pthread用例完成证据。
+非PRIVATE key唤醒选择，随后解PT锁再唤醒；坏地址不阻断退出。
+
+P3增加set_robust_list99/get_robust_list100。每task登记一个用户指针，长度必须为24，
+NULL可注销，注册时不解引用；fork/clone不继承登记。查询pid=0为当前task，其他值按TID查询，
+不存在返回ESRCH；当前全部任务固定uid/euid0，访问检查在该凭据模型下允许已有任务。
+结果先copyout 8字节长度再copyout 8字节head，坏目标EFAULT，可观察到前一项已写入。
+退出及成功exec在clear-TID前清理；失败exec保留登记，非leader exec按改号前TID识别旧锁主人。
+LP64 head含next、有符号offset和pending；至多遍历2048项，PI标记项跳过，pending去重后单独处理。
+通过futex→PT短锁及32位CAS仅清除本task持有锁的owner位、保留原WAITERS并设置OWNER_DIED，按普通非PRIVATE key
+唤醒一个等待者；pending的零owner路径补足可能尚未发生的unlock唤醒。坏地址、只读字、溢出和
+循环不阻断资源回收；不取得可睡眠VM事务，以免与exec等待peer互锁。
+原始探针不是完整pthread验收，实际专项及原libctest结果以测试表对应快照为准。
 
 wait、pipe、console、nanosleep和ppoll的用户等待原子检查pending再登记channel；
 信号在proc.lock下清channel并唤醒，内核FS/log等内部锁保持原有不可中断等待。
@@ -352,7 +365,9 @@ EOF/拒洞及真实后端；host模型不等于guest锁等待EINTR已验证。�
 `brk` 在 fork 中继承，成功 exec 后重置；分配失败返回原 break。匿名 `mmap`
 支持 flags=`MAP_PRIVATE | MAP_ANONYMOUS`（0x22）、fd=-1、offset=0，允许忽略
 非固定地址提示。单次长度不超过32MiB，保护支持NONE或含R的R/W/X组合。
-每进程最多 32 个映射区间，立即分配，在堆预留区之后寻找可用空洞；`munmap` 支持
+MAP_STACK仅作为Linux无操作提示接收，仍创建原PRIVATE/SHARED类型的真实VMA，不提供自动栈增长；
+glibc线程栈的guard/mprotect仍按真实权限处理，未知flag仍拒绝。
+每mm最多 64 个映射区间，立即分配，在堆预留区之后寻找可用空洞；`munmap` 支持
 部分解除、拆分和空洞复用，fork / exec / exit 维护其生命周期。阶段 2B 支持原生
 普通文件的私有/共享映射，全局最多128个共享页；阶段10新增只读ext4 PRIVATE、
 受限MAP_FIXED和兼容DENYWRITE，ext4 EOF后整页真实SIGBUS。原生文件仍拒绝超EOF映射，

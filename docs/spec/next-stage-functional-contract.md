@@ -8,8 +8,10 @@ TLS及G1单成员组与稳定身份的已验收基线见[状态表E68](official-
 G2—G6现已完成多成员线程组、组exec及共享mm并行的实现与约定回归，见[状态表E69](official-test-status.md)；
 PR #8已交付初始futex及最小REQUEUE3/131切片；C250出现的条件变量回退已在D修复，
 D完成专项与完整平台约定验收，结果/限制统一见[测试表E73](official-test-status.md)。
-完整pthread同步仍需robust及内部取消信号，
-未支持的组合保持明确错误。初始切片的当前契约见[ABI](syscall-abi.md#futex-初始切片)。
+P3已实现非PI robust及libc内部定向32/33；E75扩展64项VMA并修复只读盘等待的调度延迟。
+E76增加源码构建的用户态展开资源，完整平台792/868，较E75零旧PASS回退、4增益；
+每架构static/dynamic取消点仍FAIL，完整P3原身份总门槛未满足。不能仅凭接口存在推定完整pthread通过。
+当前契约见[ABI](syscall-abi.md#futex-初始切片)，最终规定回归见[测试表E76](official-test-status.md)。
 
 ## 1. 共享资源、线程组与 clone
 
@@ -103,8 +105,8 @@ PARENT_SETTID、SYSVSEM、DETACHED；syscall 表没有98/99/100/130/131，getpid
 对应实现见 [clone 分派](../../kernel/sysproc.c)、[task 生命周期](../../kernel/proc.c)、
 [syscall 表](../../kernel/syscall.c)和[信号路径](../../kernel/linux_signal.c)。
 G1后已有独立TGID/TID；P2进一步补齐THREAD组合、组退出/exec、清TID及普通130/131。
-PR #8再接入98的WAIT/WAKE/BITSET及clear-TID唤醒；99/100、REQUEUE和内部32/33
-仍属后续P3，不能把历史缺口整表写成当前缺口。
+PR #8再接入98的WAIT/WAKE/BITSET及clear-TID唤醒，并经D候选补最小REQUEUE；
+本批继续实现99/100及内部定向32/33，不能把G0历史缺口整表写成当前缺口。
 
 资源与工具缺口单列：原盘已核对的 `/glibc`、`/glibc/lib` 和默认库搜索目录没有
 提供 libgcc_s.so.1，glibc dynamic 的取消参考因此 abort，不能用其 SIGABRT(6)
@@ -215,7 +217,11 @@ D250已按授权实现最小REQUEUE3/131，并通过双架构1/4CPU公共探针�
 原5秒及官方盘SHA保持，正式结果和剩余失败见[测试表E73](official-test-status.md)。
 REQUEUE按a3低32位整数、负count先EINVAL、0/0验证key、wake+move计总数及same-key合同，
 仅转移当前key/pin，保留原WAIT节点/参数/期限；详细现状见ABI。
-以下robust及取消仍为待审阅后续目标，不能据小范围REQUEUE批准将整节标完成。
+robust及内部取消已按审阅后的P3.2—P3.4方案实现：99/100、退出CAS/链与pending清理、
+libc定向32/33已有专项和原消费者证据。E74/E75为历史；E76完整平台792/868，
+原TLS及dynamic取消/退出取消双架构通过。glibc统一使用随launcher离线构建的真实C展开库，
+安装及借用/清理合同见[提交契约](platform-submission.md)；不复制工具链二进制或修改官方盘。
+每架构static/dynamic取消点仍在原非阻塞join断言FAIL，原ELF Linux参考同样复现；不能标完整P3验收完成。
 
 - `futex(98)` 按1.1节原调用分片实现 WAIT/WAKE、WAIT_BITSET 和 REQUEUE，
   逐项处理 PRIVATE、REALTIME、NULL timeout 与 MATCH_ANY；不是只实现WAIT/WAKE即完成。
