@@ -3,14 +3,15 @@
 实现位于 `kernel/linux_mmap.c`，RISC-V 与 LoongArch 共用。本文描述代码契约，
 实际 Docker 验收结果与被测源码快照另行记录，不能用契约代替运行结果。
 
-- 每mm最多 32 个 VMA，单次映射最多 32 MiB；初次映射的驻留页立即分配，匿名 PRIVATE、
+- 每mm最多 64 个 VMA，单次映射最多 32 MiB；初次映射的驻留页立即分配，匿名 PRIVATE、
   原生普通文件的 PRIVATE/SHARED，以及只读ext4普通文件的PRIVATE。
   全局最多 128 个不同原生文件共享页（512 KiB）。阶段10新增映射已完成双架构专项、
   故障回滚及完整清单验证；libctest仍有其他失败，成绩另见阶段计划。
 - 非固定mmap地址参数仍是可忽略提示；MAP_FIXED限mmap arena内真实替换。
   PROT_NONE和含R的1/3/5/7保护可用；不支持仅写/仅执行保护、
   匿名 SHARED。CLONE_VM共享同一mm，THREAD另决定组身份，不合并各task的trapframe。
-  MAP_DENYWRITE作已废弃兼容位忽略，其他未知flags拒绝。
+  MAP_DENYWRITE作已废弃兼容位忽略；MAP_STACK按Linux无操作提示接收，
+  不提供栈自动增长，保留真实分配、guard/mprotect和32MiB限制。其他未知flags拒绝。
   flags/长度/偏移非法返回 EINVAL，
   不支持的保护返回 EOPNOTSUPP，资源不足返回 ENOMEM。
 - brk 保留区与 mmap 区分离。首个空洞优先复用，相邻同保护匿名区间可合并。
@@ -19,6 +20,24 @@
 - fork 复制私有页；失败 exec 保留旧映射，成功 exec 和退出清理 VMA。
   Linux任意空洞不会触发原生lazy sbrk补页；显式DONTNEED匿名洞的恢复见下节。
   PTE撤销与回收经过TLB gather。
+
+## VMA容量与准备内存（P3扩展）
+
+阶段2A交付时的上限为每进程32项；P2将所有权移入共享`mm_context`，P3将每mm容量扩为64项。
+`linux_vma`保持40字节，64项表为2560字节；包含该表的`mm_context`仍由静态断言限制在
+一个4096字节分配页内。brk保留区和单次mmap的32MiB上限不随区间数改变。
+
+进入区间准备的mmap、munmap和mprotect各使用两页临时内存，分别保存候选表和旧表；
+每份2560字节表独占一个分配页，不再把整表数组放在内核栈上。当前task内核栈由
+`KSTACK_PAGES=2`提供，共8KiB；这不是单页4KiB栈，也不意味着可以让5120字节的表数组
+挤占调用链所需栈空间。两次准备分配都发生在取得新文件引用或改变VMA/PTE之前：
+第一次失败直接返回ENOMEM，第二次失败先归还第一页，均保留原映射及其权限、内容和引用。
+后续成功或失败路径均释放两页临时内存；同mm事务串行，不同mm可各自持有准备页。
+
+退出、成功exec的最终撤映射及失败fork回滚不申请VMA快照页。持VM事务和用户暂停门槛，
+先在PT锁内撤销全部叶映射并完成TLB确认，同时关闭匿名DONTNEED恢复资格；再逐槽于PT锁内
+取出并清空记录，锁外释放共享页和文件引用。这样即使物理页耗尽，最终回收也不依赖新的
+快照分配；正常可失败写回仍遵守下文的预检与错误合同。
 
 ## MADV_DONTNEED匿名内容丢弃
 
@@ -31,7 +50,7 @@
 用户load/store/取指及内核copyin/out共用PT短锁恢复，copy路径不等待VM事务或FS锁。
 两个CPU同时首次访问时，后到者核实已有PTE权限后重试，不重复计RSS或误报SIGSEGV。
 RX页公开前同步指令缓存；fork继承非驻留洞，mprotect及部分FIXED替换保留各片段语义。
-`linux_vma`的内部discard标记与flags共用原有32位存储，结构仍40字节，不扩大内核栈上的VMA快照。
+`linux_vma`的内部discard标记与flags共用原有32位存储，结构仍40字节；整表快照使用上节的分配页。
 
 ## 共享mm同步（P2已完成约定验收）
 
@@ -74,6 +93,9 @@ ELF、初始栈/guard、brk保留区和内核特殊页保持受保护；不提�
 文件映射要求有效且可读 fd；可写 SHARED 还要求 fd 可写，权限不匹配返回
 EACCES，非法 fd 返回 EBADF。目录、设备和管道返回 ENODEV；FAT/proc仍不支持。
 偏移必须页对齐。原生文件仍要求映射不超过EOF末页，越界/空文件返回EINVAL。
+源码展开库仍是普通native文件，不享有特殊EOF规则。资源构建器按真实LOAD跨度在ELF末尾
+必要补零，使原文件页数覆盖加载器的首次预留映射；PHT、LOAD/ALLOC和CFI原字节保持，
+不修改这里的native越EOF拒绝或ext4空洞合同，也不按库路径更改内核行为。
 ext4只支持PRIVATE，持有真实file引用，使用ext4_ro_pread按显式偏移读取，不改fd偏移、
 不写官方盘；ext4 SHARED返回EOPNOTSUPP。EOF末页剩余字节清零且不扩文件，
 其后整页仅保留VMA、不分配PTE，允许原loader作占位及固定重映射。
@@ -126,6 +148,9 @@ last时撤VMA/PTE在同一PT临界区完成。仅暂停用户态不能阻止已�
 还覆盖无效 write 源不得覆盖未写回共享数据、跨用户页部分写的精确返回值、
 跨不同保护区间和空洞的解除，以及内存压力下失败 fork 的私有页和共享引用回收。
 压力测试按当前 128/256 MiB 画像设计，不作为更大 RAM 配置的验收承诺。
+64项容量专项分别构造匿名与原生SHARED满表，检查mmap、munmap、mprotect及FIXED失败后
+内容和权限保持、释放槽位后的拆分恢复，以及VM/RSS/空闲物理页和文件映射引用的回收；
+测试源码存在不表示已经通过，当前运行结果仍以测试状态表的源码快照为准。
 共享缓存容量测试只读映射现有原生程序文件，不另外创建半 MiB 数据盘负载；
 仍要求实际占满 128 个不同的 inode/页偏移键，并验证第 129 项失败及解除后恢复。
 
