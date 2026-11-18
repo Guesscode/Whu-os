@@ -1,0 +1,161 @@
+{
+  "upstream": "https://github.com/gcc-mirror/gcc",
+  "tag": "releases/gcc-13.2.0",
+  "tag_object": "13fb0413b5cc8ae50b074f9d83dea2c801863783",
+  "commit": "c891d8dc23e1a46ad9f3e757d09e57b500d40044",
+  "files": {
+    "COPYING3": {
+      "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+      "bytes": 35147,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/COPYING3"
+    },
+    "COPYING.RUNTIME": {
+      "sha256": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74",
+      "bytes": 3324,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/COPYING.RUNTIME"
+    },
+    "gcc/tsystem.h": {
+      "sha256": "aca99131c169f3ad2b1dbdc9ea8212af4db1b60dea6504a4a898f3b709ee6fe8",
+      "bytes": 3858,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/gcc/tsystem.h"
+    },
+    "gcc/coretypes.h": {
+      "sha256": "169d3b325ba9957aa6dc3953bb26dfed3bed2618950585f1891d4ab9375def21",
+      "bytes": 15197,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/gcc/coretypes.h"
+    },
+    "gcc/config/riscv/riscv.h": {
+      "sha256": "7d6b476fb36e3f666d851d770e91d83e7b49c29f9b9cf374bb11ef4d5d8e88f9",
+      "bytes": 41045,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/gcc/config/riscv/riscv.h"
+    },
+    "include/dwarf2.h": {
+      "sha256": "7c7ff5d7e95a7b9cf8c5e7dfdc2c53ae36af016e3610de399991b8bf7f529316",
+      "bytes": 16189,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/include/dwarf2.h"
+    },
+    "include/dwarf2.def": {
+      "sha256": "ff4ab6305530d8de4c6f8c06d1ac8ff14a09223ed793a99ddd5ecdd46911721c",
+      "bytes": 28272,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/include/dwarf2.def"
+    },
+    "include/filenames.h": {
+      "sha256": "93d972961c2d41445faa2ff3ac5ac4aa9f68ac332e31ca32dd77b08ad8830b60",
+      "bytes": 3524,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/include/filenames.h"
+    },
+    "include/hashtab.h": {
+      "sha256": "a72e81a2c7322ca4fc9ba821c1cb38ae7c034cb402181e90d91841cd58b1f98e",
+      "bytes": 7402,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/include/hashtab.h"
+    },
+    "include/ansidecl.h": {
+      "sha256": "06716406a6cd33f5bf987864ce2ffe27a5977393bfb28b7ce87621a67e05f91d",
+      "bytes": 11777,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/include/ansidecl.h"
+    },
+    "libgcc/unwind-dw2.c": {
+      "sha256": "72673ca52286a60eeb3119f6d6dcea1b706e076855954a0a47445a73992b98da",
+      "bytes": 40456,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/libgcc/unwind-dw2.c"
+    },
+    "libgcc/unwind-dw2-fde-dip.c": {
+      "sha256": "77f4732bcfc350502ebc09cdee5ef7cdd543c8bb0b5fc91aa56ae6bc1021526a",
+      "bytes": 16583,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/libgcc/unwind-dw2-fde-dip.c"
+    },
+    "libgcc/unwind-dw2-fde.c": {
+      "sha256": "11acf9defbcbeaccdd9c75419af26b0959e6d26b135ce604e6c381163d754aa2",
+      "bytes": 33288,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/libgcc/unwind-dw2-fde.c"
+    },
+    "libgcc/unwind-dw2-fde.h": {
+      "sha256": "389dc871ed84dbc0da37f3d802ffefff7434dc059901e3b60bf58d0e6d9eb9b9",
+      "bytes": 5333,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/libgcc/unwind-dw2-fde.h"
+    },
+    "libgcc/unwind-dw2.h": {
+      "sha256": "e9dd7ceb25cd5e395f0605d3fa26d1699cbb842334d957a8e6ab7e8e2e46d501",
+      "bytes": 2586,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/libgcc/unwind-dw2.h"
+    },
+    "libgcc/unwind-generic.h": {
+      "sha256": "d42912846d21a01d15717f71934c5f8c0f6d290d08aaf4052ca00cc7b8cfa174",
+      "bytes": 10938,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/libgcc/unwind-generic.h"
+    },
+    "libgcc/unwind-pe.h": {
+      "sha256": "67e675c6c417e15642081f632b24c245d669b34d924b1b18b0173b94745092a2",
+      "bytes": 7999,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/libgcc/unwind-pe.h"
+    },
+    "libgcc/unwind.inc": {
+      "sha256": "5ab5806eaacd3a69c977270e217eb55d5e5b5fff70e00975bcba49bad42e0bcc",
+      "bytes": 10149,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/libgcc/unwind.inc"
+    },
+    "libgcc/unwind-c.c": {
+      "sha256": "bdd4dea418451edc7aa997d483eab94c6588ecd0328499112548e67605780e77",
+      "bytes": 7606,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/libgcc/unwind-c.c"
+    },
+    "libgcc/unwind-dw2-execute_cfa.h": {
+      "sha256": "2609f14fe8faa5ec764fe545b2d36b11a5d5a388f12533ed24b7d43a9aa2b6c4",
+      "bytes": 9838,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/libgcc/unwind-dw2-execute_cfa.h"
+    },
+    "libgcc/unwind-dw2-btree.h": {
+      "sha256": "0ad72c1e8f3bf1f0ef8ccaf7e48d47b37a4d1e0cf96d97a8dc32453755217db4",
+      "bytes": 29973,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/libgcc/unwind-dw2-btree.h"
+    },
+    "libgcc/unwind-compat.h": {
+      "sha256": "c1d651096b09af6e13fd2e7a045c2c6739691ab891c041dd746f572da154bbcd",
+      "bytes": 1220,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/libgcc/unwind-compat.h"
+    },
+    "libgcc/gthr.h": {
+      "sha256": "1e5c1c12017f650a8ec2dda5c4a1f70a69dc51cdf88826b20cae9bb4a049c102",
+      "bytes": 5523,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/libgcc/gthr.h"
+    },
+    "libgcc/gthr-posix.h": {
+      "sha256": "43ae0a3e3012cd19c2103c46125f991a211368225dd371e37485f7c8d51bc589",
+      "bytes": 24219,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/libgcc/gthr-posix.h"
+    },
+    "libgcc/libgcc-std.ver.in": {
+      "sha256": "71a9ddba0d92a80b11cc87ada996bb645af4d5ba19a3c22c012e695f9d0cf61c",
+      "bytes": 48033,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/libgcc/libgcc-std.ver.in"
+    },
+    "libgcc/mkmap-symver.awk": {
+      "sha256": "866294c56fad8ee196d521519f4f25c5d20ffb13fe5200fbe27771aadb2c1dd9",
+      "bytes": 3043,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/libgcc/mkmap-symver.awk"
+    },
+    "libgcc/config/riscv/linux-unwind.h": {
+      "sha256": "7972708f810e267a96d683738fcf82be82080f6c187589a1cbb5db3cddb5f0cd",
+      "bytes": 2755,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/libgcc/config/riscv/linux-unwind.h"
+    },
+    "libgcc/config/riscv/value-unwind.h": {
+      "sha256": "182ef8b7607639c65f81de608aa6754243080254dcc60b4c5d55affe4b803398",
+      "bytes": 1625,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/libgcc/config/riscv/value-unwind.h"
+    },
+    "libgcc/config/loongarch/linux-unwind.h": {
+      "sha256": "f673f9de0b64e55e0157904e1290f198627d86d7f31bafc6be0d73b2426b7f59",
+      "bytes": 2558,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/libgcc/config/loongarch/linux-unwind.h"
+    },
+    "gcc/defaults.h": {
+      "sha256": "012ff1fece4d6d52b00647a49472045054094afa11637d7d5fdaced73ab95eae",
+      "bytes": 42136,
+      "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/c891d8dc23e1a46ad9f3e757d09e57b500d40044/gcc/defaults.h"
+    }
+  },
+  "license": "GPL-3.0-or-later with GCC Runtime Library Exception 3.1; individual source headers retained",
+  "scope": "real C DWARF2 unwinder including FDE lookup/C personality, not arithmetic helpers or full GCC compiler",
+  "offline_build": "../build-unwind.py verifies this manifest and builds entirely offline; no precompiled libgcc is copied"
+}
