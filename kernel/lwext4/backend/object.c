@@ -72,6 +72,58 @@ static int reap_orphan(struct whu_lwext4_object *object)
 }
 
 int
+whu_lwext4_orphan_recover(struct whu_lwext4_volume *volume)
+{
+  static const char prefix[] = WHU_LWEXT4_ORPHAN_PREFIX;
+  const size_t prefix_length = sizeof(prefix) - 1;
+  size_t root_length;
+  unsigned pass;
+
+  if (!volume || volume->state != WHU_LWEXT4_VOLUME_MOUNTED)
+    return EINVAL;
+  root_length = strlen(volume->mount_path);
+  /* A crash drops the in-memory object table, so every hidden keep-alive
+   * name on disk is stale. Delete in batches; directory iteration cannot
+   * continue across a removal. */
+  for (pass = 0; pass < 64; pass++) {
+    ext4_dir directory;
+    const ext4_direntry *entry;
+    char paths[4][WHU_LWEXT4_ORPHAN_PATH_MAX];
+    unsigned count = 0;
+    int error = ext4_dir_open(&directory, volume->mount_path);
+    if (error != EOK)
+      return error;
+    while (count < 4 && (entry = ext4_dir_entry_next(&directory)) != 0) {
+      size_t name_length = entry->name_length;
+      size_t full;
+      if (name_length < prefix_length ||
+          memcmp(entry->name, prefix, prefix_length) != 0)
+        continue;
+      full = root_length + name_length;
+      if (full >= WHU_LWEXT4_ORPHAN_PATH_MAX) {
+        (void)ext4_dir_close(&directory);
+        return EINVAL;
+      }
+      memcpy(paths[count], volume->mount_path, root_length);
+      memcpy(paths[count] + root_length, entry->name, name_length);
+      paths[count][full] = '\0';
+      count++;
+    }
+    error = ext4_dir_close(&directory);
+    if (error != EOK)
+      return error;
+    if (count == 0)
+      return EOK;
+    for (unsigned i = 0; i < count; i++) {
+      error = remove_orphan_path(paths[i]);
+      if (error != EOK)
+        return error;
+    }
+  }
+  return EIO;
+}
+
+int
 whu_lwext4_path_is_internal(const char *path)
 {
   static const char prefix[] = WHU_LWEXT4_ORPHAN_PREFIX;
@@ -615,6 +667,17 @@ whu_lwext4_object_reap(struct whu_lwext4_volume *volume)
     if (!reaped) return 0;
     ext4_user_free(reaped);
   }
+}
+
+int
+whu_lwext4_object_key(const struct whu_lwext4_object *object,
+                      struct whu_lwext4_object_key *key)
+{
+  if (!object || !key || !object->inode || !object->generation)
+    return -22;
+  key->mount_generation = object->generation;
+  key->inode = object->inode;
+  return 0;
 }
 
 uint32_t

@@ -139,8 +139,12 @@ sizes are rejected before mount.
   or maintain an open count. `ext4_fremove()` can free an inode after its last
   directory link is removed. `namespace.c` preserves an open inode by renaming
   the unlinked name to a reserved orphan path; the public readdir wrapper hides
-  that path and final object put removes it. Dirty-image recovery after an
-  interrupted orphan lifetime is not implemented.
+  that path and final object put removes it. The next successful mount deletes
+  leftover `.whu-orphan-*` directory entries, because the in-memory object
+  table did not survive the crash. The public name that a rename was going to
+  restore lived only in that table, so recovery removes the hidden entry and
+  does not put the old name back. A dirty superblock is still rejected; this
+  sweep is not journal replay.
 - `ext4_fseek()` refuses positions beyond the handle's current EOF. B3
   positional I/O must serialize a save/set/call/restore sequence and must not
   use `ext4_fseek()` to represent a sparse write position.

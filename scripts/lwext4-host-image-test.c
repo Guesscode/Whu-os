@@ -554,6 +554,8 @@ fail:
   return error ? error : EIO;
 }
 
+static int short_read_and_object_key(struct whu_lwext4_volume *volume);
+
 static int workload(struct whu_lwext4_volume *volume)
 {
   static const unsigned char marker[] = {0x41, 0x00, 0x7f};
@@ -582,6 +584,7 @@ static int workload(struct whu_lwext4_volume *volume)
   int64_t injected_write_result;
   int injected_sync_error, injected_error_observed;
   int error;
+  if (short_read_and_object_key(volume) != 0) return EIO;
   if (whu_lwext4_mkdir(volume, "/whu-other/escape") != -22 ||
       whu_lwext4_mkdir(volume, "/whu/../escape") != -22) {
     fprintf(stderr, "namespace mount-root path rejection\n");
@@ -1429,6 +1432,86 @@ static int verify_time_extra_reject(struct whu_lwext4_volume *volume)
   return 0;
 }
 
+static int short_read_and_object_key(struct whu_lwext4_volume *volume)
+{
+  struct whu_lwext4_open *file = 0;
+  struct whu_lwext4_object *object = 0;
+  struct whu_lwext4_object_key key;
+  struct whu_lwext4_stat file_stat;
+  unsigned char buffer[8];
+  int64_t count;
+  if (whu_lwext4_create_file(volume, "/whu/short-io", 0600) != 0)
+    return EIO;
+  if (whu_lwext4_open(volume, "/whu/short-io", O_RDWR, &file) != 0)
+    return EIO;
+  count = whu_lwext4_write_at(file, 0, "abcd", 4);
+  memset(buffer, 0x5a, sizeof(buffer));
+  if (count == 4)
+    count = whu_lwext4_read_at(file, 2, buffer, sizeof(buffer));
+  if (count != 2 || memcmp(buffer, "cd", 2) != 0 || buffer[2] != 0x5a) {
+    fprintf(stderr, "short read returned %lld\n", (long long)count);
+    (void)whu_lwext4_open_put(file);
+    return EIO;
+  }
+  if (whu_lwext4_read_at(file, 4, buffer, sizeof(buffer)) != 0) {
+    fprintf(stderr, "read at EOF was not a zero-length result\n");
+    (void)whu_lwext4_open_put(file);
+    return EIO;
+  }
+  if (whu_lwext4_stat_open(file, &file_stat) != 0 ||
+      file_stat.inode == 0 || file_stat.inode > UINT32_MAX ||
+      whu_lwext4_object_get(volume, (uint32_t)file_stat.inode, &object) != 0) {
+    (void)whu_lwext4_open_put(file);
+    return EIO;
+  }
+  if (whu_lwext4_object_key(object, &key) != 0 ||
+      key.inode != file_stat.inode ||
+      key.mount_generation != volume->generation ||
+      key.mount_generation == 0) {
+    fprintf(stderr, "object key generation=%llu inode=%u\n",
+            (unsigned long long)key.mount_generation, key.inode);
+    (void)whu_lwext4_object_put(object);
+    (void)whu_lwext4_open_put(file);
+    return EIO;
+  }
+  if (whu_lwext4_object_put(object) != 0 ||
+      whu_lwext4_open_put(file) != 0 ||
+      whu_lwext4_unlink(volume, "/whu/short-io") != 0)
+    return EIO;
+  return 0;
+}
+
+/* Imitate a process that died after committing a hidden keep-alive name.
+ * The public API refuses these names, so the setup uses the upstream rename
+ * calls directly. The next mount must delete both the file and the directory. */
+static int recover_stale_orphans(struct whu_lwext4_volume *volume,
+                                 const struct whu_lwext4_sleep_lock_ops *locks)
+{
+  uint32_t inode, mode;
+  int error;
+  if (whu_lwext4_create_file(volume, "/whu/kept", 0600) != 0 ||
+      whu_lwext4_create_file(volume, "/whu/stale-file", 0600) != 0 ||
+      whu_lwext4_mkdir(volume, "/whu/stale-dir") != 0)
+    return EIO;
+  if (ext4_frename("/whu/stale-file", "/whu/.whu-orphan-stale-file") != EOK ||
+      ext4_dir_mv("/whu/stale-dir", "/whu/.whu-orphan-stale-dir") != EOK)
+    return EIO;
+  if (!raw_internal_entries_exist("/whu/") ||
+      whu_lwext4_volume_sync(volume) != 0 ||
+      whu_lwext4_volume_unmount(volume) != 0)
+    return EIO;
+  error = whu_lwext4_volume_mount_disk(volume, 7, "hostdisk", "/whu/",
+                                       locks, &mount_mutex);
+  if (error) return error;
+  if (raw_internal_entries_exist("/whu/") ||
+      whu_lwext4_lookup(volume, "/whu/kept", &inode, &mode) != 0 ||
+      whu_lwext4_lookup(volume, "/whu/stale-file", &inode, &mode) != -2 ||
+      whu_lwext4_lookup(volume, "/whu/stale-dir", &inode, &mode) != -2 ||
+      whu_lwext4_unlink(volume, "/whu/kept") != 0)
+    return EIO;
+  return 0;
+}
+
 int main(int argc, char **argv)
 {
   const struct whu_lwext4_sleep_lock_ops lock_ops = {
@@ -1471,6 +1554,11 @@ int main(int argc, char **argv)
                                         &lock_ops, &mount_mutex);
   if (error) fprintf(stderr, "volume_mount_disk returned %d\n", error);
   check(error == 0, "mount admitted private image");
+  if (!error && !check_time_fixture && !check_time_reject) {
+    error = recover_stale_orphans(&volume, &lock_ops);
+    if (error) fprintf(stderr, "stale orphan recovery returned %d\n", error);
+    check(error == 0, "stale orphan names are removed on the next mount");
+  }
   if (!error && check_time_reject) {
     check(verify_time_extra_reject(&volume) == 0,
           "set-times rejects inode without extra fields unchanged");

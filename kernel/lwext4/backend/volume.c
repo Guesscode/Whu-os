@@ -146,6 +146,9 @@ whu_lwext4_volume_mount(struct whu_lwext4_volume *volume,
   error = ext4_mount_setup_locks(volume->mount_path, &volume->mount_locks);
   if (error)
     return cleanup_failed_mount(volume, error);
+  error = whu_lwext4_orphan_recover(volume);
+  if (error)
+    return cleanup_failed_mount(volume, error);
   return 0;
 }
 

@@ -1,7 +1,7 @@
 # lwext4 独立源码与 B0 编译入口
 
-状态：B0 独立后端、B1 private volume/fileops/namespace、B3 定位 I/O/namespace/元数据/同步及 B4 对象 pin、页读取和 SHARED 写回原语已实现；
-未接入产品内核、guest slice 或 syscall，没有新增用户可见 syscall 能力。
+状态：B0 独立后端、B1 private volume/fileops/namespace、B2 对象与块适配、B3 定位 I/O/namespace/元数据/同步、B4 对象 pin/页源/SHARED 写回原语与 `object_key` 已实现；
+成功挂载时清理崩溃留下的 `.whu-orphan-*`。未接入产品内核、guest slice 或 syscall，没有新增用户可见 syscall 能力。
 后续安排见[仅 B 的计划](../../docs/plans/filesystem-syscall-development.md)。
 
 ## 来源与本地修改范围
@@ -35,7 +35,7 @@
 | 日志 / 断言 | debug printf 关闭；断言保留且调用专用 noreturn 函数 | 提供真实失败处理，不使用空断言 |
 | 缓存 | 库配置为8块；未接设备 | 测定内存上限与脏块、flush、错误传播 |
 | journal / xattr / extents | 编译开启，运行时未接入 | 具体首批拒绝表和准入条件见 [RUNTIME-CONTRACT.md](RUNTIME-CONTRACT.md)；尚未实现 |
-| 块回调 / 锁 | 512-byte sector adapter、slice-relative→physical sector adapter、`disk_bridge` 对现有 `disk.h` minor/byte API 的转换和 `volume_mount_disk()` 已实现；只读/容量错误拒绝，缺 flush 时 init 拒绝；host 使用递归 mutex；尚未接 p3/raw-write busy 或内核 sleep lock | A 补 p3 和 raw-write busy 租约、从挂载路由调用 `volume_mount_disk()`；disk callback 保证完整传输/flush；递归 sleep-lock 由公共内核按 task/PCB 实现 |
+| 块回调 / 锁 | 512-byte sector adapter、slice-relative→physical sector adapter、`disk_bridge` 对现有 `disk.h` minor/byte API 的转换和 `volume_mount_disk()` 已实现；只读/容量错误拒绝，缺 flush 时 init 拒绝；host 使用递归 mutex；尚未接 p3/raw-write busy 或内核 sleep lock。内核 `sleeplock` 不可重入，直接接到 mount lock 会死锁 | A 补 p3 和 raw-write busy 租约、从挂载路由调用 `volume_mount_disk()`；disk callback 保证完整传输/flush；按 `proc_task_cookie` 给同一 task 做可重入包装，不要把 `acquiresleep` 原样传进来 |
 | 格式化 / MBR 源码 | 本片编译整个库以核对依赖，未注册运行入口 | 生产源码清单后续按真实消费者收敛，不替换公共盘解析 |
 
 双架构合并可重定位对象的未解析符号相同：`ext4_user_malloc/calloc/free`、
@@ -100,6 +100,11 @@ host suite 不证明 guest slice、Linux ABI、真实 exe/VMA 页源/写回，�
 不会按对象数增加调用栈。仅测试构建的 rename fault hook 已覆盖目标回滚及延迟恢复；
 hook 不进入后端架构目标。
 满盘专项覆盖 lwext4 成功返回但零字节完成时转换为 `-ENOSPC`、unlink 后恢复 4 MiB 分配和内容核对。
+短读专项核对：写 4 字节后从偏移 2 读取，返回 2 且不改动缓冲尾；读到 EOF 返回 0。
+`whu_lwext4_object_key()` 返回 `{mount_generation,inode}`，host 核对 generation 与当前 volume 一致且不为 0，供 A 组成 SHARED futex 键。
+挂载路径在 `volume_mount` 成功后调用 `whu_lwext4_orphan_recover()`：用上游 rename 留下隐藏文件与空目录后卸载再挂载，公开路径与 raw readdir 都看不到残留名。
+固定 Docker 复验命令与收据：`logs/run/lwext4-b-finish-20261118/`（admission.log / host-image.log / riscv|loongarch/receipt.json）；
+hashes 见同目录 `hashes.txt`。
 
 2026-11-18 增加 `whu_lwext4_stat_open()`：它从仍打开的 `ext4_file` inode 读取 raw inode，不依赖原路径，
 并在对象持有隐藏 orphan 链接时将其从对外 nlink 中扣除。host-image 专项已在 open-unlink 状态核对
@@ -198,10 +203,10 @@ B5 原始输入盘只读审计已经完成：两架构盘分别 SHA-256 为
 `95973543db6b84a9a5e70f30da466ce292867aff5b689fb14c88dc9406e378b8` 与
 `1aa79d03cf41e2a80ae4ed43771101c1e67ec8db41c3c20b77792fe6b1b85b50`。三套官方脚本 RV/LA 内容相同，文件
 身份与每条调用、容量推算记录在[实施计划 §7.8](../../docs/plans/filesystem-syscall-development.md#78-b5-真实负载输入链)。
-审计还确认两个镜像中的 `/musl/sort.src` 均不存在。原始 BYTE Unix Benchmarks Release 3 `multi.sh` 直接把
-`./sort.src` 传给 `tst.sh`，后者只读该输入并生成/删除临时结果；两者没有输入生成步骤。本机 F7LY 全历史与
-项目目录搜索也未找到此文件，但外部官方打包器是否负责提供仍未确认，
-因此没有修改官方盘或合成替代输入。p3 和公共路由也未实现，三套官方负载仍未运行。
+审计确认两个镜像中的 `/musl/sort.src` 均不存在。原始 BYTE Unix Benchmarks `multi.sh` 把
+`./sort.src` 传给 `tst.sh`，后者只读该输入。该文件后来按官方 `kdlucas/byte-unixbench` 仓库的
+Git blob `6a72fa84c746950dc2e55379286c035dbcdbb7af` 恢复进 staging 镜像，没有改官方盘。
+p3 和公共路由仍未接入，三套官方负载仍未运行。
 
 2026-11-18 follow-up 修正目录 rename 的路径分量边界判断：`/whu/tree` 可改名为兄弟项
 `/whu/treehouse`，移入自身子树仍被拒绝。host image 检查覆盖该前缀场景和 hardlink 两路径指向同一 inode

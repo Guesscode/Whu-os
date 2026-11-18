@@ -6,6 +6,10 @@
 #include "blockdev.h"
 #include "disk_bridge.h"
 
+/* lock/unlock must succeed when the same task already holds the lock.
+ * lwext4 takes this mount lock again from inside a backend call that already
+ * holds it. The kernel sleeplock is not recursive: wiring acquiresleep here
+ * deadlocks. A wraps it with a per-task depth keyed by proc_task_cookie. */
 struct whu_lwext4_sleep_lock_ops {
   void (*lock)(void *context);
   void (*unlock)(void *context);

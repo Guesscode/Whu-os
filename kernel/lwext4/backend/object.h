@@ -12,6 +12,24 @@
 
 struct whu_lwext4_object;
 
+/* Identity for a SHARED futex key. Pair it with the byte offset. generation
+ * changes on every successful mount and is never zero, so an unmounted
+ * volume or a reused inode cannot collide with a key whose object is still
+ * pinned. The caller must hold an object reference for the whole wait. */
+struct whu_lwext4_object_key {
+  uint64_t mount_generation;
+  uint32_t inode;
+};
+
+/* The volume sleep lock protects this fixed-capacity identity table. */
+int whu_lwext4_object_key(const struct whu_lwext4_object *object,
+                          struct whu_lwext4_object_key *key);
+/* Drop directory entries left by a crashed open-unlink or rename. Names are
+ * only in memory for the restore path, so this deletes the hidden entries;
+ * it does not put the old public name back. Call after the volume is mounted
+ * and before returning it to callers. Returns a lwext4 errno. */
+int whu_lwext4_orphan_recover(struct whu_lwext4_volume *volume);
+
 /* The volume sleep lock protects this fixed-capacity identity table. */
 int whu_lwext4_object_get(struct whu_lwext4_volume *volume, uint32_t inode,
                           struct whu_lwext4_object **out);
