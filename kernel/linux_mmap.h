@@ -1,6 +1,6 @@
 #ifndef WHU_LINUX_MMAP_H
 #define WHU_LINUX_MMAP_H
-#define LINUX_VMAS 32
+#define LINUX_VMAS 64
 #define LINUX_BRK_LIMIT (32ULL * 1024 * 1024)
 #define LINUX_MAP_LIMIT LINUX_BRK_LIMIT
 #define LINUX_MAP_SHARED 1
@@ -8,6 +8,7 @@
 #define LINUX_MAP_FIXED 0x10
 #define LINUX_MAP_ANONYMOUS 0x20
 #define LINUX_MAP_DENYWRITE 0x800 // ignored by Linux; it grants no write denial
+#define LINUX_MAP_STACK 0x20000 // Linux advisory no-op; not automatic stack growth.
 struct file;
 struct proc;
 struct mm_context;
@@ -18,7 +19,7 @@ struct linux_vma {
   uint prot;
   uint flags:31, discarded:1; // Sticky anonymous-DONTNEED hole eligibility.
 };
-_Static_assert(sizeof(struct linux_vma) == 40, "VMA stack snapshots stay bounded");
+_Static_assert(sizeof(struct linux_vma) == 40, "VMA layout stays bounded");
 uint64 linux_mmap_base(struct proc *);
 uint64 linux_mmap(struct proc *, uint64, uint64, uint64, uint64, uint64, uint64);
 int linux_munmap(struct proc *, uint64, uint64);

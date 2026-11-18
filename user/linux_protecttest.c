@@ -138,16 +138,16 @@ static void execution_tests(void)
 
 static void capacity_tests(void)
 {
-  word maps[32];
-  for(int i=0;i<32;i++){maps[i]=anon(i?PAGE:3*PAGE,(i&1)?1:3);CHECK(valid(maps[i]));}
+  word maps[64];
+  for(int i=0;i<64;i++){maps[i]=anon(i?PAGE:3*PAGE,(i&1)?1:3);CHECK(valid(maps[i]));}
   word a=maps[0];
   CHECK(protect(a+PAGE,PAGE,1)==-12);
-  CHECK(unmap(maps[31],PAGE)==0 && protect(a+PAGE,PAGE,1)==-12);
+  CHECK(unmap(maps[63],PAGE)==0 && protect(a+PAGE,PAGE,1)==-12);
   store(a,1);store(a+PAGE,2);store(a+2*PAGE,3);
-  CHECK(unmap(maps[30],PAGE)==0 && protect(a+PAGE,PAGE,1)==0);
+  CHECK(unmap(maps[62],PAGE)==0 && protect(a+PAGE,PAGE,1)==0);
   fault(a+PAGE,0);store(a,4);store(a+2*PAGE,5);
   CHECK(load(a+PAGE)==2 && unmap(a,3*PAGE)==0);
-  for(int i=1;i<30;i++)CHECK(unmap(maps[i],PAGE)==0);
+  for(int i=1;i<62;i++)CHECK(unmap(maps[i],PAGE)==0);
   a=anon(3*PAGE,3);CHECK(valid(a) && unmap(a,3*PAGE)==0);
   message("linux_protecttest: VMA capacity/recovery PASS\n");
 }
@@ -281,18 +281,18 @@ static void fixed_tests(const char *path)
   access_fault(a+PAGE,1,11);CHECK(unmap(a,3*PAGE)==0);
 
   // A fully occupied interval table cannot silently destroy the old middle.
-  word maps[32];
-  for(int i=0;i<32;i++){maps[i]=anon(i?PAGE:3*PAGE,(i&1)?1:3);CHECK(valid(maps[i]));}
+  word maps[64];
+  for(int i=0;i<64;i++){maps[i]=anon(i?PAGE:3*PAGE,(i&1)?1:3);CHECK(valid(maps[i]));}
   a=maps[0];store(a,66);store(a+PAGE,77);store(a+2*PAGE,88);
   CHECK(fixed_map(a+PAGE,PAGE,1,0x22,-1,0)==(word)-12);
-  CHECK(unmap(maps[31],PAGE)==0);
+  CHECK(unmap(maps[63],PAGE)==0);
   CHECK(fixed_map(a+PAGE,PAGE,1,0x22,-1,0)==(word)-12);
   CHECK(load(a)==66 && load(a+PAGE)==77 && load(a+2*PAGE)==88);
-  CHECK(unmap(maps[30],PAGE)==0);
+  CHECK(unmap(maps[62],PAGE)==0);
   CHECK(fixed_map(a+PAGE,PAGE,1,0x22,-1,0)==a+PAGE);
   CHECK(load(a)==66 && load(a+PAGE)==0 && load(a+2*PAGE)==88);
   CHECK(unmap(a,3*PAGE)==0);
-  for(int i=1;i<30;i++)CHECK(unmap(maps[i],PAGE)==0);
+  for(int i=1;i<62;i++)CHECK(unmap(maps[i],PAGE)==0);
 
   fd=open_file(path,2);CHECK(fd>=0);a=file_map(fd,3*PAGE,3,1);CHECK(valid(a));close_file(fd);
   store(a,'L');store(a+PAGE,'M');store(a+2*PAGE,'N');

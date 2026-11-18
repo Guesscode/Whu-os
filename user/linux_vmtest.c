@@ -276,10 +276,91 @@ discard_tests(void)
 }
 
 static void
+capacity_tests(void)
+{
+  // This is the public capacity, not a kernel-header dependency. Alternating
+  // protections prevent neighbouring anonymous intervals from coalescing.
+  enum { SLOTS=64 };
+  const char *name="/vm_capacity";
+  long fd=open_file(name,0x242);CHECK(fd>=0);
+  for(word i=0;i<sizeof(buffer);i++)buffer[i]='F';
+  CHECK(call(64,fd,(word)buffer,sizeof(buffer),0,0,0)==(long)sizeof(buffer));
+  close_file(fd);
+  // Empty page-table levels may be cached after munmap. Warm the complete
+  // arena span before comparing allocator pages across repeated transactions.
+  word warm=anon((SLOTS+2)*PAGE,3);CHECK(valid(warm));
+  CHECK(unmap(warm,(SLOTS+2)*PAGE)==0);
+  struct vm_snapshot baseline=vm_snapshot();
+  for(int shared=0;shared<=1;shared++)for(int round=0;round<2;round++) {
+    word slots[SLOTS];
+    if(shared) {
+      fd=open_file(name,2);CHECK(fd>=0);
+      slots[0]=file_map(fd,3*PAGE,3,1,0);close_file(fd);
+    } else slots[0]=anon(3*PAGE,3);
+    CHECK(valid(slots[0]));
+    volatile char *first=(void *)slots[0];
+    first[0]='A';first[PAGE]='B';first[2*PAGE]='C';
+    for(int i=1;i<SLOTS;i++) {
+      slots[i]=anon(PAGE,(i&1)?1:3);CHECK(valid(slots[i]));
+      if(!(i&1))*(volatile char *)slots[i]='a'+i%26;
+    }
+    struct vm_snapshot full=vm_snapshot();
+    CHECK(anon(PAGE,3)==(word)-12);
+    CHECK(unmap(slots[0]+PAGE,PAGE)==-12);
+    CHECK(call(226,slots[0]+PAGE,PAGE,0,0,0,0)==-12);
+    CHECK(call(222,slots[0]+PAGE,PAGE,1,0x32,-1,0)==-12);
+    // Every failed preparation must keep all old data, PTE permissions and
+    // references. A write would fault if failed mprotect had installed NONE.
+    CHECK(first[0]=='A' && first[PAGE]=='B' && first[2*PAGE]=='C');
+    first[PAGE]='D';CHECK(first[PAGE]=='D');
+    CHECK(call(169,slots[1],0,0,0,0,0)==-14);
+    for(int i=2;i<SLOTS;i+=2)
+      CHECK(*(volatile char *)slots[i]=='a'+i%26);
+    struct vm_snapshot failed=vm_snapshot();
+    CHECK(failed.bytes==full.bytes && failed.rss==full.rss &&
+          failed.free_pages==full.free_pages);
+    if(shared)CHECK(open_file(name,0x202)==-16);
+
+    // Two free descriptors allow the same middle-page protection split.
+    CHECK(unmap(slots[SLOTS-1],PAGE)==0);
+    CHECK(unmap(slots[SLOTS-2],PAGE)==0);
+    CHECK(call(226,slots[0]+PAGE,PAGE,1,0,0,0)==0);
+    CHECK(first[PAGE]=='D' && call(169,slots[0]+PAGE,0,0,0,0,0)==-14);
+    CHECK(call(226,slots[0],3*PAGE,3,0,0,0)==0);
+    first[PAGE]='R';CHECK(first[PAGE]=='R');
+    for(int i=1;i<SLOTS-2;i++)CHECK(unmap(slots[i],PAGE)==0);
+    CHECK(unmap(slots[0],3*PAGE)==0);
+    // SHARED split/merge paths duplicate and drop real file/cache references.
+    // Truncation becoming legal proves no mapping reference survived unmap.
+    if(shared) {
+      fd=open_file(name,0x202);CHECK(fd>=0);
+      for(word i=0;i<sizeof(buffer);i++)buffer[i]='F';
+      CHECK(call(64,fd,(word)buffer,sizeof(buffer),0,0,0)==(long)sizeof(buffer));
+      close_file(fd);
+    }
+    struct vm_snapshot recovered=vm_snapshot();
+    CHECK(recovered.bytes==baseline.bytes && recovered.rss==baseline.rss &&
+          recovered.free_pages==baseline.free_pages);
+  }
+  CHECK(call(35,-100,(word)name,0,0,0,0)==0);
+  message("linux_vmtest: 64 VMA/full-table rollback/split/reference recovery PASS\n");
+}
+
+static void
 anonymous_tests(void)
 {
   discard_tests();
   CHECK(anon(0,3)==(word)-22);
+  // glibc pthread stacks pass Linux's advisory MAP_STACK. Real allocation,
+  // guard permissions, mprotect and anonymous discard semantics still apply.
+  word stack=call(222,0,3*PAGE,0,0x20022,-1,0);CHECK(valid(stack));
+  CHECK(call(64,1,stack,1,0,0,0)==-14);
+  CHECK(call(226,stack+PAGE,2*PAGE,3,0,0,0)==0);
+  volatile char *stack_data=(void *)(stack+PAGE);
+  stack_data[0]='S';stack_data[2*PAGE-1]='T';
+  CHECK(call(233,stack+PAGE,2*PAGE,4,0,0,0)==0);
+  CHECK(stack_data[0]==0 && stack_data[2*PAGE-1]==0 && unmap(stack,3*PAGE)==0);
+  CHECK(call(222,0,PAGE,3,0x40022,-1,0)==-22);
   word none=anon(PAGE,0); CHECK(valid(none));
   CHECK(call(64,1,none,1,0,0,0)==-14); // Resident NONE must reject kernel copyin.
   CHECK(unmap(none,PAGE)==0);
@@ -309,12 +390,7 @@ anonymous_tests(void)
   CHECK(valid(left) && middle==left+PAGE && right==left+2*PAGE);
   CHECK(unmap(middle,PAGE)==0 && unmap(left,3*PAGE)==0);
   word joined=anon(3*PAGE,3); CHECK(joined==left && unmap(joined,3*PAGE)==0);
-  word slots[32];
-  for(int i=0;i<32;i++) { slots[i]=anon(i?PAGE:3*PAGE,(i&1)?1:3); CHECK(valid(slots[i])); }
-  CHECK(anon(PAGE,3)==(word)-12);
-  CHECK(unmap(slots[0]+PAGE,PAGE)==-12);
-  *(volatile char *)(slots[0]+PAGE)=9;
-  for(int i=0;i<32;i++)CHECK(unmap(slots[i],i?PAGE:3*PAGE)==0);
+  capacity_tests();
   for(int i=0;i<128;i++) {
     word page=anon(1024*1024,3); CHECK(valid(page));
     *(volatile char *)page=7;
