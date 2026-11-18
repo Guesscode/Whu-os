@@ -57,6 +57,16 @@ musl解释器普通链接、/tmp、/bin/sh只能借用正确旧对象或创建�
 原runner每项5秒不变，参考220与盘217的三缺项分别记录，不能补造。
 
 原五项argv/clock_gettime/env/fdopen/string的窄CLI仍保留，用于定位和回归，不外推全套。
+线程批次统一准备普通可写目录`/tmp`、`/dev`、`/dev/shm`，使shm_open可通过真实文件接口工作；
+不挂载tmpfs、不开放匿名MAP_SHARED，不修改官方脚本。目录借用/创建均核对身份和类型，
+只在负载关闭后按身份清理本方创建的空目录，已有目录保留。缺少该环境时，原取消点用例会在
+shm_open失败后的错误输出中触发待处理取消；这与前六个取消场景是否正确是两个判断。
+glibc族还统一准备源码构建的展开运行资源：先核对根库普通文件身份及ELF machine/ABI，
+再建立RV `/lib/libgcc_s.so.1`或LA `/usr/lib64/libgcc_s.so.1`至根库的普通链接。
+原LD_LIBRARY_PATH、原脚本、runner及控制输出不变；正确旧目录/链接仅借用，错误对象拒绝。
+子代闭合后按link→dir→parent顺序、dev/ino/type及目标一致性删除自建对象；根库是持久安装资源，
+不随调用清理，未知活子代仍defer。此准备按glibc家族统一执行，不按测例名称分支。
+
 它们的继承EOF证明限于原范围，不能套到full。rawexec诊断只分清exec失败与loader退出，
 不能代替原runner。提交链的整组预算/门闩/自动关机见[提交契约](platform-submission.md)。
 
