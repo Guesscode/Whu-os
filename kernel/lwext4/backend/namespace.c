@@ -1,0 +1,875 @@
+#include "namespace.h"
+#include "alloc.h"
+#include "errno.h"
+#include "object.h"
+#include "timestamp.h"
+#include <ext4_errno.h>
+#include <ext4_inode.h>
+#include <ext4_misc.h>
+#include <ext4_oflags.h>
+#include <string.h>
+
+#define PATH_LIMIT 1024U
+
+static uint32_t orphan_serial;
+
+static int path_entry(const char *path, uint32_t *inode, uint8_t *type);
+
+struct whu_lwext4_dir {
+  struct whu_lwext4_volume *volume;
+  struct whu_lwext4_object *object;
+  ext4_dir directory;
+  int closed;
+};
+
+static int enter(struct whu_lwext4_volume *volume)
+{
+  if (!volume || volume->state != WHU_LWEXT4_VOLUME_MOUNTED ||
+      !volume->sleep_locks || !volume->sleep_locks->lock ||
+      !volume->sleep_locks->unlock)
+    return -22;
+  volume->sleep_locks->lock(volume->lock_context);
+  if (volume->state != WHU_LWEXT4_VOLUME_MOUNTED) {
+    volume->sleep_locks->unlock(volume->lock_context);
+    return -22;
+  }
+  return 0;
+}
+
+static void leave(struct whu_lwext4_volume *volume)
+{
+  volume->sleep_locks->unlock(volume->lock_context);
+}
+
+int
+whu_lwext4_path_validate(const struct whu_lwext4_volume *volume,
+                         const char *path)
+{
+  size_t root_length, i;
+  if (!volume || !path || !path[0] || whu_lwext4_path_is_internal(path))
+    return -22;
+  if (strlen(path) >= PATH_LIMIT) return -36;
+  root_length = strlen(volume->mount_path);
+  while (root_length > 1 && volume->mount_path[root_length - 1] == '/')
+    root_length--;
+  if (strncmp(path, volume->mount_path, root_length) ||
+      (root_length > 1 && path[root_length] != '\0' &&
+       path[root_length] != '/'))
+    return -22;
+  for (i = root_length; path[i];) {
+    size_t start, component_length;
+    while (path[i] == '/') i++;
+    start = i;
+    while (path[i] && path[i] != '/') i++;
+    component_length = i - start;
+    /* The pinned ext4_path_check scans at most 255 bytes including the
+     * component terminator, so its path APIs accept at most 254 bytes. */
+    if (component_length > 254) return -36;
+    if (component_length == 2 && path[start] == '.' && path[start + 1] == '.')
+      return -22;
+  }
+  return 0;
+}
+
+static void hex_digit(char *out, uint64_t value, unsigned digits)
+{
+  static const char chars[] = "0123456789abcdef";
+  while (digits) {
+    digits--;
+    out[digits] = chars[value & 15U];
+    value >>= 4;
+  }
+}
+
+static int reserve_orphan_name(struct whu_lwext4_volume *volume,
+                               struct whu_lwext4_object *object,
+                               char *path, size_t capacity)
+{
+  static const char suffix[] = WHU_LWEXT4_ORPHAN_PREFIX;
+  size_t root_length = strlen(volume->mount_path);
+  const unsigned gen_digits = 16, ino_digits = 8, serial_digits = 8;
+  size_t needed = root_length + sizeof(suffix) - 1 + gen_digits + 1 +
+                  ino_digits + 1 + serial_digits + 1;
+  if (needed > capacity) return -36;
+  memcpy(path, volume->mount_path, root_length);
+  memcpy(path + root_length, suffix, sizeof(suffix) - 1);
+  for (unsigned attempt = 0; attempt < 256; attempt++) {
+    ext4_file probe;
+    size_t pos = root_length + sizeof(suffix) - 1;
+    int error;
+    uint32_t serial = ++orphan_serial;
+    hex_digit(path + pos, whu_lwext4_object_generation(object), gen_digits);
+    pos += gen_digits;
+    path[pos++] = '-';
+    hex_digit(path + pos, whu_lwext4_object_inode(object), ino_digits);
+    pos += ino_digits;
+    path[pos++] = '-';
+    hex_digit(path + pos, serial, serial_digits);
+    pos += serial_digits;
+    path[pos] = '\0';
+    error = ext4_fopen2(&probe, path, O_RDONLY);
+    if (error == ENOENT) return 0;
+    if (error != EOK) return whu_lwext4_to_linux_errno(error);
+    (void)ext4_fclose(&probe);
+  }
+  return -28;
+}
+
+int
+whu_lwext4_unlink(struct whu_lwext4_volume *volume, const char *path)
+{
+  ext4_file file;
+  ext4_dir directory;
+  struct whu_lwext4_object *object = 0;
+  char orphan_path[WHU_LWEXT4_ORPHAN_PATH_MAX];
+  int error, result;
+  error = whu_lwext4_path_validate(volume, path);
+  if (error) return error;
+  error = enter(volume);
+  if (error) return error;
+  error = ext4_dir_open(&directory, path);
+  if (error == EOK) {
+    (void)ext4_dir_close(&directory);
+    leave(volume);
+    return -21;
+  }
+  if (error != ENOENT) {
+    leave(volume);
+    return whu_lwext4_to_linux_errno(error);
+  }
+  error = ext4_fopen2(&file, path, O_RDONLY);
+  if (error != EOK) {
+    leave(volume);
+    return whu_lwext4_to_linux_errno(error);
+  }
+  error = whu_lwext4_object_get(volume, file.inode, &object);
+  (void)ext4_fclose(&file);
+  if (error) {
+    leave(volume);
+    return error;
+  }
+
+  if (whu_lwext4_object_has_other_refs(object)) {
+    error = whu_lwext4_object_get_orphan(object, orphan_path,
+                                          sizeof(orphan_path));
+    if (error == -2) {
+      error = reserve_orphan_name(volume, object, orphan_path,
+                                  sizeof(orphan_path));
+      if (!error) error = whu_lwext4_object_set_orphan(object, orphan_path);
+      if (!error) {
+        error = ext4_frename(path, orphan_path);
+        if (error != EOK) {
+          (void)whu_lwext4_object_clear_orphan(object);
+          error = whu_lwext4_to_linux_errno(error);
+        }
+      }
+    } else if (!error) {
+      error = ext4_fremove(path);
+      error = whu_lwext4_to_linux_errno(error);
+    }
+  } else {
+    error = whu_lwext4_to_linux_errno(ext4_fremove(path));
+  }
+  result = whu_lwext4_object_put(object);
+  leave(volume);
+  return error ? error : result;
+}
+
+int
+whu_lwext4_create_file(struct whu_lwext4_volume *volume, const char *path,
+                       uint32_t mode)
+{
+  ext4_file file;
+  struct ext4_inode raw_inode;
+  uint32_t inode;
+  int error;
+  if (mode & ~07777U) return -22;
+  error = whu_lwext4_path_validate(volume, path);
+  if (error) return error;
+  error = enter(volume);
+  if (error) return error;
+  error = ext4_raw_inode_fill(path, &inode, &raw_inode);
+  if (error == EOK) {
+    leave(volume);
+    return -17;
+  }
+  if (error != ENOENT) {
+    leave(volume);
+    return whu_lwext4_to_linux_errno(error);
+  }
+  error = ext4_fopen2(&file, path, O_CREAT | O_EXCL | O_RDWR);
+  if (error == EOK) {
+    error = ext4_fclose(&file);
+    if (error == EOK) error = ext4_mode_set(path, mode);
+    if (error != EOK) (void)ext4_fremove(path);
+  }
+  leave(volume);
+  return whu_lwext4_to_linux_errno(error);
+}
+
+int
+whu_lwext4_lookup(struct whu_lwext4_volume *volume, const char *path,
+                  uint32_t *inode, uint32_t *mode)
+{
+  uint8_t type;
+  int error;
+  if (!inode || !mode) return -22;
+  error = whu_lwext4_path_validate(volume, path);
+  if (error) return error;
+  error = enter(volume);
+  if (error) return error;
+  error = path_entry(path, inode, &type);
+  if (!error) {
+    error = ext4_mode_get(path, mode);
+    error = whu_lwext4_to_linux_errno(error);
+  }
+  leave(volume);
+  return error;
+}
+
+int
+whu_lwext4_mkdir(struct whu_lwext4_volume *volume, const char *path)
+{
+  int error;
+  error = whu_lwext4_path_validate(volume, path);
+  if (error) return error;
+  error = enter(volume);
+  if (error) return error;
+  error = whu_lwext4_to_linux_errno(ext4_dir_mk(path));
+  leave(volume);
+  return error;
+}
+
+int
+whu_lwext4_rmdir(struct whu_lwext4_volume *volume, const char *path)
+{
+  ext4_dir directory;
+  struct whu_lwext4_object *object = 0;
+  const ext4_direntry *entry;
+  int nonempty = 0, error, close_error;
+  error = whu_lwext4_path_validate(volume, path);
+  if (error) return error;
+  error = enter(volume);
+  if (error) return error;
+  error = ext4_dir_open(&directory, path);
+  if (error != EOK) {
+    leave(volume);
+    return whu_lwext4_to_linux_errno(error);
+  }
+  error = whu_lwext4_object_get(volume, directory.f.inode, &object);
+  if (error) {
+    (void)ext4_dir_close(&directory);
+    leave(volume);
+    return error;
+  }
+  if (whu_lwext4_object_open_count(object) != 0) {
+    (void)ext4_dir_close(&directory);
+    (void)whu_lwext4_object_put(object);
+    leave(volume);
+    return -16;
+  }
+  while ((entry = ext4_dir_entry_next(&directory)) != 0) {
+    if ((entry->name_length == 1 && entry->name[0] == '.') ||
+        (entry->name_length == 2 && entry->name[0] == '.' &&
+         entry->name[1] == '.'))
+      continue;
+    nonempty = 1;
+    break;
+  }
+  if (!nonempty && directory.next_off != UINT64_MAX)
+    error = -5;
+  else
+    error = 0;
+  close_error = ext4_dir_close(&directory);
+  if (nonempty) error = -39;
+  else if (!error && close_error != EOK)
+    error = whu_lwext4_to_linux_errno(close_error);
+  else if (!error)
+    error = whu_lwext4_to_linux_errno(ext4_dir_rm(path));
+  {
+    int put_error = whu_lwext4_object_put(object);
+    if (!error) error = put_error;
+  }
+  leave(volume);
+  return error;
+}
+
+static int path_entry(const char *path, uint32_t *inode, uint8_t *type)
+{
+  char parent[PATH_LIMIT];
+  const char *slash, *name;
+  size_t parent_length, name_length;
+  ext4_dir directory;
+  const ext4_direntry *entry;
+  int error, close_error;
+  slash = 0;
+  for (const char *cursor = path; *cursor; cursor++)
+    if (*cursor == '/') slash = cursor;
+  if (!slash || !slash[1]) return -22;
+  name = slash + 1;
+  name_length = strlen(name);
+  if (name_length > 255 ||
+      (name_length == 1 && name[0] == '.') ||
+      (name_length == 2 && name[0] == '.' && name[1] == '.'))
+    return -22;
+  parent_length = (size_t)(slash - path) + 1;
+  if (!parent_length || parent_length >= sizeof(parent)) return -36;
+  memcpy(parent, path, parent_length);
+  parent[parent_length] = '\0';
+  error = ext4_dir_open(&directory, parent);
+  if (error != EOK) return whu_lwext4_to_linux_errno(error);
+  error = -2;
+  while ((entry = ext4_dir_entry_next(&directory)) != 0) {
+    if (entry->name_length == name_length &&
+        memcmp(entry->name, name, name_length) == 0) {
+      *inode = entry->inode;
+      *type = entry->inode_type;
+      error = 0;
+      break;
+    }
+  }
+  if (error == -2 && directory.next_off != UINT64_MAX) error = -5;
+  close_error = ext4_dir_close(&directory);
+  if (!error && close_error != EOK)
+    error = whu_lwext4_to_linux_errno(close_error);
+  return error;
+}
+
+static int directory_empty(const char *path)
+{
+  ext4_dir directory;
+  const ext4_direntry *entry;
+  int error = ext4_dir_open(&directory, path);
+  if (error != EOK) return whu_lwext4_to_linux_errno(error);
+  error = 0;
+  while ((entry = ext4_dir_entry_next(&directory)) != 0) {
+    if ((entry->name_length == 1 && entry->name[0] == '.') ||
+        (entry->name_length == 2 && entry->name[0] == '.' &&
+         entry->name[1] == '.'))
+      continue;
+    error = -39;
+    break;
+  }
+  if (!error && directory.next_off != UINT64_MAX) error = -5;
+  {
+    int close_error = ext4_dir_close(&directory);
+    if (!error && close_error != EOK)
+      error = whu_lwext4_to_linux_errno(close_error);
+  }
+  return error;
+}
+
+static int rename_one(const char *old_path, const char *new_path, int is_dir)
+{
+#ifdef WHU_LWEXT4_TEST_HOOKS
+  extern int whu_lwext4_test_rename_fault(const char *, const char *);
+  int injected = whu_lwext4_test_rename_fault(old_path, new_path);
+  if (injected) return injected;
+#endif
+  int error = is_dir ? ext4_dir_mv(old_path, new_path) :
+                       ext4_frename(old_path, new_path);
+  return whu_lwext4_to_linux_errno(error);
+}
+
+static int path_is_descendant(const char *parent, const char *candidate)
+{
+  size_t length = strlen(parent);
+  const char *suffix;
+  while (length > 1 && parent[length - 1] == '/') length--;
+  if (length == 1 && parent[0] == '/')
+    return candidate[0] == '/' && candidate[1] != '\0';
+  if (strncmp(parent, candidate, length)) return 0;
+  suffix = candidate + length;
+  if (*suffix != '/') return 0;
+  while (*suffix == '/') suffix++;
+  return *suffix != '\0';
+}
+
+int
+whu_lwext4_rename2(struct whu_lwext4_volume *volume, const char *old_path,
+                   const char *new_path, unsigned flags)
+{
+  struct whu_lwext4_object *target_object = 0;
+  uint32_t source_inode, target_inode;
+  uint8_t source_type, target_type;
+  char orphan_path[WHU_LWEXT4_ORPHAN_PATH_MAX];
+  int source_is_dir, target_is_dir, error, rollback_error;
+  if (flags & ~WHU_LWEXT4_RENAME_NOREPLACE) return -22;
+  error = whu_lwext4_path_validate(volume, old_path);
+  if (error) return error;
+  error = whu_lwext4_path_validate(volume, new_path);
+  if (error) return error;
+  error = enter(volume);
+  if (error) return error;
+  error = path_entry(old_path, &source_inode, &source_type);
+  if (error) goto out;
+  source_is_dir = source_type == EXT4_DE_DIR;
+  error = path_entry(new_path, &target_inode, &target_type);
+  if (error == -2) {
+    if (source_is_dir && path_is_descendant(old_path, new_path)) {
+      error = -22;
+      goto out;
+    }
+    error = rename_one(old_path, new_path, source_is_dir);
+    goto out;
+  }
+  if (error) goto out;
+  if (source_inode == target_inode) {
+    error = 0;
+    goto out;
+  }
+  if (flags & WHU_LWEXT4_RENAME_NOREPLACE) {
+    error = -17;
+    goto out;
+  }
+  target_is_dir = target_type == EXT4_DE_DIR;
+  if (source_is_dir != target_is_dir) {
+    error = source_is_dir ? -20 : -21;
+    goto out;
+  }
+  if (source_is_dir) {
+    error = directory_empty(new_path);
+    if (error) goto out;
+    if (path_is_descendant(old_path, new_path)) {
+      error = -22;
+      goto out;
+    }
+  }
+  error = whu_lwext4_object_get(volume, target_inode, &target_object);
+  if (error) goto out;
+  error = whu_lwext4_object_get_orphan(target_object, orphan_path,
+                                        sizeof(orphan_path));
+  if (!error) {
+    if (target_is_dir) {
+      error = -5;
+      goto put_target;
+    }
+    error = whu_lwext4_to_linux_errno(ext4_fremove(new_path));
+    if (error) goto put_target;
+    error = rename_one(old_path, new_path, source_is_dir);
+    if (error) {
+      rollback_error = whu_lwext4_to_linux_errno(
+          ext4_flink(orphan_path, new_path));
+      if (rollback_error) {
+        int remember_error =
+            whu_lwext4_object_set_orphan_restore(target_object, new_path);
+        if (remember_error)
+          error = remember_error;
+        else
+          error = rollback_error;
+      }
+    }
+    goto put_target;
+  }
+  if (error != -2) goto put_target;
+  error = reserve_orphan_name(volume, target_object, orphan_path,
+                              sizeof(orphan_path));
+  if (!error)
+    error = whu_lwext4_object_set_orphan(target_object, orphan_path);
+  if (error) goto put_target;
+  error = rename_one(new_path, orphan_path, target_is_dir);
+  if (error) {
+    (void)whu_lwext4_object_clear_orphan(target_object);
+    goto put_target;
+  }
+  error = rename_one(old_path, new_path, source_is_dir);
+  if (error) {
+    rollback_error = rename_one(orphan_path, new_path, target_is_dir);
+    if (!rollback_error) {
+      (void)whu_lwext4_object_clear_orphan(target_object);
+      goto put_target;
+    }
+    (void)whu_lwext4_object_set_orphan_restore(target_object, new_path);
+    error = whu_lwext4_object_put(target_object);
+    target_object = 0;
+    if (!error) error = rollback_error;
+    goto out;
+  }
+  error = 0;
+put_target:
+  if (target_object) {
+    int put_error = whu_lwext4_object_put(target_object);
+    if (!error) error = put_error;
+  }
+out:
+  leave(volume);
+  return error;
+}
+
+int
+whu_lwext4_rename(struct whu_lwext4_volume *volume, const char *old_path,
+                  const char *new_path)
+{
+  return whu_lwext4_rename2(volume, old_path, new_path, 0);
+}
+
+int
+whu_lwext4_link(struct whu_lwext4_volume *volume, const char *old_path,
+                const char *new_path)
+{
+  int error;
+  error = whu_lwext4_path_validate(volume, old_path);
+  if (error) return error;
+  error = whu_lwext4_path_validate(volume, new_path);
+  if (error) return error;
+  error = enter(volume);
+  if (error) return error;
+  error = whu_lwext4_to_linux_errno(ext4_flink(old_path, new_path));
+  leave(volume);
+  return error;
+}
+
+int
+whu_lwext4_symlink(struct whu_lwext4_volume *volume, const char *target,
+                   const char *path)
+{
+  int error;
+  if (!target || !target[0] || whu_lwext4_path_is_internal(target)) return -22;
+  error = whu_lwext4_path_validate(volume, path);
+  if (error) return error;
+  error = enter(volume);
+  if (error) return error;
+  error = whu_lwext4_to_linux_errno(ext4_fsymlink(target, path));
+  leave(volume);
+  return error;
+}
+
+int
+whu_lwext4_readlink(struct whu_lwext4_volume *volume, const char *path,
+                    char *buffer, size_t capacity, size_t *length)
+{
+  int error;
+  if ((!buffer && capacity) || !length) return -22;
+  error = whu_lwext4_path_validate(volume, path);
+  if (error) return error;
+  error = enter(volume);
+  if (error) return error;
+  error = whu_lwext4_to_linux_errno(
+      ext4_readlink(path, buffer, capacity, length));
+  leave(volume);
+  return error;
+}
+
+int
+whu_lwext4_readdir(struct whu_lwext4_volume *volume, const char *path,
+                   uint64_t *cookie, struct whu_lwext4_dirent *out)
+{
+  ext4_dir directory;
+  const ext4_direntry *entry;
+  int error;
+  if (!cookie || !out) return -22;
+  error = whu_lwext4_path_validate(volume, path);
+  if (error) return error;
+  error = enter(volume);
+  if (error) return error;
+  error = ext4_dir_open(&directory, path);
+  if (error != EOK) {
+    leave(volume);
+    return whu_lwext4_to_linux_errno(error);
+  }
+  directory.next_off = *cookie;
+  while ((entry = ext4_dir_entry_next(&directory)) != 0) {
+    if (entry->name_length >= sizeof(WHU_LWEXT4_ORPHAN_PREFIX) - 1 &&
+        memcmp(entry->name, WHU_LWEXT4_ORPHAN_PREFIX,
+               sizeof(WHU_LWEXT4_ORPHAN_PREFIX) - 1) == 0) {
+      *cookie = directory.next_off;
+      continue;
+    }
+    memset(out, 0, sizeof(*out));
+    out->inode = entry->inode;
+    out->type = entry->inode_type;
+    out->name_length = entry->name_length;
+    memcpy(out->name, entry->name, entry->name_length);
+    *cookie = directory.next_off;
+    (void)ext4_dir_close(&directory);
+    leave(volume);
+    return 1;
+  }
+  *cookie = directory.next_off;
+  if (directory.next_off != UINT64_MAX) {
+    (void)ext4_dir_close(&directory);
+    leave(volume);
+    return -5;
+  }
+  error = ext4_dir_close(&directory);
+  leave(volume);
+  return error == EOK ? 0 : whu_lwext4_to_linux_errno(error);
+}
+
+int
+whu_lwext4_dir_open(struct whu_lwext4_volume *volume, const char *path,
+                    struct whu_lwext4_dir **out)
+{
+  struct whu_lwext4_dir *handle;
+  int error;
+  if (!out) return -22;
+  error = whu_lwext4_path_validate(volume, path);
+  if (error) return error;
+  *out = 0;
+  error = enter(volume);
+  if (error) return error;
+  handle = ext4_user_malloc(sizeof(*handle));
+  if (!handle) {
+    leave(volume);
+    return -12;
+  }
+  memset(handle, 0, sizeof(*handle));
+  handle->volume = volume;
+  error = ext4_dir_open(&handle->directory, path);
+  if (error != EOK) {
+    ext4_user_free(handle);
+    leave(volume);
+    return whu_lwext4_to_linux_errno(error);
+  }
+  error = whu_lwext4_object_get(volume, handle->directory.f.inode,
+                                &handle->object);
+  if (error) {
+    (void)ext4_dir_close(&handle->directory);
+    ext4_user_free(handle);
+    leave(volume);
+    return error;
+  }
+  error = whu_lwext4_object_open_attach_mode(handle->object, 0);
+  if (error) {
+    (void)ext4_dir_close(&handle->directory);
+    (void)whu_lwext4_object_put(handle->object);
+    ext4_user_free(handle);
+    leave(volume);
+    return error;
+  }
+  if (volume->open_handles == UINT32_MAX) {
+    (void)ext4_dir_close(&handle->directory);
+    (void)whu_lwext4_object_open_detach_mode(handle->object, 0);
+    (void)whu_lwext4_object_put(handle->object);
+    ext4_user_free(handle);
+    leave(volume);
+    return -24;
+  }
+  volume->open_handles++;
+  *out = handle;
+  leave(volume);
+  return 0;
+}
+
+int
+whu_lwext4_dir_read(struct whu_lwext4_dir *handle, uint64_t *cookie,
+                    struct whu_lwext4_dirent *out)
+{
+  const ext4_direntry *entry;
+  struct whu_lwext4_volume *volume;
+  int error;
+  if (!handle || handle->closed || !cookie || !out) return -22;
+  volume = handle->volume;
+  error = enter(volume);
+  if (error) return error;
+  handle->directory.next_off = *cookie;
+  while ((entry = ext4_dir_entry_next(&handle->directory)) != 0) {
+    if (entry->name_length >= sizeof(WHU_LWEXT4_ORPHAN_PREFIX) - 1 &&
+        memcmp(entry->name, WHU_LWEXT4_ORPHAN_PREFIX,
+               sizeof(WHU_LWEXT4_ORPHAN_PREFIX) - 1) == 0) {
+      *cookie = handle->directory.next_off;
+      continue;
+    }
+    memset(out, 0, sizeof(*out));
+    out->inode = entry->inode;
+    out->type = entry->inode_type;
+    out->name_length = entry->name_length;
+    memcpy(out->name, entry->name, entry->name_length);
+    *cookie = handle->directory.next_off;
+    leave(volume);
+    return 1;
+  }
+  *cookie = handle->directory.next_off;
+  error = handle->directory.next_off == UINT64_MAX ? 0 : -5;
+  leave(volume);
+  return error;
+}
+
+int
+whu_lwext4_dir_close(struct whu_lwext4_dir *handle)
+{
+  struct whu_lwext4_volume *volume;
+  int error, object_error;
+  if (!handle || handle->closed) return -22;
+  volume = handle->volume;
+  error = enter(volume);
+  if (error) return error;
+  handle->closed = 1;
+  error = ext4_dir_close(&handle->directory);
+  object_error = whu_lwext4_object_open_detach_mode(handle->object, 0);
+  if (object_error) error = EIO;
+  object_error = whu_lwext4_object_put(handle->object);
+  if (volume->open_handles) volume->open_handles--;
+  leave(volume);
+  ext4_user_free(handle);
+  if (object_error) return object_error;
+  return whu_lwext4_to_linux_errno(error);
+}
+
+int
+whu_lwext4_stat_path(struct whu_lwext4_volume *volume, const char *path,
+                     struct whu_lwext4_stat *stat)
+{
+  ext4_file file;
+  ext4_dir directory;
+  struct ext4_inode raw_inode;
+  uint32_t raw_number;
+  uint32_t inode_number;
+  uint16_t extra_size;
+  uint64_t inode_size;
+  int directory_open = 0;
+  int error;
+  if (!stat) return -22;
+  error = whu_lwext4_path_validate(volume, path);
+  if (error) return error;
+  memset(stat, 0, sizeof(*stat));
+  error = enter(volume);
+  if (error) return error;
+  error = ext4_fopen2(&file, path, O_RDONLY);
+  if (error == ENOENT || error == EISDIR) {
+    error = ext4_dir_open(&directory, path);
+    if (error == EOK) {
+      directory_open = 1;
+      inode_number = directory.f.inode;
+      inode_size = ext4_fsize(&directory.f);
+    }
+  } else if (error == EOK) {
+    inode_number = file.inode;
+    inode_size = ext4_fsize(&file);
+  }
+  if (error != EOK) {
+    leave(volume);
+    return whu_lwext4_to_linux_errno(error);
+  }
+  stat->inode = inode_number;
+  stat->valid |= WHU_LWEXT4_STAT_INO;
+  stat->size = inode_size;
+  stat->valid |= WHU_LWEXT4_STAT_SIZE;
+  error = ext4_raw_inode_fill(path, &raw_number, &raw_inode);
+  if (error == EOK && raw_number == inode_number) {
+    stat->nlink = ext4_inode_get_links_cnt(&raw_inode);
+    stat->valid |= WHU_LWEXT4_STAT_NLINK;
+    /* Writable admission rejects HUGE_FILE, so i_blocks uses 512-byte units
+     * in the pinned profile and its low 32-bit field is the complete value. */
+    stat->blocks = to_le32(raw_inode.blocks_count_lo);
+    stat->valid |= WHU_LWEXT4_STAT_BLOCKS;
+    extra_size = to_le16(raw_inode.extra_isize);
+    if (extra_size >= offsetof(struct ext4_inode, ctime_extra) +
+                      sizeof(raw_inode.ctime_extra) - 128U)
+      error = whu_lwext4_decode_ext4_timestamp(
+          ext4_inode_get_change_inode_time(&raw_inode), raw_inode.ctime_extra,
+          &stat->ctime, &stat->ctime_nsec);
+    else
+      error = whu_lwext4_decode_ext4_timestamp(
+          ext4_inode_get_change_inode_time(&raw_inode), 0,
+          &stat->ctime, &stat->ctime_nsec);
+    if (error == EOK) {
+      if (extra_size >= offsetof(struct ext4_inode, mtime_extra) +
+                        sizeof(raw_inode.mtime_extra) - 128U)
+        error = whu_lwext4_decode_ext4_timestamp(
+            ext4_inode_get_modif_time(&raw_inode), raw_inode.mtime_extra,
+            &stat->mtime, &stat->mtime_nsec);
+      else
+        error = whu_lwext4_decode_ext4_timestamp(
+            ext4_inode_get_modif_time(&raw_inode), 0,
+            &stat->mtime, &stat->mtime_nsec);
+    }
+    if (error == EOK) {
+      if (extra_size >= offsetof(struct ext4_inode, atime_extra) +
+                        sizeof(raw_inode.atime_extra) - 128U)
+        error = whu_lwext4_decode_ext4_timestamp(
+            ext4_inode_get_access_time(&raw_inode), raw_inode.atime_extra,
+            &stat->atime, &stat->atime_nsec);
+      else
+        error = whu_lwext4_decode_ext4_timestamp(
+            ext4_inode_get_access_time(&raw_inode), 0,
+            &stat->atime, &stat->atime_nsec);
+    }
+  } else if (error == EOK) {
+    error = EIO;
+  }
+  if (error == EOK) error = ext4_mode_get(path, &stat->mode);
+  if (error == EOK) stat->valid |= WHU_LWEXT4_STAT_MODE;
+  if (error == EOK) error = ext4_owner_get(path, &stat->uid, &stat->gid);
+  if (error == EOK)
+    stat->valid |= WHU_LWEXT4_STAT_UID | WHU_LWEXT4_STAT_GID;
+  if (error == EOK) stat->valid |= WHU_LWEXT4_STAT_ATIME;
+  if (error == EOK) stat->valid |= WHU_LWEXT4_STAT_MTIME;
+  if (error == EOK) stat->valid |= WHU_LWEXT4_STAT_CTIME;
+  if (directory_open) (void)ext4_dir_close(&directory);
+  else (void)ext4_fclose(&file);
+  leave(volume);
+  if (error != EOK) {
+    memset(stat, 0, sizeof(*stat));
+    return whu_lwext4_to_linux_errno(error);
+  }
+  return 0;
+}
+
+int
+whu_lwext4_statfs(struct whu_lwext4_volume *volume,
+                 struct whu_lwext4_statfs *statfs)
+{
+  struct ext4_mount_stats raw;
+  int error;
+  if (!volume || !statfs) return -22;
+  memset(statfs, 0, sizeof(*statfs));
+  error = enter(volume);
+  if (error) return error;
+  error = ext4_mount_point_stats(volume->mount_path, &raw);
+  leave(volume);
+  if (error != EOK) return whu_lwext4_to_linux_errno(error);
+  statfs->blocks = raw.blocks_count;
+  statfs->blocks_free = raw.free_blocks_count;
+  statfs->files = raw.inodes_count;
+  statfs->files_free = raw.free_inodes_count;
+  statfs->block_size = raw.block_size;
+  return 0;
+}
+
+int
+whu_lwext4_chmod(struct whu_lwext4_volume *volume, const char *path,
+                 uint32_t mode)
+{
+  int error;
+  if (mode & ~07777U) return -22;
+  error = whu_lwext4_path_validate(volume, path);
+  if (error) return error;
+  error = enter(volume);
+  if (error) return error;
+  error = whu_lwext4_to_linux_errno(ext4_mode_set(path, mode));
+  leave(volume);
+  return error;
+}
+
+int
+whu_lwext4_chown(struct whu_lwext4_volume *volume, const char *path,
+                 uint32_t uid, uint32_t gid)
+{
+  int error;
+  error = whu_lwext4_path_validate(volume, path);
+  if (error) return error;
+  error = enter(volume);
+  if (error) return error;
+  error = whu_lwext4_to_linux_errno(ext4_owner_set(path, uid, gid));
+  leave(volume);
+  return error;
+}
+
+int
+whu_lwext4_set_times(struct whu_lwext4_volume *volume, const char *path,
+                     uint64_t atime, uint32_t atime_nsec,
+                     uint64_t mtime, uint32_t mtime_nsec,
+                     uint64_t ctime, uint32_t ctime_nsec)
+{
+  int error;
+  error = whu_lwext4_path_validate(volume, path);
+  if (error) return error;
+  error = enter(volume);
+  if (error) return error;
+  error = ext4_times_set_full(path, atime, atime_nsec, mtime, mtime_nsec,
+                               ctime, ctime_nsec);
+  error = whu_lwext4_to_linux_errno(error);
+  leave(volume);
+  return error;
+}

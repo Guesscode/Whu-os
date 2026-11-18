@@ -248,6 +248,10 @@ robust、内部取消信号、libcbench诊断与lwext4合作方案已审阅确�
 
 ### P4：文件接口与 libcbench
 
+角色 B 的后端实现、专用验证与交接见
+[文件系统调用后端开发计划（仅 B）](filesystem-syscall-development.md)（2026-11-17）。
+该计划只细化 B0—B5；公共 syscall、盘布局与 exec/mmap 接线仍按原分工整合。
+
 主要文件：`kernel/file.*`、`sysfile.c`、`syscall.*`、`fs.c`、`fat16.c`，
 必要时 `linux_mmap.c`；用户专项在 `user/`，运行入口在 `scripts/boot/`。
 
