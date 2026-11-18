@@ -132,10 +132,16 @@ read_sector(uint64 sector)
   io_fence();
   vt_notify(&ro.transport);
   uint64 start = r_time();
+  // Most QEMU completions arrive well before a scheduling tick. Yielding on
+  // the first poll lets a CPU-bound sibling delay every 512-byte read by a
+  // whole tick (100ms), even though the device has already completed it.
+  // Poll for at most 1ms, then retain cooperative waits and the real timeout.
+  uint64 poll = clock_frequency() / 1000;
   while (ro.used->idx == ro.used_idx) {
-    if (r_time() - start >= clock_frequency()*2)
+    uint64 elapsed = r_time() - start;
+    if (elapsed >= clock_frequency()*2)
       goto fail;
-    yield();
+    if (elapsed >= poll) yield();
     io_fence();
   }
   io_fence();
