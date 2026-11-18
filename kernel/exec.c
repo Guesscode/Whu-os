@@ -14,6 +14,7 @@
 #include "virtio_ro.h"
 #include "linux_mount.h"
 #include "linux_system.h"
+#include "futex.h"
 
 // Each read-only ext4 executable handle owns a scratch page.
 struct execfile {
@@ -582,10 +583,12 @@ kexec(char *path, char **argv, char **envp, char *execfn)
 
   // This is the irreversible point. All errno-producing image/writeback work
   // has finished. Peers now perform real exit/clear-TID and retire off-CPU.
+  int robust_tid = proc_tid(p); // de_thread can replace this visible TID.
   error = proc_group_exec_commit(p);
   if (error) goto bad;
   linux_wait_reset(p);
   p->set_child_tid = 0;
+  linux_robust_exit(p, robust_tid);
   linux_clear_child_tid(p);
   linux_mmap_exec_release(p);
 

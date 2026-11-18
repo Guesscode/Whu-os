@@ -120,6 +120,7 @@ struct proc {
   enum syscall_abi syscall_abi; // 当前用户镜像的系统调用 ABI
   uint64 kstack;               // Virtual address of kernel stack
   uint64 set_child_tid, clear_child_tid; // Linux clone TID addresses; clear/wake pending
+  uint64 robust_head; // Per-task LP64 user list; p.lock protects registration/query.
   struct files_context *files;
   struct fs_context *fs;
   struct file *exe_file;      // Pinned executed object; independent of its pathname.

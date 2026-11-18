@@ -570,6 +570,7 @@ found:
   memset(&p->wait_restart,0,sizeof(p->wait_restart));
   p->syscall_abi = ABI_XV6;
   p->set_child_tid = p->clear_child_tid = 0;
+  p->robust_head = 0;
   if (linux_signal_proc_init(p) < 0) {
     freeproc(p);
     release(&p->lock);
@@ -970,6 +971,49 @@ linux_clear_child_tid(struct proc *p)
   }
 }
 
+uint64
+sys_linux_set_robust_list(void)
+{
+  uint64 head, length;
+  argaddr(0, &head); argaddr(1, &length);
+  if (length != 24) return -22;
+  struct proc *p = myproc();
+  // Linux registers the pointer without dereferencing it; NULL unregisters.
+  acquire(&p->lock);
+  p->robust_head = head;
+  release(&p->lock);
+  return 0;
+}
+
+uint64
+sys_linux_get_robust_list(void)
+{
+  int tid;
+  uint64 headaddr, lenaddr, head = 0, length = 24;
+  argint(0, &tid); argaddr(1, &headaddr); argaddr(2, &lenaddr);
+  struct proc *p = myproc();
+  int found = 0;
+  // All tasks currently run with the same real/effective uid 0. There is no
+  // credential transition; the ptrace uid/root access check therefore permits
+  // every existing task, including a different group. Only copy scalar state.
+  for (struct proc *q = proc; q < proc + NPROC; q++) {
+    acquire(&q->lock);
+    if (q->state != UNUSED && q->state != USED &&
+        (tid ? q->pid == tid : q == p)) {
+      head = q->robust_head;
+      found = 1;
+    }
+    release(&q->lock);
+    if (found) break;
+  }
+  if (!found) return -3;
+  // Match Linux's output order; an EFAULT can leave the length copied out.
+  if (copyout(p->mm->root, p->mm->sz, lenaddr, (char *)&length, sizeof(length)) ||
+      copyout(p->mm->root, p->mm->sz, headaddr, (char *)&head, sizeof(head)))
+    return -14;
+  return 0;
+}
+
 void
 kexit(int status)
 {
@@ -985,6 +1029,7 @@ kexit(int status)
   release(&p->lock);wakeup(g);release(&wait_lock);
 
   p->set_child_tid=0;
+  linux_robust_exit(p, proc_tid(p));
   linux_clear_child_tid(p);
   if(mm_live_put(p->mm)) {
     if(linux_mmap_clear(p,1)<0) {

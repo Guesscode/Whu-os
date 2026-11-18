@@ -294,9 +294,129 @@ static void clear_test(void)
  CHECK(__atomic_load_n(&a->value,__ATOMIC_ACQUIRE)==0&&a->before==0x13579bdf&&a->after==0x2468ace0);
  reap(&a->target);reap(&a->observer);CHECK(futex((word)&a->value,WAKE,1,0,0)==0);unmap(memory,1);
 }
+
+struct robust_head {word next;long offset;word pending;};
+struct robust_node {unsigned value,guard;word next;};
+struct robust_area {
+ struct job owner,release;
+ struct robust_head head;
+ struct robust_node node;
+ unsigned mode,clear,clear_guard;
+ struct robust_head peer_head;
+ struct robust_node peer_node;
+};
+static void robust_worker(word pointer)
+{
+ struct job *j=(void *)pointer;struct robust_area *a=(void *)j->address;
+ unsigned own=call(178,0,0,0,0,0,0);
+ a->head=(struct robust_head){(word)&a->node.next,-8,0};
+ a->node=(struct robust_node){own|0x80000000U,0x13579bdf,(word)&a->head};
+ if(a->mode==1){a->head.next=(word)&a->head;a->head.pending=(word)&a->node.next;}
+ if(a->mode==2)a->head.pending=(word)&a->node.next;
+ if(a->mode==3)a->node.value=0x80000000U|1;
+ if(a->mode==5)a->node.next=4;
+ if(a->mode==6)a->node.next=(word)&a->node.next;
+ if(a->mode==7)a->head.next|=1;
+ if(a->mode==9){a->head.pending=(word)&a->node.next;a->node.value=0;}
+ if(a->mode==10)a->head.offset=-(long)(1UL<<60);
+ CHECK(call(99,a->mode==4?4:(word)&a->head,24,0,0,0,0)==0);
+ if(a->mode==8)CHECK(call(99,0,24,0,0,0,0)==0);
+ a->clear=own;a->clear_guard=0x2468ace0;
+ CHECK(call(96,(word)&a->clear,0,0,0,0,0)==own);
+ __atomic_store_n(&j->ready,1,__ATOMIC_RELEASE);await(&j->go,1);quit(0);
+}
+static void robust_release(word pointer)
+{
+ struct job *j=(void *)pointer;struct robust_area *a=(void *)j->address;
+ asleep(j->parent);__atomic_store_n(&a->owner.go,1,__ATOMIC_RELEASE);quit(0);
+}
+
+static const char *robust_self;
+static void robust_exec_worker(word pointer)
+{
+ struct job *j=(void *)pointer;struct robust_area *a=(void *)j->address;
+ unsigned own=call(178,0,0,0,0,0,0);
+ word inherited=123,headlen=0;
+ CHECK(call(100,0,(word)&inherited,(word)&headlen,0,0,0)==0&&inherited==0&&headlen==24);
+ a->head=(struct robust_head){(word)&a->node.next,-8,0};
+ a->node=(struct robust_node){own|0x80000000U,0x13579bdf,(word)&a->head};
+ CHECK(call(99,(word)&a->head,24,0,0,0,0)==0);
+ __atomic_store_n(&j->ready,1,__ATOMIC_RELEASE);await(&j->go,1);
+ word registered=0,length=0;char *empty[]={0};char *bad[]={(char *)"/no-such-robust-exec",0};
+ CHECK(call(221,(word)bad[0],(word)bad,(word)empty,0,0,0)==-2);
+ CHECK(call(100,0,(word)&registered,(word)&length,0,0,0)==0&&registered==(word)&a->head);
+ CHECK(a->node.value==(own|0x80000000U));
+ char *argv[]={(char *)robust_self,(char *)"robust-after-exec",0};
+ call(221,(word)robust_self,(word)argv,(word)empty,0,0,0);CHECK(0);quit(1);
+}
+static void robust_exec_driver(word pointer)
+{
+ struct job *j=(void *)pointer;struct robust_area *a=(void *)j->address;
+ a->peer_head=(struct robust_head){(word)&a->peer_node.next,-8,0};
+ a->peer_node=(struct robust_node){(unsigned)call(178,0,0,0,0,0,0)|0x80000000U,0x13579bdf,(word)&a->peer_head};
+ CHECK(call(99,(word)&a->peer_head,24,0,0,0,0)==0);
+ word memory=map(2),*sp=(void *)(memory+2*PAGE-16);
+ sp[0]=(word)robust_exec_worker;sp[1]=pointer;
+ CHECK(futex_clone(0x10f00,(word)sp,0,0,0)>0);for(;;)yield();
+}
+static void robust_exec_tests(void)
+{
+ phase="robust-exec";word memory=map(1);struct robust_area *a=(void *)memory;
+ for(int member=0;member<2;member++){
+  memset(a,0,sizeof(*a));prepare(&a->owner,memory,0,0,0);
+  start(&a->owner,17|VM,member?robust_exec_driver:robust_exec_worker);
+  await(&a->owner.ready,1);__atomic_store_n(&a->owner.go,1,__ATOMIC_RELEASE);
+  reap(&a->owner);CHECK(a->node.value==0xc0000000U&&a->node.guard==0x13579bdf);
+  if(member)CHECK(a->peer_node.value==0xc0000000U&&a->peer_node.guard==0x13579bdf);
+ }
+ unmap(memory,1);
+}
+
+static void robust_tests(void)
+{
+ phase="robust-registration";word head=123,length=0;
+ CHECK(call(99,4,23,0,0,0,0)==-22);
+ CHECK(call(99,4,24,0,0,0,0)==0);
+ CHECK(call(100,0,(word)&head,(word)&length,0,0,0)==0&&head==4&&length==24);
+ CHECK(call(100,-1,(word)&head,(word)&length,0,0,0)==-3);
+ CHECK(call(100,0,4,(word)&length,0,0,0)==-14);
+ CHECK(call(100,0,(word)&head,4,0,0,0)==-14);
+ CHECK(call(99,0,24,0,0,0,0)==0);
+ phase="robust-owner-death";
+ word memory=map(1);struct robust_area *a=(void *)memory;
+ for(unsigned mode=0;mode<=10;mode++){
+  memset(a,0,sizeof(*a));a->mode=mode;
+  prepare(&a->owner,memory,0,0,0);start(&a->owner,17|VM,robust_worker);await(&a->owner.ready,1);
+  CHECK(call(100,a->owner.child,(word)&head,(word)&length,0,0,0)==0);
+  CHECK(length==24&&head==(mode==4?4:mode==8?0:(word)&a->head));
+  unsigned original=a->node.value;
+  if(mode<=2||mode==9){
+   prepare(&a->release,memory,0,0,0);a->release.parent=call(172,0,0,0,0,0,0);
+   start(&a->release,17|VM,robust_release);
+   struct time64 limit={3,0};
+   CHECK(futex((word)&a->node.value,WAIT,original,&limit,0)==0);
+   CHECK(a->node.value==(mode==9?0:0xc0000000U));reap(&a->release);
+  }else __atomic_store_n(&a->owner.go,1,__ATOMIC_RELEASE);
+  reap(&a->owner);
+  CHECK(a->clear==0&&a->clear_guard==0x2468ace0&&a->node.guard==0x13579bdf);
+  CHECK(a->node.value==((mode<=2||mode==5||mode==6)?0xc0000000U:original));
+ }
+ // Each fork starts without its parent's robust registration, including VM clones.
+ phase="robust-fork-reset";
+ struct robust_head own={(word)&own,-8,0};CHECK(call(99,(word)&own,24,0,0,0,0)==0);
+ long child=call(220,17,0,0,0,0,0);CHECK(child>=0);
+ if(!child){CHECK(call(100,0,(word)&head,(word)&length,0,0,0)==0&&head==0&&length==24);quit(0);}
+ int status=-1;CHECK(call(260,child,(word)&status,0,0,0,0)==child&&status==0);
+ CHECK(call(99,0,24,0,0,0,0)==0);unmap(memory,1);
+}
+
 void __attribute__((noreturn)) futex_entry(word *stack)
 {
- CHECK(stack[0]==1);word area=map(1);abi_tests(area);timeout_tests(area);queue_tests(area);requeue_tests(area);
+ robust_self=(const char *)stack[1];
+ if(stack[0]==2){
+  word head=123,length=0;CHECK(call(100,0,(word)&head,(word)&length,0,0,0)==0&&head==0&&length==24);quit(0);
+ }
+ CHECK(stack[0]==1);robust_tests();robust_exec_tests();word area=map(1);abi_tests(area);timeout_tests(area);queue_tests(area);requeue_tests(area);
  shared_and_isolation();discard_test();signal_tests(area);clear_test();unmap(area,1);
- print("linux_futextest: PASS ABI/timeouts/masks/shared/private/discard/EINTR/clear-TID/REQUEUE\n");quit(0);
+ print("linux_futextest: PASS ABI/timeouts/masks/shared/private/discard/EINTR/clear-TID/REQUEUE/robust\n");quit(0);
 }

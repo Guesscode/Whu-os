@@ -59,6 +59,8 @@
 #define LINUX_SYS_exit_group  94
 #define LINUX_SYS_set_tid_address 96
 #define LINUX_SYS_futex       98
+#define LINUX_SYS_set_robust_list 99
+#define LINUX_SYS_get_robust_list 100
 #define LINUX_SYS_nanosleep   101
 #define LINUX_SYS_clock_gettime 113
 #define LINUX_SYS_clock_nanosleep 115

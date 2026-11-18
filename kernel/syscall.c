@@ -7,6 +7,10 @@
 #include "linux_poll.h"
 #include "syscall.h"
 #include "defs.h"
+#include "futex.h"
+
+extern uint64 sys_linux_set_robust_list(void);
+extern uint64 sys_linux_get_robust_list(void);
 
 // Fetch the uint64 at addr from the current process.
 int
@@ -242,6 +246,8 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_exit_group] = sys_linux_exit_group,
   [LINUX_SYS_set_tid_address] = sys_linux_set_tid_address,
   [LINUX_SYS_futex] = sys_linux_futex,
+  [LINUX_SYS_set_robust_list] = sys_linux_set_robust_list,
+  [LINUX_SYS_get_robust_list] = sys_linux_get_robust_list,
   [LINUX_SYS_getpid] = sys_linux_getpid,
   [LINUX_SYS_getppid] = sys_linux_getppid,
   [LINUX_SYS_gettid] = sys_linux_gettid,
