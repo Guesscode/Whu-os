@@ -1,0 +1,91 @@
+#ifndef WHU_LWEXT4_NAMESPACE_H
+#define WHU_LWEXT4_NAMESPACE_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "volume.h"
+
+struct whu_lwext4_dirent {
+  uint32_t inode;
+  uint8_t type;
+  uint8_t name_length;
+  char name[256];
+};
+struct whu_lwext4_dir;
+
+#define WHU_LWEXT4_RENAME_NOREPLACE 1U
+
+/* Validates that path stays below the mounted root and within lwext4's
+ * supported component length (254 bytes in the pinned path walker). */
+int whu_lwext4_path_validate(const struct whu_lwext4_volume *volume,
+                             const char *path);
+
+#define WHU_LWEXT4_STAT_INO   (1U << 0)
+#define WHU_LWEXT4_STAT_SIZE  (1U << 1)
+#define WHU_LWEXT4_STAT_MODE  (1U << 2)
+#define WHU_LWEXT4_STAT_UID   (1U << 3)
+#define WHU_LWEXT4_STAT_GID   (1U << 4)
+#define WHU_LWEXT4_STAT_ATIME (1U << 5)
+#define WHU_LWEXT4_STAT_MTIME (1U << 6)
+#define WHU_LWEXT4_STAT_CTIME (1U << 7)
+#define WHU_LWEXT4_STAT_NLINK (1U << 8)
+#define WHU_LWEXT4_STAT_BLOCKS (1U << 9)
+
+/* Backend metadata only; this is not the Linux userspace stat ABI. */
+struct whu_lwext4_stat {
+  uint64_t inode;
+  uint64_t size;
+  uint64_t blocks;
+  uint32_t mode, uid, gid;
+  uint32_t nlink;
+  uint64_t atime, mtime, ctime;
+  uint32_t atime_nsec, mtime_nsec, ctime_nsec;
+  uint32_t valid;
+};
+
+struct whu_lwext4_statfs {
+  /* Counts use ext4 filesystem blocks; block_size is bytes per block. */
+  uint64_t blocks, blocks_free;
+  /* Inodes are individual entries; these are not byte counts. */
+  uint32_t files, files_free, block_size;
+};
+
+int whu_lwext4_unlink(struct whu_lwext4_volume *volume, const char *path);
+int whu_lwext4_create_file(struct whu_lwext4_volume *volume, const char *path,
+                           uint32_t mode);
+int whu_lwext4_lookup(struct whu_lwext4_volume *volume, const char *path,
+                      uint32_t *inode, uint32_t *mode);
+int whu_lwext4_mkdir(struct whu_lwext4_volume *volume, const char *path);
+int whu_lwext4_rmdir(struct whu_lwext4_volume *volume, const char *path);
+int whu_lwext4_rename(struct whu_lwext4_volume *volume, const char *old_path,
+                      const char *new_path);
+int whu_lwext4_rename2(struct whu_lwext4_volume *volume, const char *old_path,
+                       const char *new_path, unsigned flags);
+int whu_lwext4_link(struct whu_lwext4_volume *volume, const char *old_path,
+                    const char *new_path);
+int whu_lwext4_symlink(struct whu_lwext4_volume *volume, const char *target,
+                       const char *path);
+int whu_lwext4_readlink(struct whu_lwext4_volume *volume, const char *path,
+                        char *buffer, size_t capacity, size_t *length);
+/* cookie is the next lwext4 directory byte offset; returns 1 entry, 0 EOF. */
+int whu_lwext4_readdir(struct whu_lwext4_volume *volume, const char *path,
+                       uint64_t *cookie, struct whu_lwext4_dirent *entry);
+int whu_lwext4_dir_open(struct whu_lwext4_volume *volume, const char *path,
+                        struct whu_lwext4_dir **out);
+int whu_lwext4_dir_read(struct whu_lwext4_dir *directory, uint64_t *cookie,
+                        struct whu_lwext4_dirent *entry);
+int whu_lwext4_dir_close(struct whu_lwext4_dir *directory);
+int whu_lwext4_stat_path(struct whu_lwext4_volume *volume, const char *path,
+                         struct whu_lwext4_stat *stat);
+int whu_lwext4_statfs(struct whu_lwext4_volume *volume,
+                      struct whu_lwext4_statfs *statfs);
+int whu_lwext4_chmod(struct whu_lwext4_volume *volume, const char *path,
+                     uint32_t mode);
+int whu_lwext4_chown(struct whu_lwext4_volume *volume, const char *path,
+                     uint32_t uid, uint32_t gid);
+int whu_lwext4_set_times(struct whu_lwext4_volume *volume, const char *path,
+                         uint64_t atime, uint32_t atime_nsec,
+                         uint64_t mtime, uint32_t mtime_nsec,
+                         uint64_t ctime, uint32_t ctime_nsec);
+
+#endif
