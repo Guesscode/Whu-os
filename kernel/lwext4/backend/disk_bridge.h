@@ -1,0 +1,19 @@
+#ifndef WHU_LWEXT4_DISK_BRIDGE_H
+#define WHU_LWEXT4_DISK_BRIDGE_H
+
+#include "blockdev.h"
+#include "../../disk.h"
+
+struct whu_lwext4_disk_bridge {
+  uint minor;
+  uint64 capacity_bytes;
+  struct whu_lwext4_sector_ops sector_ops;
+};
+
+/* Bind the existing kernel byte-oriented disk API to lwext4's sector API.
+ * Initialization validates the minor, capacity, sector geometry, and write
+ * permission before the caller attempts to mount a filesystem. */
+int whu_lwext4_disk_bridge_init(struct whu_lwext4_disk_bridge *bridge,
+                                uint minor);
+
+#endif
