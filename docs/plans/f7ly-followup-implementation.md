@@ -225,7 +225,13 @@ I最新两版串行完整均718/868、旧S原身份零回退；未改内核/原5
 当前PR #8初始切片已有WAIT/WAKE/BITSET及clear-TID唤醒，专项结果见本页剩余PR批次；
 C250完整平台存在旧PASS回退；用户批准的最小REQUEUE3/131现已在D250实现，
 双架构专项、原条件变量窄测及完整平台约定验收已完成；交付`5021055`已合入`xv6-test`。
-robust、内部取消信号、libcbench诊断与lwext4合作方案已审阅确认，按[两线分工与检查点](next-stage-linux-compatibility.md)推进，当前尚未实施；
+robust、内部取消信号、libcbench诊断与lwext4合作方案已审阅确认，按[两线分工与检查点](next-stage-linux-compatibility.md)推进。
+P3.2/P3.3约定实现与专项已完成，P3.4原四组合回归已完成并保留glibc动态TLS/取消等缺口；
+本批完整libctest786/868、相对E73零旧PASS回退50增益，产品入口19/19，见测试表E74。
+PR #9独立lwext4后端已合并但未接入产品；libcbench仍未运行。64项VMA及只读盘等待修复与规定回归已在E75完成：788/868、公开入口19/19。
+用户批准的源码展开资源已按合作计划第12节接线，E76完整平台792/868，较E75的1252原身份及评分断言零回退、4增益。
+每架构static/dynamic取消点仍在原非阻塞join断言FAIL，双架构原ELF Linux-user9.2.1参考亦复现，完整P3总门槛未满足。
+不改官方盘/库/断言或延迟clear-TID迫使通过；下一步保留P3断言边界，不自动转P4或性能阶段。最终同源规定回归见测试表E76。
 以下完整P3总门槛不因本次小范围增补而降低。
 
 主要文件：新增有实际调用者的 futex 模块，`kernel/syscall.*`、`sysproc.c`、
