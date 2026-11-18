@@ -4,6 +4,7 @@
 #include "types.h"
 
 #define LINUX_NSIG 64
+#define LINUX_INTERNAL_SIGNAL_MAX 33 // libc-directed 32/33; no realtime queue.
 #define LINUX_SIGKILL 9
 #define LINUX_SIGSEGV 11
 #define LINUX_SIGPIPE 13

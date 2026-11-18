@@ -15,8 +15,10 @@
 #define SIGNAL_USER_TOP SIGTRAMP
 #define SS_DISABLE 2
 
-// 固定映像只实现普通信号；实时信号不能用一个 pending 位冒充排队语义。
+// Ordinary signals and libc-reserved directed 32/33 coalesce. Public realtime
+// queues and process-directed realtime sends remain unsupported.
 #define LAST_ORDINARY_SIGNAL 31
+#define LAST_SUPPORTED_SIGNAL LINUX_INTERNAL_SIGNAL_MAX
 
 struct signal_stack {
   uint64 sp;
@@ -170,7 +172,7 @@ pending_locked(struct proc *p)
   acquire(&p->group->sig_lock);
   uint64 ready = (p->signals.pending | p->group->pending) & ~p->signals.blocked;
   release(&p->group->sig_lock);
-  for (int sig = 1; sig <= LAST_ORDINARY_SIGNAL; sig++)
+  for (int sig = 1; sig <= LAST_SUPPORTED_SIGNAL; sig++)
     if ((ready & SIGNAL_BIT(sig)) && !ignored(&p->signals, sig))
       return 1;
   return 0;
@@ -188,7 +190,7 @@ claim_pending_locked(struct proc *p, uint64 wanted)
                                 SIGNAL_BIT(8) | SIGNAL_BIT(11) | SIGNAL_BIT(31));
   if (ready & SIGNAL_BIT(LINUX_SIGKILL)) ready = SIGNAL_BIT(LINUX_SIGKILL);
   else if (synchronous) ready = synchronous;
-  for (int sig = 1; sig <= LAST_ORDINARY_SIGNAL; sig++) {
+  for (int sig = 1; sig <= LAST_SUPPORTED_SIGNAL; sig++) {
     uint64 bit = SIGNAL_BIT(sig);
     if (!(ready & bit)) continue;
     if (!(p->signals.pending & bit)) {
@@ -316,7 +318,7 @@ linux_signal_can_queue_locked(struct proc *p, int sig)
 {
   if (sig < 1 || sig > LINUX_NSIG)
     return -22;
-  if (sig > LAST_ORDINARY_SIGNAL)
+  if (sig > LAST_SUPPORTED_SIGNAL)
     return -95;
   if (p->state == UNUSED || p->state == USED)
     return -3;
@@ -413,7 +415,7 @@ linux_signal_notify_parent(struct proc *child, int code, int status)
 void
 linux_signal_force(struct proc *p, int sig, int code, uint64 address)
 {
-  if (sig < 1 || sig > LAST_ORDINARY_SIGNAL)
+  if (sig < 1 || sig > LAST_SUPPORTED_SIGNAL)
     return;
   proc_signal_lock();
   acquire(&p->lock);
@@ -719,7 +721,7 @@ sys_linux_rt_sigtimedwait(void)
                                   SIGNAL_BIT(8) | SIGNAL_BIT(11) | SIGNAL_BIT(31));
     if (synchronous) ready = synchronous;
     int sig = 0;
-    for (int n = 1; n <= LAST_ORDINARY_SIGNAL; n++)
+    for (int n = 1; n <= LAST_SUPPORTED_SIGNAL; n++)
       if (ready & SIGNAL_BIT(n)) { sig = n; break; }
     if (sig) {
       struct linux_signal_info pending = p->signals.info[sig - 1];
@@ -804,7 +806,7 @@ linux_signal_futex_stop(struct proc *p)
     struct linux_signals *s = &p->signals;
     uint64 ready = claim_pending_locked(p, ~s->blocked);
     int sig = 0;
-    for (int n = 1; n <= LAST_ORDINARY_SIGNAL; n++)
+    for (int n = 1; n <= LAST_SUPPORTED_SIGNAL; n++)
       if (ready & SIGNAL_BIT(n)) { sig = n; break; }
     if (!sig) {
       release(&p->lock);
@@ -856,7 +858,7 @@ linux_signal_deliver(struct proc *p)
     if (ready & SIGNAL_BIT(LINUX_SIGKILL))
       sig = LINUX_SIGKILL;
     else
-      for (int n = 1; n <= LAST_ORDINARY_SIGNAL; n++)
+      for (int n = 1; n <= LAST_SUPPORTED_SIGNAL; n++)
         if (ready & SIGNAL_BIT(n)) {
           sig = n;
           break;
@@ -980,7 +982,7 @@ sys_linux_rt_sigaction(void)
   if (sig < 1 || sig > LINUX_NSIG || size != 8 ||
       (newaddr && (sig == LINUX_SIGKILL || sig == LINUX_SIGSTOP)))
     return -22;
-  if (newaddr && sig > LAST_ORDINARY_SIGNAL)
+  if (newaddr && sig > LAST_SUPPORTED_SIGNAL)
     return -95;
   struct proc *p = myproc();
   struct linux_sigaction action = {0}, old;
@@ -1154,7 +1156,7 @@ sys_linux_tkill(void)
   int tid, sig;
   argint(0, &tid); argint(1, &sig);
   if (tid <= 0 || sig < 0 || sig > LINUX_NSIG) return -22;
-  if (sig > LAST_ORDINARY_SIGNAL) return -95;
+  if (sig > LAST_SUPPORTED_SIGNAL) return -95;
   return linux_tkill(0, tid, sig);
 }
 
@@ -1164,6 +1166,6 @@ sys_linux_tgkill(void)
   int tgid, tid, sig;
   argint(0, &tgid); argint(1, &tid); argint(2, &sig);
   if (tgid <= 0 || tid <= 0 || sig < 0 || sig > LINUX_NSIG) return -22;
-  if (sig > LAST_ORDINARY_SIGNAL) return -95;
+  if (sig > LAST_SUPPORTED_SIGNAL) return -95;
   return linux_tkill(tgid, tid, sig);
 }

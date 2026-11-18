@@ -584,6 +584,8 @@ static void signal_driver(word pointer)
   struct signal_action action={(word)signal_handler,4,0};
   CHECK(call(134,10,(word)&action,0,8,0,0)==0);
   CHECK(call(134,12,(word)&action,0,8,0,0)==0);
+  CHECK(call(134,32,(word)&action,0,8,0,0)==0);
+  CHECK(call(134,33,(word)&action,0,8,0,0)==0);
   signal_mask((1UL<<9)|(1UL<<11));
   CHECK(call(96,(word)&job->leader_clear.value,0,0,0,0,0)==tid());
   long member=start(pthread_flags(0,1),job->area+5*PAGE,signal_member,pointer,
@@ -621,14 +623,21 @@ static void signal_case(int kill_stopped)
   CHECK(call(131,group+100000,member,0,0,0,0)==-3);
   CHECK(call(130,member+100000,0,0,0,0,0)==-3);
   CHECK(call(131,group,member,0,0,0,0)==0);
-  CHECK(call(130,member,32,0,0,0,0)==-95 && call(131,group,member,33,0,0,0)==-95);
+  CHECK(call(130,member,34,0,0,0,0)==-95 && call(131,group,member,35,0,0,0)==-95);
   struct signal_action internal={(word)signal_handler,4,0};
-  CHECK(call(134,32,(word)&internal,0,8,0,0)==-95);
+  CHECK(call(134,34,(word)&internal,0,8,0,0)==-95);
   job->expected_sender=group;
   sendword(job->command[1][1],22);CHECK(receive(job->events[0])==211);
   CHECK(job->count[0]==1 && job->count[1]==2);
   sendword(job->command[0][1],23);pair_events(job->events[0],100,212);
   CHECK(job->count[0]==2 && job->last_signal[0]==12 && job->count[1]==2);
+  // Reserved libc signals retain real directed SI_TKILL sender identity.
+  job->expected_sender=pid();job->expected_code=-6;
+  CHECK(call(130,member,32,0,0,0,0)==0 && receive(job->events[0])==101);
+  CHECK(job->last_signal[1]==32);
+  CHECK(call(131,group,member,33,0,0,0)==0 && receive(job->events[0])==101);
+  CHECK(job->last_signal[1]==33);
+  CHECK(call(129,group,32,0,0,0,0)==-95);
   CHECK(call(129,group,19,0,0,0,0)==0);
   CHECK(signal_wait(group,2)==((19<<8)|0x7f));
   CHECK(call(260,group,0,3,0,0,0)==0);

@@ -1243,7 +1243,7 @@ int
 linux_tkill(int tgid,int tid,int sig)
 {
   if(tgid<0 || tid<=0 || sig<0 || sig>LINUX_NSIG)return -22;
-  if(sig>=32)return -95;
+  if(sig>LINUX_INTERNAL_SIGNAL_MAX)return -95;
   acquire(&wait_lock);
   struct proc *target=0;
   for(struct proc *p=proc;p<proc+NPROC;p++) {

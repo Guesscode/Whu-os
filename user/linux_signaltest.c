@@ -362,7 +362,17 @@ static void error_tests(void)
   CHECK(action(0,&a,0)==-22 && action(65,&a,0)==-22);
   CHECK(action(9,&a,0)==-22 && action(19,&a,0)==-22);
   for(int sig=32;sig<=64;sig++) {
-    CHECK(send(pid(),sig)==-95 && action(sig,&a,0)==-95);
+    CHECK(send(pid(),sig)==-95); // Process-directed realtime still unsupported.
+    CHECK(action(sig,&a,0)==(sig<=33?0:-95));
+  }
+  for(int sig=32;sig<=33;sig++) {
+    word blocked=BIT(sig),pending=0;int before=count;
+    CHECK(call(135,0,(word)&blocked,0,8,0,0)==0);
+    long own=call(178,0,0,0,0,0,0);
+    CHECK(call(131,pid(),own,sig,0,0,0)==0 && count==before);
+    CHECK(call(136,(word)&pending,8,0,0,0,0)==0 && (pending&blocked));
+    CHECK(call(135,1,(word)&blocked,0,8,0,0)==0);
+    CHECK(count==before+1 && last_signal==sig);
   }
   CHECK(call(134,USR1,~0UL,0,8,0,0)==-14);
   CHECK(call(134,USR1,(word)&a,0,16,0,0)==-22);
