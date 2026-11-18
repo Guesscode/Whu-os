@@ -1,28 +1,34 @@
 # 官方测试集最新通过情况
 
-维护日期：2026-11-17（Asia/Shanghai）；最近内核实测：2026-11-17。
+维护日期：2026-11-19（Asia/Shanghai）；最近产品实测：2026-11-19。
 用户确认服务器与本地使用相同测试集；环境、源码绑定和原评分器仍需分别核对。
 **当前完整libctest未全通过，线上最新回执仍为587分。**
 原PR #3已在P2基线上修复并合入`xv6-test`，交付提交`aa26609`。
-最新完整实测为D250（E73）的QEMU9.2.1串行平台：736/868，132个真实FAIL保留；
-相对E71的1252个原身份及原评分断言均零退化，18个旧FAIL转PASS。每项原5秒预算保持，未拼接窄测成绩。
-本批#4/#7/#8已完成约定验收并合入`xv6-test`，交付`5021055`；完整P3、lwext4与新套件仍未实施。
+最新完整实测为P3源码展开资源候选（E76）的QEMU9.2.1串行平台：792/868，76个真实FAIL保留；
+相对E75的1252个原身份及原评分断言均零退化，4个原动态取消/退出取消身份转PASS。每项原5秒预算保持，未拼接窄测成绩。
+#4/#7/#8已合入`xv6-test`；#9独立lwext4后端已合并但未接产品。当前P3增加robust、内部定向32/33及
+原线程入口前置；E75补64项VMA与只读盘等待，E76接入源码构建的用户态展开库。
+本批实现及规定回归已完成，分段交付记录见Git历史；完整P3原身份门槛仍未满足，见下文。
 按用户要求，本轮新增验证仅使用QEMU9；10.0.2仅保留历史，不代表新源码已验证。
 历史偶发超时及LA137首轮失败的首因仍未证实；本轮未将它们改写成已修复。
 
 C250（E72）曾得到728/868但有4个条件变量旧PASS回退，因此拒绝合并。
 本轮明确批准的最小REQUEUE3/131已补齐，D250原条件变量、生命周期及完整平台均验证通过；
-C的失败整轮和工具收据保留，未用D成绩回填。robust/取消、完整pthread仍归后续P3。
+C的失败整轮和工具收据保留，未用D成绩回填。后续P3的不同快照分别见E74/E75。
+
 ## 最新本地结果
 
 RV=RISC-V，LA=LoongArch。每个组合为一架构×一libc，各套件单位不同。
 
 | 测试集 / 单位 | RV musl | RV glibc | LA musl | LA glibc | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| basic / 32程序、102原断言 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | QEMU9平台及原评分重放，E73 |
-| BusyBox / 55条原记录 | 完整55条+语义通过 | 同左 | 同左 | 同左 | E73；原评分各54/55，见下文 |
-| Lua / 9脚本 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | QEMU9平台，E73 |
-| libctest平台9.2.1 / static107+dynamic110 | 208/217 | 160/217 | 208/217 | 160/217 | E73；完整736通过/132失败/0未运行；较E71零退化、18增益 |
+| basic / 32程序、102原断言 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | QEMU9平台及原评分重放，E76 |
+| BusyBox / 55条原记录 | 完整55条+语义通过 | 同左 | 同左 | 同左 | E76；原评分各54/55，见下文 |
+| Lua / 9脚本 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | QEMU9平台，E76 |
+| libctest平台9.2.1 / static107+dynamic110 | 215/217 | 181/217 | 215/217 | 181/217 | E76；完整792通过/76失败/0未运行；较E75零退化、4增益 |
+| 历史E75平台9.2.1 / 同上 | 215/217 | 179/217 | 215/217 | 179/217 | 完整788/868；较E74零退化、2增益 |
+| 历史F3平台9.2.1 / 同上 | 215/217 | 178/217 | 215/217 | 178/217 | E74；完整786/868，较E73零退化、50增益 |
+| 历史D250平台9.2.1 / 同上 | 208/217 | 160/217 | 208/217 | 160/217 | E73；完整736/868，较E71零退化、18增益 |
 | PR #8候选C250 libctest / 同上 | 204/217 | 160/217 | 204/217 | 160/217 | E72；728通过/140失败，14增益/4旧PASS回退，未通过合并验收 |
 | 历史libctest平台10.0.2 / 同上 | 205/217 | 154/217 | 205/217 | 154/217 | E70旧快照；本轮未运行，不计D的新验收 |
 | libcbench / 1次多项基准 | 未运行 | 未运行 | 未运行 | 未运行 | — |
@@ -34,13 +40,64 @@ RV=RISC-V，LA=LoongArch。每个组合为一架构×一libc，各套件单位�
 | cyclictest / 4场景+hackbench | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | LTP / musl2820、glibc2840候选普通文件 | 未运行 | 未运行 | 未运行 | 未运行 | 候选含辅助程序，非有效用例分母 |
 
-本轮QEMU9平台两架构均1CPU/1GiB，
+本轮E76 QEMU9平台两架构均1CPU/1GiB，
 官方盘x0/原生辅助盘x1、无输入执行后关机。不同轮不拼成最好成绩。
 原shell/launcher0及harness通过不等于功能通过；本轮严格CLI保留1。
 旧独立full（E55）为QEMU10.0.2、1CPU、RV128MiB/LA256MiB，四组合为192/154/192/153，
 合691/868；本轮未重跑该独立配置，不把平台成绩回填为新独立full结果。
 
 ### 剩余失败与评分差异
+
+E76每个musl组合仍只剩socket static/dynamic两项FAIL；glibc每组合36项FAIL。
+本批新增通过为RV/LA的dynamic `pthread_cancel`与`pthread_exit_cancel`，四项均来自完整平台原runner。
+每架构P3相关只剩static/dynamic `pthread_cancel_points`，都到达原第141行
+`res == PTHREAD_CANCELED`非阻塞join断言FAIL，未再以缺展开库中止。
+双架构相同原static/dynamic ELF在QEMU-user9.2.1 Linux参考均复现同一断言；
+这支持运行库行为分类，不能替代WHU原runner通过或豁免POSIX取消点要求。
+LA dynamic取消的Linux参考另有SIGSEGV/inconclusive，不外推；WHU完整平台该身份已真实PASS。
+不延迟clear-TID、修改官方ELF或删除断言来改变此结果，完整P3原身份门槛仍未满足。
+其余socket、locale、libc和会话失败保持原分类。本地原评分重放为1452/1544：
+basic408+BusyBox216+Lua36+libctest792，较E75零退化、4增益；线上最新回执仍587分。
+
+以下E75为历史缺口与因果证据；当时的缺展开库问题已由E76源码资源接线解除，不再列作当前缺口：
+
+E75每个musl组合仍仅socket static/dynamic两项FAIL，原线程/TLS身份通过。
+glibc每组合38个FAIL，其中P3相关每架构4项：static `pthread_cancel_points`，dynamic
+`pthread_cancel_points`、`pthread_cancel`、`pthread_exit_cancel`。最终原正文逐项确认：
+三个dynamic身份都明确报告缺少libgcc_s并abort，后续取消断言尚未完成；static均在第141行
+非阻塞join的PTHREAD_CANCELED断言失败。RV还有G0历史原同ELF Linux-user参考的同一断言，
+已核对ELF/trace SHA；该参考使用QEMU-user8.2.2直接entry，不是本轮WHU测试、不计PASS。
+LA没有该同ELF参考，不能外推；宿主Linux/glibc2.39同源重编译失败另作补充。
+其余socket、locale、libc和会话失败分别保留，不能都归线程；不向盘或运行目录补工具链库。
+完整P3原身份全部通过的验收门槛未降低，仍不能标记完整P3验收完成。
+
+本轮只扩VMA至64项并将大快照移入有界页，保持32MiB上限；双架构原dynamic TLS已在完整平台转PASS。
+取消超时已追到装载libgcc前的冷lookup；每512B首轮yield在忙循环peer下放大为约100ms。
+私有同tracer、同64扇区序列A/B中，读等待合计由RV3.298秒/LA2.501秒降至约7ms，
+采用1ms短轮询后原取消从timeout转为上述明确缺库FAIL，不算新增PASS，也不宣称一般性能收益。
+原2秒设备超时与完成项校验保持。E75原评分重放1448/1544：basic408+BusyBox216+Lua36+libctest788；
+较E74身份/断言零回退、2增益。这是本地参考重放，线上最新回执仍587。
+
+E75同源验收：54条双架构1/4CPU线程/futex/信号/VM专项、4组真实ext4映射专项、
+32场景/8启动exec信号、56场景/8启动futex生命周期、公开产品入口19/19（含原生usertests、
+最高核数、负向及既有perf）均通过；两次准备分配失败共64次、读盘三类坏完成及慢可见性共10启动为
+明确标注的私有故障证据，不加入官方分母。未插桩产品341项内容/mode与归档一致。
+首个LA完整protect的NX外层超时符合固定9.2.1 PNX环境限制；首次mapping缺盘配置失败亦保留，
+补挂真实盘后的mapping和容量均通过，原normal未冒记PASS。全部新增实测只用QEMU-system9.2.1。
+
+以下F3为历史E74，保留其当时尚未闭合的诊断，不当成E75当前缺口：
+
+F3每个musl组合仅static/dynamic的socket两项FAIL，原清单中的线程、robust、取消与TLS身份通过。
+glibc每组合39项FAIL：仍有既有socket、libc断言、locale和会话差异；线程相关保留static取消点，
+dynamic取消点/取消/退出取消，以及动态TLS的dlopen失败。不能把这些都称为内核线程故障：
+原static取消点的non-blocking pthread_join断言在固定Docker的本机Linux/glibc2.39上也失败；
+该对照是同测试源码、不同架构/ELF，支持库契约差异分类，不是原RV/LA ELF的等价运行证据。
+dynamic取消点和退出取消明确报告缺libgcc_s.so.1。私有轨迹确认动态TLS的dlopen在mprotect分段
+准备处返回ENOMEM：RV已有32项VMA，LA已有31项但仍需拆分；后续64/128MiB malloc请求另受
+32MiB映射上限限制，不能倒置为dlopen首因。dynamic取消已走到创建/信号量唤醒/32处置登记，
+随后仍超时且未观察到定向32发送，首因尚未确认。原盘、库与脚本不改，未注入工具链libgcc_s。
+F3原评分重放1446/1544：basic408+BusyBox216+Lua36+libctest786；相对E73原身份与断言零退化、50增益。
+这是本地保留版本评分器重放，线上最新回执仍为587。
 
 D每个musl组合9项FAIL：static/dynamic的pthread_cancel_points、pthread_cancel、socket、
 pthread_robust_detach，以及static pthread_cancel_sem_wait。动态TLS和两模式cond_smasher
@@ -75,6 +132,41 @@ D完整原字节日志参考重放为1396/1544：basic408+BusyBox216+Lua36+libct
 首轮I的10.0.2为1376、9.2.1为1377；历史S两版均1378。各批原日志与评分分别保留。
 G1及E66两版均为1352；更早平台为10.0.2总1352、9.2.1总1351。
 各批次分别记录，均不是新线上得分。
+
+## P3源码展开资源（E76）
+
+373项产品源码及mode归档SHA256：
+`c15a72a74681e1b90bf2cb30c9aee4286c043859c49109efaf5f8f86c5624454`。
+相对E75只修改`Makefile`和`user/linux_libctest.c`，新增`user/runtime/`下32份源码/许可/清单/构建文件。
+固定GCC13.2 C unwinder离线构建，RV36864B、LA40960B，仅随linux_libctest安装到自有辅助盘；
+原盘、原脚本、runner及5秒期限不变，不使用预编译工具链库或展开stub。
+
+| 验证 | 实际结果 |
+| --- | --- |
+| 默认/选装、缓存、复现与失败恢复 | 双架构通过；损坏/缺标记重建、真实编译失败不发布成功、重试恢复 |
+| LA默认原生盘容量 | 仍余334KiB；选装launcher与展开库后余279KiB，未改变文件系统几何 |
+| 私有资源/生命周期矩阵 | 双架构1/4CPU共36项通过；含真实ENOSPC、借用、身份替换拒删与未知后代defer；不计官方分母 |
+| 完整平台与原评分 | 792/868；1252原身份及评分断言零回退、4增益；严格CLI仍退出1，真实FAIL保留 |
+| 同源专项及入口 | 54条专项、4组真实ext4映射、32场景exec/信号、56场景futex生命周期及公开入口19/19均通过 |
+
+证据根为`logs/run/p3-cancel-resource-hxa2abbt/`。构建见`candidate1-results/build-validation.json`，
+36项见`resource-negative-results/verification.json`，完整原身份和原评分见`final-comparison.json`。
+运行复用规定镜像`zhouzhouyi/os-contest:20260510`，镜像ID
+`sha256:85dec949df7cef41fd03d30c6ad69f952204540e18d2c62bced9d2e262fef12d`；全部新增客体测试仅用QEMU9.2.1。
+最终汇总见`verification.json`，原始收据见`final-results/verification.json`；373项内容/mode与归档一致，
+两架构官方盘前后SHA一致。命令及工具/资源绑定见`environment.json`、`final-driver.py`和逐项`*-command.json`。
+首轮私有inventory的旧inode宽度检查器错误保留，修正后有效结果见`candidate1-resume.log`；
+Linux-user参考单列，不计WHU通过数。该批保留原P3失败边界，不自动转入P4/lwext4公共接线。
+
+## 分段交付绑定（E77，非完整平台重跑）
+
+分段提交按各自暂存树独立取源码：robust、内部信号、映射资源及只读等待四批各完成
+双架构构建与1/4CPU对应专项；展开源码单独离线构建两架构库，大小/SHA与E76一致。
+接线批次重新source-only `make all`，双架构原musl/glibc dynamic argv均通过。
+既有`vt_reset`纯格式差异未纳入提交；发布树双架构内核全部ALLOC段的地址、属性、尺寸及字节
+与E76内核相同，证明该格式差异不影响交付代码。源码相同与二进制等价检查不冒充一次新的完整平台实跑。
+最新792/868仍只对应E76，原四个取消点FAIL及完整P3未完成状态保持。
+分批提交、暂存树、独立命令、作者及发布SHA绑定见`logs/run/whu-p3-publish-ek7_ucik/verification.json`。
 
 ## 剩余PR最终整合（E73，D250；约定验收完成、已合并）
 
@@ -148,6 +240,32 @@ C250失败整轮与后续修复结果分列，不用未来重跑回填。首次�
 `futex-exec-matrix.py`及`docker-submission.sh`，设置QEMU9只读工具卷与两个二进制路径。
 完整命令、时间、image/输入/源码散列、资源及原日志在E72收据；原生盘为独立snapshot。
 当时#5/#6已关闭为被P2替代、未Merged，#4/#7源修复已推送；其后统一整合结果见E73。
+
+## P3线程批次（E74，F3）
+
+起点`a196966`，未提交源码归档`logs/run/p3-threads-7uj311qe/final3-source.tar`，341文件及mode清单，
+SHA-256=`517872261d5e980d0fea038b82ab4322da04bdfc064fc927b261e3d9801d658b`。
+固定Docker镜像ID与QEMU9二进制SHA沿用E73所列值，并在本批实测重新核对。
+复用既有空闲容器；官方盘只读提取为核验SHA的输入副本，guest始终snapshot，前后散列相同。
+平台采用同一源码的源码构建、旧产物覆盖、双架构导出与增量散列核对，再运行原submission.py，
+保留原无输入串行清单、磁盘顺序、1CPU/1GiB和自动关机。
+原docker-submission.sh仍是新建容器入口，本轮以显式docker exec执行等价内部步骤，不宣称包装脚本已支持复用。
+
+- 非PI robust99/100、退出/exec原子owner-death、内部32/33及MAP_STACK/运行目录前置已实现。
+- 双架构1/4CPU共54条raw线程/信号/VM专项命令通过，含坏链/pending/真实唤醒、普通与非leader exec、
+  clone/退出/资源耗尽、TLS/多核并行、guard/mprotect/discard和未知flag拒绝。
+- exec/信号32场景、futex/REQUEUE/暂停56场景分别通过，各8次启动；私有插桩仅在离线副本。
+- 两架构basic各64程序、BusyBox各两组55记录、Lua各两组9脚本和libctest各434身份完整结束。
+  严格平台driver仍返回1，因为原libctest仍有82个真实FAIL；shell/launcher/lifecycle均通过。
+- 正式逐身份及原评分重放见`final3-comparison.json`；1252身份、1544原断言零退化，50增益。
+- 完整入口首次驱动误保留私有快照cwd，已中止并排除；从匹配F3的未插桩产品快照重跑后19/19通过，
+  包括双架构原生usertests、单/多核、负向、服务与原性能门槛。公开版证据在`public-entry/`，被排除现场另存。
+
+F2为补MAP_STACK和目录前置之前的完整候选，746/868、10增益、零旧PASS回退，证据另存，
+不将F3结果倒填该轮。更早的编译/旧边界断言修正也保留原日志。
+F3专项和平台证据在`logs/run/p3-threads-7uj311qe/`，原测试脚本和评分器未放宽。
+动态TLS资源诊断的原调用与RANGE-FAIL在`tls-diagnostic3-results/`、`tls-diagnostic4-results/`；
+这些是带明确source-delta的私有观察副本，未计作F3产品通过，也未更改F3整轮失败记录。
 
 ## 本轮PR #3文件同步整合（E71，快照J）
 
@@ -394,6 +512,10 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E71 | logs/run/pr3-fs-integration-OUoR35dw/verification.json：J243源码、QEMU9专项/入口、冷盘/同ELF因果负例、真实FLUSH-EIO/ENOSPC与完整平台逐身份及原评分；已合并原PR #3 |
 | E72 | logs/run/pr4-pr8-integration-u9HKu2GH/verification.json：C250完整试验及分版本专项，728/868、14增益/4条件变量旧PASS回退，合并验收未通过；后续最小REQUEUE修复另列 |
 | E73 | logs/run/pr4-pr8-integration-u9HKu2GH/verification.json：D250最小REQUEUE、公共/56生命周期/8原cond、入口19及最终736/868完整平台，1252身份/原评分零退化18增益 |
+| E74 | logs/run/p3-threads-7uj311qe/：F3 robust/内部取消、MAP_STACK与运行目录前置；54专项、32/56生命周期、产品入口19及786/868平台；final3-comparison.json为1252身份/原评分零回退50增益 |
+| E75 | logs/run/p3-completion-tl624pqm/verification.json：64VMA/页快照/无分配清理、RO等待修复；341项最终归档e537bb56…90869，54专项+4映射、32/56生命周期、入口19、64准备OOM/10 RO私有故障；788/868，1252身份与原评分零回退2增益；原取消8身份仍FAIL |
+| E76 | logs/run/p3-cancel-resource-hxa2abbt/verification.json：373项源码展开资源接线，C1离线构建/缓存/恢复、36私有资源检查、54专项/4映射、32/56生命周期及入口19/19；完整平台792/868，1252原身份和评分断言零回退4增益，原取消点4身份仍FAIL |
+| E77 | logs/run/whu-p3-publish-ek7_ucik/verification.json：分段暂存树双架构独立检查、展开库SHA及内核ALLOC等价、文档检查与发布提交绑定；非新一次完整平台实跑 |
 | E69-B/R | logs/run/p2-thread-groups-j0nrradn/B-platform-verification.json、R-platform-verification.json：保留中间平台记录；不代替最终S |
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
