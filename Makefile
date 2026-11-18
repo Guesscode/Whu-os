@@ -115,7 +115,31 @@ UPROGS := $(addprefix $(B)/user/_,$(NAMES))
 ULIB := $(addprefix $(B)/user/,ulib.o usys.o printf.o umalloc.o)
 KERNEL_HEADERS := $(shell find kernel -type f -name '*.h' | sort)
 USER_INPUTS := $(filter-out user/usys.S,$(wildcard user/*.c user/*.h user/*.S user/*.pl user/*.ld))
-FS_KEY := $(shell { printf '%s\n' '$(CC)' '$(DYN_LD)' '$(UFLAGS)' '$(LDFLAGS)' '$(NAMES)'; $(CC) -dumpfullversion; python3 scripts/mkaux.py --tool-id; sha256sum $(USER_INPUTS) $(KERNEL_HEADERS) Makefile README mkfs/mkfs.c scripts/mkaux.py mk/platform/$(PROFILE).mk; } | sha256sum | cut -c1-12)
+# The complete libctest launcher consumes a real source-built unwind library.
+# Keep it outside NAMES/UPROGS: native-program rules rewrite the ELF OSABI.
+UNWIND_FILES :=
+UNWIND_KEY :=
+ifneq ($(filter linux_libctest,$(NAMES)),)
+UNWIND_BUILDER := user/runtime/build-unwind.py
+UNWIND_SOURCE_ROOT := user/runtime/gcc-unwind
+UNWIND_INPUTS := $(shell find user/runtime -type f ! -path '*/__pycache__/*' ! -name '*.pyc' | LC_ALL=C sort)
+UNWIND_TOOL_ID := $(shell python3 $(UNWIND_BUILDER) --tool-id --profile $(PROFILE) | python3 -c 'import re,sys; value=sys.stdin.read().strip(); print(value if re.fullmatch("[0-9a-f]{64}",value) else "")')
+ifeq ($(UNWIND_TOOL_ID),)
+$(error 无法识别展开库构建工具，请在规定 Docker 环境核对 Linux GCC 和 user/runtime 源码)
+endif
+UNWIND_KEY := $(shell { printf '%s\n' '$(PROFILE)' '$(UNWIND_TOOL_ID)'; sha256sum Makefile $(UNWIND_INPUTS); } | sha256sum | cut -d' ' -f1)
+UNWIND_OUTPUT := $(B)/runtime/gcc-unwind-$(UNWIND_KEY)
+UNWIND_FILES := $(UNWIND_OUTPUT)/libgcc_s.so.1
+# The builder checks its content/ABI/tool manifest and success marker under a
+# per-output lock. A valid cached build is a true no-op; a failed or damaged
+# output is rebuilt before mkfs can consume it.
+.PHONY: unwind-runtime-check
+unwind-runtime-check:
+	python3 $(UNWIND_BUILDER) --source-root $(UNWIND_SOURCE_ROOT) --profile $(PROFILE) --output $(UNWIND_OUTPUT)
+$(UNWIND_FILES): | unwind-runtime-check
+	@test -f $@ && test -f $(UNWIND_OUTPUT)/success.json
+endif
+FS_KEY := $(shell { printf '%s\n' '$(CC)' '$(DYN_LD)' '$(UFLAGS)' '$(LDFLAGS)' '$(NAMES)' '$(UNWIND_KEY)'; $(CC) -dumpfullversion; python3 scripts/mkaux.py --tool-id; sha256sum $(USER_INPUTS) $(KERNEL_HEADERS) Makefile README mkfs/mkfs.c scripts/mkaux.py mk/platform/$(PROFILE).mk; } | sha256sum | cut -c1-12)
 NATIVE_FS_IMAGE := $(B)/native-fs-$(FS_KEY).img
 FS_IMAGE ?= $(B)/fs-$(FS_KEY).img
 # FS_IMAGE 在目标声明前展开；build 依赖在此补入。
@@ -208,9 +232,9 @@ $(B)/user/_dyninterp: $(B)/user/dyninterp.o user/dyninterp.ld
 $(B)/host/mkfs: mkfs/mkfs.c kernel/fs.h kernel/param.h
 	@mkdir -p $(@D)
 	gcc -Wno-unknown-attributes -I. -o $@ $<
-$(NATIVE_FS_IMAGE): $(B)/host/mkfs README $(UPROGS)
+$(NATIVE_FS_IMAGE): $(B)/host/mkfs README $(UPROGS) $(UNWIND_FILES)
 	@mkdir -p $(@D)
-	@test -e $@ || $(B)/host/mkfs $@ README $(UPROGS)
+	@test -e $@ || $(B)/host/mkfs $@ README $(UPROGS) $(UNWIND_FILES)
 $(FS_IMAGE): $(NATIVE_FS_IMAGE) scripts/mkaux.py
 	@mkdir -p $(@D)
 ifeq ($(origin FS_IMAGE),file)

@@ -79,7 +79,8 @@ struct stat64 {
 _Static_assert(sizeof(struct stat64)==128 &&
                __builtin_offsetof(struct stat64,mode)==16,"Linux generic stat");
 struct object {int owned,verified;word dev,ino,type;};
-struct alias_state {struct object dir,link,tmp;};
+struct alias_state {struct object dir,link,tmp,dev,shm;
+  struct object unwind_parent,unwind_dir,unwind_link;};
 static long identity(const char *path,struct stat64 *st)
 { return call(79,-100,(word)path,(word)st,0x100,0); }
 static int link_matches(const char *path,const char *expected)
@@ -103,6 +104,81 @@ static int directory_prepare(struct object *obj,const char *path,int mode)
   obj->owned=rc==0;
   return remember(obj,path,0040000);
 }
+
+// Installed source-built unwind runtime, exposed through ordinary file links.
+#define UNWIND_SOURCE "/libgcc_s.so.1"
+#if defined(__loongarch__)
+#define UNWIND_PARENT "/usr"
+#define UNWIND_DIR "/usr/lib64"
+#define UNWIND_PATH "/usr/lib64/libgcc_s.so.1"
+#define UNWIND_MACHINE 258
+#define UNWIND_ABI_MASK 0x3ffU
+#define UNWIND_ABI 0x43U
+#else
+#define UNWIND_DIR "/lib"
+#define UNWIND_PATH "/lib/libgcc_s.so.1"
+#define UNWIND_MACHINE 243
+#define UNWIND_ABI_MASK 0x7U
+#define UNWIND_ABI 0x5U
+#endif
+static unsigned int unwind_u16(const unsigned char *p)
+{ return (unsigned int)p[0] | (unsigned int)p[1]<<8; }
+static unsigned int unwind_u32(const unsigned char *p)
+{ return unwind_u16(p) | (unsigned int)unwind_u16(p+2)<<16; }
+static int unwind_source_check(void)
+{
+  struct stat64 named,opened;
+  long rc=identity(UNWIND_SOURCE,&named);
+  if(rc<0) {error("unwind-source",rc);return -1;}
+  if((named.mode&0170000)!=0100000 || named.size<64 || named.size>268*1024) {
+    error("unwind-source-type",-8);return -1;
+  }
+  long fd=call(56,-100,(word)UNWIND_SOURCE,0x80000,0,0);
+  if(fd<0) {error("unwind-source-open",fd);return -1;}
+  int failed=0;
+  rc=call(80,fd,(word)&opened,0,0,0);
+  if(rc<0) {error("unwind-source-stat",rc);failed=1;}
+  else if(opened.dev!=named.dev || opened.ino!=named.ino ||
+          (opened.mode&0170000)!=0100000 || opened.size!=named.size) {
+    error("unwind-source-identity",-17);failed=1;
+  }
+  unsigned char header[64];word used=0;
+  while(!failed && used<sizeof(header)) {
+    rc=call(63,fd,(word)(header+used),sizeof(header)-used,0,0);
+    if(rc==-4)continue;
+    if(rc<=0) {error("unwind-source-read",rc<0?rc:-8);failed=1;break;}
+    used+=rc;
+  }
+  rc=call(57,fd,0,0,0,0);
+  if(rc<0) {error("unwind-source-close",rc);failed=1;}
+  if(failed)return -1;
+  if(header[0]!=0x7f || header[1]!='E' || header[2]!='L' || header[3]!='F' ||
+     header[4]!=2 || header[5]!=1 || header[6]!=1 ||
+     (header[7]!=0 && header[7]!=3) || unwind_u16(header+16)!=3 ||
+     unwind_u16(header+18)!=UNWIND_MACHINE || unwind_u32(header+20)!=1 ||
+     (unwind_u32(header+48)&UNWIND_ABI_MASK)!=UNWIND_ABI) {
+    error("unwind-source-elf",-8);return -1;
+  }
+  return 0;
+}
+static int unwind_prepare(struct alias_state *state)
+{
+  if(!equal(libc,"glibc"))return 0;
+  if(unwind_source_check()<0)return -1;
+#ifdef UNWIND_PARENT
+  if(directory_prepare(&state->unwind_parent,UNWIND_PARENT,0755)<0)return -1;
+#endif
+  if(directory_prepare(&state->unwind_dir,UNWIND_DIR,0755)<0)return -1;
+  long rc=call(36,(word)UNWIND_SOURCE,-100,(word)UNWIND_PATH,0,0);
+  if(rc<0 && rc!=-17) {error("unwind-link-create",rc);return -1;}
+  state->unwind_link.owned=rc==0;
+  if(remember(&state->unwind_link,UNWIND_PATH,0120000)<0)return -1;
+  if(!link_matches(UNWIND_PATH,UNWIND_SOURCE)) {
+    error("unwind-link-target",-17);return -1;
+  }
+  return 0;
+}
+
 static int alias_prepare(struct alias_state *state)
 {
   if(directory_prepare(&state->dir,ALIAS_DIR,0755)<0) return -1;
@@ -112,6 +188,16 @@ static int alias_prepare(struct alias_state *state)
   if(remember(&state->link,ALIAS_PATH,0120000)<0) return -1;
   if(!link_matches(ALIAS_PATH,ALIAS_TARGET)) {error("link-target",-17);return -1;}
   return 0;
+}
+static int resources_prepare(struct alias_state *state)
+{
+  // Ordinary writable runtime directories. shm_open resolves names beneath
+  // /dev/shm; it does not require a new anonymous shared-memory model here.
+  // Use the same real filesystem, identity checks and owned-only cleanup as tmp.
+  if(directory_prepare(&state->tmp,"/tmp",0777)<0 ||
+     directory_prepare(&state->dev,"/dev",0755)<0 ||
+     directory_prepare(&state->shm,"/dev/shm",01777)<0)return -1;
+  return unwind_prepare(state);
 }
 static int remove_owned(struct object *obj,const char *path,int directory,const char *target)
 {
@@ -126,11 +212,27 @@ static int remove_owned(struct object *obj,const char *path,int directory,const 
   if(rc<0) {error("cleanup-remove",rc);return -1;}
   obj->owned=0;return 0;
 }
+
+static int unwind_cleanup(struct alias_state *state)
+{
+  // Reached only after the existing child-lifetime proof; installed source is
+  // persistent. Never remove borrowed or unverified/changed objects.
+  if(remove_owned(&state->unwind_link,UNWIND_PATH,0,UNWIND_SOURCE)<0)return -1;
+  if(remove_owned(&state->unwind_dir,UNWIND_DIR,1,0)<0)return -1;
+#ifdef UNWIND_PARENT
+  if(remove_owned(&state->unwind_parent,UNWIND_PARENT,1,0)<0)return -1;
+#endif
+  return 0;
+}
+
 static int alias_cleanup(struct alias_state *state)
 {
   int failed=remove_owned(&state->link,ALIAS_PATH,0,ALIAS_TARGET)<0;
   if(!failed && remove_owned(&state->dir,ALIAS_DIR,1,0)<0) failed=1;
+  if(unwind_cleanup(state)<0) failed=1;
   if(remove_owned(&state->tmp,"/tmp",1,0)<0) failed=1;
+  if(remove_owned(&state->shm,"/dev/shm",1,0)<0) failed=1;
+  if(remove_owned(&state->dev,"/dev",1,0)<0) failed=1;
   return failed?-1:0;
 }
 static const char *ownership(struct object *obj)
@@ -296,7 +398,7 @@ run_suite(void)
   field("path",env[0]+5);field("library_path",env[2]+16);
   field("alias",musl?ALIAS_PATH:"none");
   field("dispatcher",busybox);field("applet","ash");emit();
-  int failed=directory_prepare(&state.tmp,"/tmp",0777)<0;
+  int failed=resources_prepare(&state)<0;
   if(!failed && musl && alias_prepare(&state)<0) failed=1;
   prepared(&state,!failed,musl);
   if(!failed && shell_prepare(&shell,busybox)<0) failed=1;
@@ -359,7 +461,7 @@ void __attribute__((noreturn)) libctest_entry(word *stack)
   field("alias",alias?ALIAS_PATH:"none");emit();
   // All selected invocations receive the same real temporary directory. This
   // is runtime preparation, not a per-test success branch or a kernel alias.
-  int failed=directory_prepare(&state.tmp,"/tmp",0777)<0;
+  int failed=resources_prepare(&state)<0;
   if(!failed && alias && alias_prepare(&state)<0) failed=1;
   prepared(&state,!failed,alias);
   int pipes[2]={-1,-1},raw=-1,children=0;

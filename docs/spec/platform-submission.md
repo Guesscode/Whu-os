@@ -20,6 +20,15 @@
 源码无需 `.git` 或其他隐藏目录，不提交预编译二进制。`make build` 继续输出
 `build/<profile>/` 的交互模式，进入 shell，保留已有开发测试入口。
 
+安装`linux_libctest`时（包含`make all`）同时从`user/runtime/gcc-unwind/`固定上游源码
+离线构建真实C展开资源，作为独立mkfs输入放入原生p1的`/libgcc_s.so.1`。
+默认未安装该launcher的交互盘不新增该依赖；四个导出产物和分区几何保持不变。
+编译使用独立Linux GCC用户ABI参数（RV/LA均lp64d），不经过原生程序改ELF OSABI的规则。
+源码/许可、构建脚本、实际工具及ABI摘要纳入缓存身份；失败或损坏缓存不得被mkfs消费。
+该资源只提供GCC C展开/personality接口，不宣称完整算术libgcc或C++运行库；来源与许可见
+[固定源码清单](../../user/runtime/gcc-unwind/SOURCE.json)。本轮新资源的最终实测仍查状态表。
+
+
 LA 辅助盘名称按用户提供的平台示例使用 `disk-la.img`。重新提交时应在实际 QEMU
 日志确认平台收集了第二块盘；不能只上传内核而遗漏构建生成的辅助盘。
 
@@ -61,6 +70,11 @@ contest: end /musl/basic/brk exit=0
 最后由`linux_libctest <libc> suite`执行各组原`libctest_testcode.sh`，通过同libc的
 `busybox ash`执行原run-static.sh→run-dynamic.sh（107+110次），实际dispatcher/applet写入
 协议。LA盘内`sh`选hush且无无shebang回退，不能用它的零退出或其他架构成绩填补未运行。
+glibc族调用统一预检持久根库的文件身份、ELF架构及ABI，并准备默认搜索路径的普通链接：
+RV为`/lib/libgcc_s.so.1`，LA为`/usr/lib64/libgcc_s.so.1`，都指向`/libgcc_s.so.1`。
+错误资源不启动原程序；正确已有对象只借用，自建对象在子代闭合后按身份核对逆序清理，
+持久根库始终保留。身份被替换时拒删；未知活后代仍defer，不新增自动补清理队列。
+该namespace合同限当前私有单工作负载VM，不承诺与任意外部重命名竞争时的原子删除。
 完整组watchdog为1800秒，原runtest每项5秒不变。启动门闩保证watchdog先建立再运行launcher；
 完整组使用有界多轮/proc快照确认新增后代已经退出/成为已关闭资源的Z，遇活任务、
 读取失败、容量上限或未稳定即defer并中止剩余提交，不沿用固定五项的继承fd假设。
