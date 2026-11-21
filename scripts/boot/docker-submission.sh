@@ -5,6 +5,9 @@ if [[ $# != 2 ]]; then
   echo "用法: $0 <RV官方盘> <LA官方盘>" >&2; exit 2
 fi
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+if [[ -n ${DOCKER_REUSE_CONTAINER:-} ]]; then
+  exec python3 "$root/scripts/boot/docker-validation-reuse.py" submission "$@"
+fi
 rv_disk=$(realpath -e -- "$1")
 la_disk=$(realpath -e -- "$2")
 for disk in "$rv_disk" "$la_disk"; do
