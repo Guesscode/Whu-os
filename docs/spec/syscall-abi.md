@@ -74,7 +74,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 非PI robust99/100已在P3接入，登记、查询及退出清理边界见下文。
 未实现入口仍返回ENOSYS；basic验证器允许loader探测日志不代表对应能力存在。
 
-### futex 初始切片（D250历史边界）
+### futex 初始切片
 
 实现为`kernel/futex.c/.h`，D250交付时支持WAIT=0、WAKE=1、REQUEUE=3、
 WAIT_BITSET=9、WAKE_BITSET=10，均支持PRIVATE128。CLOCK_REALTIME256仅用于
