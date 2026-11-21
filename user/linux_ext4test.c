@@ -58,7 +58,7 @@ static void verify(long fd,word offset,word n)
 static void persistence(int writing)
 {
   long fd=openfile(POINT "/persist.bin",writing?0x242:0);CHECK(fd>=0);
-  if(writing){fill(0,sizeof(data));CHECK(call(64,fd,(word)data,sizeof(data),0,0,0)==sizeof(data));CHECK(call(82,fd,0,0,0,0,0)==0);}
+  if(writing){fill(0,sizeof(data));CHECK(call(64,fd,(word)data,sizeof(data),0,0,0)==sizeof(data));CHECK(call(81,0,0,0,0,0,0)==0);}
   verify(fd,0,sizeof(data));closefile(fd);
 }
 static void temporary_file(void)
@@ -92,7 +92,11 @@ static void temporary_file(void)
   CHECK(call(67,fd,memory+PAGE-4,8,0,0,0)==4);
   CHECK(call(68,fd,memory+PAGE-4,8,0,0,0)==4);
   CHECK(call(215,memory,2*PAGE,0,0,0,0)==0);
-  CHECK(call(222,0,PAGE,1,2,fd,0)==(word)-95);
+  word map=call(222,0,PAGE,3,2,fd,0);CHECK(map<(word)-4095);
+  CHECK(*(volatile unsigned char*)map==pattern(0));*(volatile char*)map=99;
+  verify(fd,0,1);CHECK(call(46,fd,0,0,0,0,0)==-16);
+  CHECK(call(222,0,PAGE,3,1,fd,0)==(word)-95);
+  CHECK(call(215,map,PAGE,0,0,0,0)==0);
   CHECK(call(46,fd,2*PAGE+37,0,0,0,0)==0 && seek(fd,0,1)==5000000);
   CHECK(call(46,fd,3*PAGE,0,0,0,0)==0);
   CHECK(call(67,fd,(word)buffer,100,2*PAGE+37,0,0)==100);
@@ -169,14 +173,72 @@ static void exhaustion(void)
   struct space64 after=space(fd);CHECK(after.bfree==before.bfree);
   CHECK(seek(fd,0,0)==0 && call(64,fd,(word)"ok",2,0,0,0)==2);closefile(fd);CHECK(removefile(POINT "/fill",0)==0);
 }
+static void exec_tests(void)
+{
+  const char *path=POINT "/executable";
+  long from=openfile("/linux_ext4test",0),to=call(56,-100,(word)path,0xc2,0755,0,0);CHECK(from>=0 && to>=0);
+  long n;while((n=call(63,from,(word)buffer,sizeof(buffer),0,0,0))>0)CHECK(call(64,to,(word)buffer,n,0,0,0)==n);
+  CHECK(n==0);closefile(from);
+  char *args[]={"ext4-exec","exec-pin",0},*env[]={0};
+  CHECK(call(221,(word)path,(word)args,(word)env,0,0,0)==-26);closefile(to);
+  long child=call(220,17,0,0,0,0,0);CHECK(child>=0);
+  if(!child){call(221,(word)path,(word)args,(word)env,0,0,0);quit(127);}
+  int status=-1;CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0);
+  CHECK(openfile(path,0)==-2);
+  print("linux_ext4test: exec/ETXTBSY/unlink/proc-exe/pin release PASS\n");
+}
+static void mapping_tests(void)
+{
+  const char *path=POINT "/mapping";
+  long fd=openfile(path,0xc2);CHECK(fd>=0);
+  fill(0,sizeof(data));CHECK(call(64,fd,(word)data,sizeof(data),0,0,0)==sizeof(data));
+  word p=call(222,0,2*PAGE,3,2,fd,0);CHECK(p<(word)-4095);
+  word tail=call(222,0,3*PAGE,1,2,fd,0);CHECK(tail<(word)-4095);
+  CHECK(call(64,1,tail+2*PAGE,1,0,0,0)==-14);
+  long bus=call(220,17,0,0,0,0,0);CHECK(bus>=0);
+  if(!bus){volatile char byte=*(volatile char*)(tail+2*PAGE);(void)byte;quit(99);}
+  int bus_status=-1;CHECK(call(260,bus,(word)&bus_status,0,0,0,0)==bus && bus_status==7);
+  CHECK(call(226,tail+2*PAGE,PAGE,0,0,0,0)==0 && call(226,tail+2*PAGE,PAGE,1,0,0,0)==0);
+  CHECK(call(46,fd,4*PAGE,0,0,0,0)==-16 && call(68,fd,(word)"x",1,2*PAGE,0,0)==-16);
+  long append=openfile(path,0x402);CHECK(append>=0);
+  CHECK(call(64,append,(word)"x",1,0,0,0)==-16);closefile(append);
+  CHECK(call(215,tail,3*PAGE,0,0,0,0)==0 && call(46,fd,3*PAGE,0,0,0,0)==0);
+  CHECK(call(46,fd,2*PAGE,0,0,0,0)==0);
+  CHECK(call(46,fd,0,0,0,0,0)==-16 && call(222,0,PAGE,3,1,fd,0)==(word)-95);
+  CHECK(*(volatile unsigned char*)p==pattern(0));*(volatile char*)p=31;verify(fd,0,1);
+  CHECK(call(226,p+PAGE,PAGE,1,0,0,0)==0);
+  closefile(fd);CHECK(removefile(path,0)==0 && unmount()==-16);
+  long child=call(220,17,0,0,0,0,0);CHECK(child>=0);
+  if(!child){CHECK(*(volatile char*)p==31);*(volatile char*)p=37;quit(0);}
+  int status=-1;CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0 && *(volatile char*)p==31);
+  CHECK(call(215,p,PAGE,0,0,0,0)==0 && unmount()==-16);
+  CHECK(call(215,p+PAGE,PAGE,0,0,0,0)==0);
+  fd=openfile(path,0xc2);CHECK(fd>=0 && call(46,fd,0,0,0,0,0)==0);closefile(fd);CHECK(removefile(path,0)==0);
+  print("linux_ext4test: PRIVATE EOF/SIGBUS/size pin/source/close/unlink/fork/split/release PASS\n");
+}
 void entry(word *stack)
 {
+  if(stack[0]==2 && same((char*)stack[2],"exec-pin")) {
+    CHECK(openfile(POINT "/executable",2)==-26);
+    long fd=openfile("/proc/self/exe",0);CHECK(fd>=0);
+    CHECK(unmount()==-16 && removefile(POINT "/executable",0)==0);
+    char link[128];long n=call(78,-100,(word)"/proc/self/exe",(word)link,sizeof(link)-1,0,0);
+    CHECK(n>10);link[n]=0;CHECK(same(link,POINT "/executable (deleted)"));
+    closefile(fd);char *args[]={"ext4-proc-exec","after-proc",0},*env[]={0};
+    call(221,(word)"/proc/self/exe",(word)args,(word)env,0,0,0);quit(127);
+  }
+  if(stack[0]==2 && same((char*)stack[2],"after-proc"))quit(0);
   int verify_only=stack[0]==2 && same((char *)stack[2],"verify");
   long rc=call(34,-100,(word)POINT,0755,0,0,0);CHECK(rc==0 || rc==-17);
   long raw=openfile("/dev/vda3",2);CHECK(raw>=0);
   CHECK(call(40,(word)"/dev/vda2",(word)POINT,(word)"ext4",0,0,0)==-22);
   long marker=openfile(POINT "/covered-native-file",0x42);CHECK(marker>=0);closefile(marker);
-  CHECK(mount()==0);
+  CHECK(mount()==0);exec_tests();mapping_tests();
+  if(stack[0]==2 && same((char*)stack[2],"interfaces")){
+    CHECK(call(81,0,0,0,0,0,0)==0 && unmount()==0);closefile(raw);
+    CHECK(removefile(POINT "/covered-native-file",0)==0 && removefile(POINT,1)==0);
+    print("linux_ext4test: PASS interfaces\n");quit(0);
+  }
   CHECK(call(68,raw,(word)"x",1,0,0,0)==-16); // fd predates mount.
   CHECK(openfile(POINT "/covered-native-file",0)==-2);
   if(verify_only)persistence(0);

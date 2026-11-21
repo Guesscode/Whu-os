@@ -6,6 +6,7 @@
 #include "proc.h"
 #include "defs.h"
 #include "linux_mmap.h"
+#include "linux_shm.h"
 #include "sleeplock.h"
 #include "fs.h"
 #include "file.h"
@@ -27,6 +28,7 @@ void
 linux_mmap_init(void)
 {
   initlock(&shared.lock, "mmap index");
+  linux_shm_init();
 }
 
 // All callers hold ip->lock. It stabilizes same-inode entries after the
@@ -168,6 +170,31 @@ linux_mmap_sync_inode(struct inode *ip)
   return result;
 }
 
+int
+linux_mmap_sync_all(void)
+{
+  // Pin identities while the cache index is stable, then do sleeping I/O
+  // without its spinlock. A concurrent unmap cannot retire these inodes.
+  struct inode **inodes=(void *)kalloc();
+  if(!inodes)return -12;
+  uint count=0;
+  acquire(&shared.lock);
+  for(uint i=0;i<SHARED_PAGES;i++) {
+    struct shared_page *s=&shared.page[i];
+    if(!s->ip || !s->data || !s->may_dirty)continue;
+    uint j=0;while(j<count && inodes[j]!=s->ip)j++;
+    if(j==count)inodes[count++]=idup(s->ip);
+  }
+  release(&shared.lock);
+  int result=0;
+  for(uint i=0;i<count;i++) {
+    int rc=linux_mmap_sync_inode(inodes[i]);
+    if(!result)result=rc;
+    begin_op();iput(inodes[i]);end_op();
+  }
+  kfree(inodes);return result;
+}
+
 // VM ownership stabilizes the mapping while the inode lock stabilizes cache
 // entries. Mark before publishing writable PTEs, with no PT lock held.
 static void
@@ -187,9 +214,11 @@ mark_shared_writable(struct linux_vma *v, uint64 start, uint64 end)
 }
 
 static void
-hold_file(struct linux_vma *v)
+hold_vma(struct linux_vma *v)
 {
+  if(v->shm){linux_shm_get(v->shm);return;}
   if (!v->file) return;
+  if(v->rw_mapping)ext4_rw_mapping_get(v->rw_mapping);
   filedup(v->file);
   if (v->file->type == FD_INODE) {
     ilock(v->file->ip);
@@ -199,9 +228,11 @@ hold_file(struct linux_vma *v)
 }
 
 static void
-drop_file(struct linux_vma *v)
+drop_vma(struct linux_vma *v)
 {
+  if(v->shm){linux_shm_put(v->shm);return;}
   if (!v->file) return;
+  if(v->rw_mapping)ext4_rw_mapping_put(v->rw_mapping);
   if (v->file->type == FD_INODE) {
     ilock(v->file->ip);
     if (!v->file->ip->mmap_refs) panic("mmap inode reference");
@@ -241,7 +272,7 @@ static void
 remove_pages(pagetable_t root, struct linux_vma *v, uint64 lo, uint64 hi)
 {
   int shared_file = v->file && v->flags == LINUX_MAP_SHARED;
-  uvmunmap(root, lo, (hi - lo) / PGSIZE, !shared_file);
+  uvmunmap(root, lo, (hi - lo) / PGSIZE, !shared_file && !v->shm);
   // uvmunmap has completed TLB invalidation; the last reference may now free.
   if (shared_file) {
     ilock(v->file->ip);
@@ -308,11 +339,12 @@ linux_mmap_fault_locked(struct proc *p, uint64 address, uint access)
   return (uint64)page;
 }
 
-// ext4 is immutable in this kernel. Whole pages after its EOF are a virtual
-// mapping without a resident page; the partial final page is zero-filled.
+// Lower ext4 is immutable; writable-ext4 pins containing holes freeze size.
+// Whole pages after EOF have no resident page; the partial tail is zero-filled.
 static int
 file_eof_page(struct linux_vma *v, uint64 va)
 {
+  if(v && v->rw_mapping)return v->offset+va-v->start>=PGROUNDUP(ext4_rw_mapping_size(v->rw_mapping));
   return v && v->file && v->file->type == FD_EXT4 &&
     v->offset + va - v->start >= PGROUNDUP(v->file->ext4_inode.size);
 }
@@ -340,8 +372,8 @@ linux_mmap_hole_pages(struct mm_context *mm)
       }
       continue;
     }
-    if(!v->end || !v->file || v->file->type!=FD_EXT4)continue;
-    uint64 last=PGROUNDUP(v->file->ext4_inode.size),length=v->end-v->start;
+    if(!v->end || !v->file || (v->file->type!=FD_EXT4 && !v->rw_mapping))continue;
+    uint64 last=PGROUNDUP(v->rw_mapping?ext4_rw_mapping_size(v->rw_mapping):v->file->ext4_inode.size),length=v->end-v->start;
     uint64 backed=v->offset<last?last-v->offset:0;
     if(backed<length)pages+=(length-backed)/PGSIZE;
   }
@@ -377,7 +409,7 @@ merge_anonymous(struct proc *p)
   for(uint i=0;i<previous;i++) {
     struct linux_vma v=*linux_vma_at(t,i);
     struct linux_vma *a=count?linux_vma_at(t,count-1):0;
-    if(a && !a->file && !v.file && a->end==v.start &&
+    if(a && !a->file && !v.file && !a->shm && !v.shm && a->end==v.start &&
        a->prot==v.prot && a->flags==v.flags) {
       a->end=v.end;a->discarded|=v.discarded;
     } else *linux_vma_at(t,count++)=v;
@@ -440,12 +472,13 @@ populate(pagetable_t root, struct linux_vma *v, uint64 *prepared)
   perm |= v->prot ? PTE_U : PTE_NONE;
   for (uint64 a = v->start; a < v->end; a += PGSIZE) {
     uint64 off = v->offset + a - v->start;
-    if (file_eof_page(v, a) || (!f && !v->prot)) {
+    if (file_eof_page(v, a) || (!f && !v->prot && !v->shm)) {
       *prepared = a + PGSIZE;
       continue;
     }
     char *page;
-    if (f && v->flags == LINUX_MAP_SHARED) {
+    if(v->shm)page=linux_shm_page(v->shm,off);
+    else if (f && v->flags == LINUX_MAP_SHARED) {
       ilock(f->ip);
       page = shared_get(f->ip, off, v->prot & 2);
       iunlock(f->ip);
@@ -456,7 +489,10 @@ populate(pagetable_t root, struct linux_vma *v, uint64 *prepared)
         if (f) {
           uint n, actual = 0;
           int rc;
-          if (f->type == FD_EXT4) {
+          if(v->rw_mapping) {
+            rc=ext4_rw_mapping_read(v->rw_mapping,off,page);
+            if(rc){result=rc;kfree(page);page=0;}
+          } else if (f->type == FD_EXT4) {
             uint64 left = f->ext4_inode.size - off;
             n = left > PGSIZE ? PGSIZE : left;
             rc = ext4_ro_pread(&f->ext4_volume, &f->ext4_inode, off,
@@ -480,7 +516,7 @@ populate(pagetable_t root, struct linux_vma *v, uint64 *prepared)
     if (mappages(root, a, PGSIZE, (uint64)page, perm)) {
       if (f && v->flags == LINUX_MAP_SHARED) {
         ilock(f->ip); shared_put(f->ip, off); iunlock(f->ip);
-      } else kfree(page);
+      } else if(!v->shm)kfree(page);
       goto done;
     }
     *prepared = a + PGSIZE;
@@ -568,9 +604,9 @@ int linux_vma_table_alloc(struct linux_vma_table *v,uint slots)
   return 0;
 }
 static void hold_vmas(struct linux_vma_table *v)
-{ for(uint i=0;i<v->count;i++)hold_file(linux_vma_at(v,i)); }
+{ for(uint i=0;i<v->count;i++)hold_vma(linux_vma_at(v,i)); }
 static void put_vmas(struct linux_vma_table *v)
-{ for(uint i=0;i<v->count;i++)drop_file(linux_vma_at(v,i)); }
+{ for(uint i=0;i<v->count;i++)drop_vma(linux_vma_at(v,i)); }
 // At most two extra intervals can arise from either boundary split. Prepare
 // all order-0 pages before references/PTEs change. Old storage moves at commit.
 static int alloc_vma_snapshots(struct proc *p,struct linux_vma_table *next,struct linux_vma_table *old)
@@ -587,7 +623,7 @@ static void
 unmap_only(pagetable_t root,struct linux_vma *v,uint64 lo,uint64 hi)
 {
   int shared_file=v->file && v->flags==LINUX_MAP_SHARED;
-  uvmunmap(root,lo,(hi-lo)/PGSIZE,!shared_file);
+  uvmunmap(root,lo,(hi-lo)/PGSIZE,!shared_file && !v->shm);
 }
 static void
 release_shared(struct linux_vma *v,uint64 lo,uint64 hi)
@@ -631,7 +667,7 @@ release_all_vmas(struct proc *p)
     mm_pt_unlock(p->mm);
     if(old.end) {
       release_shared(&old,old.start,old.end);
-      drop_file(&old);
+      drop_vma(&old);
     }
   }
   mm_pt_lock(p->mm);p->mm->vma.count=0;mm_pt_unlock(p->mm);
@@ -688,7 +724,7 @@ range_vmas(struct proc *p,struct linux_vma_table *next,uint64 start,uint64 end,
 }
 static uint64
 mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
-            uint64 flags,uint64 fd,uint64 off)
+            uint64 flags,uint64 fd,uint64 off,struct linux_shm_attachment *shm)
 {
   if(!len || len>LINUX_RESERVE_LIMIT || (prot&~7UL) || off%PGSIZE ||
      off>~0UL-PGROUNDUP(len))return -22;
@@ -698,28 +734,33 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
   uint type=flags&(LINUX_MAP_PRIVATE|LINUX_MAP_SHARED);
   int anonymous=flags&LINUX_MAP_ANONYMOUS,fixed=flags&LINUX_MAP_FIXED;
   if((type!=LINUX_MAP_PRIVATE && type!=LINUX_MAP_SHARED) ||
-     (anonymous && type!=LINUX_MAP_PRIVATE) || (anonymous && (fd!=~0UL || off)))return -22;
+     (anonymous && type!=LINUX_MAP_PRIVATE && !shm) || (anonymous && (fd!=~0UL || off)))return -22;
   if(len>LINUX_MAP_LIMIT && (!anonymous || type!=LINUX_MAP_PRIVATE || prot))return -22;
   uint64 size=PGROUNDUP(len),base;
   if(fixed) {
     if(hint%PGSIZE || hint<linux_mmap_base(p) || hint>=SIGTRAMP || size>SIGTRAMP-hint)return -22;
     base=hint;
   } else {base=find_hole(p,size);if(!base)return -12;}
-  struct linux_vma v={base,base+size,off,0,prot,type|(anonymous?LINUX_MAP_ANONYMOUS:0),anonymous && !prot};
+  struct linux_vma v={.start=base,.end=base+size,.offset=off,.prot=prot,
+    .shm=shm,.flags=type|(anonymous?LINUX_MAP_ANONYMOUS:0),.discarded=anonymous && !prot && !shm};
   struct linux_vma_table next,old;
   int result=alloc_vma_snapshots(p,&next,&old),held=0;
   if(result)return result;
   result=replacement_vmas(p,&next,&v);
   if(result)goto done;
+  if(shm){linux_shm_set_start(shm,base);linux_shm_get(shm);}
   if(!anonymous) {
     struct file *f=fd<NOFILE?proc_fdget(p,(int)fd):0;
     if(!f) {result=-9;goto done;}
     int error=0;
-    if(f->type==FD_FAT || f->type==FD_PROC || f->type==FD_EXT4_RW)error=-95;
-    else if(f->type!=FD_INODE && f->type!=FD_EXT4)error=-19;
+    if(f->type==FD_FAT || f->type==FD_PROC)error=-95;
+    else if(f->type!=FD_INODE && f->type!=FD_EXT4 && f->type!=FD_EXT4_RW)error=-19;
     else if(!f->readable || (type==LINUX_MAP_SHARED && (prot&2) && !f->writable))error=-13;
     if(error) {fileclose(f);result=error;goto done;}
-    if(f->type==FD_EXT4) {
+    if(f->type==FD_EXT4_RW) {
+      if(type!=LINUX_MAP_PRIVATE)error=-95;
+      else error=ext4_rw_mapping_pin(f,off,size,&v.rw_mapping);
+    } else if(f->type==FD_EXT4) {
       if((f->ext4_inode.mode&0170000)!=0100000)error=-19;
       else if(type!=LINUX_MAP_PRIVATE)error=-95;
     } else {
@@ -734,7 +775,7 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
   }
   pagetable_t staged=uvmcreate();
   uint64 prepared=base;
-  if(!staged) {drop_file(&v);result=-12;goto done;}
+  if(!staged) {drop_vma(&v);result=-12;goto done;}
   result=populate(staged,&v,&prepared);
   if(result)goto fail;
   for(uint64 a=base;a<v.end;a+=PGSIZE) {
@@ -771,14 +812,14 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
     if(o->end && o->start<v.end && o->end>base)
       release_shared(o,o->start>base?o->start:base,o->end<v.end?o->end:v.end);
   }
-  put_vmas(&old);uvmfree(staged,0);drop_file(&v);
+  put_vmas(&old);uvmfree(staged,0);drop_vma(&v);
   if(prot&4)arch_icache_sync();
   linux_vma_table_free(&old);linux_vma_table_free(&next);
   return base;
 fail:
   if(held)put_vmas(&next);
   remove_pages(staged,&v,base,prepared);uvmfree(staged,0);
-  uvmprune(p->mm->root);drop_file(&v);
+  uvmprune(p->mm->root);drop_vma(&v);
 done:
   linux_vma_table_free(&old);linux_vma_table_free(&next);return result;
 }
@@ -786,7 +827,7 @@ uint64
 linux_mmap(struct proc *p,uint64 hint,uint64 len,uint64 prot,uint64 flags,uint64 fd,uint64 off)
 {
   int own=vm_begin(p);
-  uint64 result=mmap_locked(p,hint,len,prot,flags,fd,off);
+  uint64 result=mmap_locked(p,hint,len,prot,flags,fd,off,0);
   vm_end(p,own);return result;
 }
 int
@@ -848,6 +889,8 @@ linux_mprotect(struct proc *p,uint64 start,uint64 len,uint64 prot)
   if(result)goto done;
   for(int i=0;i<p->mm->vma.count;i++) {
     struct linux_vma *v=linux_vma_at(&p->mm->vma,i);
+    if(v->end && v->start<end && v->end>start && v->shm &&
+       (prot&~linux_shm_prot(v->shm))) {result=-13;goto done;}
     if(v->end && v->start<end && v->end>start && v->file &&
        v->flags==LINUX_MAP_SHARED && (prot&2) && !v->file->writable) {result=-13;goto done;}
   }
@@ -982,7 +1025,7 @@ linux_mmap_fork(struct proc *src,struct proc *dst)
   for(uint i=0;i<src->mm->vma.count;i++) {
     struct linux_vma *v=linux_vma_at(&src->mm->vma,i),*child=linux_vma_at(&dst->mm->vma,i);
     if(!v->end)continue;
-    *child=*v;hold_file(child);child->end=child->start;dst->mm->vma.count=i+1;
+    *child=*v;hold_vma(child);child->end=child->start;dst->mm->vma.count=i+1;
     for(uint64 va=v->start;va<v->end;va+=PGSIZE) {
       mm_pt_lock(src->mm);
       pte_t *pte=walk(src->mm->root,va,0);
@@ -993,9 +1036,10 @@ linux_mmap_fork(struct proc *src,struct proc *dst)
         if(!file_eof_page(v,va) && !anonymous_discarded(v))panic("mmap fork missing page");
         child->end+=PGSIZE;continue;
       }
-      int share=v->file && v->flags==LINUX_MAP_SHARED;
+      int share=v->shm || (v->file && v->flags==LINUX_MAP_SHARED);
       char *page;
-      if(share) {
+      if(v->shm)page=linux_shm_page(v->shm,v->offset+va-v->start);
+      else if(share) {
         ilock(v->file->ip);page=shared_get(v->file->ip,v->offset+va-v->start,v->prot&2);iunlock(v->file->ip);
       } else {
         page=kalloc();
@@ -1007,8 +1051,8 @@ linux_mmap_fork(struct proc *src,struct proc *dst)
       }
       if(!page)goto fail;
       if(mappages(dst->mm->root,va,PGSIZE,(uint64)page,flags)) {
-        if(share) {ilock(v->file->ip);shared_put(v->file->ip,v->offset+va-v->start);iunlock(v->file->ip);}
-        else kfree(page);
+        if(share && !v->shm) {ilock(v->file->ip);shared_put(v->file->ip,v->offset+va-v->start);iunlock(v->file->ip);}
+        else if(!share)kfree(page);
         goto fail;
       }
       child->end+=PGSIZE;
@@ -1027,4 +1071,42 @@ uint linux_cached_pages(void)
   for (uint i = 0; i < SHARED_PAGES; i++) if (shared.page[i].data) pages++;
   release(&shared.lock);
   return pages;
+}
+
+
+uint64 linux_shm_map(struct proc *p,struct linux_shm_attachment *shm,uint64 size,uint prot)
+{
+  int own=vm_begin(p);
+  uint64 result=mmap_locked(p,0,size,prot,LINUX_MAP_SHARED|LINUX_MAP_ANONYMOUS,~0UL,0,shm);
+  vm_end(p,own);return result;
+}
+int linux_shm_detach(struct proc *p,uint64 address)
+{
+  if(!address || address%PGSIZE || address>=SIGTRAMP)return -22;
+  int own=vm_begin(p),result=-22;
+  struct linux_shm_attachment *target=0;
+  struct linux_vma *v=find_vma(p,address);
+  if(v && v->shm && linux_shm_start(v->shm)==address)target=v->shm;
+  for(uint i=0;!target && i<p->mm->vma.count;i++) {
+    v=linux_vma_at(&p->mm->vma,i);
+    if(v->shm && linux_shm_start(v->shm)==address)target=v->shm;
+  }
+  if(!target){vm_end(p,own);return result;}
+  struct linux_vma_table next,old;
+  result=linux_vma_table_alloc(&next,p->mm->vma.count);
+  if(result){vm_end(p,own);return result;}
+  int count=0;
+  for(uint i=0;i<p->mm->vma.count;i++) {
+    v=linux_vma_at(&p->mm->vma,i);
+    if(v->shm!=target && append_vma(&next,&count,*v))panic("shmdt table capacity");
+  }
+  hold_vmas(&next);
+  mm_pt_lock(p->mm);old=p->mm->vma;
+  for(uint i=0;i<old.count;i++) {
+    v=linux_vma_at(&old,i);
+    if(v->shm==target)unmap_only(p->mm->root,v,v->start,v->end);
+  }
+  commit_vmas(p,&next);mm_pt_unlock(p->mm);
+  put_vmas(&old);linux_vma_table_free(&old);linux_vma_table_free(&next);
+  vm_end(p,own);return 0;
 }

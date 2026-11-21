@@ -22,5 +22,6 @@ struct file;
 // The backend holds its own readiness lock and does not sleep for I/O.
 int filepoll(struct file *);
 uint64 sys_linux_ppoll(void);
+uint64 sys_linux_pselect6(void);
 
 #endif

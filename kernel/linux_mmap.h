@@ -14,16 +14,21 @@
 #define LINUX_MAP_NORESERVE 0x4000 // Advisory; allocation still fails honestly on fault/OOM.
 #define LINUX_MAP_STACK 0x20000 // Linux advisory no-op; not automatic stack growth.
 struct file;
+struct linux_shm_attachment;
+struct ext4_rw_mapping;
 struct proc;
 struct mm_context;
 struct inode;
+int linux_mmap_sync_all(void);
 struct linux_vma {
   uint64 start, end, offset;
   struct file *file;
   uint prot;
   uint flags:31, discarded:1; // Anonymous demand-zero holes: DONTNEED or PROT_NONE reservation.
+  struct linux_shm_attachment *shm; // SysV attachment, independent of an OFD.
+  struct ext4_rw_mapping *rw_mapping; // Original PRIVATE source range pin.
 };
-_Static_assert(sizeof(struct linux_vma) == 40, "VMA layout stays bounded");
+_Static_assert(sizeof(struct linux_vma) == 56, "VMA layout stays bounded");
 // Tables use independent order-0 pages; no physical contiguity is required.
 struct linux_vma_table {
   struct linux_vma *page[LINUX_VMA_PAGES];

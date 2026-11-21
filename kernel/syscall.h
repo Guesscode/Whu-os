@@ -52,6 +52,8 @@
 #define LINUX_SYS_readlinkat  78
 #define LINUX_SYS_newfstatat  79
 #define LINUX_SYS_fstat       80
+#define LINUX_SYS_pselect6    72
+#define LINUX_SYS_sync        81
 #define LINUX_SYS_fsync       82
 #define LINUX_SYS_fdatasync   83
 #define LINUX_SYS_utimensat   88
@@ -84,6 +86,10 @@
 #define LINUX_SYS_getgid      176
 #define LINUX_SYS_getegid     177
 #define LINUX_SYS_gettid      178
+#define LINUX_SYS_shmget 194
+#define LINUX_SYS_shmctl 195
+#define LINUX_SYS_shmat 196
+#define LINUX_SYS_shmdt 197
 #define LINUX_SYS_brk         214
 #define LINUX_SYS_munmap      215
 #define LINUX_SYS_clone       220

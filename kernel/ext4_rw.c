@@ -15,12 +15,20 @@
 #include "lwext4/backend/alloc.h"
 #include "lwext4/backend/volume.h"
 #include "lwext4/backend/fileops.h"
+#include "lwext4/backend/object.h"
 #include "lwext4/backend/namespace.h"
 
 struct ext4_rw_handle {
   struct whu_lwext4_open *file;
   struct whu_lwext4_dir *dir;
   struct ext4_rw_stat stat;
+  uint refs;
+  int exec_pin;
+};
+struct ext4_rw_mapping {
+  struct whu_lwext4_object *object;
+  uint64 offset,length,size;
+  struct ext4_rw_mapping *next;
   uint refs;
 };
 static struct {
@@ -30,6 +38,7 @@ static struct {
   struct inode *covered;
   char path[MAXPATH],source[MAXPATH];
   struct whu_lwext4_volume volume;
+  struct ext4_rw_mapping *mappings;
 } rw;
 
 // lwext4 reenters the mount callbacks from backend operations. Ownership uses
@@ -140,7 +149,12 @@ int ext4_rw_put(struct file *f)
 {
   lock(0);int rc=0;struct ext4_rw_handle *h=f->rw_handle;
   if(!rw.refs)panic("ext4 reference");
-  if(h && !--h->refs){rc=h->file?whu_lwext4_open_put(h->file):whu_lwext4_dir_close(h->dir);kfree(h);}
+  if(h && !--h->refs){
+    if(h->exec_pin)rc=whu_lwext4_object_exec_unpin(whu_lwext4_open_object(h->file));
+    int e=h->file?whu_lwext4_open_put(h->file):whu_lwext4_dir_close(h->dir);
+    if(!rc)rc=e;
+    kfree(h);
+  }
   rw.refs--;unlock(0);return rc;
 }
 int ext4_rw_stat(struct file *f,struct ext4_rw_stat *out)
@@ -156,12 +170,74 @@ int ext4_rw_stat(struct file *f,struct ext4_rw_stat *out)
   } else *out=f->rw_stat;
   unlock(0);return rc;
 }
+int ext4_rw_exec_pin(struct file *f)
+{
+  lock(0);struct ext4_rw_handle *h=f->rw_handle;
+  struct whu_lwext4_stat st;
+  int rc=!h || !h->file?-13:whu_lwext4_stat_open(h->file,&st);
+  if(!rc && ((st.mode&0170000)!=0100000 || !(st.mode&0111)))rc=-13;
+  if(!rc && !h->exec_pin) {
+    rc=whu_lwext4_object_exec_pin(whu_lwext4_open_object(h->file));
+    if(!rc)h->exec_pin=1;
+  }
+  unlock(0);return rc;
+}
+int ext4_rw_mapping_pin(struct file *f,uint64 offset,uint64 length,struct ext4_rw_mapping **out)
+{
+  *out=0;
+  struct ext4_rw_mapping *m=(void *)kalloc();if(!m)return -12;
+  lock(0);struct ext4_rw_handle *h=f->rw_handle;struct whu_lwext4_stat st;
+  int rc=!h || !h->file?-19:whu_lwext4_stat_open(h->file,&st);
+  if(!rc && (!length || offset>~0UL-length))rc=-22;
+  if(!rc)rc=whu_lwext4_mapping_pin(h->file,offset,length,0);
+  if(!rc){
+    *m=(struct ext4_rw_mapping){.object=whu_lwext4_open_object(h->file),.offset=offset,
+      .length=length,.size=st.size,.next=rw.mappings,.refs=1};
+    rw.mappings=m;*out=m;
+  }
+  unlock(0);if(rc)kfree(m);return rc;
+}
+void ext4_rw_mapping_get(struct ext4_rw_mapping *m)
+{if(!__atomic_fetch_add(&m->refs,1,__ATOMIC_RELAXED))panic("dead ext4 mapping");}
+void ext4_rw_mapping_put(struct ext4_rw_mapping *m)
+{
+  uint old=__atomic_fetch_sub(&m->refs,1,__ATOMIC_ACQ_REL);
+  if(!old)panic("ext4 mapping underflow");
+  if(old==1){
+    lock(0);struct ext4_rw_mapping **link=&rw.mappings;
+    while(*link && *link!=m)link=&(*link)->next;
+    if(!*link)panic("ext4 mapping list");
+    *link=m->next;
+    int rc=whu_lwext4_object_mapping_unpin(m->object,m->offset,m->length,0);
+    if(rc)panic("ext4 mapping unpin");
+    unlock(0);kfree(m);
+  }
+}
+int ext4_rw_mapping_read(struct ext4_rw_mapping *m,uint64 offset,void *page)
+{size_t valid;return whu_lwext4_mapping_page_read(m->object,offset,page,PGSIZE,&valid);}
+uint64 ext4_rw_mapping_size(struct ext4_rw_mapping *m){return m->size;}
+// Pins already prevent truncation through backed ranges. EOF holes additionally
+// freeze the size: this eager slice has no sleeping file-fault/page-cache path
+// that could turn a later append into newly backed user pages. Check all open
+// aliases under the same volume lock used to publish/remove mapping pins.
+static int size_frozen(struct whu_lwext4_open *f,uint64 *size)
+{
+  struct whu_lwext4_object *object=whu_lwext4_open_object(f);
+  for(struct ext4_rw_mapping *m=rw.mappings;m;m=m->next)
+    if(m->object==object && m->offset+m->length>PGROUNDUP(m->size)){
+      *size=m->size;return 1;
+    }
+  return 0;
+}
 long ext4_rw_read_at(struct file *f,uint64 pos,void *buffer,uint n)
 { if(!f->rw_handle||!f->rw_handle->file)return -21;return whu_lwext4_read_at(f->rw_handle->file,pos,buffer,n); }
 long ext4_rw_write_at(struct file *f,uint64 pos,const void *buffer,uint n,int append,uint64 *start)
 {
   if(!f->rw_handle||!f->rw_handle->file)return -21;
   lock(0);
+  uint64 size;
+  if(n && size_frozen(f->rw_handle->file,&size) &&
+     (append || pos>size || n>size-pos)){unlock(0);return -16;}
   long rc=append?whu_lwext4_append(f->rw_handle->file,buffer,n,start):
     whu_lwext4_write_at(f->rw_handle->file,pos,buffer,n);
   // lwext4 may report zero progress as ENOSPC after a cache write failed.
@@ -172,15 +248,26 @@ long ext4_rw_write_at(struct file *f,uint64 pos,const void *buffer,uint n,int ap
 }
 int ext4_rw_truncate(struct file *f,uint64 size)
 {
-  if(f->rw_handle)return f->rw_handle->file?whu_lwext4_truncate(f->rw_handle->file,size):-21;
+  lock(0);
+  if(f->rw_handle){
+    uint64 frozen;struct whu_lwext4_open *open=f->rw_handle->file;
+    int rc=!open?-21:size_frozen(open,&frozen)&&size!=frozen?-16:whu_lwext4_truncate(open,size);
+    unlock(0);return rc;
+  }
   char internal[MAXPATH+5];struct whu_lwext4_open *open;
-  lock(0);int rc=path_locked(f->linux_path,internal);
+  int rc=path_locked(f->linux_path,internal);
   if(!rc)rc=whu_lwext4_open(&rw.volume,internal,2,&open);
-  if(!rc){rc=whu_lwext4_truncate(open,size);int e=whu_lwext4_open_put(open);if(!rc)rc=e;}
+  if(!rc){uint64 frozen;rc=size_frozen(open,&frozen)&&size!=frozen?-16:whu_lwext4_truncate(open,size);int e=whu_lwext4_open_put(open);if(!rc)rc=e;}
   unlock(0);return rc;
 }
 int ext4_rw_sync(struct file *f)
 {return f->rw_handle&&f->rw_handle->file?whu_lwext4_sync_open(f->rw_handle->file,0):whu_lwext4_volume_sync(&rw.volume);}
+int ext4_rw_sync_all(void)
+{
+  lock(0);
+  int rc=rw.active?whu_lwext4_volume_sync(&rw.volume):rw.leased?-5:0;
+  unlock(0);return rc;
+}
 int ext4_rw_space(struct ext4_rw_space *out)
 {
   struct whu_lwext4_statfs s;lock(0);

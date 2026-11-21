@@ -95,6 +95,7 @@ static int key_locked(struct mm_context *mm, uint64 address, int private,
   if (private) return 0;
   for (int i = 0; i < mm->vma.count; i++) {
     struct linux_vma *v = linux_vma_at(&mm->vma,i);
+    if(v->shm && address>=v->start && address<v->end)return -95; // SysV cross-mm futex keys are not opened yet.
     if (!v->end || address < v->start || address >= v->end ||
         !v->file || v->flags != LINUX_MAP_SHARED) continue;
     if (v->file->type != FD_INODE) return -95;

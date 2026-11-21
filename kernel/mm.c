@@ -110,7 +110,8 @@ void mm_put(struct mm_context *mm)
   if(mm->live || mm->active || mm->user_active || mm->vm_busy || mm->user_gate)
     panic("free active mm");
   for(int i=0;i<mm->vma.count;i++)
-    if(linux_vma_at(&mm->vma,i)->end || linux_vma_at(&mm->vma,i)->file)panic("free mapped mm");
+    if(linux_vma_at(&mm->vma,i)->end || linux_vma_at(&mm->vma,i)->file ||
+       linux_vma_at(&mm->vma,i)->shm || linux_vma_at(&mm->vma,i)->rw_mapping)panic("free mapped mm");
   if(mm->root)proc_freepagetable(mm->root,mm->sz);
   linux_vma_table_free(&mm->vma);
   kfree(mm);

@@ -99,6 +99,7 @@ static void delay(void)
 }
 
 static volatile int caught;
+static int select_mode;
 static volatile long expected_sender;
 static void handler(int sig, struct info_prefix *info, struct context_prefix *uc)
 {
@@ -120,7 +121,9 @@ static void suspend_once(void)
 {
   // KILL and STOP must be removed from the temporary user mask.
   word temporary = BIT(9) | BIT(19);
-  CHECK(call(133, (word)&temporary, 8, 0, 0, 0, 0) == -4);
+  word select_mask[2]={(word)&temporary,8};
+  CHECK((select_mode?call(72,0,0,0,0,0,(word)select_mask):
+         call(133, (word)&temporary, 8, 0, 0, 0, 0)) == -4);
   CHECK(caught == 1 && mask_get() == ORIGINAL && pending() == 0);
 }
 
@@ -263,12 +266,39 @@ static void fatal(void)
   }
 }
 
+static void pselect_tests(void)
+{
+  print("linux_sigwaittest: pselect6 begin\n");
+  struct timespec64 t={0,0},a,b;
+  word temporary=0,args[2]={(word)&temporary,8};
+  CHECK(call(72,-1,0,0,0,(word)&t,0)==-22);
+  CHECK(call(72,1,0,0,0,(word)&t,0)==-95);
+  CHECK(call(72,0,0,0,0,~0UL,0)==-14);
+  CHECK(call(72,0,0,0,0,(word)&t,~0UL)==-14);
+  args[1]=7;CHECK(call(72,0,0,0,0,(word)&t,(word)args)==-22);args[1]=8;
+  args[0]=~0UL;CHECK(call(72,0,0,0,0,(word)&t,(word)args)==-14);args[0]=(word)&temporary;
+  t.sec=-1;CHECK(call(72,0,0,0,0,(word)&t,0)==-22);t.sec=0;
+  t.nsec=1000000000;CHECK(call(72,0,0,0,0,(word)&t,0)==-22);
+  t.nsec=0;CHECK(call(72,0,0,0,0,(word)&t,(word)args)==0);
+  t.nsec=20000000;CHECK(call(113,1,(word)&a,0,0,0,0)==0);
+  CHECK(call(72,0,0,0,0,(word)&t,0)==0 && t.sec==0 && t.nsec==0);
+  CHECK(call(113,1,(word)&b,0,0,0,0)==0);
+  CHECK((b.sec-a.sec)*1000000000L+b.nsec-a.nsec>=20000000);
+  select_mode=1;
+  for(int restart=0;restart<2;restart++){
+    prepare(pid(),restart);CHECK(send(pid(),USR1)==0);suspend_once();
+  }
+  mask_set(0);asynchronous(1);select_mode=0;mask_set(0);
+  print("linux_sigwaittest: pselect6 zero-fd timeout/errors/EINTR/mask/stop-cont PASS\n");
+}
+
 void __attribute__((noreturn)) sigwait_entry(word *stack)
 {
   CHECK(stack[0] == 1);
   errors_and_pending();
   for (int attempt = 0; attempt < 4; attempt++) asynchronous(0);
   asynchronous(1); stopped_pending(); fatal();
+  pselect_tests();
   print("linux_sigwaittest: PASS errors pending masks async ignored stop-cont fatal\n");
   quit(0);
 }

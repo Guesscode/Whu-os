@@ -11,6 +11,20 @@
 #include "boot/boot.h"
 #include "linux_system.h"
 #include "virtio_ro.h"
+#include "disk.h"
+#include "linux_mount.h"
+
+uint64 sys_linux_sync(void)
+{
+  int result=linux_mmap_sync_all();
+  log_sync();
+  int rc=ext4_rw_sync_all();if(!result)result=rc;
+  // FAT has no delayed metadata cache. The common device flush also covers
+  // its completed writes and the native journal's completed transactions.
+  rc=linux_block_sync(DISK_FAT);if(rc==-19)rc=disk_flush(DISK_NATIVE);
+  if(!result)result=rc;
+  return result;
+}
 
 struct text_buffer {
   char *data;
@@ -125,6 +139,9 @@ linux_proc_exe_copy(struct file *out, int pid)
   else if (source->type == FD_EXT4) {
     out->ext4_volume = source->ext4_volume;
     out->ext4_inode = source->ext4_inode;
+  } else if(source->type==FD_EXT4_RW) {
+    out->rw_handle=source->rw_handle;out->rw_stat=source->rw_stat;
+    ext4_rw_get(out);
   } else { fileclose(source); return -95; }
   out->readable = 1; out->writable = 0; out->off = 0;
   if (filegetpath(source, out->linux_path)) out->linux_path[0] = 0;
@@ -160,6 +177,10 @@ linux_proc_readlink(int kind, int pid, char *out, uint capacity)
         memmove(target + length, " (deleted)", 10);
         length += 10;
       }
+    } else if(source->type==FD_EXT4_RW) {
+      struct ext4_rw_stat st;rc=ext4_rw_stat(source,&st);
+      if(rc){fileclose(source);return rc;}
+      if(!st.nlink){memmove(target+length," (deleted)",10);length+=10;}
     }
     fileclose(source);
   } else return -22;
