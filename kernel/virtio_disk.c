@@ -70,7 +70,8 @@ static struct disk {
   // Raw partial-sector writes and native buffer writes share this lock.
   // Interrupt completion never acquires it.
   struct sleeplock io_lock;
-  struct disk_slice slice[3];
+  struct disk_slice slice[4];
+  uint claimed;
   int ready;
   int partitions_ready;
 
@@ -316,8 +317,9 @@ disk_flush_request(void)
 static int
 slice_valid(uint minor)
 {
-  if (minor > DISK_FAT) return -22;
+  if (minor > DISK_EXT4) return -22;
   if (!disk.ready || (minor && !disk.partitions_ready)) return -5;
+  if (!disk.slice[minor].size) return -19;
   return 0;
 }
 
@@ -394,6 +396,31 @@ disk_write(uint minor, uint64 offset, const void *data, uint length)
   return rc;
 }
 
+int disk_claim(uint minor)
+{
+  acquiresleep(&disk.io_lock);
+  int rc=slice_valid(minor);
+  if(!rc && minor!=DISK_EXT4)rc=-22;
+  if(!rc && (disk.claimed&(1U<<minor)))rc=-16;
+  if(!rc)disk.claimed|=1U<<minor;
+  releasesleep(&disk.io_lock);return rc;
+}
+void disk_release(uint minor)
+{
+  acquiresleep(&disk.io_lock);
+  if(minor!=DISK_EXT4 || !(disk.claimed&(1U<<minor)))panic("disk lease");
+  disk.claimed&=~(1U<<minor);
+  releasesleep(&disk.io_lock);
+}
+int disk_raw_write(uint minor,uint64 offset,const void *data,uint length)
+{
+  acquiresleep(&disk.io_lock);
+  int rc=slice_valid(minor);
+  if(!rc && (minor==DISK_WHOLE || minor==DISK_NATIVE || (disk.claimed&(1U<<minor))))rc=-16;
+  if(!rc)rc=disk_bytes(minor,offset,(void *)data,length,1);
+  releasesleep(&disk.io_lock);return rc;
+}
+
 int
 disk_flush(uint minor)
 {
@@ -425,19 +452,20 @@ disk_partitions_init(void)
     rc = -22;
     goto out;
   }
-  struct disk_slice parsed[2];
+  struct disk_slice parsed[3];
+  memset(parsed,0,sizeof(parsed));
   for (uint i = 0; i < 4; i++) {
     const uchar *entry = disk_bounce + 446 + 16 * i;
     uint64 start = partition_u32(entry + 8);
     uint64 count = partition_u32(entry + 12);
-    if (i >= 2) {
-      // The supported image has exactly two primary entries.
+    if (i >= 3 || (i==2 && !entry[4] && !start && !count)) {
+      // Older two-partition images remain readable; absent p3 has no device.
       for (uint j = 0; j < 16; j++)
         if (entry[j]) { rc = -22; goto out; }
       continue;
     }
     if ((entry[0] != 0 && entry[0] != 0x80) ||
-        entry[4] != (i ? 0x0e : 0x7f) || !start || !count ||
+        entry[4] != (i==0 ? 0x7f : i==1 ? 0x0e : 0x83) || !start || !count ||
         start >= disk.transport.capacity / DISK_SECTOR_SIZE ||
         count > disk.transport.capacity / DISK_SECTOR_SIZE - start) {
       rc = -22;
@@ -446,14 +474,13 @@ disk_partitions_init(void)
     parsed[i].start = start * DISK_SECTOR_SIZE;
     parsed[i].size = count * DISK_SECTOR_SIZE;
   }
-  if (parsed[0].size < (uint64)FSSIZE * BSIZE ||
-      (parsed[0].start < parsed[1].start + parsed[1].size &&
-       parsed[1].start < parsed[0].start + parsed[0].size)) {
-    rc = -22;
-    goto out;
-  }
+  if (parsed[0].size < (uint64)FSSIZE * BSIZE) {rc=-22;goto out;}
+  for(uint i=0;i<3;i++)for(uint j=i+1;j<3;j++)
+    if(parsed[i].size && parsed[j].size && parsed[i].start<parsed[j].start+parsed[j].size &&
+       parsed[j].start<parsed[i].start+parsed[i].size) {rc=-22;goto out;}
   disk.slice[DISK_NATIVE] = parsed[0];
   disk.slice[DISK_FAT] = parsed[1];
+  disk.slice[DISK_EXT4] = parsed[2];
   disk.partitions_ready = 1;
 out:
   releasesleep(&disk.io_lock);

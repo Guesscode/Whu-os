@@ -19,7 +19,7 @@ struct mm_context {
   // Shared published process-info snapshot, protected by pt_lock.
   uint64 published_vm_bytes,published_resident_pages;
   uint64 sz, linux_brk_min, linux_brk;
-  struct linux_vma vma[LINUX_VMAS];
+  struct linux_vma_table vma;
 };
 _Static_assert(sizeof(struct mm_context) <= PGSIZE, "mm context fits one page");
 struct tlb_gather {
@@ -28,6 +28,7 @@ struct tlb_gather {
   void *retired[32];
   uint count;
 };
+struct mm_context *mm_alloc(void);
 void mm_publish_vm(struct mm_context *,int linux_abi);
 void mm_pt_lock(struct mm_context *);
 void mm_pt_unlock(struct mm_context *);

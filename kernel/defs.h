@@ -41,7 +41,7 @@ int             user_random(uchar*, uint);
 
 // file.c
 struct file*    filealloc(void);
-void            fileclose(struct file*);
+int             fileclose(struct file*);
 struct file*    filedup(struct file*);
 void            fileinit(void);
 uint            filegetflags(struct file*);

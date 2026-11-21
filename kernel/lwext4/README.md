@@ -1,7 +1,10 @@
 # lwext4 独立源码与 B0 编译入口
 
 状态：B0 独立后端、B1 private volume/fileops/namespace、B2 对象与块适配、B3 定位 I/O/namespace/元数据/同步、B4 对象 pin/页源/SHARED 写回原语与 `object_key` 已实现；
-成功挂载时清理崩溃留下的 `.whu-orphan-*`。未接入产品内核、guest slice 或 syscall，没有新增用户可见 syscall 能力。
+成功挂载时清理崩溃留下的 `.whu-orphan-*`。以下B独立证据与接口限制保持；
+P4公共层已在`kernel/ext4_rw.c`、Makefile和p3接线，guest验收进行中，见
+[挂载契约](../../docs/spec/mount-resources.md)与[计划§14](../../docs/plans/next-stage-linux-compatibility.md#14-p4规划先诊断libcbench再补真实缺口)。
+不能把下文历史host通过数当作新guest通过数，后端API不等于所有Linux对象语义均已开放。
 后续安排见[仅 B 的计划](../../docs/plans/filesystem-syscall-development.md)。
 
 ## 来源与本地修改范围

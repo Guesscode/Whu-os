@@ -280,7 +280,7 @@ capacity_tests(void)
 {
   // This is the public capacity, not a kernel-header dependency. Alternating
   // protections prevent neighbouring anonymous intervals from coalescing.
-  enum { SLOTS=64 };
+  enum { SLOTS=8192 };
   const char *name="/vm_capacity";
   long fd=open_file(name,0x242);CHECK(fd>=0);
   for(word i=0;i<sizeof(buffer);i++)buffer[i]='F';
@@ -288,8 +288,9 @@ capacity_tests(void)
   close_file(fd);
   // Empty page-table levels may be cached after munmap. Warm the complete
   // arena span before comparing allocator pages across repeated transactions.
-  word warm=anon((SLOTS+2)*PAGE,3);CHECK(valid(warm));
-  CHECK(unmap(warm,(SLOTS+2)*PAGE)==0);
+  word warm=anon(SLOTS*PAGE,3);CHECK(valid(warm));
+  word tail=anon(2*PAGE,3);CHECK(valid(tail));
+  CHECK(unmap(warm,SLOTS*PAGE)==0 && unmap(tail,2*PAGE)==0);
   struct vm_snapshot baseline=vm_snapshot();
   for(int shared=0;shared<=1;shared++)for(int round=0;round<2;round++) {
     word slots[SLOTS];
@@ -343,13 +344,41 @@ capacity_tests(void)
           recovered.free_pages==baseline.free_pages);
   }
   CHECK(call(35,-100,(word)name,0,0,0,0)==0);
-  message("linux_vmtest: 64 VMA/full-table rollback/split/reference recovery PASS\n");
+  message("linux_vmtest: 8192 VMA/full-table rollback/split/reference recovery PASS\n");
+}
+
+static void
+reservation_tests(void)
+{
+  const word length=128UL*1024*1024;
+  word warm=anon(3*PAGE,3);CHECK(valid(warm));CHECK(unmap(warm,3*PAGE)==0);
+  struct vm_snapshot before=vm_snapshot();
+  word area=call(222,0,length,0,0x4022,-1,0);CHECK(valid(area));
+  struct vm_snapshot reserved=vm_snapshot();
+  CHECK(reserved.bytes==before.bytes+length && reserved.rss==before.rss);
+  long child=clone();CHECK(child>=0);
+  if(!child){*(volatile char *)area='X';quit(99);}
+  CHECK(wait_child(child)==11);
+  CHECK(call(226,area+PAGE,2*PAGE,3,0,0,0)==0);
+  volatile char *page=(void *)(area+PAGE);
+  CHECK(page[0]==0);page[0]='R';
+  child=clone();CHECK(child>=0);
+  if(!child){CHECK(page[0]=='R');page[0]='C';quit(0);}
+  CHECK(wait_child(child)==0 && page[0]=='R');
+  CHECK(call(233,area+PAGE,PAGE,4,0,0,0)==0 && page[0]==0);
+  CHECK(unmap(area,length)==0);
+  struct vm_snapshot after=vm_snapshot();
+  CHECK(after.bytes==before.bytes && after.rss==before.rss && after.free_pages==before.free_pages);
+  CHECK(call(222,0,length+PAGE,0,0x4022,-1,0)==(word)-22);
+  CHECK(call(222,0,33UL*1024*1024,3,0x4022,-1,0)==(word)-22);
+  message("linux_vmtest: bounded PROT_NONE reservation/lazy permission/fork/discard/recovery PASS\n");
 }
 
 static void
 anonymous_tests(void)
 {
   discard_tests();
+  reservation_tests();
   CHECK(anon(0,3)==(word)-22);
   // glibc pthread stacks pass Linux's advisory MAP_STACK. Real allocation,
   // guard permissions, mprotect and anonymous discard semantics still apply.

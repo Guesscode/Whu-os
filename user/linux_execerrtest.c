@@ -178,12 +178,18 @@ static void errno_tests(void)
     failure("many-args",self,many,empty,-7);
     failure("many-env",self,args,many,-7);
   }
-  // Individually legal strings still exceed the new 64 KiB Linux stack.
+  // The approved 512 KiB stack admits all individually legal argv/env
+  // strings under the existing 31-entry limits, including both sets together.
+  // Keep the length/count E2BIG cases above; prove the newly valid large image.
   longarg[PAGE-1]=0;
-  for(int i=0;i<MAXARG-1;i++)many[i]=longarg;
-  many[MAXARG-1]=0;
-  failure("new-argv-stack-too-large",self,many,empty,-7);
-  failure("new-env-stack-too-large",self,args,many,-7);
+  char *bigargs[MAXARG],*bigenv[MAXARG];
+  bigargs[0]=self;bigargs[1]="large-stack-after";
+  for(int i=2;i<MAXARG-1;i++)bigargs[i]=longarg;
+  for(int i=0;i<MAXARG-1;i++)bigenv[i]=longarg;
+  bigargs[MAXARG-1]=bigenv[MAXARG-1]=0;
+  long child=call(220,17,0,0,0,0,0);CHECK(child>=0);
+  if(!child){call(221,(word)self,(word)bigargs,(word)bigenv,0,0,0);quit(127);}
+  waitfor(child);preserved();
   long memory=map(2*PAGE);CHECK(memory>0);CHECK(call(215,memory+PAGE,PAGE,0,0,0,0)==0);
   char *edge=(char *)(memory+PAGE-length(paths[0])-1);copy(edge,paths[0]);
   failure("NUL-before-hole",edge,args,empty,-8);
@@ -246,6 +252,12 @@ static void oom_tests(void)
 void __attribute__((noreturn)) execerr_entry(word *initial)
 {
   char **argv=(void *)(initial+1),**env=argv+initial[0]+1;
+  if(initial[0]==MAXARG-1 && equal(argv[1],"large-stack-after")) {
+    CHECK(!argv[MAXARG-1] && !env[MAXARG-1]);
+    for(int i=2;i<MAXARG-1;i++){CHECK(length(argv[i])==PAGE-1);for(word j=0;j<PAGE-1;j++)CHECK(argv[i][j]=='a');}
+    for(int i=0;i<MAXARG-1;i++){CHECK(length(env[i])==PAGE-1);for(word j=0;j<PAGE-1;j++)CHECK(env[i][j]=='a');}
+    quit(0);
+  }
   if(getenv_value(env,"EXECERR_CHILD"))child_entry(initial,env);
   CHECK(initial[0]==2 && (equal(argv[1],"errno")||equal(argv[1],"script")||equal(argv[1],"oom")));
   // Install the optional ELF at this stable test path; no official file changes.

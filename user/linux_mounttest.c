@@ -115,7 +115,9 @@ static void arguments_and_blocks(void)
   group="arguments/blocks";print("linux_mounttest: arguments/blocks\n");
   CHECK(mount_flags(2)==-22);
   CHECK(call(NR_MOUNT,(word)"/dev/vda2",(word)point,(word)"vfat",0,1,0)==-95);
-  CHECK(call(NR_MOUNT,(word)"/dev/vda2",(word)point,(word)"ext4",0,0,0)==-19);
+  CHECK(call(NR_MOUNT,(word)"/dev/vda2",(word)point,(word)"unknownfs",0,0,0)==-19);
+  // ext4 is now registered, but only the auxiliary p3 is admitted; p2 is FAT.
+  CHECK(call(NR_MOUNT,(word)"/dev/vda2",(word)point,(word)"ext4",0,0,0)==-22);
   CHECK(call(NR_MOUNT,(word)"/dev/vda1",(word)point,(word)"vfat",0,0,0)==-22);
   CHECK(call(NR_MOUNT,(word)covered,(word)point,(word)"vfat",0,0,0)==-15);
   CHECK(call(NR_MOUNT,(word)"/dev/vda2",(word)covered,(word)"vfat",0,0,0)==-20);

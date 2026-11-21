@@ -24,6 +24,10 @@ struct spinlock pid_lock;
 
 extern void forkret(void);
 static void freeproc(struct proc *p);
+static uint occupied_slots;
+// Keep room for a publisher and a task still finishing its off-CPU retirement.
+int proc_slots_pressure(void)
+{ return __atomic_load_n(&occupied_slots,__ATOMIC_ACQUIRE)>=NPROC-2; }
 static void group_finalize_locked(struct task_group *);
 static void task_release_context(struct proc *);
 static void group_stop_current_locked(struct proc *,int);
@@ -144,6 +148,7 @@ group_alloc_single(int tgid)
   struct task_group *g=(struct task_group *)kalloc();
   if(g) {
     memset(g,0,sizeof(*g));g->ref=1;g->tgid=tgid;g->epoch=1;
+    g->stack_cur=g->stack_max=(uint64)LINUX_USERSTACK*PGSIZE;
     initlock(&g->sig_lock,"group signals");
   }
   return g;
@@ -555,6 +560,7 @@ found:
     release(&p->lock);
     return 0;
   }
+  __atomic_add_fetch(&occupied_slots,1,__ATOMIC_RELEASE);
   *error = -12; // All remaining failures allocate task-owned resources.
   p->group = group_alloc_single(proc_tid(p));
   if (!p->group) {
@@ -607,7 +613,7 @@ found:
   }
   memset(p->trapframe,0,sizeof(*p->trapframe));
 
-  p->mm = (struct mm_context *)kalloc();
+  p->mm = mm_alloc();
   if (p->mm == 0) {
     freeproc(p);
     release(&p->lock);
@@ -675,6 +681,7 @@ task_release_context(struct proc *p)
 static void
 freeproc(struct proc *p)
 {
+  int occupied=p->task_cookie!=0;
   task_release_context(p);
   if (p->group) group_put(p->group);
   p->group = 0;
@@ -685,6 +692,8 @@ freeproc(struct proc *p)
   p->killed = 0;
   p->xstate = 0;
   p->state = UNUSED;
+  if(occupied && !__atomic_fetch_sub(&occupied_slots,1,__ATOMIC_RELEASE))
+    panic("task slot underflow");
 }
 
 // Create a user page table for a given process, with no user memory,
@@ -820,7 +829,10 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
   }
   if(flags&LINUX_CLONE_THREAD) {
     group_put(np->group);np->group=src;group_get(src);
-  } else np->group->preparing++;
+  } else {
+    np->group->stack_cur=src->stack_cur;np->group->stack_max=src->stack_max;
+    np->group->preparing++;
+  }
   src->preparing++;group_get(src);
   np->clone_source=src;np->clone_epoch=src->epoch;np->constructing=1;
   release(&np->lock);release(&wait_lock);
@@ -890,6 +902,9 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
     copyout(p->mm->root,p->mm->sz,parent_tid,(char *)&id,sizeof(id));
   np->state=RUNNABLE;
   release(&np->lock);wakeup(src);group_put(src);release(&wait_lock);
+  // New pthreads get a scheduling turn once construction/publication and all
+  // kernel locks are complete. No user lock is assumed to have been released.
+  if(flags&LINUX_CLONE_THREAD)yield();
   return id;
 vm_fail:
   mm_user_resume(p->mm);mm_vm_unlock(p->mm);
@@ -1703,6 +1718,21 @@ int linux_mount_cwd_busy(struct linux_mount *m,const struct fat16_node *node)
     release(&p->lock);if(found)break;
   }
   return found;
+}
+int linux_cwd_under(const char *path)
+{
+  uint n=strlen(path);int busy=0;
+  for(struct proc *p=proc;p<proc+NPROC;p++) {
+    acquire(&p->lock);
+    if(p->state!=UNUSED && p->state!=USED && p->fs) {
+      acquire(&p->fs->lock);
+      busy=!p->fs->linux_cwd_valid || (!strncmp(p->fs->linux_cwd,path,n) &&
+            (!p->fs->linux_cwd[n] || p->fs->linux_cwd[n]=='/'));
+      release(&p->fs->lock);
+    }
+    release(&p->lock);if(busy)break;
+  }
+  return busy;
 }
 int linux_native_cwd_busy(const char *path)
 {

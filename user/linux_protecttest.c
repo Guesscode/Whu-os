@@ -115,7 +115,9 @@ static void memory_tests(void)
   store(heap,8);CHECK(protect(heap,PAGE,1)==0);fault(heap,0);
   CHECK(protect(heap,PAGE,3)==0);store(heap,9);
   CHECK(call(214,heap,0,0,0,0,0)==(long)heap);
-  word stack=heap-16*PAGE,guard=stack-PAGE;
+  word limit[2]={0};
+  CHECK(call(261,0,3,0,(word)limit,0,0)==0 && limit[0]==128*PAGE && limit[1]==limit[0]);
+  word stack=heap-limit[0],guard=stack-PAGE;
   CHECK(protect(stack,PAGE,1)==0 && call(169,stack,0,0,0,0,0)==-14);
   CHECK(protect(stack,PAGE,3)==0 && protect(guard,PAGE,3)==-12);
   message("linux_protecttest: memory/atomicity PASS\n");
@@ -138,16 +140,16 @@ static void execution_tests(void)
 
 static void capacity_tests(void)
 {
-  word maps[64];
-  for(int i=0;i<64;i++){maps[i]=anon(i?PAGE:3*PAGE,(i&1)?1:3);CHECK(valid(maps[i]));}
+  word maps[8192];
+  for(int i=0;i<8192;i++){maps[i]=anon(i?PAGE:3*PAGE,(i&1)?1:3);CHECK(valid(maps[i]));}
   word a=maps[0];
   CHECK(protect(a+PAGE,PAGE,1)==-12);
-  CHECK(unmap(maps[63],PAGE)==0 && protect(a+PAGE,PAGE,1)==-12);
+  CHECK(unmap(maps[8191],PAGE)==0 && protect(a+PAGE,PAGE,1)==-12);
   store(a,1);store(a+PAGE,2);store(a+2*PAGE,3);
-  CHECK(unmap(maps[62],PAGE)==0 && protect(a+PAGE,PAGE,1)==0);
+  CHECK(unmap(maps[8190],PAGE)==0 && protect(a+PAGE,PAGE,1)==0);
   fault(a+PAGE,0);store(a,4);store(a+2*PAGE,5);
   CHECK(load(a+PAGE)==2 && unmap(a,3*PAGE)==0);
-  for(int i=1;i<62;i++)CHECK(unmap(maps[i],PAGE)==0);
+  for(int i=1;i<8190;i++)CHECK(unmap(maps[i],PAGE)==0);
   a=anon(3*PAGE,3);CHECK(valid(a) && unmap(a,3*PAGE)==0);
   message("linux_protecttest: VMA capacity/recovery PASS\n");
 }
@@ -257,7 +259,9 @@ static void none_tests(void)
   word elf=(word)elf_page;store(elf,55);CHECK(protect(elf,PAGE,0)==0);
   CHECK(call(66,1,elf,1,0,0,0)==-14);
   CHECK(protect(elf,PAGE,3)==0 && load(elf)==55);
-  word heap=call(214,0,0,0,0,0,0),guard=heap-17*PAGE;
+  word limit[2]={0};
+  CHECK(call(261,0,3,0,(word)limit,0,0)==0 && limit[0]==128*PAGE && limit[1]==limit[0]);
+  word heap=call(214,0,0,0,0,0,0),guard=heap-limit[0]-PAGE;
   CHECK(protect(guard,PAGE,0)==-12 && protect(guard,PAGE,3)==-12);
   message("linux_protecttest: NONE/access/fork/guard PASS\n");
 }
@@ -281,18 +285,18 @@ static void fixed_tests(const char *path)
   access_fault(a+PAGE,1,11);CHECK(unmap(a,3*PAGE)==0);
 
   // A fully occupied interval table cannot silently destroy the old middle.
-  word maps[64];
-  for(int i=0;i<64;i++){maps[i]=anon(i?PAGE:3*PAGE,(i&1)?1:3);CHECK(valid(maps[i]));}
+  word maps[8192];
+  for(int i=0;i<8192;i++){maps[i]=anon(i?PAGE:3*PAGE,(i&1)?1:3);CHECK(valid(maps[i]));}
   a=maps[0];store(a,66);store(a+PAGE,77);store(a+2*PAGE,88);
   CHECK(fixed_map(a+PAGE,PAGE,1,0x22,-1,0)==(word)-12);
-  CHECK(unmap(maps[63],PAGE)==0);
+  CHECK(unmap(maps[8191],PAGE)==0);
   CHECK(fixed_map(a+PAGE,PAGE,1,0x22,-1,0)==(word)-12);
   CHECK(load(a)==66 && load(a+PAGE)==77 && load(a+2*PAGE)==88);
-  CHECK(unmap(maps[62],PAGE)==0);
+  CHECK(unmap(maps[8190],PAGE)==0);
   CHECK(fixed_map(a+PAGE,PAGE,1,0x22,-1,0)==a+PAGE);
   CHECK(load(a)==66 && load(a+PAGE)==0 && load(a+2*PAGE)==88);
   CHECK(unmap(a,3*PAGE)==0);
-  for(int i=1;i<62;i++)CHECK(unmap(maps[i],PAGE)==0);
+  for(int i=1;i<8190;i++)CHECK(unmap(maps[i],PAGE)==0);
 
   fd=open_file(path,2);CHECK(fd>=0);a=file_map(fd,3*PAGE,3,1);CHECK(valid(a));close_file(fd);
   store(a,'L');store(a+PAGE,'M');store(a+2*PAGE,'N');

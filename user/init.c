@@ -36,6 +36,7 @@ main(void)
   mknod("/dev/vda",LINUX_BLOCK_MAJOR,0);
   mknod("/dev/vda1",LINUX_BLOCK_MAJOR,1);
   mknod("/dev/vda2",LINUX_BLOCK_MAJOR,2);
+  mknod("/dev/vda3",LINUX_BLOCK_MAJOR,3);
   dup(0); // stdout
   dup(0); // stderr
 

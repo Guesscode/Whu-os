@@ -9,10 +9,19 @@
 
 void aspace_init(struct mm_context *mm,pagetable_t root)
 {
-  memset(mm,0,sizeof(*mm));
+  struct linux_vma_table table=mm->vma;
+  memset(mm,0,sizeof(*mm));mm->vma=table;
   mm->ref=mm->live=1;mm->root=root;mm->generation=1;
   initlock(&mm->pt_lock,"user page table");
   initlock(&mm->vm_guard,"VM transaction");
+}
+struct mm_context *mm_alloc(void)
+{
+  struct mm_context *mm=(void *)kalloc();
+  if(!mm)return 0;
+  memset(mm,0,sizeof(*mm));
+  if(linux_vma_table_alloc(&mm->vma,0)) {kfree(mm);return 0;}
+  aspace_init(mm,0);return mm;
 }
 void mm_pt_lock(struct mm_context *mm) { acquire(&mm->pt_lock); }
 void mm_pt_unlock(struct mm_context *mm) { release(&mm->pt_lock); }
@@ -100,9 +109,10 @@ void mm_put(struct mm_context *mm)
   if(previous!=1)return;
   if(mm->live || mm->active || mm->user_active || mm->vm_busy || mm->user_gate)
     panic("free active mm");
-  for(int i=0;i<LINUX_VMAS;i++)
-    if(mm->vma[i].end || mm->vma[i].file)panic("free mapped mm");
+  for(int i=0;i<mm->vma.count;i++)
+    if(linux_vma_at(&mm->vma,i)->end || linux_vma_at(&mm->vma,i)->file)panic("free mapped mm");
   if(mm->root)proc_freepagetable(mm->root,mm->sz);
+  linux_vma_table_free(&mm->vma);
   kfree(mm);
 }
 void mm_live_get(struct mm_context *mm)

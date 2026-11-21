@@ -15,4 +15,4 @@
 #define MAXPATH     128               // maximum file path name
 #define USERSTACK   1                 // user stack pages
 
-#define LINUX_USERSTACK 16             // dynamic loader and libc need 64 KiB
+#define LINUX_USERSTACK 128            // 512 KiB: libcbench has 260 KiB stack frames

@@ -77,6 +77,7 @@ execopen(struct execfile *f, char *path)
     f->size = f->inode.size;
     return 0;
   }
+  if (path[0]=='/' && ext4_rw_covered(path))return -95;
   if (path[0] == '/') safestrcpy(f->path, path, sizeof(f->path));
   int linux_path = myproc()->syscall_abi == ABI_LINUX ||
                    strncmp(path, "/musl/", 6) == 0 ||
@@ -245,6 +246,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   uint64 stackbase, off, phdr = 0, bias = 0, interp_base = 0, entry, new_a1 = 0;
   uint64 load_end = 0;
   uint stack_pages = USERSTACK;
+  uint64 stack_bytes = USERSTACK * PGSIZE;
   int linux_stack = 0, entry_ok = 0, has_interp = 0, has_dynamic = 0;
   int error = -8;
   int in_op = 1;
@@ -349,7 +351,11 @@ kexec(char *path, char **argv, char **envp, char *execfn)
     goto bad;
   entry = elf.entry + bias;
 
-  stack_pages=linux_stack?LINUX_USERSTACK:USERSTACK;
+  if(linux_stack) {
+    proc_signal_lock();stack_bytes=p->group->stack_cur;proc_signal_unlock();
+    if(!stack_bytes){error=-7;goto bad;}
+    stack_pages=PGROUNDUP(stack_bytes)/PGSIZE;
+  }
   if ((pagetable = proc_pagetable(p)) == 0) {
     error = -12;
     goto bad;
@@ -484,7 +490,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   sz = sz1;
   uvmclear(pagetable, sz - (stack_pages + 1) * PGSIZE);
   sp = sz;
-  stackbase = sp - stack_pages * PGSIZE;
+  stackbase = sp - stack_bytes;
 
   // Copy argument strings into new stack, remember their
   // addresses in ustack[].
@@ -560,7 +566,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
 
   // All fallible image construction is complete. A failed mapping writeback
   // leaves the old address space intact, and the new image is discarded.
-  newmm = (struct mm_context *)kalloc();
+  newmm = mm_alloc();
   if (!newmm) { error = -12; goto bad; }
   // Abort is cookie-checked and harmless when another exec owns the group.
   // Also unwind our preparation if a fatal request interrupts its wait.
@@ -666,7 +672,7 @@ bad:
   if (group_prepared) proc_group_exec_abort(p);
   if (pagetable)
     proc_freepagetable(pagetable, sz);
-  if (newmm) kfree(newmm);
+  if (newmm) { mm_live_put(newmm); mm_put(newmm); }
   linux_signal_exec_discard(new_sighand);
   execclose(&file);
   if (in_op)
