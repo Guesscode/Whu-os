@@ -277,6 +277,22 @@ EOPNOTSUPP。只读 ext4 没有可写脏数据，fsync 返回成功。后端范�
 exe、VMA 和进行中 I/O，完成真实同步后撤销路由；失败保留可诊断状态。
 可写 mmap/exec 在文件锁、写入互斥、脏页与 EOF 规则验收前不开放。
 
+P4公共适配已完成guest专项及本批完整平台回归；各源码快照、专项与平台状态分别记账：
+
+- `ext4_rw.c`调用已交付B接口，不改后端或固定上游。普通文件IO只接受内核缓冲；
+  native文件也改由公共层完成逐页用户复制，再调用readi/writei的内核缓冲分支。
+- p3从LBA71680开始，262144个512B扇区，即128MiB；p1/p2范围及两设备角色保持。
+  新内核仍可读取旧两分区盘，缺p3时返回无设备。格式化参数和特性由mkaux与B准入双重检查。
+- 库运行时使用独立size_t符号与有界堆，递归睡眠锁由task cookie识别拥有者。
+  正常打开、元数据临时引用和cwd阻止卸载；已覆盖路径的缺失/失败不得回退到native/lower。
+- raw写与挂载租约在块层同一IO锁下互斥，挂载前打开的raw fd也不能写活跃p3。
+  初批只开放rw挂载，readonly/remount不支持；当时exec/mmap明确EOPNOTSUPP；后续iozone已接exec pin/PRIVATE与EOF洞，验收见[iozone计划](../plans/iozone-public-integration.md)，SHARED仍拒绝。
+  已有软链接查询/跟随与readlink消费B的对应接口；B stat_path/unlink只处理普通文件/目录，
+  因此新后端的symlink创建/删除与最终链接lstat暂为EOPNOTSUPP，不制造不能按合同删除的对象，
+  不伪造nlink或时间。native的正向软链接契约保持。
+- close的最后释放错误返回给Linux close；sync和unmount保留真实后端/FLUSH错误。
+  未完全卸载/注销时保留租约及故障路由，不把失败当成功后暴露下层名称。
+
 验收：私有镜像 4 MiB 文件与两份 8000 KiB 文件并存且逐字节可核对；
 长名称、目录、链接、rename、截断、空间耗尽、I/O 故障、卸载、重启与双架构
 真实 virtio 适配。宿主后端测试不等于 guest 集成通过。
