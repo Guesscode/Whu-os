@@ -82,7 +82,7 @@ def suite_scope_errors(data, spans):
     """
     errors, valid = [], []
     for number, (suite, libc, start, end) in enumerate(spans, 1):
-        if suite not in ('busybox', 'lua', 'libctest', 'libcbench') or libc not in ('musl', 'glibc'):
+        if suite not in ('busybox', 'lua', 'libctest', 'libcbench', 'iozone') or libc not in ('musl', 'glibc'):
             errors.append(f'suite scope: unknown body type {number}: {suite}/{libc}')
             continue
         if not 0 <= start <= end <= len(data):
@@ -94,6 +94,9 @@ def suite_scope_errors(data, spans):
         valid.append((number, suite, libc, start, end))
     for token in re.finditer(rb'testcase |linux-suite: |linux-lua: |linux-libctest: |'
                              rb'linux-libcbench: |b_[a-z0-9_]+ \([^\n]*|  time: [^\n]*|'
+                             rb'linux-iozone: |iozone (?:automatic|throughput|throughtput|test complete\.)|'
+                             rb'Command line used: |Children see throughput for|Parent sees throughput for|'
+                             rb'Selected test not available on the version\.|'
                              rb'========== (?:START|END) entry-(?:static|dynamic)\.exe |'
                              rb'^Pass!$|^FAIL ', data, re.M):
         line = data.count(b'\n', 0, token.start()) + 1
@@ -110,6 +113,13 @@ def suite_scope_errors(data, spans):
             suite = 'libcbench'
             identity = True
             if token[0] == b'linux-libcbench: ':
+                identity = re.match(rb'[a-z-]+ (musl|glibc) ', tail)
+                libc = identity[1].decode() if identity else None
+        elif (token[0] == b'linux-iozone: ' or token[0].startswith((b'iozone ', b'Command line used:',
+              b'Children see throughput for', b'Parent sees throughput for', b'Selected test not available'))):
+            suite = 'iozone'
+            identity = True
+            if token[0] == b'linux-iozone: ':
                 identity = re.match(rb'[a-z-]+ (musl|glibc) ', tail)
                 libc = identity[1].decode() if identity else None
         else:
@@ -134,7 +144,7 @@ def contest_contract_errors(data, basic_paths):
     errors = []
     marker_forms = (
         (rb'#### OS COMP TEST GROUP',
-         rb'#### OS COMP TEST GROUP (?:START|END) (?:basic|busybox|lua|libctest|libcbench)-(?:musl|glibc) ####\n'),
+         rb'#### OS COMP TEST GROUP (?:START|END) (?:basic|busybox|lua|libctest|libcbench|iozone)-(?:musl|glibc) ####\n'),
         (rb'contest: start\b', rb'contest: start \S+\n'),
         (rb'contest: end\b', rb'contest: end \S+ exit=-?\d+\n'),
     )
@@ -148,13 +158,13 @@ def contest_contract_errors(data, basic_paths):
             if re.search(token, line) and not re.fullmatch(form, line):
                 errors.append(f'line {number}: malformed or prefixed platform marker')
     expected_groups = [f'#### OS COMP TEST GROUP {edge} {suite}-{libc} ####'.encode()
-                       for suite in ('basic', 'busybox', 'lua', 'libctest', 'libcbench')
+                       for suite in ('basic', 'busybox', 'lua', 'libctest', 'libcbench', 'iozone')
                        for libc in ('musl', 'glibc') for edge in ('START', 'END')]
     groups = re.findall(rb'^#### OS COMP TEST GROUP .*? ####$', data, re.M)
     if groups != expected_groups:
-        errors.append('missing/out-of-order basic/BusyBox/Lua/libctest/libcbench group markers')
+        errors.append('missing/out-of-order basic/BusyBox/Lua/libctest/libcbench/iozone group markers')
     expected = list(basic_paths) + [f'/{libc}/{suite}_testcode.sh'
-                                  for suite in ('busybox', 'lua', 'libctest', 'libcbench')
+                                  for suite in ('busybox', 'lua', 'libctest', 'libcbench', 'iozone')
                                   for libc in ('musl', 'glibc')]
     boundaries = list(re.finditer(rb'^contest: (start|end) (\S+)(?: exit=(-?\d+))?$',
                                  data, re.M))
@@ -163,7 +173,7 @@ def contest_contract_errors(data, basic_paths):
     if observed != ordered or any((match[1] == b'end') != (match[3] is not None)
                                   for match in boundaries):
         errors.append('runner order/coverage differs from official manifest')
-    complete = b'contest: complete basic=64 busybox-groups=2 lua-groups=2 libctest-groups=2 libcbench-groups=2 nonzero=0'
+    complete = b'contest: complete basic=64 busybox-groups=2 lua-groups=2 libctest-groups=2 libcbench-groups=2 iozone-groups=2 nonzero=0'
     summaries = list(re.finditer(rb'contest: complete[^\n]*', data))
     if (len(summaries) != 1 or summaries[0][0] != complete or
             (summaries[0].start() and data[summaries[0].start() - 1] != 10) or
@@ -179,14 +189,15 @@ def parse_suite_body(data, profile, suite, libc, manifest):
     from lua import parse_transcript as parse_lua
     from libctest import parse_suite_transcript as parse_libctest
     from libcbench_validate import parse_transcript as parse_libcbench
+    from iozone_validate import parse_transcript as parse_iozone
     parser = {'busybox': parse_busybox, 'lua': parse_lua, 'libctest': parse_libctest,
-              'libcbench': parse_libcbench}[suite]
+              'libcbench': parse_libcbench, 'iozone': parse_iozone}[suite]
     path = f'/{libc}/{suite}_testcode.sh'
     pattern = (rb'^contest: start ' + re.escape(path.encode()) + rb'\n(.*?)'
                rb'^contest: end ' + re.escape(path.encode()) + rb' exit=(-?\d+)\n')
     matches = list(re.finditer(pattern, data, re.M | re.S))
     body = matches[0][1] if matches else b''
-    result = (parser(body, profile, libc, manifest) if suite in ('libctest', 'libcbench') else
+    result = (parser(body, profile, libc, manifest) if suite in ('libctest', 'libcbench', 'iozone') else
               parser(body, profile, libc, manifest, require_semantics=True))
     result['launcher_exit'] = int(matches[0][2]) if len(matches) == 1 else None
     if len(matches) != 1:
@@ -195,7 +206,7 @@ def parse_suite_body(data, profile, suite, libc, manifest):
         result['errors'].append('launcher missing or nonzero')
     if result['errors']:
         result['status'] = 'failed'
-        if suite in ('libctest', 'libcbench'):
+        if suite in ('libctest', 'libcbench', 'iozone'):
             result['harness_status'] = 'failed'
     spans = [(suite, libc, *match.span(1)) for match in matches]
     return result, body, spans
@@ -229,6 +240,8 @@ def run(profile, disk, out, timeout):
     libctest_inputs=extract_libctest_inputs(profile,disk,out/'libctest-inputs',('musl','glibc'),full=True)
     from libcbench_validate import extract_inputs as extract_libcbench_inputs
     libcbench_inputs=extract_libcbench_inputs(profile,disk,out/'libcbench-inputs',('musl','glibc'))
+    from iozone_validate import extract_inputs as extract_iozone_inputs
+    iozone_inputs=extract_iozone_inputs(profile,disk,out/'iozone-inputs',('musl','glibc'))
     before = {str(p): digest(p) for p in (disk, native)}
     (out / 'images.before.json').write_text(json.dumps(before, indent=2) + '\n')
     expected_sha = os.environ.get('RV_SHA' if rv else 'LA_SHA')
@@ -346,11 +359,28 @@ def run(profile, disk, out, timeout):
                                              launcher_exit=result['launcher_exit'],
                                              workload_semantics=result['workload_semantics'],
                                              memory_statistics=result['memory_statistics']))
+    suite_results['iozone'] = []
+    for libc in ('musl', 'glibc'):
+        result, body, spans = parse_suite_body(data, profile, 'iozone', libc, iozone_inputs[libc])
+        suite_spans.extend(spans)
+        if result['errors']:
+            errors.append(f'{libc}: iozone output/lifecycle validation failed')
+        elif result['unsupported']:
+            errors.append(f'{libc}: iozone original vector mode unsupported')
+        (out / f'iozone-{libc}.json').write_text(json.dumps(result, indent=2) + '\n')
+        (out / f'iozone-{libc}.log').write_bytes(body)
+        suite_results['iozone'].append(dict(libc=libc, status=result['status'],
+                                           harness_status=result['harness_status'],
+                                           supported_output_completed=result['supported_output_completed'],
+                                           unsupported=result['unsupported'],
+                                           shell_exit=result['shell_exit'], launcher_exit=result['launcher_exit'],
+                                           workload_semantics=result['workload_semantics']))
     errors.extend(suite_scope_errors(data, suite_spans))
     summary = dict(profile=profile, status='failed' if errors else 'passed', errors=errors,
                    cases=dict(collections.Counter(case['status'] for case in cases)),
                    busybox=suite_results['busybox'], lua=suite_results['lua'],
-                   libctest=suite_results['libctest'], libcbench=suite_results['libcbench'])
+                   libctest=suite_results['libctest'], libcbench=suite_results['libcbench'],
+                   iozone=suite_results['iozone'])
     (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     print(json.dumps(summary), flush=True)
     return bool(errors)

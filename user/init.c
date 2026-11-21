@@ -41,7 +41,7 @@ main(void)
   dup(0); // stderr
 
 #ifdef PLATFORM_SUBMISSION
-  printf("init: starting official basic BusyBox Lua libctest and libcbench tests\n");
+  printf("init: starting official basic BusyBox Lua libctest libcbench and iozone tests\n");
   pid = fork();
   if (pid == 0) {
     exec("contest", argv);

@@ -9,10 +9,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts' / 'boot'))
 import submission
 import libcbench_validate as bench
+import iozone_validate as iozone
 
 spec = importlib.util.spec_from_file_location('libctest_fixtures', ROOT / 'scripts' / 'test-libctest.py')
 fixtures = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixtures)
+io_spec = importlib.util.spec_from_file_location('iozone_fixtures', ROOT / 'scripts' / 'test-iozone.py')
+io_fixtures = importlib.util.module_from_spec(io_spec)
+io_spec.loader.exec_module(io_fixtures)
 
 
 class FullSubmission(unittest.TestCase):
@@ -49,7 +53,9 @@ class FullSubmission(unittest.TestCase):
         data += self.libctest_body('musl') + self.libctest_body('glibc')
         for libc in ('musl', 'glibc'):
             data += LibcbenchProtocol.body(libc)
-        data += b'contest: complete basic=64 busybox-groups=2 lua-groups=2 libctest-groups=2 libcbench-groups=2 nonzero=0\n'
+        for libc in ('musl', 'glibc'):
+            data += IozoneSubmission.body(libc)
+        data += b'contest: complete basic=64 busybox-groups=2 lua-groups=2 libctest-groups=2 libcbench-groups=2 iozone-groups=2 nonzero=0\n'
         return data, paths
 
     def test_complete_libctest_body_requires_no_native_diagnostic_parent(self):
@@ -171,6 +177,36 @@ class LibcbenchProtocol(unittest.TestCase):
             self.assertTrue(submission.suite_scope_errors(data+stray,spans))
         self.assertTrue(submission.suite_scope_errors(data,[('lua','musl',a,b) for _,_,a,b in spans]))
         self.assertTrue(submission.suite_scope_errors(data,[('libcbench','glibc',a,b) for _,_,a,b in spans]))
+
+
+class IozoneSubmission(unittest.TestCase):
+    @staticmethod
+    def body(libc='musl'):
+        path = f'/{libc}/iozone_testcode.sh'
+        return (f'contest: start {path}\n'.encode() + io_fixtures.IozoneProtocol.transcript(libc) +
+                f'contest: end {path} exit=0\n'.encode())
+
+    def test_complete_contract_requires_both_iozone_groups_in_order(self):
+        fixture = FullSubmission(); fixture.setUp()
+        data, paths = fixture.contract_transcript()
+        self.assertEqual(submission.contest_contract_errors(data, paths), [])
+        first, second = self.body('musl'), self.body('glibc')
+        for changed in (data.replace(first, b''), data.replace(first, first + first),
+                        data.replace(first + second, second + first),
+                        data.replace(b'iozone-groups=2', b'iozone-groups=1'),
+                        data.replace(b'GROUP END iozone-musl', b'GROUP END iozone-glibc')):
+            self.assertTrue(submission.contest_contract_errors(changed, paths))
+
+    def test_unsupported_survives_successful_launcher_and_scope_validation(self):
+        for libc in ('musl', 'glibc'):
+            data = self.body(libc)
+            result, _, spans = submission.parse_suite_body(data, 'riscv-qemu', 'iozone', libc,
+                                                           dict(commands=iozone.COMMANDS))
+            self.assertEqual(result['harness_status'], 'passed')
+            self.assertEqual(result['launcher_exit'], 0)
+            self.assertEqual(result['status'], 'unsupported')
+            self.assertEqual(result['supported_output_completed'], 7)
+            self.assertEqual(submission.suite_scope_errors(data, spans), [])
 
 
 if __name__ == '__main__':

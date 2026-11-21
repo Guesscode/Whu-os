@@ -172,7 +172,20 @@ main(void)
     }
     libcbench_groups++;
   }
-  printf("contest: complete basic=%d busybox-groups=%d lua-groups=%d libctest-groups=%d libcbench-groups=%d nonzero=%d\n",
-         executed,busybox_groups,lua_groups,libctest_groups,libcbench_groups,failed);
+  int iozone_groups=0;
+  for(uint libc=0;libc<sizeof(libcs)/sizeof(libcs[0]);libc++) {
+    char path[128];
+    strcpy(path,"/");strcpy(path+strlen(path),libcs[libc]);
+    strcpy(path+strlen(path),"/iozone_testcode.sh");
+    // Original eight invocations, unchanged sizes/workers/stonewall. This
+    // whole-script watchdog is separate from libctest's per-case budget.
+    int result=run_case(path,"linux_iozone",libcs[libc],0,18000);
+    if(result) {
+      printf("submission: aborted; remaining tests not run\n");exit(2);
+    }
+    iozone_groups++;
+  }
+  printf("contest: complete basic=%d busybox-groups=%d lua-groups=%d libctest-groups=%d libcbench-groups=%d iozone-groups=%d nonzero=%d\n",
+         executed,busybox_groups,lua_groups,libctest_groups,libcbench_groups,iozone_groups,failed);
   exit(failed != 0);
 }
