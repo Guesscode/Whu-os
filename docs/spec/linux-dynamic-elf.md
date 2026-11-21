@@ -40,7 +40,8 @@ mprotect已接入真实用户页及登记的EOF洞，完整边界见[映射契�
 
 ## 初始栈与事务
 
-标准 Linux 使用 64 KiB 栈和 guard；sp 保持 16 字节对齐。栈布局为 argc、argv、
+标准Linux默认使用512KiB栈和guard；降低RLIMIT_STACK后，下一次exec按soft分配并保留guard，
+字节边界与限制继承见[ABI](syscall-abi.md#有界栈上限p4)。sp保持16字节对齐。栈布局为argc、argv、
 NULL、envp、NULL、auxv，相关字符串和指针位于新地址空间。提供的 auxv 项及
 未提供项以[ABI 契约](syscall-abi.md)为准，不伪造随机数或硬件能力。
 
@@ -146,3 +147,13 @@ CLOEXEC/信号/旧mm保留和OOM恢复，第三轮双架构4核通过；证据�
 后续文件映射和页保护扩展须保持旧镜像失败回滚、栈 / guard 保护、机器类型检查
 及解释器路径边界，并同步本页。文档校正依据见
 [兼容性决策](../adr/0006-linux-compatibility.md)。
+
+### 可写ext4装载接线
+
+`execfile`分别持有native事务或可写ext4执行句柄，不再把native日志预留跨入lwext4锁。
+可写后端先检查普通文件/执行权限并取得B的exec pin，再固定大小与读取内容；已有可写打开返回ETXTBSY。
+候选失败释放pin，成功的主程序句柄转交`exe_file`，fork/组内task沿既有file引用保留；
+最后exe/相关打开引用消失后解pin。解释器读取期也持临时执行pin。
+`/proc/self/exe`按对象引用复制读取、显示删除后缀并重新执行，不重开旧路径指向的替代对象。
+仅接已有B对象接口，不加入新的文件系统后端。PRIVATE库映射边界见[映射合同](linux-memory-mapping.md)。
+公共接缝专项、原动态入口与六组提交证据及剩余限制见[计划](../plans/iozone-public-integration.md)。
