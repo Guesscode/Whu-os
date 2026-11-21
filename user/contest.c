@@ -160,7 +160,19 @@ main(void)
     }
     libctest_groups++;
   }
-  printf("contest: complete basic=%d busybox-groups=%d lua-groups=%d libctest-groups=%d nonzero=%d\n",
-         executed,busybox_groups,lua_groups,libctest_groups,failed);
+  int libcbench_groups=0;
+  for(uint libc=0;libc<sizeof(libcs)/sizeof(libcs[0]);libc++) {
+    char path[128];
+    strcpy(path,"/");strcpy(path+strlen(path),libcs[libc]);
+    strcpy(path+strlen(path),"/libcbench_testcode.sh");
+    // Whole-script bound only. The original 27 RUN workloads are unchanged.
+    int result=run_case(path,"linux_libcbench",libcs[libc],0,6000);
+    if(result) {
+      printf("submission: aborted; remaining tests not run\n");exit(2);
+    }
+    libcbench_groups++;
+  }
+  printf("contest: complete basic=%d busybox-groups=%d lua-groups=%d libctest-groups=%d libcbench-groups=%d nonzero=%d\n",
+         executed,busybox_groups,lua_groups,libctest_groups,libcbench_groups,failed);
   exit(failed != 0);
 }

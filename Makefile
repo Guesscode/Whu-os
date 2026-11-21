@@ -108,7 +108,7 @@ $(KERNEL): $(OBJECTS) $(LINKER)
 
 NAMES := cat echo forktest grep init kill ln ls mkdir rm sh stressfs usertests grind wc zombie logstress basic_run basic_prep linux_p0 linux_elf linux_static linux_dyn dynmain dyninterp linux_probe abi_test forphan dorphan sync fp_test bench
 ifeq ($(SUBMISSION),1)
-NAMES += contest linux_lua linux_libctest
+NAMES += contest linux_lua linux_libctest linux_libcbench
 endif
 NAMES += linux_names
 NAMES += linux_vmtest linux_vm
@@ -123,8 +123,8 @@ NAMES += linux_signaltest linux_filetest linux_clocktest
 # New device/mount/system diagnostics use separate private test disks. The
 # default native image retains all existing regressions and writebig capacity.
 TEST_PROGRAMS ?=
-ifneq ($(filter-out linux_devtest linux_mounttest linux_systemtest linux_sigwaittest linux_timedwaittest linux_rlimittest linux_randomtest linux_libctest linux_lua linux_execerrtest linux_exe linux_exetest linux_pread linux_preadtest linux_threadtest linux_synctest linux_execmat linux_futextest linux_futexex linux_ext4test,$(TEST_PROGRAMS)),)
-$(error TEST_PROGRAMS 仅接受 linux_devtest linux_mounttest linux_systemtest linux_sigwaittest linux_timedwaittest linux_rlimittest linux_randomtest linux_libctest linux_lua linux_execerrtest linux_exe linux_exetest linux_pread linux_preadtest linux_threadtest linux_synctest linux_execmat linux_futextest linux_futexex linux_ext4test)
+ifneq ($(filter-out linux_devtest linux_mounttest linux_systemtest linux_sigwaittest linux_timedwaittest linux_rlimittest linux_randomtest linux_libctest linux_libcbench linux_lua linux_execerrtest linux_exe linux_exetest linux_pread linux_preadtest linux_threadtest linux_synctest linux_execmat linux_futextest linux_futexex linux_ext4test,$(TEST_PROGRAMS)),)
+$(error TEST_PROGRAMS 仅接受 linux_devtest linux_mounttest linux_systemtest linux_sigwaittest linux_timedwaittest linux_rlimittest linux_randomtest linux_libctest linux_libcbench linux_lua linux_execerrtest linux_exe linux_exetest linux_pread linux_preadtest linux_threadtest linux_synctest linux_execmat linux_futextest linux_futexex linux_ext4test)
 endif
 NAMES += $(filter-out $(NAMES),$(TEST_PROGRAMS))
 UPROGS := $(addprefix $(B)/user/_,$(NAMES))
@@ -220,7 +220,7 @@ $(B)/user/_linux_filetest: user/linux_filetest.c $(B)/user-config.stamp
 $(B)/user/_linux_clocktest: user/linux_clocktest.c $(B)/user-config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
-$(B)/user/_linux_devtest $(B)/user/_linux_mounttest $(B)/user/_linux_systemtest $(B)/user/_linux_sigwaittest $(B)/user/_linux_timedwaittest $(B)/user/_linux_rlimittest $(B)/user/_linux_randomtest $(B)/user/_linux_libctest $(B)/user/_linux_lua $(B)/user/_linux_execerrtest $(B)/user/_linux_exetest $(B)/user/_linux_preadtest $(B)/user/_linux_threadtest $(B)/user/_linux_synctest $(B)/user/_linux_execmat $(B)/user/_linux_futextest $(B)/user/_linux_futexex $(B)/user/_linux_ext4test: $(B)/user/_%: user/%.c $(B)/user-config.stamp
+$(B)/user/_linux_devtest $(B)/user/_linux_mounttest $(B)/user/_linux_systemtest $(B)/user/_linux_sigwaittest $(B)/user/_linux_timedwaittest $(B)/user/_linux_rlimittest $(B)/user/_linux_randomtest $(B)/user/_linux_libctest $(B)/user/_linux_libcbench $(B)/user/_linux_lua $(B)/user/_linux_execerrtest $(B)/user/_linux_exetest $(B)/user/_linux_preadtest $(B)/user/_linux_threadtest $(B)/user/_linux_synctest $(B)/user/_linux_execmat $(B)/user/_linux_futextest $(B)/user/_linux_futexex $(B)/user/_linux_ext4test: $(B)/user/_%: user/%.c $(B)/user-config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
 # Preserve native ABI and LOAD bytes; omit unneeded symbol/debug sections in this
