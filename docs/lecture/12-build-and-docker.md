@@ -110,6 +110,16 @@ Makefile、README 和 mkfs 等。相同输入复用已有对应镜像，输入�
 这是教学文件名。它帮助避免误用旧盘，不是把当前可写文件系统的所有内容都做成不可变对象。
 QEMU 快照等机制继续保护测试运行中的基盘。
 
+比赛日志里，Python 先报 `hashlib` 缺少 `file_digest`，
+随后 Make 报“无法识别展开库构建工具”。读这段日志要从第一条异常开始。
+Make 在读取规则时就会运行 `build-unwind.py --tool-id`，让宿主 Python 给交叉编译器等工具计算摘要。
+旧脚本读到第一个工具文件便抛出异常，Make 收到空的工具标识，于是停止。此时还没开始编译内核。
+
+现在脚本每次读取 256 KiB，按文件顺序把每块交给同一个 SHA-256 对象，读到文件末尾才取摘要。
+分块只限制一次读入的内存，文件内容和顺序都保留下来。我们用 Python 3.8.20 运行新脚本，用 Python 3.12
+运行旧脚本，两套架构各自的工具标识都逐字相同。要单独复查 RV 的这一步，可在交叉工具链环境运行
+`python3 user/runtime/build-unwind.py --tool-id --profile riscv-qemu`，正常会输出 64 个十六进制字符。
+
 `mkfs.c` 改为取路径 basename：`build/loongarch-qemu/user/_sh` 最后取 `_sh`，
 再沿用已有用户文件命名处理。否则旧代码只会去掉开头的 `user/`，无法接受新目录。
 
