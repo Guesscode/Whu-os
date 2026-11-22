@@ -120,6 +120,16 @@ Make 在读取规则时就会运行 `build-unwind.py --tool-id`，让宿主 Pyth
 运行旧脚本，两套架构各自的工具标识都逐字相同。要单独复查 RV 的这一步，可在交叉工具链环境运行
 `python3 user/runtime/build-unwind.py --tool-id --profile riscv-qemu`，正常会输出 64 个十六进制字符。
 
+另一次提交通过了这一步，却在编译展开库时报 `AssertionError: (66, 128)`。展开库沿调用栈往回走时，
+要根据编译器生成的 DWARF 信息找到上一帧保存的寄存器。这里的 66 是当前编译器报告的
+`__LIBGCC_DWARF_FRAME_REGISTERS__`，128 是仓库所带 GCC 13.2 头文件里的 `FIRST_PSEUDO_REGISTER`。
+旧脚本假设每种工具链都会给向量寄存器字节数（VLENB）预留一列，于是要求前者等于后者加一。
+
+在实际测试的 GCC 12.3 上，展开列按寄存器号直接索引。GCC 13.3 则把 VLENB 的 DWARF 编号映射到第 129 列，
+在需要时读取寄存器值。两种映射必须与编译器的表大小配套。脚本现在用编译器报告的布局选择映射和读取函数，
+并把选择写入 `build-record.json` 的 `unwind_columns`。线程取消会沿栈调用清理函数，因此可以用它检验
+生成的库能否真正回溯到调用者。[GCC 12 的寄存器定义](https://raw.githubusercontent.com/gcc-mirror/gcc/releases/gcc-12.2.0/gcc/config/riscv/riscv.h) · [项目固定的 GCC 13 定义](../../user/runtime/gcc-unwind/source/gcc/config/riscv/riscv.h)
+
 `mkfs.c` 改为取路径 basename：`build/loongarch-qemu/user/_sh` 最后取 `_sh`，
 再沿用已有用户文件命名处理。否则旧代码只会去掉开头的 `user/`，无法接受新目录。
 

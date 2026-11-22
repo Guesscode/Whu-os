@@ -28,6 +28,15 @@
 提交构建兼容 Python 3.8。展开库脚本按块计算文件的 SHA-256，并在解析符号链接后检查源码路径。
 用 Python 3.8.20 在比赛工具链镜像中从干净源码执行 `make all`，两个架构均生成了内核和辅助盘。
 两个架构的 `--tool-id` 均与原脚本在 Python 3.12 下的结果相同，随后增量构建的四个产物散列也与首次构建一致。
+
+构建 `libgcc_s.so.1` 时，以交叉编译器报告的 DWARF 寄存器布局选择展开列映射。RV 已验证的
+`__LIBGCC_DWARF_FRAME_REGISTERS__` 值为 66（直接映射）和 129（含 VLENB 映射及按需读取），
+两者的信号返回列为 64、栈指针列为 2。其他 RV 布局会报出实际值并终止构建。LA 沿用直接映射。
+编译器缺少 CIE 数据对齐因子宏时，脚本用目标 `readelf` 读取同一编译器生成的探针 ELF，
+取其中唯一的数据对齐因子。构建记录保存所选布局及探针实际取得的值。
+用 RV GCC 12.3 和 13.3 分别执行干净的 `make all`，两次均生成四个提交产物。GCC 12.3 探得的数据对齐因子为
+`-4`。在 WHU-OS 上，RV（GCC 12.3）和 LA（GCC 13.2）均通过官方盘 glibc 动态
+`pthread_cancel`、`pthread_exit_cancel`。RV GCC 13.3 和 LA GCC 13.2 产出的展开库与修复前逐字节一致。
 该资源只提供GCC C展开/personality接口，不宣称完整算术libgcc或C++运行库；来源与许可见
 [固定源码清单](../../user/runtime/gcc-unwind/SOURCE.json)。本轮新资源的最终实测仍查状态表。
 
