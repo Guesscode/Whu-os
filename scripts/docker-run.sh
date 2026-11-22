@@ -8,7 +8,8 @@ if [ "$#" -gt 1 ]; then
 fi
 profile=${1:-riscv-qemu}
 case $profile in
-  riscv-qemu|loongarch-qemu) ;;
+  riscv-qemu) qemu=${QEMU_RISCV:-qemu-system-riscv64} ;;
+  loongarch-qemu) qemu=${QEMU_LOONGARCH:-qemu-system-loongarch64} ;;
   *) echo "不支持的画像: $profile" >&2; exit 2 ;;
 esac
 
@@ -31,6 +32,9 @@ case ${XV6_CONTAINER_TIMEOUT:-} in
   '') ;;
   *[!0-9]*|0*) echo 'XV6_CONTAINER_TIMEOUT 必须是正整数秒' >&2; exit 2 ;;
 esac
+if [ -n "${SUBMISSION_QEMU_VOLUME:-}" ]; then
+  set -- "$@" --mount "type=volume,src=$SUBMISSION_QEMU_VOLUME,dst=/submission-qemu,readonly"
+fi
 if [ -n "${XV6_EXT4_IMAGE:-}" ]; then
   disk=$(realpath -e -- "$XV6_EXT4_IMAGE") || exit 2
   if [ ! -f "$disk" ] || [ ! -r "$disk" ]; then
@@ -43,7 +47,8 @@ if [ -n "${XV6_EXT4_IMAGE:-}" ]; then
   set -- "$@" --mount "type=bind,src=$disk,dst=/oscomp/disk.img,readonly" \
     -e XV6_TEST_EXT4=/oscomp/disk.img
 fi
-set -- --rm "$tty" "$@" -e XV6_CONTAINER_TIMEOUT -e XV6_RO_FAULT -e WHU_PROFILE="$profile" \
+set -- --rm "$tty" "$@" -e XV6_CONTAINER_TIMEOUT -e XV6_RO_FAULT -e TEST_PROGRAMS \
+  -e WHU_PROFILE="$profile" -e WHU_QEMU="$qemu" \
   --mount "type=bind,src=$root,dst=/source,readonly" \
   -w /tmp "$image" sh -eu -c '
     if [ -n "${XV6_CONTAINER_TIMEOUT:-}" ]; then
@@ -59,7 +64,7 @@ set -- --rm "$tty" "$@" -e XV6_CONTAINER_TIMEOUT -e XV6_RO_FAULT -e WHU_PROFILE=
       Makefile README kernel user mkfs scripts mk
     tar -C work -xf /tmp/xv6-source.tar
     cd work
-    exec make qemu PROFILE="$WHU_PROFILE"
+    exec make qemu PROFILE="$WHU_PROFILE" QEMU="$WHU_QEMU"
   '
 
 if [ -n "${XV6_CONTAINER_NAME:-}" ]; then
