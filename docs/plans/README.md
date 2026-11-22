@@ -69,7 +69,7 @@ libctest维持792/868，真实FAIL保留。P4约定的原负载与修复验收�
 
 默认提交现为basic、BusyBox、Lua、libctest、libcbench、iozone六组，双架构完整回归完成；
 原27项libcbench工作量另经私有诊断核验，iozone四组合各7项输出完成、1项原向量模式不支持。
-新后端exec/PRIVATE已接，文件SHARED、完整软链接和文件按需缺页仍有限制。
+新后端exec/PRIVATE已接；PR13文件部分另补真实符号链接，阶段验收见[iozone计划第9节](iozone-public-integration.md#9-pr13文件部分整合2026-11-23已批准)。文件SHARED与文件按需缺页仍有限制。
 P4与iozone代码已按已验收阶段形成项目提交，统一见[iozone交接](iozone-public-integration.md#8-续接与交付边界)。
 
 下一步建议先审阅[lmbench原负载路线](lmbench-original-workload.md)，仅规划前静态核对已完成，LM0尚未执行。

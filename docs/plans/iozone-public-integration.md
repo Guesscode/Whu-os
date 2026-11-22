@@ -1,5 +1,8 @@
 # iozone 原负载与公共接口接续
 
+> 2026-11-23接续：用户已批准先合并#11，再分项处理#13。#11已合入xv6-test，
+> 本批仅整合可写ext4符号链接，目标、依赖及验收见第9节；网络部分保持独立。
+
 状态：2026-11-21 批准范围内源码、独立原入口和六组默认提交回归已收口；原11/12向量模式不支持保留，未满足原8请求全部通过。网络与性能优化不加入。
 依赖[合作分工](next-stage-linux-compatibility.md#2-两线角色与文件归属)、
 [B后端合同](../spec/next-stage-functional-contract.md#4-上游-lwext4-可写后端)及P4-ENTRY已验收输入。
@@ -164,3 +167,86 @@ VMA为56字节、每64项一页，仍8192项，mm_context仍一页；未引入�
 本轮不修改官方ELF/脚本来获得8/8，不新增无消费者preadv/pwritev。
 网络继续暂缓；命名IPC/信号量/消息、SHARED文件页缓存和性能优化未加入。
 其他未运行套件继续按原合作分工单独立项，不自动开始下一阶段。
+
+## 9. PR13文件部分整合（2026-11-23，已批准）
+
+目标：初始在已合并#11的`e72a26c`基线上整合#13的可写ext4符号链接，不等待独立网络部分。
+验证期间远程前移到`b174257`；其后端及构建修复已保留，最终只交付剩余公共接线，见第9.2节。
+来源为#13的`ae6be141`后端及`2cc80cda`公共接线；本批新增差量不含socket、额外容器入口改动或新的默认套件。
+A负责串行整合、公共接口及验收，使用B已提交的后端变更，不代表B其他并行任务由本批接管。
+
+范围与合同：真实symlink创建、lstat/readlink、按公共解析规则跟随链接、unlink/rename及重复名字拒绝；
+后端保留真实链接元数据，长目标分配失败回收已发布目录项/inode，平衡上游writeback状态。
+原官方盘只读、p3容量/准入/单挂载/对象引用、exec与PRIVATE边界保持，不扩SHARED或文件懒缺页。
+LM1-A/LM2-R及教程独立交付，不在本批文件整合范围，也不借其成绩代替本批结果。
+
+验收依次进行：
+
+1. 规定Docker中的后端私有镜像、原错误合同与卸载重挂、e2fsck；新增长链接ENOSPC/回滚核对。
+2. QEMU9.2.1双架构1/4CPU的公共ext4专项，覆盖链接及现有exec/PRIVATE、fd/cwd/租约等合同。
+   用独立可写盘在两次guest启动之间验证链接与文件冷读；snapshot只用于不需跨guest持久化的轮次。
+3. 最终候选完整入口、六组平台及原1252身份/1544断言对照。libctest原792/868与iozone
+   原向量模式不支持保持；严格driver保留真实失败，不把无输入关机记作套件全通过。
+
+记录实际源码快照、私有测试补丁、镜像ID、QEMU/CPU/RAM、命令、磁盘散列、日志和结果；
+复用空闲兼容容器，同容器测试串行。源码完成与验收完成分别记录。
+通过后按后端、公共接线、证据文档分目的提交，注明不可分割的跨文件原因；作者/提交者使用项目指定身份。
+用户本轮已授权推送与PR合并；本批通过后形成独立文件PR合入xv6-test，不改写队友分支，不合入网络。
+若#13仍包含已整合内容，给出准确交接，不用关闭整包PR掩盖其未整合的网络工作。
+
+本批验证期间新增[#14](https://github.com/sevailen/Whu-os/pull/14)，基于#11合并后的xv6-test重放。
+其前四提交的文件树与原#13一致，文件部分与本候选等价，不重复整合或废弃既有证据。
+新增七提交另含会话/urandom、网络选项、独立基准与工具链构建兼容；pselect6与LM1-A的接口重叠。
+本候选范围不扩大，后续网络以filepoll接缝消费既有select，避免用另一套实现覆盖已验收LM1-A。
+作者的整轮成绩绑定其早期源码，后续构建专项不借作本批新整轮证据；归档源码及B交接继续分项核对。
+其线上回执另指出Python3.8缺少`hashlib.file_digest`及RV GCC12的66列展开布局问题。
+这两项修复随后已由远程单独接入，见第9.2节；本批没有新增异版本工具链实跑，不将固定镜像验收外推为全部线上环境已通过。
+
+### 9.1 本批源码与验证
+
+公共实现、固定快照的后端/文件专项、完整入口及六组原身份回归已完成。
+后续远程更新的构建绑定见第9.2节；本批按已批准的独立文件PR交付，最终整合记录见Git历史。
+389项产品输入的专项归档SHA256为
+`47be6d1787391e7363d7a75efee1d4a355d4b3839a7e8ca425933c14bfb27355`；
+入口及平台脚本归档均为`641d8a648a1db59dd9605fc333445dd8b4f77ce43872d46ffb5216e9ee715c79`，
+逐文件内容与权限相同；不是仅按归档时的HEAD推断源码相同。
+
+实际使用`zhouzhouyi/os-contest:20260510`，镜像ID
+`sha256:85dec949df7cef41fd03d30c6ad69f952204540e18d2c62bced9d2e262fef12d`，
+两套QEMU均为9.2.1，复用既有容器且串行执行。专项256MiB、1/4CPU；
+完整平台1GiB、1CPU，保留原参数与预算。完整命令、构建收据与盘散列见以下证据：
+
+| 检查 | 本批结果与记录 |
+| --- | --- |
+| 后端私有镜像 | Docker内`sh scripts/test-lwext4-host-image.sh`通过，含长目标ENOSPC回滚、writeback层次、故障、时间戳、卸载重挂及e2fsck。`logs/run/pr13-filesystem-20261123/final/evidence/host-image.log`。 |
+| 公共文件接口 | 两架构各1/4CPU运行`linux_run /linux_ext4test interfaces`；再各运行完整`linux_run /linux_ext4test`及独立冷启动`linux_run /linux_ext4test verify`，合8条全部通过。独立可写盘跨guest保留真实写入，四次p3离线e2fsck及落盘链接检查通过；官方源盘不变。`final/evidence.tgz`与`targeted-summary.json`。 |
+| 完整入口 | `bash scripts/firmware-entry-test.sh`，19/19通过，含原生usertests、多核、负向、关机及既有perf门槛；不宣称一般性能提升。`logs/run/firmware-validation-370fuwvu/`。 |
+
+上述`final/`及汇总文件均位于`logs/run/pr13-filesystem-20261123/`。
+完整平台采用`bash scripts/boot/docker-submission.sh <RV官方盘> <LA官方盘>`；
+源码绑定见同目录`source-bindings.json`，最终身份/评分及未通过项在[唯一状态表](../spec/official-test-status.md)收口。
+
+### 9.2 远程更新后的差量与证据边界
+
+验证期间作者关闭#13、#14，未整体合并。`xv6-test`已分别加入后端修复`4b3e88e`、
+构建修复`fbff380`/`1c01d1d`及交接`b174257`。本批已整合这一新基线，
+不重复交付后端，不回退构建修复；剩余差量是A的公共符号链接接线、既有回归及必要契约/讲义。
+网络后端与A待接接口继续按[交接表](../spec/next-stage-functional-contract.md#b-的网络与文件后端待-a-接入项)另行处理。
+
+新组合仍389项产品输入，归档SHA256为
+`5079666bdeae98d4f4fbb5e3d35d911918695711f17b8b23a97c809b5225829e`；
+相对第9.1节固定快照仅`user/runtime/build-unwind.py`和`scripts/docker-run.sh`不同，
+全部内核C/汇编与用户程序源码相同。新基线在相同镜像中完成两次`make -j4 all`，
+两架构内核的全部PT_LOAD头/字节、SHF_ALLOC节、入口、架构/ABI标志一致；
+完整ELF散列不同，仅调试节变化，RV非装载属性段的文件偏移随之移动、内容不变。
+两套原生分区、FAT分区及实际安装的展开库均逐字节相同。
+
+辅助盘整体散列不同：p3仅格式化时间与未启用目录索引所用的hash seed变化。
+逐字段核对超级块及inode1/2/11时间，并确认剩余全部分区字节相同；两份新p3的e2fsck通过。
+未声称整个ELF或辅助盘相同，也未把新基线构建绑定写成新一次完整guest实跑。
+正式平台成绩仍绑定第9.1节实跑；本节通过相同执行内容关联交付源码。
+Python3.8/GCC12支持沿用B的既有回执，本批新增实测仅为规定镜像的现有工具链。
+
+证据为`logs/run/pr13-filesystem-20261123/updated-base/`的`source.json`、
+`build.log`、`artifact-comparison.json`、`load-equivalence.json`及两份e2fsck日志。
+首次完整平台、原身份/评分、严格失败与本节构建绑定统一索引于同目录上级`verification.json`。

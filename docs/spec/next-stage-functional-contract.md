@@ -287,9 +287,10 @@ P4公共适配已完成guest专项及本批完整平台回归；各源码快照�
   正常打开、元数据临时引用和cwd阻止卸载；已覆盖路径的缺失/失败不得回退到native/lower。
 - raw写与挂载租约在块层同一IO锁下互斥，挂载前打开的raw fd也不能写活跃p3。
   初批只开放rw挂载，readonly/remount不支持；当时exec/mmap明确EOPNOTSUPP；后续iozone已接exec pin/PRIVATE与EOF洞，验收见[iozone计划](../plans/iozone-public-integration.md)，SHARED仍拒绝。
-  已有软链接查询/跟随与readlink消费B的对应接口；B stat_path/unlink只处理普通文件/目录，
-  因此新后端的symlink创建/删除与最终链接lstat暂为EOPNOTSUPP，不制造不能按合同删除的对象，
-  不伪造nlink或时间。native的正向软链接契约保持。
+  PR13文件整合已接真实symlink创建/删除、最终链接lstat和readlink，后端直接读取inode元数据；
+  公共路径解析器处理相对/绝对目标及循环，unlink/rename操作最终链接自身，已有名字创建EEXIST。
+  长目标创建失败回收目录项/inode并平衡写回状态，具体边界与验收见[挂载契约](mount-resources.md)
+  和[文件整合计划](../plans/iozone-public-integration.md#9-pr13文件部分整合2026-11-23已批准)。
 - close的最后释放错误返回给Linux close；sync和unmount保留真实后端/FLUSH错误。
   未完全卸载/注销时保留租约及故障路由，不把失败当成功后暴露下层名称。
 
@@ -331,4 +332,4 @@ python3 scripts/boot/netbench.py --profile riscv-qemu --disk /evaluation/sdcard-
   --suite netperf --repeat 2 --guest-timeout 15 --logs logs/run/netperf-rv
 ```
 
-**另有一项独立的文件系统接线。** B 的 lwext4 私有镜像已验证符号链接元数据与创建失败回滚。A 需在 `kernel/ext4_rw.[ch]`、`sysfile.c` 把可写 ext4 上的 symlinkat 路由到 `whu_lwext4_symlink`，并核对不跟随最终链接的 stat、readlink、unlink 及过长目标的处理。在客体中用 `linux_ext4test` 验证创建、读回、删除和重挂后的表现。这项工作可与网络接线独立进行。[已有公共接线与测试对照](https://github.com/Guesscode/Whu-os/commit/2cc80cda112ef92af7dd102fd0eacb1c1a978aa4)
+**独立的文件系统接线已完成。** A 已在 `kernel/ext4_rw.[ch]`、`sysfile.c` 把可写 ext4 的 symlinkat 路由到 `whu_lwext4_symlink`，并接通不跟随最终链接的 stat、readlink、unlink 与 rename。双架构客体专项、重名/错误合同、跨启动持久化和完整平台回归，以及后续远程构建修复的产物绑定，见[文件整合计划第9节](../plans/iozone-public-integration.md)。表内网络接口仍待独立接入。[原公共接线来源](https://github.com/Guesscode/Whu-os/commit/2cc80cda112ef92af7dd102fd0eacb1c1a978aa4)
