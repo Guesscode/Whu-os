@@ -2548,19 +2548,13 @@ static int ext4_fsymlink_set(ext4_file *f, const void *buf, uint32_t size)
 		ext4_fs_inode_blocks_init(&f->mp->fs, &ref);
 		r = ext4_fs_append_inode_dblk(&ref, &fblock, &sblock);
 		if (r != EOK)
-			goto Finish;
+			goto StopWriteBack;
 
 		off = fblock * block_size;
 		r = ext4_block_writebytes(f->mp->fs.bdev, off, buf, size);
 		if (r != EOK)
-			goto Finish;
+			goto StopWriteBack;
 	}
-
-	/*Stop write back cache mode*/
-	ext4_block_cache_write_back(f->mp->fs.bdev, 0);
-
-	if (r != EOK)
-		goto Finish;
 
 	ext4_inode_set_size(ref.inode, size);
 	ref.dirty = true;
@@ -2569,6 +2563,8 @@ static int ext4_fsymlink_set(ext4_file *f, const void *buf, uint32_t size)
 	if (f->fpos > size)
 		f->fpos = size;
 
+StopWriteBack:
+	ext4_block_cache_write_back(f->mp->fs.bdev, 0);
 Finish:
 	ext4_fs_put_inode_ref(&ref);
 	return r;
