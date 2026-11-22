@@ -78,9 +78,7 @@ uint64 usertrap(void)
   }
   if(!handled) {
     uint64 pc=p->trapframe->epc;uint instruction=0;
-    int have_instruction=!(pc&3) && copyin(p->mm->root,p->mm->sz,(char *)&instruction,pc,sizeof(instruction))==0;
-    printk("usertrap: ecode=%u era=%lx badv=%lx pid=%d instruction=%x\n",ecode,pc,fault_address,p->pid,
-      instruction);
+    int report=1;
     if(p->syscall_abi==ABI_LINUX) {
       int sig=11,code=1;uint64 address=fault_address;
       if(ecode>=1 && ecode<=7) {
@@ -96,7 +94,7 @@ uint64 usertrap(void)
       } else if(ecode==8 || ecode==9) {sig=7;code=ecode==8?2:1;}
       else if(ecode==12) {
         address=pc;
-        if(have_instruction) {
+        if(!(pc&3) && copyin(p->mm->root,p->mm->sz,(char *)&instruction,pc,sizeof(instruction))==0) {
           uint breakpoint=instruction&0x7fff;
           sig=breakpoint==7 || breakpoint==6?8:5;
           code=breakpoint==7?1:breakpoint==6?2:1;
@@ -111,9 +109,14 @@ uint64 usertrap(void)
         p->trapframe->fcsr=fcsr&~causes;
         asm volatile("movgr2fcsr $fcsr0, %0"::"r"(p->trapframe->fcsr):"memory");
       }
-      linux_signal_force(p,sig,code,address);
+      report=linux_signal_force(p,sig,code,address);
     }
     else setkilled(p);
+    if (report) {
+      if (!(pc&3)) copyin(p->mm->root,p->mm->sz,(char *)&instruction,pc,sizeof(instruction));
+      printk("usertrap: ecode=%u era=%lx badv=%lx pid=%d instruction=%x\n",ecode,pc,fault_address,p->pid,
+        instruction);
+    }
   }
   if(killed(p))kexit(-1);
   if(device==2)yield();

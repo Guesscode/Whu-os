@@ -78,8 +78,7 @@ usertrap(void)
         if (file_result > 0) goto user_return;
       }
     }
-    printk("usertrap(): unexpected scause 0x%lx pid=%d\n", cause, p->pid);
-    printk("            sepc=0x%lx stval=0x%lx\n", p->trapframe->epc, fault_address);
+    int report = 1;
     if (p->syscall_abi == ABI_LINUX) {
       uint64 address = p->trapframe->epc;
       int sig = 4, code = 4; // ILL_ILLTRP for an unknown user trap
@@ -102,8 +101,12 @@ usertrap(void)
           sig = 7; code = 3;
         }
       }
-      linux_signal_force(p, sig, code, address);
+      report = linux_signal_force(p, sig, code, address);
     } else setkilled(p);
+    if (report) {
+      printk("usertrap(): unexpected scause 0x%lx pid=%d\n", cause, p->pid);
+      printk("            sepc=0x%lx stval=0x%lx\n", p->trapframe->epc, fault_address);
+    }
   }
 
 user_return:

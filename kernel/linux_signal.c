@@ -412,20 +412,21 @@ linux_signal_notify_parent(struct proc *child, int code, int status)
   return autoreap;
 }
 
-void
+int
 linux_signal_force(struct proc *p, int sig, int code, uint64 address)
 {
   if (sig < 1 || sig > LAST_SUPPORTED_SIGNAL)
-    return;
+    return 1;
   proc_signal_lock();
   acquire(&p->lock);
   uint64 bit = SIGNAL_BIT(sig);
-  if ((p->signals.blocked & bit) ||
-      linux_signal_disposition(p, sig).handler == LINUX_SIG_IGN) {
+  uint64 handler = linux_signal_disposition(p, sig).handler;
+  if ((p->signals.blocked & bit) || handler == LINUX_SIG_IGN) {
     acquire(&p->signals.sighand->lock);
     memset(&p->signals.sighand->action[sig - 1], 0,
            sizeof(p->signals.sighand->action[sig - 1]));
     release(&p->signals.sighand->lock);
+    handler = LINUX_SIG_DFL;
   }
   p->signals.blocked &= ~bit;
   p->signals.pending &= ~bit;
@@ -433,6 +434,7 @@ linux_signal_force(struct proc *p, int sig, int code, uint64 address)
     p->signals.info[sig - 1].address = address;
   release(&p->lock);
   proc_signal_unlock();
+  return handler == LINUX_SIG_DFL;
 }
 
 int
