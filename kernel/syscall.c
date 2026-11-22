@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "linux_poll.h"
+#include "linux_socket.h"
 #include "syscall.h"
 #include "defs.h"
 #include "futex.h"
@@ -287,6 +288,19 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_shmctl] = sys_linux_shmctl,
   [LINUX_SYS_shmat] = sys_linux_shmat,
   [LINUX_SYS_shmdt] = sys_linux_shmdt,
+  [LINUX_SYS_socket] = sys_linux_socket,
+  [LINUX_SYS_bind] = sys_linux_bind,
+  [LINUX_SYS_listen] = sys_linux_listen,
+  [LINUX_SYS_accept] = sys_linux_accept,
+  [LINUX_SYS_accept4] = sys_linux_accept4,
+  [LINUX_SYS_connect] = sys_linux_connect,
+  [LINUX_SYS_getsockname] = sys_linux_getsockname,
+  [LINUX_SYS_getpeername] = sys_linux_getpeername,
+  [LINUX_SYS_sendto] = sys_linux_sendto,
+  [LINUX_SYS_recvfrom] = sys_linux_recvfrom,
+  [LINUX_SYS_setsockopt] = sys_linux_setsockopt,
+  [LINUX_SYS_getsockopt] = sys_linux_getsockopt,
+  [LINUX_SYS_shutdown] = sys_linux_shutdown,
   [LINUX_SYS_brk] = sys_linux_brk,
   [LINUX_SYS_mmap] = sys_linux_mmap,
   [LINUX_SYS_munmap] = sys_linux_munmap,
