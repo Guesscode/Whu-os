@@ -16,7 +16,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 ## Linux 已分派接口
 
-分派表共 **84个入口**（iozone新增pselect6(72)、sync81与SysV194—197）（P3新增robust99/100；PR #8新增futex98，PR #4新增madvise233；P2新增普通信号tkill/tgkill，PR #3接入truncate/ftruncate、fsync/fdatasync及定位写68；阶段10为67、阶段8为62、A+B为61、
+分派表共 **97 个入口**。其中回环 socket 新增 13 个入口。此前 iozone 新增 pselect6(72)、sync(81) 与 SysV(194–197)；P3 新增 robust99/100；PR #8 新增 futex98，PR #4 新增 madvise233；P2 新增普通信号 tkill/tgkill，PR #3 接入 truncate/ftruncate、fsync/fdatasync 及定位写68；阶段10为67、阶段8为62、A+B为61、
 137轮为60、阶段6G为59、阶段5B为32）。阶段10还在既有mmap/mprotect/prlimit等入口
 补真实语义，不因扩展能力重复计算syscall数量；
 历史小集合和最新全量结果分别见[当前状态](official-test-status.md)。P2线程组已完成约定验收（E69）；本节描述接口，不能代替当前快照的guest及官方测试证据。
@@ -67,12 +67,24 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 222 | `mmap` | 匿名PRIVATE、原生PRIVATE/SHARED、ext4 PRIVATE；支持受限MAP_FIXED、NONE及EOF洞，详见下节 |
 | 226 | `mprotect` | 真实修改已有用户页的NONE/R/RW/RX/RWX，预检、共享写回、VMA拆分及架构同步；契约见[页保护](elf-and-page-protection.md) |
 | 233 | `madvise` | 仅匿名PRIVATE的DONTNEED(4)：真实回收数据页/RSS，保留VMA与权限，后续合法访问补零；其他advice及文件范围EINVAL，空洞ENOMEM；见[映射契约](linux-memory-mapping.md) |
+| 198、200–210、242 | `socket`、`bind`、`listen`、`accept`、`connect`、`getsockname`、`getpeername`、`sendto`、`recvfrom`、`setsockopt`、`getsockopt`、`shutdown`、`accept4` | 客体内 IPv4 回环，支持 UDP 数据报和 TCP 字节流 |
 | 260 | `wait4` | 支持正pid/-1、WNOHANG/WUNTRACED/WCONTINUED、真实signal/stop/continue状态；不支持进程组或非空rusage |
 | 261 | `prlimit64` | 当前组STACK soft/hard查询/设置（默认512KiB，后续exec生效）及真实NOFILE查询/设置；他PID及其他资源仍不支持 |
 | 278 | `getrandom` | 真实DTB种子/ChaCha20独立public域，支持flags0/1，单次最多256字节，按页返回真实copyout前缀；不含熵池/重播种，详见下节 |
 
 非PI robust99/100已在P3接入，登记、查询及退出清理边界见下文。
 未实现入口仍返回ENOSYS；basic验证器允许loader探测日志不代表对应能力存在。
+
+### IPv4 回环
+
+地址使用 LP64 的 `sockaddr_in` 布局，端口和 IPv4 字节序为网络字节序。
+绑定支持 `127.0.0.0/8`、通配地址与端口 0 自动分配。端点只在本客体内传递数据，
+没有路由到外部网络的路径。内核维护端口分配和队列状态。
+
+UDP 保留数据报边界，支持源地址、`MSG_PEEK` 和 `MSG_TRUNC`，接收队列满时丢弃新报文。
+TCP 有监听队列、非阻塞建连及双向字节流。单向关闭后，对端可读完已排队数据再读到 EOF。
+普通 `read`、`write`、向量 I/O、`ppoll` 和 `pselect6` 共用端点状态。
+`SOL_SOCKET` 提供收发超时及 `SO_ERROR`、类型、协议和域查询，其他选项返回 `ENOPROTOOPT`。
 
 ### futex 初始切片
 

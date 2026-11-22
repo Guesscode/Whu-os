@@ -13,6 +13,7 @@
 #include "stat.h"
 #include "proc.h"
 #include "linux_poll.h"
+#include "linux_socket.h"
 #include "fcntl.h"
 #include "linux_device.h"
 #include "linux_system.h"
@@ -91,6 +92,7 @@ int
 filepoll(struct file *f)
 {
   if (f->type == FD_PIPE) return pipepoll(f->pipe, f->readable, f->writable);
+  if (f->type == FD_SOCKET) return linux_socket_poll(f->socket);
   if (f->type == FD_DEVICE)
     return f->major==LINUX_BLOCK_MAJOR ? linux_block_poll(f->ip->minor) : linux_device_poll(f->major,f->ip->minor);
   if (f->type == FD_INODE || f->type == FD_EXT4 || f->type == FD_PROC || f->type == FD_FAT || f->type == FD_EXT4_RW)
@@ -106,6 +108,7 @@ fileinit(void)
   linux_mount_init();
   ext4_rw_init();
   linux_mmap_init();
+  linux_socket_init();
   for (int i = 0; i < NFILE; i++)
     initsleeplock(&ftable.file[i].ext4_lock, "file offset");
 }
@@ -172,6 +175,8 @@ fileclose(struct file *f)
   if (ff.type == FD_PROC && ff.special_data) kfree(ff.special_data);
   if (ff.type == FD_PIPE) {
     pipeclose(ff.pipe, ff.writable);
+  } else if (ff.type == FD_SOCKET) {
+    linux_socket_close(ff.socket);
   } else if (ff.type == FD_INODE || ff.type == FD_DEVICE) {
     begin_op();
     iput(ff.ip);
@@ -407,6 +412,8 @@ filevector(struct file *f, struct file_iovec **pages, int count, int total,
   _Static_assert(sizeof(struct file_iovec) * FILE_IOV_PER_PAGE == PGSIZE,
                  "iovec page layout");
   if (writing ? !f->writable : !f->readable) return -9;
+  if (f->type == FD_SOCKET)
+    return linux_socket_vector(f, pages, count, total, writing);
   if (!total) return 0;
   if (f->type == FD_PIPE)
     return pipevector(f->pipe, pages, count, total, writing,
