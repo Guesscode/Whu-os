@@ -22,6 +22,8 @@ void boot_clock_rearm(void)
   uint slot=cpuid();
   uint64 next=deadlines[slot],futex=futex_next_deadline(),now=r_time();
   if(futex && futex<next)next=futex;
+  uint64 real_timer=linux_itimer_next_deadline();
+  if(real_timer && real_timer<next)next=real_timer;
   if(next<=now)next=now+4;
   arch_timer_set_deadline(next);
   pop_off();
@@ -37,5 +39,6 @@ void boot_clock_tick(int user)
     if(slot==boot_hartid){acquire(&tickslock);ticks+=elapsed;linux_load_tick(ticks);wakeup(&ticks);release(&tickslock);}
   }
   futex_clock_tick(now);
+  linux_itimer_clock_tick(now);
   boot_clock_rearm();
 }

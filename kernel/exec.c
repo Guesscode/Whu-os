@@ -649,6 +649,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   newmm->sz=sz;newmm->linux_brk_min=sz;newmm->linux_brk=sz;
   mm_publish_vm(newmm,new_abi==ABI_LINUX);
   acquire(&p->lock);
+  linux_record_peak_rss(p->group, oldmm);
   p->mm=newmm;
   // The ABI and root become one observable attachment at the commit point.
   p->syscall_abi=new_abi;

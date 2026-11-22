@@ -16,7 +16,10 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 ## Linux 已分派接口
 
-分派表共 **97 个入口**。其中回环 socket 新增 13 个入口。此前 iozone 新增 pselect6(72)、sync(81) 与 SysV(194–197)；P3 新增 robust99/100；PR #8 新增 futex98，PR #4 新增 madvise233；P2 新增普通信号 tkill/tgkill，PR #3 接入 truncate/ftruncate、fsync/fdatasync 及定位写68；阶段10为67、阶段8为62、A+B为61、
+分派表共 **100 个入口**。回环 socket 新增 13 个入口，定时和资源统计新增 3 个入口。
+此前 iozone 新增 pselect6(72)、sync(81) 与 SysV(194–197)。
+P3 新增 robust99/100，PR #8 新增 futex98，PR #4 新增 madvise233。P2 新增普通信号 tkill/tgkill。
+PR #3 接入 truncate/ftruncate、fsync/fdatasync 及定位写68。阶段10为67、阶段8为62、A+B为61、
 137轮为60、阶段6G为59、阶段5B为32）。阶段10还在既有mmap/mprotect/prlimit等入口
 补真实语义，不因扩展能力重复计算syscall数量；
 历史小集合和最新全量结果分别见[当前状态](official-test-status.md)。P2线程组已完成约定验收（E69）；本节描述接口，不能代替当前快照的guest及官方测试证据。
@@ -67,6 +70,8 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 222 | `mmap` | 匿名PRIVATE、原生PRIVATE/SHARED、ext4 PRIVATE；支持受限MAP_FIXED、NONE及EOF洞，详见下节 |
 | 226 | `mprotect` | 真实修改已有用户页的NONE/R/RW/RX/RWX，预检、共享写回、VMA拆分及架构同步；契约见[页保护](elf-and-page-protection.md) |
 | 233 | `madvise` | 仅匿名PRIVATE的DONTNEED(4)：真实回收数据页/RSS，保留VMA与权限，后续合法访问补零；其他advice及文件范围EINVAL，空洞ENOMEM；见[映射契约](linux-memory-mapping.md) |
+| 102、103 | `getitimer`、`setitimer` | 进程组共享的 `ITIMER_REAL` 支持一次性或周期性 `SIGALRM`。定时器在 fork 后不被子进程继承，exec 保留。CPU 时间定时器返回 EOPNOTSUPP |
+| 165 | `getrusage` | 支持 SELF、THREAD 和已回收的 CHILDREN。CPU 时间使用 100 毫秒采样，峰值 RSS 以 KiB 返回。其他尚未统计的计数填零 |
 | 198、200–210、242 | `socket`、`bind`、`listen`、`accept`、`connect`、`getsockname`、`getpeername`、`sendto`、`recvfrom`、`setsockopt`、`getsockopt`、`shutdown`、`accept4` | 客体内 IPv4 回环，支持 UDP 数据报和 TCP 字节流 |
 | 260 | `wait4` | 支持正pid/-1、WNOHANG/WUNTRACED/WCONTINUED、真实signal/stop/continue状态；不支持进程组或非空rusage |
 | 261 | `prlimit64` | 当前组STACK soft/hard查询/设置（默认512KiB，后续exec生效）及真实NOFILE查询/设置；他PID及其他资源仍不支持 |

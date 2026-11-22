@@ -64,6 +64,8 @@
 #define LINUX_SYS_set_robust_list 99
 #define LINUX_SYS_get_robust_list 100
 #define LINUX_SYS_nanosleep   101
+#define LINUX_SYS_getitimer   102
+#define LINUX_SYS_setitimer   103
 #define LINUX_SYS_clock_gettime 113
 #define LINUX_SYS_clock_nanosleep 115
 #define LINUX_SYS_sched_yield 124
@@ -78,6 +80,7 @@
 #define LINUX_SYS_rt_sigreturn 139
 #define LINUX_SYS_times       153
 #define LINUX_SYS_uname       160
+#define LINUX_SYS_getrusage   165
 #define LINUX_SYS_gettimeofday 169
 #define LINUX_SYS_getpid      172
 #define LINUX_SYS_getppid     173

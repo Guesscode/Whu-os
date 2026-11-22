@@ -319,6 +319,43 @@ static void pselect_descriptors(void)
   print("linux_sigwaittest: pselect6 descriptor sets PASS\n");
 }
 
+static void timers_and_usage(void)
+{
+  struct itimerval64 { struct timespec64 interval, value; };
+  struct itimerval64 current, timer = {{0,30000},{0,15000}};
+  struct timespec64 before, after, second = {1,0}, zero = {0,0};
+  word alarm = BIT(LINUX_SIGALRM);
+  mask_set(alarm);
+  CHECK(call(102,0,(word)&current,0,0,0,0) == 0);
+  CHECK(current.value.sec == 0 && current.value.nsec == 0);
+  CHECK(call(113,1,(word)&before,0,0,0,0) == 0);
+  CHECK(call(103,0,(word)&timer,0,0,0,0) == 0);
+  long child = fork_child();
+  if (child == 0) {
+    CHECK(call(102,0,(word)&current,0,0,0,0) == 0);
+    CHECK(!current.value.sec && !current.value.nsec && !current.interval.nsec);
+    quit(0);
+  }
+  CHECK(wait_status(child,0) == 0);
+  for (int i = 0; i < 2; i++)
+    CHECK(call(137,(word)&alarm,0,(word)&second,8,0,0) == LINUX_SIGALRM);
+  CHECK(call(113,1,(word)&after,0,0,0,0) == 0);
+  CHECK((after.sec-before.sec)*1000000000L+after.nsec-before.nsec >= 45000000L);
+  CHECK(call(103,0,0,(word)&current,0,0,0) == 0);
+  CHECK(!current.interval.sec && current.interval.nsec <= 30000 && current.interval.nsec >= 29999);
+  while (call(137,(word)&alarm,0,(word)&zero,8,0,0) == LINUX_SIGALRM) {}
+  mask_set(0);
+  CHECK(call(102,0,(word)&current,0,0,0,0) == 0);
+  CHECK(!current.value.sec && !current.value.nsec && !current.interval.nsec);
+  long usage[18];
+  CHECK(call(165,0,(word)usage,0,0,0,0) == 0 && usage[4] > 0);
+  CHECK(call(165,-1,(word)usage,0,0,0,0) == 0 && usage[4] > 0);
+  CHECK(call(165,1,(word)usage,0,0,0,0) == 0 && usage[4] > 0);
+  CHECK(call(165,10,(word)usage,0,0,0,0) == -22);
+  CHECK(call(165,0,~0UL,0,0,0,0) == -14);
+  print("linux_sigwaittest: ITIMER_REAL and rusage PASS\n");
+}
+
 void __attribute__((noreturn)) sigwait_entry(word *stack)
 {
   CHECK(stack[0] == 1);
@@ -327,6 +364,7 @@ void __attribute__((noreturn)) sigwait_entry(word *stack)
   asynchronous(1); stopped_pending(); fatal();
   pselect_tests();
   pselect_descriptors();
+  timers_and_usage();
   print("linux_sigwaittest: PASS errors pending masks async ignored stop-cont fatal\n");
   quit(0);
 }

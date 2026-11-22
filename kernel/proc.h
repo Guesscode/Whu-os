@@ -47,6 +47,8 @@ struct task_group {
   int exit_kind, exit_status, fatal_signum, zombie, notified;
   int stop_signum, stop_pending, continued_pending, stop_requested, stop_notified;
   uint64 start_clock, user_ticks, system_ticks, child_user_ticks, child_system_ticks;
+  uint64 peak_resident_pages, child_peak_resident_pages;
+  uint64 real_timer_deadline, real_timer_interval; // ITIMER_REAL, wait_lock.
   uint64 stack_cur, stack_max; // RLIMIT_STACK, protected by wait_lock.
   struct spinlock sig_lock;
   uint64 pending;
@@ -144,6 +146,10 @@ struct proc *proc_parent_anchor_locked(struct proc *);
 void proc_group_wake_locked(struct task_group *);
 void proc_signal_lock(void);
 void proc_signal_unlock(void);
+void linux_itimer_exchange(int, uint64, uint64, uint64 *, uint64 *);
+void linux_itimer_clock_tick(uint64);
+uint64 linux_itimer_next_deadline(void);
+void linux_record_peak_rss(struct task_group *, struct mm_context *);
 // Relationship lock held; no task/sighand/group-signal lock held by caller.
 void proc_signal_discard_locked(struct task_group *,uint64);
 void linux_reap_ignored_children_locked(struct proc *);

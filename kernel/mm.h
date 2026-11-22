@@ -18,6 +18,7 @@ struct mm_context {
   uint64 active, user_active, generation, copy_seq;
   // Shared published process-info snapshot, protected by pt_lock.
   uint64 published_vm_bytes,published_resident_pages;
+  uint64 peak_resident_pages;
   uint64 sz, linux_brk_min, linux_brk;
   struct linux_vma_table vma;
 };
@@ -30,6 +31,7 @@ struct tlb_gather {
 };
 struct mm_context *mm_alloc(void);
 void mm_publish_vm(struct mm_context *,int linux_abi);
+void mm_set_resident_pages(struct mm_context *,uint64);
 void mm_pt_lock(struct mm_context *);
 void mm_pt_unlock(struct mm_context *);
 int mm_pt_holding(struct mm_context *);

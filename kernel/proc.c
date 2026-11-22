@@ -1070,6 +1070,7 @@ task_retire(struct proc *p,uint64 cookie)
   if(p->state!=ZOMBIE || p->task_cookie!=cookie || !p->exiting || p->retired)
     panic("task retirement ownership");
   struct task_group *g=p->group;
+  linux_record_peak_rss(g, p->mm);
   task_release_context(p);p->retired=1;
   if(!g->draining)panic("task draining underflow");
   g->draining--;g->user_ticks+=p->user_ticks;g->system_ticks+=p->system_ticks;
@@ -1102,6 +1103,9 @@ wait_common(uint64 addr,int target,int options,int linux_status)
         uint64 user=g->user_ticks+g->child_user_ticks,system=g->system_ticks+g->child_system_ticks;
         parent->child_user_ticks+=user;parent->child_system_ticks+=system;
         p->child_user_ticks+=user;p->child_system_ticks+=system;
+        uint64 peak=__atomic_load_n(&g->peak_resident_pages,__ATOMIC_RELAXED);
+        if (peak < g->child_peak_resident_pages) peak = g->child_peak_resident_pages;
+        if (parent->child_peak_resident_pages < peak) parent->child_peak_resident_pages = peak;
         g->parent=0;freeproc(q);
       } else if(stopped)g->stop_pending=0;
       else g->continued_pending=0;
@@ -1198,6 +1202,79 @@ group_live_task_locked(struct task_group *g)
     if(p->group==g && p->state!=UNUSED && p->state!=USED && p->state!=ZOMBIE && !p->exiting)
       return p;
   return 0;
+}
+
+// An earlier arm updates this hint immediately. Cancel and group retirement
+// leave a stale early deadline for the next scan to discard.
+static uint64 nearest_itimer;
+
+uint64
+linux_itimer_next_deadline(void)
+{
+  return __atomic_load_n(&nearest_itimer, __ATOMIC_ACQUIRE);
+}
+
+void
+linux_itimer_exchange(int update, uint64 duration, uint64 interval,
+                     uint64 *remaining, uint64 *previous_interval)
+{
+  struct task_group *group = myproc()->group;
+  acquire(&wait_lock);
+  uint64 now = r_time();
+  *remaining = group->real_timer_deadline > now ? group->real_timer_deadline - now : 0;
+  *previous_interval = group->real_timer_interval;
+  if (update) {
+    uint64 deadline = 0;
+    if (duration) deadline = duration > ~0UL - now ? ~0UL : now + duration;
+    group->real_timer_deadline = deadline;
+    group->real_timer_interval = duration ? interval : 0;
+    uint64 nearest = linux_itimer_next_deadline();
+    if (deadline && (!nearest || nearest > deadline))
+      __atomic_store_n(&nearest_itimer, deadline, __ATOMIC_RELEASE);
+  }
+  release(&wait_lock);
+}
+
+void
+linux_itimer_clock_tick(uint64 now)
+{
+  uint64 next = linux_itimer_next_deadline();
+  if (!next || now < next) return;
+  acquire(&wait_lock);
+  next = linux_itimer_next_deadline();
+  if (!next || now < next) {
+    release(&wait_lock);
+    return;
+  }
+  next = 0;
+  for (struct proc *p = proc; p < proc + NPROC; p++) {
+    acquire(&p->lock);
+    struct task_group *group = p->state != UNUSED && p->state != USED ? p->group : 0;
+    int active = group && group->anchor == p && !group->zombie && group->live &&
+                 group->real_timer_deadline;
+    release(&p->lock);
+    if (!active) continue;
+    if (group->real_timer_deadline <= now) {
+      uint64 period = group->real_timer_interval;
+      uint64 expired = group->real_timer_deadline;
+      group->real_timer_deadline = 0;
+      if (period) {
+        uint64 delay = period - (now - expired) % period;
+        if (delay <= ~0UL - now) group->real_timer_deadline = now + delay;
+      }
+      struct proc *target = group_live_task_locked(group);
+      if (target) {
+        acquire(&target->lock);
+        linux_signal_group_queue_locked(target, LINUX_SIGALRM, 0, 128, 0);
+        release(&target->lock);
+        proc_group_wake_locked(group);
+      }
+    }
+    uint64 deadline = group->real_timer_deadline;
+    if (deadline && (!next || deadline < next)) next = deadline;
+  }
+  __atomic_store_n(&nearest_itimer, next, __ATOMIC_RELEASE);
+  release(&wait_lock);
 }
 static int
 group_continue_locked(struct task_group *g)
@@ -1601,6 +1678,17 @@ procdump(void)
   }
 }
 
+// The task or exec caller pins both attachments while publishing this peak.
+void
+linux_record_peak_rss(struct task_group *group, struct mm_context *mm)
+{
+  uint64 peak = __atomic_load_n(&mm->peak_resident_pages, __ATOMIC_RELAXED);
+  uint64 previous = __atomic_load_n(&group->peak_resident_pages, __ATOMIC_RELAXED);
+  while (peak > previous &&
+         !__atomic_compare_exchange_n(&group->peak_resident_pages, &previous,
+                                      peak, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
 // Process observers use stable published fields, not the mutable page table.
 int
 linux_process_info(int pid,struct linux_process_info *out)
@@ -1634,6 +1722,8 @@ linux_process_info(int pid,struct linux_process_info *out)
       release(&q->lock);
     }
     out->child_user_ticks=g->child_user_ticks;out->child_system_ticks=g->child_system_ticks;
+    out->peak_resident_pages=__atomic_load_n(&g->peak_resident_pages,__ATOMIC_RELAXED);
+    out->child_peak_resident_pages=g->child_peak_resident_pages;
     found=1;
   }
   release(&wait_lock);
@@ -1641,6 +1731,8 @@ linux_process_info(int pid,struct linux_process_info *out)
     mm_pt_lock(observed_mm);
     out->vm_bytes=observed_mm->published_vm_bytes;
     out->resident_pages=observed_mm->published_resident_pages;
+    if (out->peak_resident_pages < observed_mm->peak_resident_pages)
+      out->peak_resident_pages = observed_mm->peak_resident_pages;
     mm_pt_unlock(observed_mm);mm_put(observed_mm);
   }
   return found?0:-2;

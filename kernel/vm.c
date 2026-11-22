@@ -512,7 +512,7 @@ vmfault_locked(pagetable_t pagetable, uint64 psz, uint64 va, uint access)
   }
   if (p && p->mm->root == pagetable) {
     // vmfault_locked holds this mm's PT lock; all sharers observe one RSS.
-    p->mm->published_resident_pages++;
+    mm_set_resident_pages(p->mm, p->mm->published_resident_pages + 1);
   }
   return mem;
 }
@@ -561,6 +561,15 @@ user_leaf_pages(pagetable_t table, int level, uint64 base, uint64 limit)
 // A new exec root can prepare this snapshot before its pointer is public.
 // Published roots also use this helper after pinning their mm attachment.
 void
+mm_set_resident_pages(struct mm_context *mm,uint64 pages)
+{
+  if (!mm_pt_holding(mm)) panic("RSS update without PT lock");
+  mm->published_resident_pages = pages;
+  if (pages > __atomic_load_n(&mm->peak_resident_pages, __ATOMIC_RELAXED))
+    __atomic_store_n(&mm->peak_resident_pages, pages, __ATOMIC_RELAXED);
+}
+
+void
 mm_publish_vm(struct mm_context *mm,int linux_abi)
 {
   mm_pt_lock(mm);
@@ -568,7 +577,7 @@ mm_publish_vm(struct mm_context *mm,int linux_abi)
   uint64 pages=user_leaf_pages(mm->root,PTLEVELS-1,0,limit);
   uint64 holes=linux_mmap_hole_pages(mm);
   mm->published_vm_bytes=linux_abi?(pages+holes)*PGSIZE:PGROUNDUP(mm->sz);
-  mm->published_resident_pages=pages;
+  mm_set_resident_pages(mm,pages);
   mm_pt_unlock(mm);
 }
 void

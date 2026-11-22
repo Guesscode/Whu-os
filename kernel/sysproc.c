@@ -286,6 +286,94 @@ sys_linux_times(void)
   return r_time() / (clock_frequency()/100);
 }
 
+struct linux_itimerval {
+  struct linux_time interval, value;
+};
+
+static int
+timeval_ticks(struct linux_time tv, uint64 *result)
+{
+  if (tv.sec < 0 || tv.subsec < 0 || tv.subsec >= 1000000) return -22;
+  uint64 fraction = (uint64)tv.subsec * 1000;
+  if ((uint64)tv.sec > (~0UL - fraction) / 1000000000UL) return -75;
+  *result = clock_ns_to_ticks((uint64)tv.sec * 1000000000UL + fraction);
+  return 0;
+}
+
+static struct linux_time
+ticks_timeval(uint64 ticks)
+{
+  uint64 hz = clock_frequency();
+  return (struct linux_time){ticks / hz, clock_ticks_to_ns(ticks % hz) / 1000};
+}
+
+static int
+linux_itimer(int update)
+{
+  int which;
+  uint64 input = 0, output;
+  argint(0, &which);
+  if (which < 0 || which > 2) return -22;
+  if (which) return -95; // CPU-time interval timers need task-clock accounting.
+  if (update) argaddr(1, &input);
+  argaddr(update ? 2 : 1, &output);
+  struct proc *p = myproc();
+  uint64 duration = 0, interval = 0;
+  if (input) {
+    struct linux_itimerval request;
+    if (copyin(p->mm->root, p->mm->sz, (char *)&request, input, sizeof(request)) < 0)
+      return -14;
+    int error = timeval_ticks(request.value, &duration);
+    if (!error) error = timeval_ticks(request.interval, &interval);
+    if (error) return error;
+  }
+  uint64 remaining, previous_interval;
+  linux_itimer_exchange(update, duration, interval, &remaining, &previous_interval);
+  if (update) boot_clock_rearm();
+  if (output || !update) {
+    struct linux_itimerval old = {ticks_timeval(previous_interval), ticks_timeval(remaining)};
+    if (copyout(p->mm->root, p->mm->sz, output, (char *)&old, sizeof(old)) < 0)
+      return -14;
+  }
+  return 0;
+}
+
+uint64 sys_linux_getitimer(void) { return linux_itimer(0); }
+uint64 sys_linux_setitimer(void) { return linux_itimer(1); }
+
+uint64
+sys_linux_getrusage(void)
+{
+  int who;
+  uint64 target;
+  argint(0, &who);
+  argaddr(1, &target);
+  if (who != -1 && who != 0 && who != 1) return -22;
+  struct proc *p = myproc();
+  struct linux_process_info info;
+  if (linux_process_info(proc_tgid(p), &info)) return -3;
+  uint64 user = info.user_ticks, system = info.system_ticks;
+  uint64 peak = info.peak_resident_pages;
+  if (who == -1) {
+    user = info.child_user_ticks;
+    system = info.child_system_ticks;
+    peak = info.child_peak_resident_pages;
+  } else if (who == 1) {
+    user = __atomic_load_n(&p->user_ticks, __ATOMIC_RELAXED);
+    system = __atomic_load_n(&p->system_ticks, __ATOMIC_RELAXED);
+  }
+  struct linux_rusage {
+    struct linux_time user, system;
+    long maxrss, counters[13];
+  } result = {
+    .user = {user / 10, (user % 10) * 100000},
+    .system = {system / 10, (system % 10) * 100000},
+    .maxrss = peak * (PGSIZE / 1024),
+  };
+  _Static_assert(sizeof(struct linux_rusage) == 144, "Linux LP64 rusage");
+  return copyout(p->mm->root, p->mm->sz, target, (char *)&result, sizeof(result)) < 0 ? -14 : 0;
+}
+
 uint64
 sys_linux_uname(void)
 {

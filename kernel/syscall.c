@@ -154,7 +154,10 @@ extern uint64 sys_linux_sync(void);
 extern uint64 sys_linux_gettimeofday(void);
 extern uint64 sys_linux_clock_gettime(void);
 extern uint64 sys_linux_nanosleep(void);
+extern uint64 sys_linux_getitimer(void);
+extern uint64 sys_linux_setitimer(void);
 extern uint64 sys_linux_times(void);
+extern uint64 sys_linux_getrusage(void);
 extern uint64 sys_linux_rt_sigsuspend(void);
 
 extern uint64 sys_linux_symlinkat(void);
@@ -259,6 +262,8 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_getppid] = sys_linux_getppid,
   [LINUX_SYS_gettid] = sys_linux_gettid,
   [LINUX_SYS_nanosleep] = sys_linux_nanosleep,
+  [LINUX_SYS_getitimer] = sys_linux_getitimer,
+  [LINUX_SYS_setitimer] = sys_linux_setitimer,
   [LINUX_SYS_clock_gettime] = sys_linux_clock_gettime,
   [LINUX_SYS_sched_yield] = sys_linux_sched_yield,
   [LINUX_SYS_kill] = sys_linux_kill,
@@ -272,6 +277,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_rt_sigreturn] = sys_linux_rt_sigreturn,
   [LINUX_SYS_gettimeofday] = sys_linux_gettimeofday,
   [LINUX_SYS_times] = sys_linux_times,
+  [LINUX_SYS_getrusage] = sys_linux_getrusage,
   [LINUX_SYS_uname] = sys_linux_uname,
   [LINUX_SYS_getuid] = sys_linux_root_id,
   [LINUX_SYS_pread64] = sys_linux_pread64,

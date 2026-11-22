@@ -335,7 +335,7 @@ linux_mmap_fault_locked(struct proc *p, uint64 address, uint access)
     return 0;
   }
   tlb_flush_mm_range(p->mm, va, PGSIZE);
-  p->mm->published_resident_pages++;
+  mm_set_resident_pages(p->mm, p->mm->published_resident_pages + 1);
   return (uint64)page;
 }
 
