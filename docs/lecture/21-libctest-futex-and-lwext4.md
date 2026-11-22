@@ -1,6 +1,6 @@
 # 第 21 讲：从 libctest 走向线程与可写文件系统
 
-[讲义目录](README.md) · [上一篇：libctest 与完整提交](20-libctest-and-online-feedback.md)
+[讲义目录](README.md) · [上一篇：libctest 与完整提交](20-libctest-and-online-feedback.md) · [下一讲：回环网络与原版负载](22-loopback-network-benchmarks.md)
 
 本讲解释[ADR 0007](../adr/0007-follow-f7ly-sequence.md)为什么选择当前的后续顺序。
 `pread`、rename、共享mm、clone、sighand与TLS已有实现；P2线程组及真正并行已完成约定验收。
