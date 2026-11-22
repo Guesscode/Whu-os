@@ -200,6 +200,8 @@ export QEMU_LOONGARCH=/submission-qemu/bin/qemu-system-loongarch64
 
 `docker-submission.sh`、`docker-smoke.sh`及`firmware-entry-test.sh`均透传这三个变量；
 后两者同时记录所选QEMU版本。当前新增验收按用户决定只运行9.2.1，保留历史10.x记录。
+`scripts/docker-run.sh` 使用同一个只读工具卷，并按画像选择相应的 QEMU 变量。
+交互检查可通过 `TEST_PROGRAMS=linux_ext4test` 将对应专项程序加入私有盘。
 
 卷内 `BUILD-RECORD.txt`、`build-logs/`、`binaries.sha256` 保存构建依据。
 RV/LA 二进制散列分别为：
