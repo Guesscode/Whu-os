@@ -156,6 +156,10 @@ consoleread(int user_dst, uint64 dst, int n)
       if (myproc()->syscall_abi == ABI_LINUX) {
         cons.r--;
         release(&cons.lock);
+        if (user_dst && linux_mmap_file_fault(myproc(), dst, 2) > 0) {
+          acquire(&cons.lock);
+          continue;
+        }
         return target != n ? (int)(target - n) : -14;
       }
       break;

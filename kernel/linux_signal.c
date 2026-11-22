@@ -557,7 +557,8 @@ user_pc(struct proc *p, uint64 pc)
     return 0;
   mm_pt_lock(p->mm);
   pte_t *pte = walk(p->mm->root, pc, 0);
-  int valid = pte && (*pte & PTE_V) && pte_is_user(*pte) && (*pte & PTE_X);
+  int valid = pte && (*pte & PTE_V) ? pte_is_user(*pte) && (*pte & PTE_X) :
+              linux_mmap_file_access_locked(p, pc, 4);
   mm_pt_unlock(p->mm);
   return valid;
 }
@@ -569,7 +570,8 @@ user_sp(struct proc *p, uint64 sp)
     return 0;
   mm_pt_lock(p->mm);
   pte_t *pte = walk(p->mm->root, sp - 1, 0);
-  int valid = pte && (*pte & PTE_V) && pte_is_user(*pte) && (*pte & PTE_W);
+  int valid = pte && (*pte & PTE_V) ? pte_is_user(*pte) && (*pte & PTE_W) :
+              linux_mmap_file_access_locked(p, sp - 1, 2);
   mm_pt_unlock(p->mm);
   return valid;
 }
@@ -922,8 +924,16 @@ linux_signal_deliver(struct proc *p)
     frame.context.stack.flags = SS_DISABLE;
     frame.context.mask[0] = old_mask;
     save_machine(&frame, p->trapframe);
-    if (write_user(p, sp, &frame, sizeof(frame)) < 0)
-      signal_die(p, LINUX_SIGSEGV);
+    int frame_error = write_user(p, sp, &frame, sizeof(frame));
+    if (frame_error < 0 && !intr_get()) {
+      // A timer trap can arrive before a new user stack has resident pages.
+      // Signal locks are released here, so the file fault may sleep.
+      intr_on();
+      if (linux_mmap_prefault_file(p, sp, sizeof(frame), 2) > 0)
+        frame_error = write_user(p, sp, &frame, sizeof(frame));
+      intr_off();
+    }
+    if (frame_error < 0) signal_die(p, LINUX_SIGSEGV);
 
     acquire(&p->lock);
     s->blocked = clean_mask(s->blocked | action.mask |
@@ -1021,9 +1031,11 @@ sys_linux_rt_sigaction(void)
       action.mask = clean_mask(wire.mask);
     }
   }
+  int retry_old = 0;
   // Serialize the old result, disposition update and this group's pending
   // discard. Shared dispositions do not merge independent groups' pending.
   // User copies take only PT locks.
+read_old:
   proc_signal_lock();
   acquire(&p->lock);
   old = linux_signal_disposition(p, sig);
@@ -1040,6 +1052,11 @@ sys_linux_rt_sigaction(void)
     }
     if (error < 0) {
       proc_signal_unlock();
+      uint length = oldlegacy ? sizeof(struct signal_action32) : sizeof(struct signal_action24);
+      if (!retry_old && linux_mmap_prefault_file(p, oldaddr, length, 2) > 0) {
+        retry_old = 1;
+        goto read_old;
+      }
       return -14;
     }
   }

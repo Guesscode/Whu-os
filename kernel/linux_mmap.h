@@ -67,6 +67,10 @@ int linux_mmap_fork(struct proc *, struct proc *);
 uint64 linux_mmap_fault_locked(struct proc *, uint64, uint);
 // Resolves a lazy file page with no PT lock held by the caller. May sleep.
 int linux_mmap_file_fault(struct proc *, uint64, uint);
+// Prepare file-backed user buffers outside locks. Positive means a file page
+// in the range was accessible, zero means there were no file pages to fault.
+int linux_mmap_prefault_file(struct proc *, uint64, uint64, uint);
+int linux_mmap_file_access_locked(struct proc *, uint64, uint);
 // The ext4 mount lock serializes cache lifetime and size changes.
 int linux_mmap_ext4_alias(struct mm_context *,struct ext4_rw_mapping *,uint64,int);
 // Fault classification for an access that could not be repaired.

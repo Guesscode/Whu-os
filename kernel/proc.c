@@ -893,6 +893,8 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
   safestrcpy(np->name,p->name,sizeof(p->name));
   if(p->exe_file)np->exe_file=filedup(p->exe_file);
   proc_publish_vm(np);
+  if (flags & LINUX_CLONE_PARENT_SETTID)
+    linux_mmap_prefault_file(p, parent_tid, sizeof(int), 2);
   acquire(&wait_lock);acquire(&np->lock);
   if(src->phase!=GROUP_RUNNING || src->epoch!=np->clone_epoch || p->killed) {
     release(&np->lock);release(&wait_lock);error=-11;goto fail;
@@ -1083,6 +1085,8 @@ static int
 wait_common(uint64 addr,int target,int options,int linux_status)
 {
   struct proc *p=myproc();struct task_group *parent=p->group;
+  int retried = 0;
+retry:
   acquire(&wait_lock);
   for(;;) {
     int havekids=0;
@@ -1099,7 +1103,13 @@ wait_common(uint64 addr,int target,int options,int linux_status)
       int status=linux_status?(g->fatal_signum?g->fatal_signum:(g->exit_status&255)<<8):g->exit_status;
       if(!exited)status=stopped?(g->stop_signum<<8)|0x7f:0xffff;
       if(addr && copyout(p->mm->root,p->mm->sz,addr,(char *)&status,sizeof(status))) {
-        release(&q->lock);release(&wait_lock);return linux_status?-14:-1;
+        release(&q->lock);release(&wait_lock);
+        // Preserve the child event while the user page waits for disk I/O.
+        if (linux_status && !retried && linux_mmap_prefault_file(p, addr, sizeof(status), 2) > 0) {
+          retried = 1;
+          goto retry;
+        }
+        return linux_status?-14:-1;
       }
       if(exited) {
         uint64 user=g->user_ticks+g->child_user_ticks,system=g->system_ticks+g->child_system_ticks;

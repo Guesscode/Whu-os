@@ -399,6 +399,15 @@ file_eof_page(struct linux_vma *v, uint64 va)
     v->offset + va - v->start >= PGROUNDUP(v->file->ext4_inode.size);
 }
 
+int
+linux_mmap_file_access_locked(struct proc *p, uint64 address, uint access)
+{
+  if (!mm_pt_holding(p->mm)) panic("file access without PT lock");
+  struct linux_vma *v = find_vma(p, address);
+  return demand_file(v) && (v->prot & access) == access &&
+         !file_eof_page(v, PGROUNDDOWN(address));
+}
+
 static int
 read_file_page(struct file *file, struct ext4_rw_mapping *mapping,
                uint64 offset, char *page)
@@ -488,6 +497,20 @@ linux_mmap_file_fault(struct proc *p, uint64 address, uint access)
   if (mapping) ext4_rw_mapping_put(mapping);
   fileclose(file);
   return result;
+}
+
+int
+linux_mmap_prefault_file(struct proc *p, uint64 address, uint64 length, uint access)
+{
+  if (!length || address >= SIGTRAMP || length > SIGTRAMP - address) return 0;
+  uint64 end = address + length;
+  int found = 0;
+  for (uint64 page = PGROUNDDOWN(address); page < end; page += PGSIZE) {
+    int result = linux_mmap_file_fault(p, page, access);
+    if (result < 0) return result;
+    if (result > 0) found = 1;
+  }
+  return found;
 }
 
 int

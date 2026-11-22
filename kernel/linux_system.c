@@ -495,6 +495,7 @@ sys_linux_prlimit64(void)
     struct linux_rlimit64 next;
     if(newaddr && copyin(p->mm->root,p->mm->sz,(char *)&next,newaddr,sizeof(next))<0)return -14;
     if(newaddr && next.current>next.maximum)return -22;
+    if (oldaddr) linux_mmap_prefault_file(p, oldaddr, sizeof(limit), 2);
     proc_signal_lock();
     limit=(struct linux_rlimit64){p->group->stack_cur,p->group->stack_max};
     int error=0;

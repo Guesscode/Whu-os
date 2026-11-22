@@ -6,10 +6,13 @@ typedef unsigned long word;
 #if defined(__loongarch__)
 #define TOP (1UL<<46)
 __asm__(".global _start\n_start:\n move $a0,$sp\n b entry\n");
+__asm__(".balign 4\nmapped_signal_return:\n jirl $zero,$ra,0\n");
 #else
 #define TOP (1UL<<38)
 __asm__(".global _start\n_start:\n .option push\n .option norelax\n lla gp,__global_pointer$\n .option pop\n mv a0,sp\n tail entry\n");
+__asm__(".balign 4\nmapped_signal_return:\n .option push\n .option norvc\n ret\n .option pop\n");
 #endif
+extern const char mapped_signal_return[];
 static long call(word n,word a,word b,word c,word d,word e,word f)
 {
   register word a0 asm(UREG("a0"))=a,a1 asm(UREG("a1"))=b,a2 asm(UREG("a2"))=c;
@@ -365,6 +368,56 @@ static void shared_mapping_tests(void)
   print("linux_ext4test: SHARED coherence/futex/fork/truncate/SIGBUS/msync PASS\n");
 }
 
+static void mapped_syscall_outputs(void)
+{
+  const char *path = POINT "/syscall-output";
+  long fd = openfile(path, 0xc2);
+  CHECK(fd >= 0);
+  fill(0,sizeof(data));
+  EXPECT(call(64,fd,(word)data,sizeof(data),0,0,0),sizeof(data));
+
+  word map = call(222,0,2*PAGE,3,2,fd,0);
+  CHECK(map < (word)-4095);
+  long child = call(220,17,0,0,0,0,0);
+  CHECK(child >= 0);
+  if (!child) quit(42);
+  word status = map + PAGE - 2;
+  EXPECT(call(260,child,status,0,0,0,0),child);
+  volatile unsigned char *bytes = (void *)status;
+  CHECK(bytes[0] == 0 && bytes[1] == 42 && bytes[2] == 0 && bytes[3] == 0);
+  EXPECT(call(215,map,2*PAGE,0,0,0,0),0);
+
+  map = call(222,0,2*PAGE,3,2,fd,0);
+  CHECK(map < (word)-4095);
+  child = call(220,0x100000|17,0,map,0,0,0);
+  CHECK(child >= 0);
+  if (!child) quit(0);
+  CHECK(*(volatile int *)map == child);
+  EXPECT(call(260,child,0,0,0,0,0),child);
+
+  EXPECT(call(261,0,3,0,map+PAGE,0,0),0);
+  volatile word *limits = (void *)(map+PAGE);
+  CHECK(limits[0] >= PAGE && limits[0] <= limits[1]);
+  EXPECT(call(233,map+PAGE,PAGE,4,0,0,0),0);
+  EXPECT(call(134,10,0,map+PAGE,8,0,0),0);
+  CHECK(limits[0] == 0);
+  EXPECT(call(215,map,2*PAGE,0,0,0,0),0);
+
+  EXPECT(call(68,fd,(word)mapped_signal_return,4,0,0,0),4);
+  map = call(222,0,PAGE,5,2,fd,0);
+  CHECK(map < (word)-4095);
+  word action[] = {map,0,0};
+  EXPECT(call(134,10,(word)action,0,8,0,0),0);
+  EXPECT(call(129,call(172,0,0,0,0,0,0),10,0,0,0,0),0);
+  action[0] = 0;
+  EXPECT(call(134,10,(word)action,0,8,0,0),0);
+  EXPECT(call(215,map,PAGE,0,0,0,0),0);
+
+  closefile(fd);
+  EXPECT(removefile(path,0),0);
+  print("linux_ext4test: untouched mapped syscall buffers and signal code PASS\n");
+}
+
 void entry(word *stack)
 {
   if(stack[0]==2 && same((char*)stack[2],"exec-pin")) {
@@ -382,7 +435,7 @@ void entry(word *stack)
   long raw=openfile("/dev/vda3",2);CHECK(raw>=0);
   CHECK(call(40,(word)"/dev/vda2",(word)POINT,(word)"ext4",0,0,0)==-22);
   long marker=openfile(POINT "/covered-native-file",0x42);CHECK(marker>=0);closefile(marker);
-  CHECK(mount()==0);exec_tests();mapping_tests();shared_mapping_tests();
+  CHECK(mount()==0);exec_tests();mapping_tests();shared_mapping_tests();mapped_syscall_outputs();
   writable_links();
   if(stack[0]==2 && same((char*)stack[2],"interfaces")){
     CHECK(call(81,0,0,0,0,0,0)==0 && unmount()==0);closefile(raw);
