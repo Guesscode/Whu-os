@@ -1,0 +1,1134 @@
+// IPv4 loopback transport. Ports and endpoint queues belong to this guest.
+#include "types.h"
+#include "arch.h"
+#include "param.h"
+#include "defs.h"
+#include "spinlock.h"
+#include "sleeplock.h"
+#include "proc.h"
+#include "fs.h"
+#include "file.h"
+#include "linux_poll.h"
+#include "linux_signal.h"
+#include "linux_socket.h"
+#include "boot/boot.h"
+
+enum {
+  AF_UNSPEC = 0, AF_INET = 2,
+  SOCK_STREAM = 1, SOCK_DGRAM = 2,
+  IPPROTO_TCP = 6, IPPROTO_UDP = 17,
+  SOCK_NONBLOCK = 0x800, SOCK_CLOEXEC = 0x80000,
+  MSG_PEEK = 2, MSG_TRUNC = 0x20, MSG_DONTWAIT = 0x40,
+  MSG_WAITALL = 0x100, MSG_NOSIGNAL = 0x4000,
+  SOL_SOCKET = 1, SO_REUSEADDR = 2, SO_TYPE = 3, SO_ERROR = 4,
+  SO_SNDBUF = 7, SO_RCVBUF = 8,
+  TCP_NODELAY = 1, TCP_MAXSEG = 2, TCP_INFO = 11, TCP_CONGESTION = 13,
+  SO_RCVTIMEO_OLD = 20, SO_SNDTIMEO_OLD = 21,
+  SO_PROTOCOL = 38, SO_DOMAIN = 39, SO_RCVTIMEO_NEW = 66, SO_SNDTIMEO_NEW = 67,
+  UDP_LIMIT = 65507, UDP_QUEUE_LIMIT = 32, UDP_BYTES_LIMIT = 256 * 1024,
+  STREAM_LIMIT = 64 * 1024, LOOPBACK_MSS = 32768,
+  BACKLOG_LIMIT = 32, EPHEMERAL_FIRST = 32768, EPHEMERAL_LAST = 60999,
+};
+#define LOCAL_ADDRESS 0x7f000001U
+#define READ_EVENTS (LINUX_POLLIN | LINUX_POLLRDNORM)
+#define WRITE_EVENTS (LINUX_POLLOUT | LINUX_POLLWRNORM)
+
+struct inet_address {
+  uint ip;
+  ushort port;
+};
+
+struct sockaddr_in {
+  ushort family;
+  uchar port[2], ip[4], zero[8];
+};
+
+struct socket_time {
+  long seconds, micros;
+};
+
+struct udp_chunk {
+  struct udp_chunk *next;
+  char data[PGSIZE - sizeof(void *)];
+};
+
+struct udp_packet {
+  struct udp_packet *next;
+  struct udp_chunk *data;
+  struct inet_address from;
+  uint len;
+};
+
+struct linux_socket {
+  struct linux_socket *next;
+  struct inet_address local, remote;
+  uint64 inode;
+  int type, owns_port, connected, listening, read_closed, write_closed, error;
+  int reuse_address, nodelay;
+  uint send_buffer, receive_buffer;
+  struct socket_time receive_time, send_time;
+  struct udp_packet *head, *tail;
+  uint packets, bytes;
+  struct linux_socket *peer, *pending_head, *pending_tail, *pending_next;
+  struct linux_socket *connect_head, *connect_tail, *connect_next, *connecting_to;
+  uint pending_count, backlog;
+  char *stream[STREAM_LIMIT / PGSIZE];
+  uint stream_start, stream_count;
+};
+
+// Holds the registry, queue links, and all peer pointers. User copying here
+// uses the same non-sleeping copy path as pipes.
+static struct {
+  struct spinlock lock;
+  struct linux_socket *sockets;
+  uint next_port;
+  uint64 next_inode;
+} loopback;
+
+_Static_assert(sizeof(struct sockaddr_in) == 16, "Linux sockaddr_in");
+_Static_assert(sizeof(struct socket_time) == 16, "Linux socket timeout");
+_Static_assert(sizeof(struct udp_chunk) == PGSIZE, "UDP chunk layout");
+_Static_assert(sizeof(struct linux_socket) <= PGSIZE, "socket allocation");
+
+void
+linux_socket_init(void)
+{
+  initlock(&loopback.lock, "IPv4 loopback");
+  loopback.next_port = EPHEMERAL_FIRST;
+}
+
+static int
+local_ip(uint ip)
+{
+  return (ip >> 24) == 127;
+}
+
+static int
+port_matches(struct linux_socket *s, int type, struct inet_address addr)
+{
+  return s->type == type && s->owns_port && s->local.port == addr.port &&
+         (!addr.ip || !s->local.ip || s->local.ip == addr.ip);
+}
+
+static int
+port_busy(struct linux_socket *s, struct inet_address addr, int reuse)
+{
+  for (struct linux_socket *other = loopback.sockets; other; other = other->next) {
+    if (other == s || !port_matches(other, s->type, addr)) continue;
+    if (!reuse || !other->reuse_address || s->type == SOCK_STREAM)
+      return 1;
+  }
+  return 0;
+}
+
+static struct linux_socket *
+tcp_listener(struct inet_address addr)
+{
+  for (struct linux_socket *s = loopback.sockets; s; s = s->next)
+    if (s->listening && port_matches(s, SOCK_STREAM, addr)) return s;
+  return 0;
+}
+
+static struct linux_socket *
+udp_destination(struct inet_address addr, struct inet_address from)
+{
+  struct linux_socket *fallback = 0;
+  for (struct linux_socket *s = loopback.sockets; s; s = s->next) {
+    if (!port_matches(s, SOCK_DGRAM, addr)) continue;
+    if (s->connected) {
+      if (s->remote.ip == from.ip && s->remote.port == from.port) return s;
+    } else if (!fallback || (!fallback->local.ip && s->local.ip)) {
+      fallback = s;
+    }
+  }
+  return fallback;
+}
+
+static int
+bind_port(struct linux_socket *s, struct inet_address addr)
+{
+  if (s->owns_port || s->listening || s->connected) return -22;
+  if (addr.ip && !local_ip(addr.ip)) return -99;
+  if (addr.port) {
+    if (port_busy(s, addr, s->reuse_address)) return -98;
+  } else {
+    for (uint attempts = 0; attempts <= EPHEMERAL_LAST - EPHEMERAL_FIRST; attempts++) {
+      addr.port = loopback.next_port++;
+      if (loopback.next_port > EPHEMERAL_LAST) loopback.next_port = EPHEMERAL_FIRST;
+      if (!port_busy(s, addr, 0)) goto available;
+    }
+    return -98;
+  }
+available:
+  s->local = addr;
+  s->owns_port = 1;
+  return 0;
+}
+
+static int
+read_address(uint64 address, uint len, struct inet_address *result, int *family)
+{
+  struct proc *p = myproc();
+  struct sockaddr_in input;
+  ushort kind;
+  if (len < sizeof(kind)) return -22;
+  if (copyin(p->mm->root, p->mm->sz, (char *)&kind, address, sizeof(kind)) < 0)
+    return -14;
+  *family = kind;
+  if (kind == AF_UNSPEC) return 0;
+  if (kind != AF_INET) return -97;
+  if (len < sizeof(input)) return -22;
+  if (copyin(p->mm->root, p->mm->sz, (char *)&input, address, sizeof(input)) < 0)
+    return -14;
+  result->port = ((uint)input.port[0] << 8) | input.port[1];
+  result->ip = ((uint)input.ip[0] << 24) | ((uint)input.ip[1] << 16) |
+               ((uint)input.ip[2] << 8) | input.ip[3];
+  return 0;
+}
+
+static int
+copy_socket_value(uint64 address, uint64 length, const void *value,
+                  int size, int report_full_size)
+{
+  struct proc *p = myproc();
+  int offered;
+  if (copyin(p->mm->root, p->mm->sz, (char *)&offered, length, sizeof(offered)) < 0)
+    return -14;
+  if (offered < 0) return -22;
+  int count = offered < size ? offered : size;
+  int actual = report_full_size ? size : count;
+  if (copyout(p->mm->root, p->mm->sz, address, (char *)value, count) < 0 ||
+      copyout(p->mm->root, p->mm->sz, length, (char *)&actual, sizeof(actual)) < 0)
+    return -14;
+  return 0;
+}
+
+static int
+write_address(uint64 address, uint64 length, struct inet_address value)
+{
+  if (!address) return 0;
+  struct sockaddr_in output = { .family = AF_INET,
+    .port = {value.port >> 8, value.port},
+    .ip = {value.ip >> 24, value.ip >> 16, value.ip >> 8, value.ip} };
+  return copy_socket_value(address, length, &output, sizeof(output), 1);
+}
+
+static void
+free_packet(struct udp_packet *packet)
+{
+  for (struct udp_chunk *chunk = packet->data; chunk;) {
+    struct udp_chunk *next = chunk->next;
+    kfree(chunk);
+    chunk = next;
+  }
+  kfree(packet);
+}
+
+static void
+discard_packets(struct linux_socket *s)
+{
+  while (s->head) {
+    struct udp_packet *packet = s->head;
+    s->head = packet->next;
+    free_packet(packet);
+  }
+  s->tail = 0;
+  s->packets = s->bytes = 0;
+}
+
+static struct linux_socket *
+new_socket(int type)
+{
+  struct linux_socket *s = (void *)kalloc();
+  if (!s) return 0;
+  memset(s, 0, sizeof(*s));
+  s->type = type;
+  s->send_buffer = s->receive_buffer = type == SOCK_STREAM ? PGSIZE : UDP_BYTES_LIMIT;
+  s->inode = ++loopback.next_inode;
+  s->next = loopback.sockets;
+  loopback.sockets = s;
+  return s;
+}
+
+static void
+unlink_connect_waiter(struct linux_socket *s)
+{
+  struct linux_socket *listener = s->connecting_to;
+  struct linux_socket *previous = 0, *scan = listener->connect_head;
+  while (scan && scan != s) {
+    previous = scan;
+    scan = scan->connect_next;
+  }
+  if (!scan) panic("unknown connecting socket");
+  if (previous) previous->connect_next = s->connect_next;
+  else listener->connect_head = s->connect_next;
+  if (listener->connect_tail == s) listener->connect_tail = previous;
+  s->connect_next = s->connecting_to = 0;
+}
+
+static void
+close_endpoint(struct linux_socket *s)
+{
+  struct linux_socket **link = &loopback.sockets;
+  while (*link && *link != s) link = &(*link)->next;
+  if (!*link) panic("unknown socket");
+  *link = s->next;
+  if (s->connecting_to) unlink_connect_waiter(s);
+  while (s->connect_head) {
+    struct linux_socket *client = s->connect_head;
+    unlink_connect_waiter(client);
+    client->error = 111;
+    wakeup(client);
+  }
+  if (s->peer) {
+    s->peer->peer = 0;
+    if (s->stream_count) s->peer->error = 104;
+    wakeup(s->peer);
+  }
+  while (s->pending_head) {
+    struct linux_socket *pending = s->pending_head;
+    s->pending_head = pending->pending_next;
+    if (pending->peer) pending->peer->error = 104;
+    close_endpoint(pending);
+  }
+  discard_packets(s);
+  for (uint i = 0; i < NELEM(s->stream); i++)
+    if (s->stream[i]) kfree(s->stream[i]);
+  wakeup(s);
+  kfree(s);
+}
+
+void
+linux_socket_close(struct linux_socket *s)
+{
+  acquire(&loopback.lock);
+  close_endpoint(s);
+  release(&loopback.lock);
+}
+
+uint64
+linux_socket_inode(struct linux_socket *s)
+{
+  return s->inode;
+}
+
+static uint
+stream_window(struct linux_socket *s)
+{
+  uint receive = s->peer ? s->peer->receive_buffer : s->receive_buffer;
+  return s->send_buffer < receive ? s->send_buffer : receive;
+}
+
+int
+linux_socket_poll(struct linux_socket *s)
+{
+  acquire(&loopback.lock);
+  int events = s->error ? LINUX_POLLERR : 0;
+  if (s->type == SOCK_DGRAM) {
+    if (s->head || s->read_closed) events |= READ_EVENTS;
+    if (!s->write_closed) events |= WRITE_EVENTS;
+  } else if (s->listening) {
+    if (s->pending_head) events |= READ_EVENTS;
+  } else if (s->connected) {
+    int eof = s->read_closed || !s->peer || s->peer->write_closed;
+    if (s->stream_count || eof) events |= READ_EVENTS;
+    if (eof) events |= LINUX_POLLRDHUP;
+    if (!s->peer || (eof && s->write_closed)) events |= LINUX_POLLHUP;
+    if (!s->peer || s->peer->stream_count < stream_window(s)) events |= WRITE_EVENTS;
+  } else if (!s->connecting_to) {
+    events |= WRITE_EVENTS | LINUX_POLLHUP;
+  }
+  release(&loopback.lock);
+  return events;
+}
+
+static struct file *
+get_socket(int fd, int *error)
+{
+  struct file *file = proc_fdget(myproc(), fd);
+  if (!file) {
+    *error = -9;
+    return 0;
+  }
+  if (file->type != FD_SOCKET) {
+    fileclose(file);
+    *error = -88;
+    return 0;
+  }
+  return file;
+}
+
+static void advance_connections(struct linux_socket *listener);
+
+static int
+attach_socket(struct file *file, struct linux_socket *s, int flags)
+{
+  file->type = FD_SOCKET;
+  file->socket = s;
+  file->readable = file->writable = 1;
+  file->status_flags = 2 | (flags & SOCK_NONBLOCK);
+  int fd = fdalloc_from(file, 0, !!(flags & SOCK_CLOEXEC));
+  if (fd < 0) file->type = FD_NONE;
+  return fd < 0 ? -24 : fd;
+}
+
+uint64
+sys_linux_socket(void)
+{
+  int family, flags, protocol;
+  argint(0, &family); argint(1, &flags); argint(2, &protocol);
+  int type = flags & 15;
+  if (family != AF_INET) return -97;
+  if (flags & ~(15 | SOCK_NONBLOCK | SOCK_CLOEXEC)) return -22;
+  if (type != SOCK_DGRAM && type != SOCK_STREAM) return -94;
+  if (protocol && protocol != (type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP))
+    return -93;
+  struct file *file = filealloc();
+  if (!file) return -23;
+  acquire(&loopback.lock);
+  struct linux_socket *s = new_socket(type);
+  int fd = s ? attach_socket(file, s, flags) : -12;
+  if (s && fd < 0) close_endpoint(s);
+  release(&loopback.lock);
+  if (fd < 0) fileclose(file);
+  return fd;
+}
+
+uint64
+sys_linux_bind(void)
+{
+  int fd, len, family, result;
+  uint64 address;
+  argint(0, &fd); argaddr(1, &address); argint(2, &len);
+  struct file *file = get_socket(fd, &result);
+  if (!file) return result;
+  struct inet_address local;
+  result = len < 0 ? -22 : read_address(address, len, &local, &family);
+  if (!result && family != AF_INET) result = -97;
+  if (!result) {
+    acquire(&loopback.lock);
+    result = bind_port(file->socket, local);
+    release(&loopback.lock);
+  }
+  fileclose(file);
+  return result;
+}
+
+// Preserve an SO_*TIMEO deadline across the kernel's internal exec checkpoint.
+static int
+socket_wait(struct linux_socket *channel, int nonblock, struct socket_time time)
+{
+  if (nonblock) return -11;
+  struct proc *p = myproc();
+  struct linux_wait_restart *saved = &p->wait_restart;
+  if (!saved->active && (time.seconds || time.micros)) {
+    saved->active = saved->timed = 1;
+    saved->nr = p->trapframe->a7;
+    saved->start = r_time();
+    saved->sec = time.seconds;
+    saved->nsec = time.micros * 1000;
+  }
+  if (saved->active && saved->timed) {
+    uint64 ticks_elapsed = r_time() - saved->start;
+    uint64 hz = clock_frequency();
+    uint64 sec = ticks_elapsed / hz;
+    if (sec > (uint64)saved->sec ||
+        (sec == (uint64)saved->sec &&
+         clock_ticks_to_ns(ticks_elapsed % hz) >= (uint64)saved->nsec)) return -11;
+    // Recheck timeout and socket readiness each tick.
+    acquire(&tickslock);
+    int error = sleep_prepare_interruptible(&ticks);
+    release(&tickslock);
+    if (error) return error;
+  } else {
+    int error = sleep_prepare_interruptible(channel);
+    if (error) return error == -4 ? -LINUX_ERESTARTSYS : error;
+  }
+  release(&loopback.lock);
+  sleep();
+  acquire(&loopback.lock);
+  return 0;
+}
+
+uint64
+sys_linux_listen(void)
+{
+  int fd, backlog, result;
+  argint(0, &fd); argint(1, &backlog);
+  struct file *file = get_socket(fd, &result);
+  if (!file) return result;
+  acquire(&loopback.lock);
+  struct linux_socket *s = file->socket;
+  result = s->type != SOCK_STREAM ? -95 : (s->connected || s->connecting_to) ? -22 : 0;
+  if (!result && !s->owns_port) result = bind_port(s, (struct inet_address){0});
+  if (!result) {
+    s->listening = 1;
+    s->backlog = (uint)backlog >= BACKLOG_LIMIT ? BACKLOG_LIMIT : (uint)backlog + 1;
+    advance_connections(s);
+    wakeup(s);
+  }
+  release(&loopback.lock);
+  fileclose(file);
+  return result;
+}
+
+static int
+establish_stream(struct linux_socket *s, struct linux_socket *listener,
+                 struct inet_address remote)
+{
+  char *incoming = kalloc(), *outgoing = kalloc();
+  if (!incoming || !outgoing) {
+    if (incoming) kfree(incoming);
+    if (outgoing) kfree(outgoing);
+    return -12;
+  }
+  struct linux_socket *peer = new_socket(SOCK_STREAM);
+  if (!peer) {
+    kfree(incoming); kfree(outgoing);
+    return -12;
+  }
+  if (!s->local.ip) s->local.ip = LOCAL_ADDRESS;
+  s->stream[0] = incoming;
+  peer->stream[0] = outgoing;
+  s->remote = peer->local = remote;
+  peer->remote = s->local;
+  peer->peer = s;
+  s->peer = peer;
+  s->connected = peer->connected = 1;
+  s->error = 0;
+  peer->receive_time = listener->receive_time;
+  peer->send_time = listener->send_time;
+  peer->send_buffer = listener->send_buffer;
+  peer->receive_buffer = listener->receive_buffer;
+  peer->nodelay = listener->nodelay;
+  if (listener->pending_tail) listener->pending_tail->pending_next = peer;
+  else listener->pending_head = peer;
+  listener->pending_tail = peer;
+  listener->pending_count++;
+  wakeup(listener);
+  wakeup(s);
+  return 0;
+}
+
+static void
+advance_connections(struct linux_socket *listener)
+{
+  while (listener->connect_head && listener->pending_count < listener->backlog) {
+    struct linux_socket *client = listener->connect_head;
+    unlink_connect_waiter(client);
+    int result = establish_stream(client, listener, client->remote);
+    if (result) {
+      client->error = -result;
+      wakeup(client);
+    }
+  }
+}
+
+static int
+connect_stream(struct linux_socket *s, struct inet_address remote, int nonblock)
+{
+  for (;;) {
+    if (s->connected) return -106;
+    if (s->connecting_to) return -114;
+    if (s->listening) return -22;
+    struct linux_socket *listener = tcp_listener(remote);
+    if (!listener) return -111;
+    if (listener->pending_count < listener->backlog)
+      return establish_stream(s, listener, remote);
+    if (nonblock) {
+      s->remote = remote;
+      s->error = 0;
+      s->connecting_to = listener;
+      if (listener->connect_tail) listener->connect_tail->connect_next = s;
+      else listener->connect_head = s;
+      listener->connect_tail = s;
+      return -115;
+    }
+    int error = socket_wait(listener, 0, s->send_time);
+    if (error) return error;
+  }
+}
+
+uint64
+sys_linux_connect(void)
+{
+  int fd, len, family, result;
+  uint64 address;
+  argint(0, &fd); argaddr(1, &address); argint(2, &len);
+  struct file *file = get_socket(fd, &result);
+  if (!file) return result;
+  struct inet_address remote = {0};
+  result = len < 0 ? -22 : read_address(address, len, &remote, &family);
+  int nonblock = filegetflags(file) & SOCK_NONBLOCK;
+  struct linux_socket *s = file->socket;
+  if (result) goto out;
+  acquire(&loopback.lock);
+  if (family == AF_UNSPEC) {
+    if (s->type != SOCK_DGRAM) result = -97;
+    else {
+      s->connected = 0;
+      s->remote = (struct inet_address){0};
+      s->error = 0;
+    }
+  } else {
+    if (!remote.ip) remote.ip = LOCAL_ADDRESS;
+    if (!local_ip(remote.ip)) result = -101;
+    if (!result && !s->owns_port && !s->connected)
+      result = bind_port(s, (struct inet_address){0});
+    if (!result && s->type == SOCK_STREAM) result = connect_stream(s, remote, nonblock);
+    else if (!result) {
+      s->remote = remote;
+      s->connected = 1;
+      s->error = 0;
+    }
+  }
+  release(&loopback.lock);
+out:
+  fileclose(file);
+  return result;
+}
+
+static int
+accept_socket(int flags)
+{
+  int fd, result;
+  uint64 address, length;
+  argint(0, &fd); argaddr(1, &address); argaddr(2, &length);
+  if (flags & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) return -22;
+  struct file *file = get_socket(fd, &result);
+  if (!file) return result;
+  struct file *accepted = filealloc();
+  if (!accepted) {
+    fileclose(file);
+    return -23;
+  }
+  int nonblock = filegetflags(file) & SOCK_NONBLOCK;
+  struct linux_socket *s = file->socket;
+  acquire(&loopback.lock);
+  result = !s->listening ? -22 : 0;
+  while (!result && !s->pending_head)
+    result = socket_wait(s, nonblock, s->receive_time);
+  if (!result) {
+    struct linux_socket *peer = s->pending_head;
+    result = write_address(address, length, peer->remote);
+    if (!result) result = attach_socket(accepted, peer, flags);
+    if (result >= 0) {
+      s->pending_head = peer->pending_next;
+      if (!s->pending_head) s->pending_tail = 0;
+      peer->pending_next = 0;
+      s->pending_count--;
+      advance_connections(s);
+      wakeup(s);
+    }
+  }
+  release(&loopback.lock);
+  if (result < 0) fileclose(accepted);
+  fileclose(file);
+  return result;
+}
+
+uint64 sys_linux_accept(void) { return accept_socket(0); }
+uint64 sys_linux_accept4(void) { int flags; argint(3, &flags); return accept_socket(flags); }
+
+static int
+socket_name(int peer)
+{
+  int fd, result;
+  uint64 address, length;
+  argint(0, &fd); argaddr(1, &address); argaddr(2, &length);
+  struct file *file = get_socket(fd, &result);
+  if (!file) return result;
+  acquire(&loopback.lock);
+  struct linux_socket *s = file->socket;
+  struct inet_address value = peer ? s->remote : s->local;
+  result = peer && !s->connected ? -107 : 0;
+  if (!peer && s->connected && !value.ip) value.ip = LOCAL_ADDRESS;
+  release(&loopback.lock);
+  if (!result) result = address ? write_address(address, length, value) : -14;
+  fileclose(file);
+  return result;
+}
+
+uint64 sys_linux_getsockname(void) { return socket_name(0); }
+uint64 sys_linux_getpeername(void) { return socket_name(1); }
+
+struct socket_iov {
+  struct file_iovec **pages;
+  int count, next;
+  uint64 used;
+};
+
+static int
+socket_copy(struct socket_iov *iov, char *kaddr, uint count, int to_user)
+{
+  struct proc *p = myproc();
+  while (count) {
+    if (iov->next >= iov->count) panic("short socket iov");
+    struct file_iovec *v = file_iov_at(iov->pages, iov->next);
+    uint64 available = v->len - iov->used;
+    uint chunk = available < count ? available : count;
+    if (chunk) {
+      uint64 addr = v->base + iov->used;
+      if (addr < v->base || addr > ~0UL - chunk) return -14;
+      int error = to_user ? copyout(p->mm->root, p->mm->sz, addr, kaddr, chunk) :
+                            copyin(p->mm->root, p->mm->sz, kaddr, addr, chunk);
+      if (error < 0) return -14;
+      iov->used += chunk;
+      kaddr += chunk;
+      count -= chunk;
+    }
+    if (iov->used == v->len) {
+      iov->next++;
+      iov->used = 0;
+    }
+  }
+  return 0;
+}
+
+static long
+send_datagram(struct linux_socket *s, struct socket_iov *iov, uint len,
+              const struct inet_address *address)
+{
+  if (!address && !s->connected) return -89;
+  if (len > UDP_LIMIT || len > s->send_buffer) return -90;
+  if (s->write_closed) return -32;
+  if (s->error) {
+    int error = s->error;
+    s->error = 0;
+    return -error;
+  }
+  struct inet_address remote = address ? *address : s->remote;
+  if (!remote.ip) remote.ip = LOCAL_ADDRESS;
+  if (!local_ip(remote.ip)) return -101;
+  if (!remote.port) return -22;
+  if (!s->owns_port) {
+    int error = bind_port(s, (struct inet_address){0});
+    if (error) return error;
+  }
+  struct inet_address from = s->local;
+  if (!from.ip) from.ip = LOCAL_ADDRESS;
+  struct linux_socket *dest = udp_destination(remote, from);
+  // Validate and copy the datagram before publishing it or reporting a drop.
+  struct udp_packet *packet = (void *)kalloc();
+  if (!packet) return -12;
+  *packet = (struct udp_packet){.from = from, .len = len};
+  struct udp_chunk **link = &packet->data;
+  for (uint left = len; left;) {
+    struct udp_chunk *chunk = (void *)kalloc();
+    if (!chunk) { free_packet(packet); return -12; }
+    *link = chunk;
+    chunk->next = 0;
+    uint n = left < sizeof(chunk->data) ? left : sizeof(chunk->data);
+    int error = socket_copy(iov, chunk->data, n, 0);
+    if (error) { free_packet(packet); return error; }
+    link = &chunk->next;
+    left -= n;
+  }
+  if (!dest || dest->read_closed || dest->packets >= UDP_QUEUE_LIMIT ||
+      dest->bytes + len > dest->receive_buffer) {
+    if (!dest && s->connected &&
+        remote.ip == s->remote.ip && remote.port == s->remote.port) {
+      s->error = 111;
+      wakeup(s);
+    }
+    free_packet(packet);
+    return len;
+  }
+  if (dest->tail) dest->tail->next = packet;
+  else dest->head = packet;
+  dest->tail = packet;
+  dest->packets++;
+  dest->bytes += len;
+  wakeup(dest);
+  return len;
+}
+
+static long
+receive_datagram(struct linux_socket *s, struct socket_iov *iov, uint len,
+                 int flags, int nonblock, uint64 address, uint64 length)
+{
+  while (!s->head) {
+    if (s->error) {
+      int error = s->error;
+      s->error = 0;
+      return -error;
+    }
+    if (s->read_closed) return 0;
+    int error = socket_wait(s, nonblock, s->receive_time);
+    if (error) return error;
+  }
+  struct udp_packet *packet = s->head;
+  uint n = len < packet->len ? len : packet->len;
+  uint left = n;
+  for (struct udp_chunk *chunk = packet->data; left; chunk = chunk->next) {
+    uint part = left < sizeof(chunk->data) ? left : sizeof(chunk->data);
+    int error = socket_copy(iov, chunk->data, part, 1);
+    if (error) return error;
+    left -= part;
+  }
+  int error = write_address(address, length, packet->from);
+  if (error) return error;
+  long result = flags & MSG_TRUNC ? packet->len : n;
+  if (!(flags & MSG_PEEK)) {
+    s->head = packet->next;
+    if (!s->head) s->tail = 0;
+    s->packets--;
+    s->bytes -= packet->len;
+    free_packet(packet);
+  }
+  return result;
+}
+
+// Nonblocking/exceptional operations return the committed prefix, if any.
+static long
+send_stream(struct linux_socket *s, struct socket_iov *iov, uint len, int nonblock)
+{
+  if (!s->connected) return -32;
+  uint done = 0;
+  while (done < len) {
+    struct linux_socket *peer = s->peer;
+    if (s->error) {
+      if (done) break;
+      int error = s->error;
+      s->error = 0;
+      return -error;
+    }
+    if (s->write_closed || !peer || peer->read_closed)
+      return done ? (long)done : -32;
+    uint window = stream_window(s);
+    if (peer->stream_count >= window) {
+      if (nonblock && done) break;
+      int error = socket_wait(s, nonblock, s->send_time);
+      if (error) return done ? (long)done : error;
+      continue;
+    }
+    uint end = (peer->stream_start + peer->stream_count) % STREAM_LIMIT;
+    uint offset = end % PGSIZE;
+    char **page = &peer->stream[end / PGSIZE];
+    if (!*page && !(*page = kalloc())) return done ? (long)done : -12;
+    uint n = window - peer->stream_count;
+    if (n > PGSIZE - offset) n = PGSIZE - offset;
+    if (n > len - done) n = len - done;
+    int error = socket_copy(iov, *page + offset, n, 0);
+    if (error) return done ? (long)done : error;
+    peer->stream_count += n;
+    done += n;
+    wakeup(peer);
+  }
+  return done;
+}
+
+static long
+receive_stream(struct linux_socket *s, struct socket_iov *iov, uint len,
+               int flags, int nonblock, uint64 address, uint64 length)
+{
+  if (!s->connected) return -107;
+  if (!len) return 0;
+  uint done = 0;
+  for (;;) {
+    uint skipped = flags & MSG_PEEK ? done : 0;
+    uint ready = s->stream_count - skipped;
+    if (!ready) {
+      if (done && (!(flags & MSG_WAITALL) || nonblock || (flags & MSG_PEEK))) break;
+      if (s->error) {
+        if (done) break;
+        int error = s->error;
+        s->error = 0;
+        return -error;
+      }
+      if (s->read_closed || !s->peer || s->peer->write_closed) break;
+      int error = socket_wait(s, nonblock, s->receive_time);
+      if (error) return done ? (long)done : error;
+      continue;
+    }
+    if (!done) {
+      int error = write_address(address, length, s->remote);
+      if (error) return error;
+    }
+    uint start = (s->stream_start + skipped) % STREAM_LIMIT;
+    uint offset = start % PGSIZE;
+    uint n = PGSIZE - offset;
+    if (n > ready) n = ready;
+    if (n > len - done) n = len - done;
+    int error = socket_copy(iov, s->stream[start / PGSIZE] + offset, n, 1);
+    if (error) return done ? (long)done : error;
+    if (!(flags & MSG_PEEK)) {
+      s->stream_start = (s->stream_start + n) % STREAM_LIMIT;
+      s->stream_count -= n;
+      if (!s->stream_count) s->stream_start = 0;
+      if (s->peer) wakeup(s->peer);
+    }
+    done += n;
+    if (done == len) break;
+  }
+  return done;
+}
+
+static long
+socket_io(struct file *file, struct socket_iov *iov, uint len, int writing,
+          int flags, const struct inet_address *remote, uint64 address, uint64 length)
+{
+  struct linux_socket *s = file->socket;
+  int nonblock = (filegetflags(file) & SOCK_NONBLOCK) || (flags & MSG_DONTWAIT);
+  acquire(&loopback.lock);
+  long result;
+  while (s->connecting_to) {
+    result = socket_wait(s, nonblock, writing ? s->send_time : s->receive_time);
+    if (result) goto out;
+  }
+  if (s->type == SOCK_STREAM && !s->connected && s->error) {
+    result = -s->error;
+    s->error = 0;
+    goto out;
+  }
+  if (writing) {
+    result = s->type == SOCK_DGRAM ? send_datagram(s, iov, len, remote) :
+                                     send_stream(s, iov, len, nonblock);
+  } else {
+    result = s->type == SOCK_DGRAM ?
+      receive_datagram(s, iov, len, flags, nonblock, address, length) :
+      receive_stream(s, iov, len, flags, nonblock, address, length);
+  }
+out:
+  release(&loopback.lock);
+  if (result == -32 && !(flags & MSG_NOSIGNAL)) {
+    struct proc *p = myproc();
+    proc_signal_lock();
+    acquire(&p->lock);
+    linux_signal_queue_locked(p, LINUX_SIGPIPE, proc_tgid(p), 0, 0);
+    release(&p->lock);
+    proc_signal_unlock();
+  }
+  return result;
+}
+
+long
+linux_socket_vector(struct file *file, struct file_iovec **pages, int count,
+                    int total, int writing)
+{
+  if (!total && !writing) return 0;
+  struct socket_iov iov = { .pages = pages, .count = count };
+  return socket_io(file, &iov, total, writing, 0, 0, 0, 0);
+}
+
+uint64
+sys_linux_sendto(void)
+{
+  int fd, flags, addrlen, family, result;
+  uint64 buffer, len, address;
+  argint(0, &fd); argaddr(1, &buffer); argaddr(2, &len);
+  argint(3, &flags); argaddr(4, &address); argint(5, &addrlen);
+  if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL)) return -95;
+  struct file *file = get_socket(fd, &result);
+  if (!file) return result;
+  struct inet_address remote, *dest = 0;
+  if (address && file->socket->type == SOCK_DGRAM) {
+    result = addrlen < 0 ? -22 : read_address(address, addrlen, &remote, &family);
+    if (!result && family != AF_INET) result = -97;
+    if (result) { fileclose(file); return result; }
+    dest = &remote;
+  }
+  if (len > 0x7ffff000UL) len = 0x7ffff000UL;
+  struct file_iovec vector = {buffer, len}, *pages[] = {&vector};
+  struct socket_iov iov = {.pages = pages, .count = 1};
+  long n = socket_io(file, &iov, len, 1, flags, dest, 0, 0);
+  fileclose(file);
+  return n;
+}
+
+uint64
+sys_linux_recvfrom(void)
+{
+  int fd, flags, result;
+  uint64 buffer, len, address, addrlen;
+  argint(0, &fd); argaddr(1, &buffer); argaddr(2, &len);
+  argint(3, &flags); argaddr(4, &address); argaddr(5, &addrlen);
+  if (flags & ~(MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT | MSG_WAITALL)) return -95;
+  struct file *file = get_socket(fd, &result);
+  if (!file) return result;
+  if (len > 0x7ffff000UL) len = 0x7ffff000UL;
+  struct file_iovec vector = {buffer, len}, *pages[] = {&vector};
+  struct socket_iov iov = {.pages = pages, .count = 1};
+  long n = socket_io(file, &iov, len, 0, flags, 0, address, addrlen);
+  fileclose(file);
+  return n;
+}
+
+static struct socket_time *
+socket_timeout(struct linux_socket *s, int option)
+{
+  if (option == SO_RCVTIMEO_OLD || option == SO_RCVTIMEO_NEW) return &s->receive_time;
+  if (option == SO_SNDTIMEO_OLD || option == SO_SNDTIMEO_NEW) return &s->send_time;
+  return 0;
+}
+
+static int
+socket_int_supported(const struct linux_socket *s, int level, int option)
+{
+  if (level == IPPROTO_TCP) return s->type == SOCK_STREAM && option == TCP_NODELAY;
+  return level == SOL_SOCKET &&
+         (option == SO_REUSEADDR || option == SO_SNDBUF || option == SO_RCVBUF);
+}
+
+static void
+set_socket_int(struct linux_socket *s, int level, int option, int value)
+{
+  if (level == IPPROTO_TCP) {
+    s->nodelay = !!value;
+    return;
+  }
+  if (option == SO_REUSEADDR) {
+    s->reuse_address = !!value;
+    return;
+  }
+  uint limit = s->type == SOCK_STREAM ? STREAM_LIMIT : UDP_BYTES_LIMIT;
+  uint size = value < 0 ? 0 : (uint)value;
+  size = size > limit / 2 ? limit : size * 2;
+  if (size < PGSIZE) size = PGSIZE;
+  if (option == SO_SNDBUF) {
+    s->send_buffer = size;
+    wakeup(s);
+  } else {
+    s->receive_buffer = size;
+    if (s->peer) wakeup(s->peer);
+  }
+}
+
+uint64
+sys_linux_setsockopt(void)
+{
+  int fd, level, option, len, result;
+  uint64 address;
+  argint(0, &fd); argint(1, &level); argint(2, &option);
+  argaddr(3, &address); argint(4, &len);
+  struct file *file = get_socket(fd, &result);
+  if (!file) return result;
+  struct linux_socket *s = file->socket;
+  struct proc *p = myproc();
+  struct socket_time *timeout = level == SOL_SOCKET ? socket_timeout(s, option) : 0;
+  if (timeout) {
+    struct socket_time value;
+    if (len < (int)sizeof(value)) result = -22;
+    else if (copyin(p->mm->root, p->mm->sz, (char *)&value, address, sizeof(value)) < 0)
+      result = -14;
+    else if (value.seconds < 0 || value.micros < 0 || value.micros >= 1000000)
+      result = -33;
+    else {
+      acquire(&loopback.lock);
+      *timeout = value;
+      release(&loopback.lock);
+      result = 0;
+    }
+  } else {
+    int value;
+    if (!socket_int_supported(s, level, option)) result = -92;
+    else if (len < (int)sizeof(value)) result = -22;
+    else if (copyin(p->mm->root, p->mm->sz, (char *)&value, address, sizeof(value)) < 0)
+      result = -14;
+    else {
+      acquire(&loopback.lock);
+      set_socket_int(s, level, option, value);
+      result = 0;
+      release(&loopback.lock);
+    }
+  }
+  fileclose(file);
+  return result;
+}
+
+static int
+get_tcp_option(struct linux_socket *s, int option, uint64 address, uint64 length)
+{
+  int value;
+  switch (option) {
+  case TCP_NODELAY:
+    value = s->nodelay;
+    break;
+  case TCP_MAXSEG:
+    value = LOOPBACK_MSS;
+    break;
+  case TCP_INFO: {
+    // Linux tcp_info through tcpi_total_retrans. This byte stream has no
+    // network packets, congestion window, RTT samples or retransmissions.
+    struct {
+      uchar state, header[7];
+      uint timing[2], send_mss, receive_mss, stats[14];
+      uint send_cwnd, advmss, reordering, receive_rtt, receive_space, total_retrans;
+    } info = {0};
+    _Static_assert(sizeof(info) == 104, "tcp_info prefix");
+    info.state = s->listening ? 10 : s->connecting_to ? 2 :
+                 !s->connected || !s->peer ? 7 : s->write_closed ? 4 :
+                 s->peer->write_closed ? 8 : 1;
+    info.send_mss = info.receive_mss = LOOPBACK_MSS;
+    info.advmss = LOOPBACK_MSS;
+    info.receive_space = s->receive_buffer;
+    return copy_socket_value(address, length, &info, sizeof(info), 0);
+  }
+  case TCP_CONGESTION:
+    return copy_socket_value(address, length, "none", 5, 0);
+  default:
+    return -92;
+  }
+  return copy_socket_value(address, length, &value, sizeof(value), 0);
+}
+
+uint64
+sys_linux_getsockopt(void)
+{
+  int fd, level, option, result;
+  uint64 address, length;
+  argint(0, &fd); argint(1, &level); argint(2, &option);
+  argaddr(3, &address); argaddr(4, &length);
+  struct file *file = get_socket(fd, &result);
+  if (!file) return result;
+  struct linux_socket *s = file->socket;
+  acquire(&loopback.lock);
+  struct socket_time *timeout = level == SOL_SOCKET ? socket_timeout(s, option) : 0;
+  if (timeout) result = copy_socket_value(address, length, timeout, sizeof(*timeout), 0);
+  else if (level == IPPROTO_TCP && s->type == SOCK_STREAM)
+    result = get_tcp_option(s, option, address, length);
+  else if (level == SOL_SOCKET) {
+    int value;
+    switch (option) {
+    case SO_TYPE: value = s->type; break;
+    case SO_ERROR: value = s->error; break;
+    case SO_DOMAIN: value = AF_INET; break;
+    case SO_PROTOCOL: value = s->type == SOCK_DGRAM ? IPPROTO_UDP : IPPROTO_TCP; break;
+    case SO_REUSEADDR: value = s->reuse_address; break;
+    case SO_SNDBUF: value = s->send_buffer; break;
+    case SO_RCVBUF: value = s->receive_buffer; break;
+    default: result = -92; goto out;
+    }
+    result = copy_socket_value(address, length, &value, sizeof(value), 0);
+    if (!result && option == SO_ERROR) s->error = 0;
+  } else result = -92;
+out:
+  release(&loopback.lock);
+  fileclose(file);
+  return result;
+}
+
+uint64
+sys_linux_shutdown(void)
+{
+  int fd, how, result;
+  argint(0, &fd); argint(1, &how);
+  struct file *file = get_socket(fd, &result);
+  if (!file) return result;
+  struct linux_socket *s = file->socket;
+  acquire(&loopback.lock);
+  result = how < 0 || how > 2 ? -22 : !s->connected ? -107 : 0;
+  if (!result) {
+    if (how != 1) {
+      s->read_closed = 1;
+      s->stream_count = 0;
+      discard_packets(s);
+    }
+    if (how != 0) s->write_closed = 1;
+    wakeup(s);
+    if (s->peer) wakeup(s->peer);
+  }
+  release(&loopback.lock);
+  fileclose(file);
+  return result;
+}

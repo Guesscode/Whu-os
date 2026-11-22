@@ -1,0 +1,48 @@
+{
+  "riscv-qemu": {
+    "image_sha256": "95973543db6b84a9a5e70f30da466ce292867aff5b689fb14c88dc9406e378b8",
+    "files": {
+      "/musl/iperf3": "8a87cda6b79966699bc68c72894288ba9aa4a5d44dc0036cfb257a4a4d73860b",
+      "/musl/iperf_testcode.sh": "9880903b788174a1efb4c50193fc3ffdb71d37e4d486fc998bff34b5cec47ea5",
+      "/musl/netperf": "ec382480b4735881c850a87e66260c9e8ff6919f68e79bafcc1573ebff5434fc",
+      "/musl/netserver": "a2550bc245573d40a87fd92640344c40db1033256315ac9b477e4b3328836fbe",
+      "/musl/netperf_testcode.sh": "f21b968600090c837d47d825ddd8e311a00c75ad7d9b6d2cf8f312d62a335b6f",
+      "/musl/busybox": "bc09c5ae5eabf091d0ded0208a17a1173725f10d8b79264d896d09c9553c68de",
+      "/glibc/iperf3": "8c6a87b84675b0c57fa8cef83342d5d2cb151379b6ac7a12758b59a1bfa962e3",
+      "/glibc/iperf_testcode.sh": "abfc1ed786c1e78092276f13b7def006cb6d06b217256a1a3711b854dd0d8fc8",
+      "/glibc/netperf": "d89358f227862a5f0e4a4f27bcf66b92bce78c869aa9159d481e6ce2b23e8f4b",
+      "/glibc/netserver": "94b2bcea29f399f9a4f7a0e5374a5da103bccbe7607298aa1f417b90db688a4c",
+      "/glibc/netperf_testcode.sh": "06725f6fe0ce659bcca896c131db913ba4b93155905f20d0bfcd5bffac52e4c3",
+      "/glibc/busybox": "849e80f2625c1f17edde839f649236a5d39ba311c72fdb569d3d6fdbeb676015",
+      "/glibc/entry-static.exe": "f140123cee82e5a0a1fc48ef9d845f24be920dfac9a07e5bd31ead053d3657ef",
+      "/glibc/entry-dynamic.exe": "3829971b811d2b0ab5246e3697b1d1344e65b513a16160d5242817961fbfb6a0",
+      "/glibc/runtest.exe": "4bf44afb5f9d3b081f3b384857f0faa1a4e21fa840b659ce503463fcbcfa0585",
+      "/glibc/lib/ld-linux-riscv64-lp64d.so.1": "10ac4a073b52a6b05e383ae6b47be92375436174a857fd6299faea1257495eaa",
+      "/glibc/lib/libc.so.6": "81af558241962fadf1d0199171be78dd2bb1e45098b8f7f786b22881b7bab33c",
+      "/glibc/lib/libm.so.6": "91190da656eb73b1324b771d2c660b5e0efabc055b345c096d9975b407e2e2c9"
+    }
+  },
+  "loongarch-qemu": {
+    "image_sha256": "1aa79d03cf41e2a80ae4ed43771101c1e67ec8db41c3c20b77792fe6b1b85b50",
+    "files": {
+      "/musl/iperf3": "25967bcad948cc733aa333ba09c92e4e4840f30acc4e440c33db2b1f3e24a092",
+      "/musl/iperf_testcode.sh": "9880903b788174a1efb4c50193fc3ffdb71d37e4d486fc998bff34b5cec47ea5",
+      "/musl/netperf": "0a10da9793cc7462169f7ef3eedf7c4ceb7d5591d27570724470622d7f697f2f",
+      "/musl/netserver": "ba92439411d077efc453efd56fbdfa8898bf9c0ada9b7e7ee74038b52544e27c",
+      "/musl/netperf_testcode.sh": "f21b968600090c837d47d825ddd8e311a00c75ad7d9b6d2cf8f312d62a335b6f",
+      "/musl/busybox": "1cde097a9adadcd58be1afcc4f78dfac9c4ed6349f8513fe1cfe93aad58e1d94",
+      "/glibc/iperf3": "99b2644c82159fc3730c090a7c9e5bc1cea9b6c02978b6966db0ae72c9097b85",
+      "/glibc/iperf_testcode.sh": "abfc1ed786c1e78092276f13b7def006cb6d06b217256a1a3711b854dd0d8fc8",
+      "/glibc/netperf": "3e1a5a7a1794a4e89fab3af5cc9235e9b0b8bb685516ea1940291096fd75b998",
+      "/glibc/netserver": "2eb20269ad8148fe6a510beb1b568ae7447f6bb6ac36dc3f146cadb521073252",
+      "/glibc/netperf_testcode.sh": "06725f6fe0ce659bcca896c131db913ba4b93155905f20d0bfcd5bffac52e4c3",
+      "/glibc/busybox": "52fe6e248922e345cbd46543690a7e7c9000dc87c9d87cec3f0e7162b2f2ef94",
+      "/glibc/entry-static.exe": "e31723e58c961424e685aba297fbc6a94ad4dc7c2a5aa84d391261bae87c10e2",
+      "/glibc/entry-dynamic.exe": "6f6fd60f9e9091d498ad68d59bd8824bad3e89b41d0094efdc39c11831ddf71e",
+      "/glibc/runtest.exe": "d3afe4e00fdcafaa71e8855df091a3f4f37ddffa0dd9263fd07512b2e7dc5f0f",
+      "/glibc/lib/ld-linux-loongarch-lp64d.so.1": "5201d1507ebcdaebc2ec2e728c68ba2fdca503b9e1e7a95cc177ce576ebdc2bb",
+      "/glibc/lib/libc.so.6": "b0622d832bf9531bf9d7ada63a04b084f6082f76673e0d16b3dc058c82d4aeb8",
+      "/glibc/lib/libm.so.6": "527873dc2f0b589226279a14da3cc14c8a1af47d213dcd8bb9f3564cae781ae7"
+    }
+  }
+}
