@@ -85,9 +85,6 @@ int ext4_rw_metadata(const char *path,struct file *f)
 {
   char internal[MAXPATH+5];struct whu_lwext4_stat s;
   lock(0);int rc=path_locked(path,internal);
-  uint32_t inode,mode;
-  if(!rc)rc=lookup_locked(internal,&inode,&mode);
-  if(!rc && (mode&0170000)==0120000)rc=-95;
   if(!rc)rc=whu_lwext4_stat_path(&rw.volume,internal,&s);
   if(!rc){f->type=FD_EXT4_RW;f->rw_handle=0;convert(&f->rw_stat,&s);rw.refs++;safestrcpy(f->linux_path,path,MAXPATH);}
   unlock(0);return rc;
@@ -101,8 +98,8 @@ int ext4_rw_lookup(const char *path,int *type,char *target)
     mode&=0170000;
     *type=mode==0040000?T_DIR:mode==0120000?T_SYMLINK:mode==0100000?T_FILE:T_DEVICE;
     if(target && *type==T_SYMLINK) {
-      size_t n=0;rc=whu_lwext4_readlink(&rw.volume,internal,target,MAXPATH-1,&n);
-      if(!rc){if(!n)rc=-2;else {target[n]=0;if(strlen(target)!=n)rc=-5;}}
+      size_t n=0;rc=whu_lwext4_readlink(&rw.volume,internal,target,MAXPATH,&n);
+      if(!rc){if(n>=MAXPATH)rc=-36;else if(!n)rc=-2;else {target[n]=0;if(strlen(target)!=n)rc=-5;}}
     }
   }
   unlock(0);return rc;
@@ -297,7 +294,7 @@ int ext4_rw_unlink(const char *path,int directory)
   if(!rc && directory && linux_cwd_under(path))rc=-16;
   uint32_t inode,mode;
   if(!rc)rc=lookup_locked(internal,&inode,&mode);
-  if(!rc && (mode&0170000)==0120000)rc=-95;
+  if(!rc && directory && (mode&0170000)!=0040000)rc=-20;
   if(!rc)rc=directory?whu_lwext4_rmdir(&rw.volume,internal):whu_lwext4_unlink(&rw.volume,internal);
   unlock(0);return rc;
 }
@@ -315,6 +312,17 @@ int ext4_rw_rename(const char *old,const char *new,uint flags)
   }
   unlock(0);return rc;
 }
+int ext4_rw_symlink(const char *target, const char *path)
+{
+  char internal[MAXPATH+5];
+  lock(0);
+  int rc = path_locked(path, internal);
+  if (!rc && path[strlen(path)-1] == '/') rc = -2;
+  if (!rc) rc = whu_lwext4_symlink(&rw.volume, target, internal);
+  unlock(0);
+  return rc;
+}
+
 int ext4_rw_readlink(const char *path,char *buffer,uint n)
 {
   char internal[MAXPATH+5];size_t actual=0;lock(0);int rc=path_locked(path,internal);
