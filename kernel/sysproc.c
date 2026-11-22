@@ -333,7 +333,8 @@ sys_linux_clone(void)
       (features & ~(tid_flags | sharing | ignored | LINUX_CLONE_VM | LINUX_CLONE_THREAD)) ||
       ((flags & LINUX_CLONE_SIGHAND) && !(flags & LINUX_CLONE_VM)) ||
       (thread && !(flags&LINUX_CLONE_SIGHAND))) return -22;
-  if (stack && (stack & 15)) return -22;
+  // Legacy Linux clone passes the supplied SP through unchanged. The libc
+  // trampoline, including old RV musl with SP % 16 == 8, restores its C ABI.
   int pid = kclone(stack, flags, parent_tid, child_tid, tls);
   return pid;
 }

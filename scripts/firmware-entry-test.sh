@@ -2,6 +2,9 @@
 # Stream a source-only snapshot; works with either docker or WSL's docker.exe.
 set -euo pipefail
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+if [[ -n ${DOCKER_REUSE_CONTAINER:-} ]]; then
+  exec python3 "$root/scripts/boot/docker-validation-reuse.py" entry
+fi
 docker=${DOCKER_BIN:-docker}
 image=${F7LY_DEV_IMAGE:-zhouzhouyi/os-contest:20260510}
 docker_args=()

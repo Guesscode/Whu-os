@@ -1,0 +1,18 @@
+#ifndef WHU_LINUX_SHM_H
+#define WHU_LINUX_SHM_H
+struct linux_shm_attachment;
+struct proc;
+void linux_shm_init(void);
+void linux_shm_get(struct linux_shm_attachment *);
+void linux_shm_put(struct linux_shm_attachment *);
+void *linux_shm_page(struct linux_shm_attachment *, uint64);
+uint linux_shm_prot(struct linux_shm_attachment *);
+uint64 linux_shm_start(struct linux_shm_attachment *);
+void linux_shm_set_start(struct linux_shm_attachment *, uint64);
+uint64 linux_shm_map(struct proc *, struct linux_shm_attachment *, uint64, uint);
+int linux_shm_detach(struct proc *, uint64);
+uint64 sys_linux_shmget(void);
+uint64 sys_linux_shmat(void);
+uint64 sys_linux_shmctl(void);
+uint64 sys_linux_shmdt(void);
+#endif

@@ -7,6 +7,7 @@
 #include "proc.h"
 #include "linux_poll.h"
 #include "linux_signal.h"
+#include "syscall.h"
 
 struct linux_pollfd {
   int fd;
@@ -72,12 +73,9 @@ poll_scan(struct proc *p, struct linux_pollfd *fds, uint nfds)
   return ready;
 }
 
-uint64
-sys_linux_ppoll(void)
+static uint64
+poll_wait(uint64 address,uint64 count,uint64 timeaddr,uint64 maskaddr,uint64 masksize)
 {
-  uint64 address, count, timeaddr, maskaddr, masksize;
-  argaddr(0, &address); argaddr(1, &count); argaddr(2, &timeaddr);
-  argaddr(3, &maskaddr); argaddr(4, &masksize);
   // Check the complete register value before narrowing or multiplying.
   if (count > NOFILE) return -22;
   uint64 bytes = count * sizeof(struct linux_pollfd);
@@ -127,7 +125,26 @@ sys_linux_ppoll(void)
     if (result || (timeaddr && !poll_time_left(start, &requested, &left)))
       break;
     result = linux_signal_wait_interrupt(p);
-    if (result) break;
+    if (result) {
+      // A default STOP/ignored wake does not finish pselect. Classify it
+      // through the existing signal wait path without losing this deadline
+      // or restoring/re-reading the caller's temporary mask.
+      if(result==-4 && p->trapframe->a7==LINUX_SYS_pselect6 && linux_signal_futex_stop(p))continue;
+      break;
+    }
+
+    // With neither descriptors nor deadline only a signal/quiescence event
+    // can complete this wait. Register on the task's signal channel, as
+    // sigsuspend does, instead of making every tick render it runnable.
+    if(!count && !timeaddr) {
+      int error=sleep_prepare_interruptible(&p->signals);
+      if(error<0){
+        result=error;
+        if(result==-4 && p->trapframe->a7==LINUX_SYS_pselect6 && linux_signal_futex_stop(p))continue;
+        break;
+      }
+      sleep();continue;
+    }
 
     // Readiness is sampled without tickslock. Tick wakeups bound observation
     // latency to one existing tick; signals wake the interruptible channel
@@ -139,7 +156,11 @@ sys_linux_ppoll(void)
     }
     int error = sleep_prepare_interruptible(&ticks);
     release(&tickslock);
-    if (error < 0) { result = error; break; }
+    if (error < 0) {
+      result = error;
+      if(result==-4 && p->trapframe->a7==LINUX_SYS_pselect6 && linux_signal_futex_stop(p))continue;
+      break;
+    }
     sleep();
   }
 
@@ -176,4 +197,26 @@ out:
   // has already returned above and never reaches userspace.
   if (saved->mask_installed) linux_signal_mask_end(p, result == -4);
   return result;
+}
+
+uint64 sys_linux_ppoll(void)
+{
+  uint64 address,count,timeaddr,maskaddr,masksize;
+  argaddr(0,&address);argaddr(1,&count);argaddr(2,&timeaddr);
+  argaddr(3,&maskaddr);argaddr(4,&masksize);
+  return poll_wait(address,count,timeaddr,maskaddr,masksize);
+}
+
+// iozone's select(0,...,&nap_time) is a timed signal wait. Reuse ppoll's
+// actual deadline/mask/quiescence protocol; descriptor sets remain unsupported.
+uint64 sys_linux_pselect6(void)
+{
+  int nfds;uint64 timeaddr,maskarg,mask[2]={0};
+  argint(0,&nfds);argaddr(4,&timeaddr);argaddr(5,&maskarg);
+  if(nfds<0)return -22;
+  if(nfds)return -95;
+  struct proc *p=myproc();
+  if(!p->wait_restart.active && maskarg &&
+     copyin(p->mm->root,p->mm->sz,(char *)mask,maskarg,sizeof(mask))<0)return -14;
+  return poll_wait(0,0,timeaddr,mask[0],mask[1]);
 }

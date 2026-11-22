@@ -112,6 +112,23 @@ struct linux_dirent64 {
 static long
 linux_getdents64_file(struct file *f, uint64 addr, uint64 count)
 {
+  if(f->type==FD_EXT4_RW) {
+    if(count>0x7ffff000ULL)count=0x7ffff000ULL;
+    if(addr>~0UL-count)return -14;
+    int done=0,error=0;acquiresleep(&f->ext4_lock);
+    while((uint64)done<count) {
+      struct ext4_rw_dirent de;int rc=ext4_rw_readdir(f,f->off,&de);
+      if(!rc)break;
+      if(rc<0){error=rc;break;}
+      struct linux_dirent64 out;memset(&out,0,sizeof(out));
+      uint len=strlen(de.name);out.reclen=(19+len+1+7)&~7;
+      out.ino=de.ino;out.off=de.next;out.type=de.type;safestrcpy(out.name,de.name,sizeof(out.name));
+      if(out.reclen>count-done){if(!done)error=-22;break;}
+      if(copyout(myproc()->mm->root,myproc()->mm->sz,addr+done,(char *)&out,out.reclen)<0){error=-14;break;}
+      f->off=de.next;done+=out.reclen;
+    }
+    releasesleep(&f->ext4_lock);return done?done:error;
+  }
   if(f->type==FD_FAT) {
     if(!(f->fat_node.attr&FAT16_ATTR_DIRECTORY))return -20;
     if(count>0x7ffff000ULL)count=0x7ffff000ULL;
@@ -311,8 +328,7 @@ sys_linux_close(void)
   argint(0, &fd);
   struct file *f = proc_fdtake(myproc(), fd);
   if (!f) return -9;
-  fileclose(f);
-  return 0;
+  return fileclose(f);
 }
 
 uint64
@@ -547,6 +563,9 @@ linux_metadata_at(int dirfd, const char *input, int flags, struct file *metadata
       else if (f->type == FD_EXT4) {
         metadata->ext4_volume = f->ext4_volume;
         metadata->ext4_inode = f->ext4_inode;
+      } else if(f->type==FD_EXT4_RW) {
+        metadata->rw_handle=f->rw_handle;metadata->rw_stat=f->rw_stat;
+        safestrcpy(metadata->linux_path,f->linux_path,MAXPATH);ext4_rw_get(metadata);
       } else if(f->type==FD_FAT) {
         metadata->mount=f->mount;linux_mount_get(f->mount);metadata->fat_node=f->fat_node;
       } else if (f->type == FD_PROC) {
@@ -571,6 +590,7 @@ linux_metadata_at(int dirfd, const char *input, int flags, struct file *metadata
     metadata->type = FD_PROC;metadata->special_kind=kind;metadata->special_pid=pid;
     return 0;
   }
+  int rw=ext4_rw_metadata(path,metadata);if(rw!=1)return rw;
   struct linux_mount *mount;struct fat16_node node;
   int fat=linux_fat_lookup(path,&mount,&node);
   if(fat!=1) {
@@ -595,6 +615,7 @@ linux_metadata_at(int dirfd, const char *input, int flags, struct file *metadata
 static void
 linux_metadata_put(struct file *metadata)
 {
+  if(metadata->type==FD_EXT4_RW)ext4_rw_put(metadata);
   if(metadata->type==FD_FAT)linux_mount_put(metadata->mount);
   if (metadata->type == FD_INODE || metadata->type == FD_DEVICE) {
     begin_op();
@@ -603,8 +624,8 @@ linux_metadata_put(struct file *metadata)
   }
 }
 
-uint64
-sys_linux_truncate(void)
+static uint64
+linux_truncate_impl(void)
 {
   char path[MAXPATH];
   uint64 size;
@@ -612,8 +633,15 @@ sys_linux_truncate(void)
   if (size > 0x7fffffffffffffffUL) return -22;
   if (argstr(0, path, sizeof(path)) < 0) return -14;
 
-  struct file metadata;
-  int result = linux_metadata_at(LINUX_AT_FDCWD, path, 0, &metadata);
+  struct file metadata;char resolved[MAXPATH];
+  int result=linux_resolve_at_flags(LINUX_AT_FDCWD,path,resolved,1);if(result)return result;
+  if(ext4_rw_covered(resolved)) {
+    memset(&metadata,0,sizeof(metadata));
+    result=ext4_rw_open_path(resolved,1,0,&metadata);if(result)return result;
+    result=ext4_rw_truncate(&metadata,size);int error=ext4_rw_put(&metadata);
+    return result?result:error;
+  }
+  result = linux_metadata_at(LINUX_AT_FDCWD, path, 0, &metadata);
   if (result) return result;
   initsleeplock(&metadata.ext4_lock, "truncate path");
   metadata.writable = 1; // Path operations run as the fixed root identity.
@@ -622,11 +650,21 @@ sys_linux_truncate(void)
   return result;
 }
 
+uint64 sys_linux_truncate(void)
+{linux_namespace_lock();uint64 rc=linux_truncate_impl();linux_namespace_unlock();return rc;}
+
 static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid)
 {
   memset(st,0,sizeof(*st));
   if (time_valid) *time_valid = 0;
-  if(f->type==FD_FAT) {
+  if(f->type==FD_EXT4_RW) {
+    struct ext4_rw_stat s;int rc=ext4_rw_stat(f,&s);if(rc)return rc;
+    st->dev=5;st->ino=s.ino;st->mode=s.mode;st->nlink=s.nlink;st->uid=s.uid;st->gid=s.gid;
+    st->size=s.size;st->blocks=s.blocks;st->blksize=4096;
+    st->atime=s.atime;st->mtime=s.mtime;st->ctime=s.ctime;
+    st->atime_ns=s.atime_ns;st->mtime_ns=s.mtime_ns;st->ctime_ns=s.ctime_ns;
+    if(time_valid)*time_valid=INODE_TIME_ATIME|INODE_TIME_MTIME|INODE_TIME_CTIME;
+  } else if(f->type==FD_FAT) {
     linux_mount_lock(f->mount);
     int e=fat16_refresh(linux_mount_volume(f->mount),&f->fat_node);
     if(!e) {
@@ -861,6 +899,7 @@ static int native_path_hidden(const char *input)
   char path[MAXPATH];
   if(linux_abspath(input,path)<0)return 0; // native lookup checks its own errors
   if(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/'))return 1;
+  if(ext4_rw_covered(path))return 1;
   struct linux_mount *m;struct fat16_node node;
   int rc=linux_fat_lookup(path,&m,&node);
   if(!rc)linux_mount_put(m);
@@ -1051,6 +1090,7 @@ linux_unlinkat_impl(void)
   if (!strncmp(path, "/", 2)) return -16;
   if(linux_mount_protected(path))return -16;
   if(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/'))return -30;
+  int rw=ext4_rw_unlink(path,!!(flags&0x200));if(rw!=1)return rw;
   int fat=linux_fat_unlink(path,!!(flags&0x200));if(fat!=1)return fat;
   struct ext4_ro_volume volume;
   struct ext4_ro_inode inode;
@@ -1211,6 +1251,16 @@ linux_chdir_impl(void)
   if (argstr(0, input, sizeof(input)) < 0) return -14;
   int rc = linux_abspath(input, path);
   if (rc) return rc;
+  struct file metadata;memset(&metadata,0,sizeof(metadata));
+  int rw=ext4_rw_metadata(path,&metadata);
+  if(rw!=1) {
+    if(rw)return rw;
+    if((metadata.rw_stat.mode&0170000)!=0040000){ext4_rw_put(&metadata);return -20;}
+    struct proc *p=myproc();acquire(&p->fs->lock);
+    struct linux_mount *old=p->fs->cwd_mount;p->fs->cwd_mount=0;p->fs->cwd_fat_entry=0;
+    p->fs->linux_cwd_backend=3;p->fs->linux_cwd_valid=1;safestrcpy(p->fs->linux_cwd,path,MAXPATH);
+    release(&p->fs->lock);linux_mount_put(old);ext4_rw_put(&metadata);return 0;
+  }
   struct linux_mount *mount=0;struct fat16_node node;
   int fat=linux_fat_lookup(path,&mount,&node),backend=0;
   if(fat!=1) {
@@ -1272,6 +1322,7 @@ linux_mkdirat_impl(void)
   if (argstr(1, input, sizeof(input)) < 0) return -14;
   int rc = linux_resolve_at_flags(dirfd, input, path, 0);
   if (rc) return rc;
+  int rw=ext4_rw_mkdir(path,mode);if(rw!=1)return rw;
   struct linux_mount *mount;struct fat16_node node;
   int fat=linux_fat_create(path,1,1,&mount,&node);
   if(fat!=1){if(!fat)linux_mount_put(mount);return fat;}
@@ -1394,6 +1445,17 @@ linux_openat_impl(void)
     if(fd<0){fileclose(f);return -24;}
     return fd;
   }
+  if(ext4_rw_covered(path)) {
+  f=filealloc();if(!f)return -23;
+  rc=ext4_rw_open_path(path,flags,permissions,f);
+  if(rc!=1) {
+    if(rc){fileclose(f);return rc;}
+    f->status_flags=(flags&3)|(flags&(LINUX_O_APPEND|LINUX_O_NONBLOCK|LINUX_O_LARGEFILE|0x10000));
+    int fd=fdalloc_from(f,0,!!(flags&LINUX_O_CLOEXEC));if(fd<0){fileclose(f);return -24;}
+    return fd;
+  }
+  fileclose(f);
+  }
   long fat=linux_fat_open_path(path,flags);
   if(fat!=NOFILE)return fat;
   int overlay_ok = linux_overlay_compatible(path);
@@ -1504,6 +1566,7 @@ linux_symlinkat_impl(void)
   if (!target[0]) return -2;
   int rc = linux_resolve_at_flags(dirfd, input, path, 0);
   if (rc) return rc;
+  if(ext4_rw_covered(path))return -95;
   struct linux_mount *m;struct fat16_node node;
   int fat=linux_fat_lookup(path,&m,&node);
   if(fat!=1){if(!fat)linux_mount_put(m);return fat==-2?-95:!fat?-17:fat;}
@@ -1541,6 +1604,16 @@ linux_readlinkat_impl(void)
   argint(0, &dirfd); argaddr(2, &address); argaddr(3, &length);
   if (!length || (long)length < 0) return -22;
   if (argstr(1, input, sizeof(input)) < 0) return -14;
+  if(input[0]) {
+    char path[MAXPATH];int rc=linux_resolve_at_flags(dirfd,input,path,0);if(rc)return rc;
+    if(ext4_rw_covered(path)) {
+      char *buffer=kalloc();if(!buffer)return -12;
+      uint n=length>PGSIZE?PGSIZE:length;
+      int actual=ext4_rw_readlink(path,buffer,n);
+      if(actual>=0 && copyout(myproc()->mm->root,myproc()->mm->sz,address,buffer,actual)<0)actual=-14;
+      kfree(buffer);return actual;
+    }
+  }
   struct file metadata;
   // Empty pathname addresses the fd itself (including an unlinked link).
   int rc = linux_metadata_at(dirfd, input,
@@ -1561,6 +1634,9 @@ linux_readlinkat_impl(void)
       if (actual != n) rc = -5;
     }
     iunlock(metadata.ip);
+  } else if(metadata.type==FD_EXT4_RW) {
+    actual=ext4_rw_readlink(metadata.linux_path,buffer,length>PGSIZE?PGSIZE:length);
+    if(actual<0)rc=actual;
   } else if (metadata.type == FD_EXT4) {
     if ((metadata.ext4_inode.mode & 0170000) != 0120000) rc = -22;
     else {
@@ -1599,6 +1675,7 @@ rename_path(char *old, char *new, int flags)
 {
   if (!strncmp(old, "/", 2) || !strncmp(new, "/", 2)) return -16;
   if(linux_mount_protected(old)||linux_mount_protected(new))return -16;
+  int rw=ext4_rw_rename(old,new,flags);if(rw!=1)return rw;
   struct linux_mount *om=0,*nm=0;struct fat16_node node;
   int a=linux_fat_lookup(old,&om,&node),b=linux_fat_lookup(new,&nm,&node);
   if(!a)linux_mount_put(om);
@@ -2155,6 +2232,12 @@ static int linux_file_statfs(struct file *f,struct linux_statfs *out)
   if(f->type==FD_PROC) {
     out->type=0x9fa0;out->bsize=out->frsize=PGSIZE;out->namelen=255;out->flags|=1;
     out->fsid[0]=3;return 0;
+  }
+  if(f->type==FD_EXT4_RW) {
+    struct ext4_rw_space space;int rc=ext4_rw_space(&space);if(rc)return rc;
+    out->type=0xef53;out->bsize=out->frsize=space.block_size;out->blocks=space.blocks;
+    out->bfree=out->bavail=space.free;out->files=space.files;out->ffree=space.ffree;
+    out->namelen=254;out->fsid[0]=5;return 0;
   }
   if(f->type==FD_FAT) {
     linux_mount_lock(f->mount);struct fat16_space space;

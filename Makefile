@@ -22,7 +22,9 @@ COMMON_C := $(filter-out kernel/trap.c kernel/plic.c,$(wildcard kernel/*.c))
 ifeq ($(ARCH),riscv)
 ARCH_C += kernel/trap.c
 endif
-SOURCES := $(COMMON_C) $(wildcard kernel/boot/*.c) $(ARCH_C) $(DEVICE_C)
+LWEXT4_BASE := kernel/lwext4
+LWEXT4_C := $(wildcard $(LWEXT4_BASE)/upstream/src/*.c) $(wildcard $(LWEXT4_BASE)/backend/*.c)
+SOURCES := $(COMMON_C) $(wildcard kernel/boot/*.c) $(ARCH_C) $(DEVICE_C) $(LWEXT4_C)
 OBJECTS := $(addprefix $(B)/,$(SOURCES:.c=.o) $(ARCH_S:.S=.s.o))
 BASE_FLAGS := -O2 -g -std=gnu11 -Wall -Werror -Wno-unknown-attributes -Wno-main \
   -ffreestanding -fno-builtin -fno-common -fno-stack-protector -fno-pie \
@@ -85,6 +87,20 @@ $(B)/%.o: %.c $(B)/kernel-config.stamp
 $(B)/%.s.o: %.S $(B)/kernel-config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(ASFLAGS) -c -o $@ $<
+# Keep size_t libc symbols private to the freestanding library: xv6's string
+# helpers have uint lengths. Use the supplied port headers, never target libc.
+LWEXT4_INCLUDES := -nostdinc -I$(LWEXT4_BASE)/port -I$(LWEXT4_BASE)/port/generated -I$(LWEXT4_BASE)/backend -I$(LWEXT4_BASE)/upstream/include -isystem $(shell $(CC) -print-file-name=include)
+LWEXT4_RENAME := $(foreach name,memcpy memmove memset memcmp strlen strcmp strncmp strcpy strncpy qsort,-D$(name)=whu_lwext4_$(name))
+$(B)/kernel/lwext4/%.o: kernel/lwext4/%.c $(B)/kernel-config.stamp $(B)/lwext4-verified.stamp
+	@mkdir -p $(@D)
+	$(CC) $(filter-out -Wall -Werror,$(CFLAGS)) $(LWEXT4_INCLUDES) $(LWEXT4_RENAME) -Werror=implicit-function-declaration -Werror=incompatible-pointer-types -c -o $@ $<
+$(B)/kernel/ext4_rw.o: kernel/ext4_rw.c $(B)/kernel-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(LWEXT4_INCLUDES) -c -o $@ $<
+$(B)/lwext4-verified.stamp: $(LWEXT4_C) $(shell find $(LWEXT4_BASE) -type f -name '*.h') $(LWEXT4_BASE)/upstream.json scripts/lwext4-build.py
+	@mkdir -p $(@D)
+	python3 scripts/lwext4-build.py
+	@touch $@
 $(KERNEL): $(OBJECTS) $(LINKER)
 	$(LD) $(LDFLAGS) -T $(LINKER) -o $@ $(OBJECTS)
 	$(OBJDUMP) -d $@ > $(B)/kernel.asm
@@ -92,7 +108,7 @@ $(KERNEL): $(OBJECTS) $(LINKER)
 
 NAMES := cat echo forktest grep init kill ln ls mkdir rm sh stressfs usertests grind wc zombie logstress basic_run basic_prep linux_p0 linux_elf linux_static linux_dyn dynmain dyninterp linux_probe abi_test forphan dorphan sync fp_test bench
 ifeq ($(SUBMISSION),1)
-NAMES += contest linux_lua linux_libctest
+NAMES += contest linux_lua linux_libctest linux_libcbench linux_iozone
 endif
 NAMES += linux_names
 NAMES += linux_vmtest linux_vm
@@ -107,8 +123,8 @@ NAMES += linux_signaltest linux_filetest linux_clocktest
 # New device/mount/system diagnostics use separate private test disks. The
 # default native image retains all existing regressions and writebig capacity.
 TEST_PROGRAMS ?=
-ifneq ($(filter-out linux_devtest linux_mounttest linux_systemtest linux_sigwaittest linux_timedwaittest linux_rlimittest linux_randomtest linux_libctest linux_lua linux_execerrtest linux_exe linux_exetest linux_pread linux_preadtest linux_threadtest linux_synctest linux_execmat linux_futextest linux_futexex,$(TEST_PROGRAMS)),)
-$(error TEST_PROGRAMS 仅接受 linux_devtest linux_mounttest linux_systemtest linux_sigwaittest linux_timedwaittest linux_rlimittest linux_randomtest linux_libctest linux_lua linux_execerrtest linux_exe linux_exetest linux_pread linux_preadtest linux_threadtest linux_synctest linux_execmat linux_futextest linux_futexex)
+ifneq ($(filter-out linux_devtest linux_mounttest linux_systemtest linux_sigwaittest linux_timedwaittest linux_rlimittest linux_randomtest linux_libctest linux_libcbench linux_lua linux_execerrtest linux_exe linux_exetest linux_pread linux_preadtest linux_threadtest linux_synctest linux_execmat linux_futextest linux_futexex linux_ext4test linux_shmtest linux_iozone linux_iozonecheck,$(TEST_PROGRAMS)),)
+$(error TEST_PROGRAMS 仅接受 linux_devtest linux_mounttest linux_systemtest linux_sigwaittest linux_timedwaittest linux_rlimittest linux_randomtest linux_libctest linux_libcbench linux_lua linux_execerrtest linux_exe linux_exetest linux_pread linux_preadtest linux_threadtest linux_synctest linux_execmat linux_futextest linux_futexex linux_ext4test linux_shmtest linux_iozone linux_iozonecheck)
 endif
 NAMES += $(filter-out $(NAMES),$(TEST_PROGRAMS))
 UPROGS := $(addprefix $(B)/user/_,$(NAMES))
@@ -204,7 +220,7 @@ $(B)/user/_linux_filetest: user/linux_filetest.c $(B)/user-config.stamp
 $(B)/user/_linux_clocktest: user/linux_clocktest.c $(B)/user-config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
-$(B)/user/_linux_devtest $(B)/user/_linux_mounttest $(B)/user/_linux_systemtest $(B)/user/_linux_sigwaittest $(B)/user/_linux_timedwaittest $(B)/user/_linux_rlimittest $(B)/user/_linux_randomtest $(B)/user/_linux_libctest $(B)/user/_linux_lua $(B)/user/_linux_execerrtest $(B)/user/_linux_exetest $(B)/user/_linux_preadtest $(B)/user/_linux_threadtest $(B)/user/_linux_synctest $(B)/user/_linux_execmat $(B)/user/_linux_futextest $(B)/user/_linux_futexex: $(B)/user/_%: user/%.c $(B)/user-config.stamp
+$(B)/user/_linux_devtest $(B)/user/_linux_mounttest $(B)/user/_linux_systemtest $(B)/user/_linux_sigwaittest $(B)/user/_linux_timedwaittest $(B)/user/_linux_rlimittest $(B)/user/_linux_randomtest $(B)/user/_linux_libctest $(B)/user/_linux_libcbench $(B)/user/_linux_lua $(B)/user/_linux_execerrtest $(B)/user/_linux_exetest $(B)/user/_linux_preadtest $(B)/user/_linux_threadtest $(B)/user/_linux_synctest $(B)/user/_linux_execmat $(B)/user/_linux_futextest $(B)/user/_linux_futexex $(B)/user/_linux_ext4test $(B)/user/_linux_shmtest $(B)/user/_linux_iozone $(B)/user/_linux_iozonecheck: $(B)/user/_%: user/%.c $(B)/user-config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
 # Preserve native ABI and LOAD bytes; omit unneeded symbol/debug sections in this

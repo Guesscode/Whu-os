@@ -93,8 +93,9 @@ static int key_locked(struct mm_context *mm, uint64 address, int private,
     return -14;
   *word = (uint32 *)(pa_to_kva(PTE2PA(*pte)) + address % PGSIZE);
   if (private) return 0;
-  for (int i = 0; i < LINUX_VMAS; i++) {
-    struct linux_vma *v = &mm->vma[i];
+  for (int i = 0; i < mm->vma.count; i++) {
+    struct linux_vma *v = linux_vma_at(&mm->vma,i);
+    if(v->shm && address>=v->start && address<v->end)return -95; // SysV cross-mm futex keys are not opened yet.
     if (!v->end || address < v->start || address >= v->end ||
         !v->file || v->flags != LINUX_MAP_SHARED) continue;
     if (v->file->type != FD_INODE) return -95;
@@ -613,7 +614,13 @@ uint64 sys_linux_futex(void)
   if (command == FUTEX_WAKE || command == FUTEX_WAKE_BITSET) {
     uint bitset = command == FUTEX_WAKE_BITSET ? (uint)value3 : FUTEX_BITSET_MATCH_ANY;
     if (!bitset) return -22;
-    return futex_wake(p->mm, address, (int)(uint)value, private, bitset);
+    int woke=futex_wake(p->mm,address,(int)(uint)value,private,bitset);
+    // WAKE has released every kernel lock. Under near-full task-table pressure,
+    // let a real awakened waiter run before this caller reacquires its user
+    // lock. Otherwise short exiting threads can all queue behind a creator.
+    // The hint changes scheduling only; it never changes WAKE's actual count.
+    if(woke>0 && proc_slots_pressure())yield();
+    return woke;
   }
   if (command != FUTEX_WAIT && command != FUTEX_WAIT_BITSET) return -38;
   uint bitset = command == FUTEX_WAIT_BITSET ? (uint)value3 : FUTEX_BITSET_MATCH_ANY;

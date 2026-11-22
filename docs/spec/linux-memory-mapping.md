@@ -3,7 +3,8 @@
 实现位于 `kernel/linux_mmap.c`，RISC-V 与 LoongArch 共用。本文描述代码契约，
 实际 Docker 验收结果与被测源码快照另行记录，不能用契约代替运行结果。
 
-- 每mm最多 64 个 VMA，单次映射最多 32 MiB；初次映射的驻留页立即分配，匿名 PRIVATE、
+- 每mm最多8192个VMA。普通单次映射最多32MiB；匿名PRIVATE/NONE允许最多128MiB的非驻留保留，
+  初始有权限映射的驻留页立即分配。支持匿名PRIVATE、
   原生普通文件的 PRIVATE/SHARED，以及只读ext4普通文件的PRIVATE。
   全局最多 128 个不同原生文件共享页（512 KiB）。阶段10新增映射已完成双架构专项、
   故障回滚及完整清单验证；libctest仍有其他失败，成绩另见阶段计划。
@@ -11,7 +12,8 @@
   PROT_NONE和含R的1/3/5/7保护可用；不支持仅写/仅执行保护、
   匿名 SHARED。CLONE_VM共享同一mm，THREAD另决定组身份，不合并各task的trapframe。
   MAP_DENYWRITE作已废弃兼容位忽略；MAP_STACK按Linux无操作提示接收，
-  不提供栈自动增长，保留真实分配、guard/mprotect和32MiB限制。其他未知flags拒绝。
+  不提供栈自动增长。MAP_NORESERVE作为提示接收，不承诺后续物理内存；
+  普通映射的32MiB限制保持，NONE保留见下节。其他未知flags拒绝。
   flags/长度/偏移非法返回 EINVAL，
   不支持的保护返回 EOPNOTSUPP，资源不足返回 ENOMEM。
 - brk 保留区与 mmap 区分离。首个空洞优先复用，相邻同保护匿名区间可合并。
@@ -21,18 +23,24 @@
   Linux任意空洞不会触发原生lazy sbrk补页；显式DONTNEED匿名洞的恢复见下节。
   PTE撤销与回收经过TLB gather。
 
-## VMA容量与准备内存（P3扩展）
+## VMA容量与准备内存（P4）
 
-阶段2A交付时的上限为每进程32项；P2将所有权移入共享`mm_context`，P3将每mm容量扩为64项。
-`linux_vma`保持40字节，64项表为2560字节；包含该表的`mm_context`仍由静态断言限制在
-一个4096字节分配页内。brk保留区和单次mmap的32MiB上限不随区间数改变。
+P3的64项和P4诊断中间版本的128项，分别满足原libctest与50并发线程；原RV libcbench的
+2500个未join线程仍需5000个guard/stack区间。当前上限8192项，`linux_vma`现为56字节，包含SysV附接及可写ext4页源引用。
+每页存64项，最多128个独立普通页；表按实际区间数准备，不要求连续物理页。
+`mm_context`只保存指针、页数和实际区间数，仍由静态断言限制在一页。
+区间有序、紧凑，查询二分查找，找洞及相邻匿名合并作线性扫描；不宣称实测性能收益。
 
-进入区间准备的mmap、munmap和mprotect各使用两页临时内存，分别保存候选表和旧表；
-每份2560字节表独占一个分配页，不再把整表数组放在内核栈上。当前task内核栈由
-`KSTACK_PAGES=2`提供，共8KiB；这不是单页4KiB栈，也不意味着可以让5120字节的表数组
-挤占调用链所需栈空间。两次准备分配都发生在取得新文件引用或改变VMA/PTE之前：
-第一次失败直接返回ENOMEM，第二次失败先归还第一页，均保留原映射及其权限、内容和引用。
-后续成功或失败路径均释放两页临时内存；同mm事务串行，不同mm可各自持有准备页。
+mm创建只分配一张空表页。每次事务在VM串行化之后，按当前区间数加至多两个边界片段
+预分配完整新表；任何失败都反向归还准备页，保留旧内容、权限与引用。
+提交时旧表所有权移入局部头，新表移入mm；引用/PTE及TLB处理完成后释放旧表。
+头在8KiB内核栈上，描述符始终位于分配页。fork按源表大小独立准备，CLONE_VM共享mm。
+满容量时持久描述符页最多512KiB，事务同时保留新旧两张表最多1MiB；OOM仍真实失败。
+
+匿名PRIVATE/NONE保留最多128MiB，初始不分配驻留页、不授予读写权限。
+mprotect改变片段权限后，合法访问或用户复制才能沿既有匿名缺页路径取得零页；
+NONE访问仍SIGSEGV。fork、DONTNEED、部分替换及解除沿用真实私有页和区间边界，
+不将ELF/栈guard、普通空洞或文件EOF转成匿名页。新容量与资源验收记录见P4计划，未完成项不计PASS。
 
 退出、成功exec的最终撤映射及失败fork回滚不申请VMA快照页。持VM事务和用户暂停门槛，
 先在PT锁内撤销全部叶映射并完成TLB确认，同时关闭匿名DONTNEED恢复资格；再逐槽于PT锁内
@@ -46,11 +54,12 @@
 先对完整范围预检，失败不修改有效前缀；成功保留VMA/保护及虚拟大小，撤PTE并在远端TLB确认后
 释放数据页/RSS。页表层可作为缓存保留到后续清理，不承诺立即减少所有页表开销。
 
-仅显式discard过的匿名VMA洞可按原R/W/X权限补零；NONE与未登记洞不能获得权限。
+DONTNEED撤页或上节NONE保留产生的匿名VMA洞才可按当前R/W/X权限补零；
+仍为NONE的片段与未登记洞不能获得权限。
 用户load/store/取指及内核copyin/out共用PT短锁恢复，copy路径不等待VM事务或FS锁。
 两个CPU同时首次访问时，后到者核实已有PTE权限后重试，不重复计RSS或误报SIGSEGV。
 RX页公开前同步指令缓存；fork继承非驻留洞，mprotect及部分FIXED替换保留各片段语义。
-`linux_vma`的内部discard标记与flags共用原有32位存储，结构仍40字节；整表快照使用上节的分配页。
+`linux_vma`的内部discard标记与flags共用原有32位存储，结构的flags字段仍32位；加入对象指针后整体56字节；整表快照使用上节的分配页。
 
 ## 共享mm同步（P2已完成约定验收）
 
@@ -91,7 +100,7 @@ ELF、初始栈/guard、brk保留区和内核特殊页保持受保护；不提�
 ## 文件映射
 
 文件映射要求有效且可读 fd；可写 SHARED 还要求 fd 可写，权限不匹配返回
-EACCES，非法 fd 返回 EBADF。目录、设备和管道返回 ENODEV；FAT/proc仍不支持。
+EACCES，非法 fd 返回 EBADF。目录、设备和管道返回ENODEV；FAT/proc仍返回EOPNOTSUPP；可写ext4仅支持下节约束的PRIVATE，SHARED仍拒绝。
 偏移必须页对齐。原生文件仍要求映射不超过EOF末页，越界/空文件返回EINVAL。
 源码展开库仍是普通native文件，不享有特殊EOF规则。资源构建器按真实LOAD跨度在ELF末尾
 必要补零，使原文件页数覆盖加载器的首次预留映射；PHT、LOAD/ALLOC和CFI原字节保持，
@@ -148,7 +157,7 @@ last时撤VMA/PTE在同一PT临界区完成。仅暂停用户态不能阻止已�
 还覆盖无效 write 源不得覆盖未写回共享数据、跨用户页部分写的精确返回值、
 跨不同保护区间和空洞的解除，以及内存压力下失败 fork 的私有页和共享引用回收。
 压力测试按当前 128/256 MiB 画像设计，不作为更大 RAM 配置的验收承诺。
-64项容量专项分别构造匿名与原生SHARED满表，检查mmap、munmap、mprotect及FIXED失败后
+8192项容量专项分别构造匿名与原生SHARED满表，检查mmap、munmap、mprotect及FIXED失败后
 内容和权限保持、释放槽位后的拆分恢复，以及VM/RSS/空闲物理页和文件映射引用的回收；
 测试源码存在不表示已经通过，当前运行结果仍以测试状态表的源码快照为准。
 共享缓存容量测试只读映射现有原生程序文件，不另外创建半 MiB 数据盘负载；
@@ -185,3 +194,30 @@ EIO，PTE / VMA 权限不变，已完成的磁盘写入不能撤销。拆分保�
 运行linux_vm、linux_sparse、linux_protect mapping及相关错误/生命周期专项；
 原官方mmap/munmap另由双架构双libc basic原断言验证，不能由项目PASS代替。
 当前源码绑定、30次私有故障回滚和完整脚本/入口回归统一见[测试表](official-test-status.md)。
+
+## iozone公共接线
+
+`linux_shm.c`提供最小SysV IPC_PRIVATE：64段、每段1字节至32MiB、按页取整并清零，
+以真实独立普通页保存数据。段表和RMID由短锁保护，分配/释放在锁外；ID为正int单调增长，
+不复用已销毁身份，耗尽返回ENOSPC，分配失败返回ENOMEM并回滚全部页/元数据。
+当前只有固定root凭据，无命名key、IPC_STAT/SET、命名空间、消息或信号量。
+
+shmat只接受NULL自动选址和READONLY，NULL上的RND兼容接收；其他地址/SHM_REMAP/EXEC拒绝。
+段表、附接对象与VMA各持明确引用；同段的别名和fork是真实同物理页，CLONE_VM沿同mm共享。
+RMID只标记，仍有附接时可继续凭ID附接；标记后最后引用归还才撤ID并回收页。
+未标记的段不会因创建者退出自动销毁。exec成功/退出在最后mm清理释放本方引用，失败exec保留。
+部分munmap、mprotect及FIXED留下的片段延续原附接，shmdt按原起始地址撤其全部存活片段，
+不删除中间已替换的私有映射。NONE不释放段帧，READONLY不能升级W，段不授予X。
+准备新VMA表失败时shmat/shmdt返回ENOMEM并保留原映射；最终mm清理仍不依赖分配。
+跨mm共享段上的非PRIVATE futex暂不支持，明确EOPNOTSUPP；不错误退化成mm地址key。
+
+可写ext4首批开放eager PRIVATE、真实尾页补零和整页EOF洞（访问SIGBUS）；
+SHARED仍EOPNOTSUPP。使用B的`whu_lwext4_mapping_pin`和独立页源，不用fd号或路径作身份。
+每个原映射的范围pin由分片/fork引用共享，所有片段消失才unpin；fd关闭/路径删除不撤映射，
+fork复制私有数据。尾页由B读取真实字节后补零；映射准备错误不提交半张页表。
+B保守阻止截断越过任何仍pin的原范围（页边界），不是完整Linux可截断页缓存模型。
+为保持真实EOF，在任何原范围pin含EOF洞时，公共卷锁下禁止改变该对象大小：越过EOF的write/pwrite、append和改变大小的truncate返回EBUSY；同一对象的其他fd也不能绕过。原pin所有分片释放后恢复允许增长。此为有界eager模型的明确限制，不是支持增长/截断后按需重载的完整Linux页缓存。
+
+专项为`linux_shmtest`、`linux_shmtest oom`与`linux_ext4test interfaces`；后者只做新exec/PRIVATE
+公共边界，原`linux_ext4test`的完整大文件/ENOSPC/冷启动验证仍单独保留。
+公共专项、原入口与六组平台的实际快照及保留边界见[iozone计划](../plans/iozone-public-integration.md)。

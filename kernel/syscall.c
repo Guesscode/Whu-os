@@ -149,6 +149,7 @@ extern uint64 sys_linux_pwrite64(void);
 extern uint64 sys_linux_truncate(void);
 extern uint64 sys_linux_ftruncate(void);
 extern uint64 sys_linux_fsync(void);
+extern uint64 sys_linux_sync(void);
 extern uint64 sys_linux_gettimeofday(void);
 extern uint64 sys_linux_clock_gettime(void);
 extern uint64 sys_linux_nanosleep(void);
@@ -175,6 +176,10 @@ extern uint64 sys_linux_prlimit64(void);
 extern uint64 sys_linux_getrandom(void);
 extern uint64 sys_linux_statfs(void);
 extern uint64 sys_linux_fstatfs(void);
+extern uint64 sys_linux_shmget(void);
+extern uint64 sys_linux_shmctl(void);
+extern uint64 sys_linux_shmat(void);
+extern uint64 sys_linux_shmdt(void);
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
 static uint64 (*syscalls[])(void) = {
@@ -240,6 +245,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_write] = sys_linux_write,
   [LINUX_SYS_writev] = sys_linux_writev,
   [LINUX_SYS_ppoll] = sys_linux_ppoll,
+  [LINUX_SYS_pselect6] = sys_linux_pselect6,
   [LINUX_SYS_fstat] = sys_linux_fstat,
   [LINUX_SYS_statx] = sys_linux_statx,
   [LINUX_SYS_exit] = sys_linux_exit,
@@ -271,11 +277,16 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_pwrite64] = sys_linux_pwrite64,
   [LINUX_SYS_truncate] = sys_linux_truncate,
   [LINUX_SYS_ftruncate] = sys_linux_ftruncate,
+  [LINUX_SYS_sync] = sys_linux_sync,
   [LINUX_SYS_fsync] = sys_linux_fsync,
   [LINUX_SYS_fdatasync] = sys_linux_fsync,
   [LINUX_SYS_geteuid] = sys_linux_root_id,
   [LINUX_SYS_getgid] = sys_linux_root_id,
   [LINUX_SYS_getegid] = sys_linux_root_id,
+  [LINUX_SYS_shmget] = sys_linux_shmget,
+  [LINUX_SYS_shmctl] = sys_linux_shmctl,
+  [LINUX_SYS_shmat] = sys_linux_shmat,
+  [LINUX_SYS_shmdt] = sys_linux_shmdt,
   [LINUX_SYS_brk] = sys_linux_brk,
   [LINUX_SYS_mmap] = sys_linux_mmap,
   [LINUX_SYS_munmap] = sys_linux_munmap,
@@ -318,7 +329,8 @@ syscall(void)
       p->trapframe->a0 = -38; // Linux ENOSYS
     }
     if (num == LINUX_SYS_brk || num == LINUX_SYS_mmap || num == LINUX_SYS_munmap ||
-        num == LINUX_SYS_mprotect || num == LINUX_SYS_execve) proc_publish_vm(p);
+        num == LINUX_SYS_mprotect || num == LINUX_SYS_execve ||
+        num == LINUX_SYS_shmat || num == LINUX_SYS_shmdt) proc_publish_vm(p);
     return;
   }
   if (num > 0 && num < NELEM(syscalls) && syscalls[num]) {

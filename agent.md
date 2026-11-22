@@ -24,7 +24,8 @@
   入口及 DMW。不能将 S 态、SBI、PLIC 或 RV 页表格式直接套用于 LoongArch。
 - 当前目标是已确认的 Docker / QEMU 测试环境。支持的画像由 [mk/platform](mk/platform/) 定义；
   镜像只提供工具，固件、CPU/RAM、QEMU 参数、测试盘及测例共同决定验收范围。
-- 当前使用可写xv6、受限只读ext4及真实FAT16挂载，Linux ABI仍为子集。
+- 当前使用可写xv6、官方盘受限只读ext4及真实FAT16挂载；P4已编码辅助p3可写ext4适配，
+  验收状态查对应计划与唯一测试表。Linux ABI仍为子集。
   不能假定完整VFS、共享地址空间线程、futex、实时信号或LTP支持已存在；具体能力查源码和验收记录。
   `TEAM.md` 的工具链和命令描述须与当前 Makefile 核对，Git 格式规范继续适用。
 - 默认不扩大到实机、其他固件、稀疏 CPU ID、多个 CPU 同时进入冷入口、EFI/U-Boot、热插拔或休眠恢复。
@@ -119,7 +120,7 @@
 常用入口（执行前阅读脚本参数与所选测试范围）：
 
 - 容器内交互构建：`make build PROFILE=riscv-qemu`、`make build PROFILE=loongarch-qemu`；
-  `make all`独立构建并导出两套平台ELF/辅助盘，启动后串行运行basic、BusyBox、Lua与完整libctest清单并关机；接入不等于全部通过，实际验收查阶段计划。
+  `make all`独立构建并导出两套平台ELF/辅助盘，启动后串行运行basic、BusyBox、Lua、完整libctest清单、libcbench及iozone并关机；接入不等于全部通过，实际验收查阶段计划。
 - 平台交付验收：`bash scripts/boot/docker-submission.sh <RV官方盘> <LA官方盘>`，核对实际分组、磁盘顺序和无输入执行。
 - 指定画像运行：`scripts/boot/docker-smoke.sh`；通过 `--commands`、`--cpus` 和 `--bootargs` 选择相关检查。
 - 入口完整验收：`scripts/firmware-entry-test.sh`；官方 basic：`scripts/boot/docker-basic.sh <profile> <镜像路径>`。
@@ -146,7 +147,7 @@
   总线示例，不把日常强制 modern 的 RV 配置当作平台默认配置。软件只读访问不要求设备宣告只读能力。
 - 启动后无需人工输入即可接入官方盘并串行执行本次支持范围内的真实测例；保持脚本规定的组标记、
   libc 后缀及输出格式，结束后主动关机。官方允许跳过未支持项，但必须如实记录未运行、不计为通过。
-  当前basic、BusyBox、Lua和libctest清单仅表示本项目接入范围，不代表官方仅要求这四组，也不宣称扫描运行全部套件。
+  当前basic、BusyBox、Lua、libctest、libcbench和iozone清单仅表示本项目接入范围，不代表官方仅要求这六组，也不宣称扫描运行全部套件。
 - 提交模式的诊断输出不得破坏测例正文及官方评分器要求的行位置；区分程序退出码、本地语义验证
   和官方断言得分。保留真实错误返回，不用伪造成功、删除有效断言或放宽验证器掩盖问题。
 - 影响提交链路的变更及阶段最终候选须按已有契约运行 `scripts/boot/docker-submission.sh`，

@@ -47,6 +47,7 @@ struct task_group {
   int exit_kind, exit_status, fatal_signum, zombie, notified;
   int stop_signum, stop_pending, continued_pending, stop_requested, stop_notified;
   uint64 start_clock, user_ticks, system_ticks, child_user_ticks, child_system_ticks;
+  uint64 stack_cur, stack_max; // RLIMIT_STACK, protected by wait_lock.
   struct spinlock sig_lock;
   uint64 pending;
   struct linux_signal_info info[LINUX_NSIG];
@@ -151,6 +152,7 @@ void proc_group_exec_abort(struct proc *);
 int proc_group_exec_commit(struct proc *);
 void proc_group_exec_finish(struct proc *);
 void proc_exit_group(int, int) __attribute__((noreturn));
+int proc_slots_pressure(void);
 int linux_tkill(int, int, int);
 // Acquires wait_lock; locked relationship readers must not call this helper.
 int proc_parent_tgid(struct proc *);

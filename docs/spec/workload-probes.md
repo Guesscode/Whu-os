@@ -133,3 +133,53 @@ musl static/dynamic的pthread_cond和pthread_cond_smasher共8身份，全部通�
 原ELF/runtest/5秒及只读官方盘字节保持，前后SHA一致。窄测不是完整清单；
 D随后已完成完整平台逐身份对照，正式结果与剩余失败统一见[测试表E73](official-test-status.md)。
 原5秒预算和有效断言保持，详细状态见[代码计划](../plans/f7ly-followup-implementation.md)。
+
+
+## libcbench私有诊断
+
+`scripts/boot/libcbench.py`用于P4独立输入核验、私有构建与故障归因，未进入contest或make all。
+它运行盘内原`libcbench_testcode.sh`，保持原ELF/脚本，当前私有launcher创建真实/tmp并挂载辅助p3，
+以同libc的BusyBox ash、原cwd、PATH及LC_ALL=C执行；当前四份程序均为静态ELF。
+父进程等待原脚本所在子进程结束，再真实卸载；挂载、wait、脚本退出或卸载失败均保留错误。
+这项可写资源变化与最初P4.0原生tmpfile失败基线分开记录。
+
+- `prepare --work <新证据目录>`在工作树打包真实产品输入与工具并记录SHA/mode，拒绝覆盖已有目录。
+- 用已有兼容空闲容器的cp/exec，把source.tar解入独立的`<容器证据根>/source`。
+  在该源码副本执行`build --work <容器证据根>`，生成reference/diagnostic两套快照及双架构构建；
+  launcher与Makefile安装规则仅在快照内，诊断C只消费普通syscall/退出/故障路径，工作树内核保持原样。
+- `inputs --work <容器证据根> --rv-disk <原RV盘> --la-disk <原LA盘>`只读核验源盘SHA，
+  提取原程序/脚本/BusyBox及四份反汇编。`run`使用相同磁盘参数，每组合/模式独立VM和原生snapshot；
+  `--timeout`是外层观察窗，默认120秒，不能称为官方逐项预算。已有results目录拒绝覆盖。
+- 导出证据后用`analyze --work <证据目录>`读取原日志和ELF，核对27次真实调用的标签/函数及子进程关系，
+  生成verification.json与items.json/items.csv。去符号输入通过ELF指令/GOT常量核对，不只计参考源码字符串。
+  模糊身份、未闭合、未到达、故障和忽略的clone/IO失败分别记录，0退出仅记待语义核验。
+
+诊断记录只用于归因，存在观察者扰动，不能用其计时评价性能；资源峰值是边界采样而非精确最大值。
+原`/proc/self/smaps`尚未支持，程序打印的virt/res/dirty零值不计为内存测量。
+成功exec后旧用户路径地址的诊断文本不可靠，不用于输入身份。观察窗结束即关闭私有VM，
+不假设残余后代已闭合，也不继续串行其他套件。官方盘前后散列、原生输入SHA、内核和源码身份随证据保存。
+脚本不创建/删除容器；复用、工具环境及实际命令遵守agent.md和[验收说明](firmware-dual-entry-validation.md)。
+最新结果只维护在[状态表](official-test-status.md)，后续修复与B线接线范围见[合作计划](../plans/next-stage-linux-compatibility.md#14-p4规划先诊断libcbench再补真实缺口)。
+
+
+P4验证可通过现有入口复用已确认空闲的同镜像服务容器：设置`DOCKER_REUSE_CONTAINER`，
+并传实际QEMU9.2.1二进制的`QEMU_RISCV`/`QEMU_LOONGARCH`。
+`scripts/firmware-entry-test.sh`与`scripts/boot/docker-submission.sh`调用
+`docker-validation-reuse.py`，验证镜像ID、sleep-infinity服务入口与无活动QEMU/build后，
+在独立目录流入无隐藏文件源码，独立构建/venv/日志；不重启或删除容器。
+提交验证还要求`DOCKER_REUSE_RV_DISK`/`DOCKER_REUSE_LA_DISK`指向容器已有官方资源，
+其SHA须与两个宿主参数一致；不把不存在的bind mount当成已接盘。
+复用保持原构建、产物替换/增量、平台磁盘顺序、无输入运行、关机和状态导出检查。
+普通调用和失败收据仍存既有`logs/run/`目录，不将复用成功视作内核功能通过。
+
+
+## libcbench默认提交启动器
+
+`user/linux_libcbench.c`为标准Linux ABI静态启动器，通过`make all`安装；交互盘可用
+`TEST_PROGRAMS=linux_libcbench`选装，以`linux_run /linux_libcbench musl`运行，glibc同理。
+产品只用现有syscall与真实p3，不带私有诊断钩子；独占挂载、后代闭合和错误清理见
+[提交契约](platform-submission.md)。上述`libcbench.py`仍是独立私有诊断工具，不能替代默认链验收。
+`libcbench_validate.py`保留原输出，只核对固定输入身份、27项顺序/正计时和launcher协议；
+创建量及500万字节读写由私有诊断单列，内存统计尚不可用，不从计时推断性能收益或工作量。
+平台错序、缺项、重复、错误身份、残余生命周期、外层非零和未知输出均应失败；
+对应混合日志测试在`scripts/test-submission.py`，实际原盘及故障结果见统一测试表。

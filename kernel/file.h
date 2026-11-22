@@ -1,10 +1,11 @@
 #include "param.h"
 #include "ext4_ro.h"
 #include "fat16.h"
+#include "ext4_rw.h"
 struct linux_mount;
 
 struct file {
-  enum { FD_NONE, FD_PIPE, FD_INODE, FD_DEVICE, FD_EXT4, FD_PROC, FD_FAT } type;
+  enum { FD_NONE, FD_PIPE, FD_INODE, FD_DEVICE, FD_EXT4, FD_PROC, FD_FAT, FD_EXT4_RW } type;
   int ref; // reference count
   char readable;
   char writable;
@@ -16,6 +17,8 @@ struct file {
   uint special_size;
   struct linux_mount *mount;
   struct fat16_node fat_node;
+  struct ext4_rw_handle *rw_handle;
+  struct ext4_rw_stat rw_stat;
   uint64 off;        // Shared open-description position; nonnegative signed off_t.
   short major;       // FD_DEVICE
   struct ext4_ro_volume ext4_volume;
