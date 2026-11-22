@@ -140,6 +140,7 @@ extern uint64 sys_linux_mmap(void);
 extern uint64 sys_linux_munmap(void);
 extern uint64 sys_linux_mprotect(void);
 extern uint64 sys_linux_madvise(void);
+extern uint64 sys_linux_msync(void);
 extern uint64 sys_linux_clone(void);
 extern uint64 sys_linux_wait4(void);
 extern uint64 sys_linux_set_tid_address(void);
@@ -312,6 +313,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_munmap] = sys_linux_munmap,
   [LINUX_SYS_mprotect] = sys_linux_mprotect,
   [LINUX_SYS_madvise] = sys_linux_madvise,
+  [LINUX_SYS_msync] = sys_linux_msync,
   [LINUX_SYS_clone] = sys_linux_clone,
   [LINUX_SYS_execve] = sys_linux_execve,
   [LINUX_SYS_wait4] = sys_linux_wait4,

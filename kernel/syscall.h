@@ -112,6 +112,7 @@
 #define LINUX_SYS_execve      221
 #define LINUX_SYS_mmap        222
 #define LINUX_SYS_mprotect    226
+#define LINUX_SYS_msync       227
 #define LINUX_SYS_madvise     233
 #define LINUX_SYS_wait4       260
 #define LINUX_SYS_prlimit64   261

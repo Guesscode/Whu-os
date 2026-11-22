@@ -26,9 +26,9 @@
 #define FUTEX_WAIT_PENDING 0x7fffffff
 
 struct futex_timespec { long sec, nsec; };
-enum futex_key_kind { FUTEX_PRIVATE_MM, FUTEX_SHARED_MM, FUTEX_SHARED_INODE };
+enum futex_key_kind { FUTEX_PRIVATE_MM, FUTEX_SHARED_MM, FUTEX_SHARED_INODE, FUTEX_SHARED_EXT4 };
 struct futex_key {
-  void *owner;
+  const void *owner;
   uint64 word;
   enum futex_key_kind kind;
 };
@@ -96,12 +96,14 @@ static int key_locked(struct mm_context *mm, uint64 address, int private,
   for (int i = 0; i < mm->vma.count; i++) {
     struct linux_vma *v = linux_vma_at(&mm->vma,i);
     if(v->shm && address>=v->start && address<v->end)return -95; // SysV cross-mm futex keys are not opened yet.
-    if (!v->end || address < v->start || address >= v->end ||
+    if (!v->end || v->detached || address < v->start || address >= v->end ||
         !v->file || v->flags != LINUX_MAP_SHARED) continue;
-    if (v->file->type != FD_INODE) return -95;
-    *key = (struct futex_key){v->file->ip,
-                             v->offset + address - v->start,
-                             FUTEX_SHARED_INODE};
+    uint64 offset = v->offset + address - v->start;
+    if (v->rw_mapping)
+      *key = (struct futex_key){ext4_rw_mapping_identity(v->rw_mapping), offset, FUTEX_SHARED_EXT4};
+    else if (v->file->type == FD_INODE)
+      *key = (struct futex_key){v->file->ip, offset, FUTEX_SHARED_INODE};
+    else return -95;
     *file = v->file;
     break;
   }

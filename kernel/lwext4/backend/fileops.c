@@ -246,27 +246,27 @@ whu_lwext4_open_same_object(const struct whu_lwext4_open *a,
 
 int
 whu_lwext4_mapping_pin(struct whu_lwext4_open *open_file, uint64_t offset,
-                       uint64_t length, int shared_writable)
+                       uint64_t length, int mode)
 {
   struct whu_lwext4_volume *volume;
   int error;
   if (!open_file || open_file->closed || !length ||
       offset > UINT64_MAX - length ||
-      (shared_writable != 0 && shared_writable != 1))
+      (mode & ~(WHU_LWEXT4_MAP_WRITE | WHU_LWEXT4_MAP_DYNAMIC)))
     return -22;
-  if (!open_file->readable || (shared_writable && !open_file->writable))
+  if (!open_file->readable || ((mode & WHU_LWEXT4_MAP_WRITE) && !open_file->writable))
     return -13;
   volume = open_file->volume;
   error = enter_volume(volume);
   if (error) return error;
   error = whu_lwext4_object_mapping_pin(open_file->object, offset, length,
-                                        shared_writable);
+                                        mode);
   if (!error) {
     error = whu_lwext4_object_mapping_set_source(open_file->object,
                                                  &open_file->file);
     if (error)
       (void)whu_lwext4_object_mapping_unpin(open_file->object, offset,
-                                             length, shared_writable);
+                                             length, mode);
   }
   leave_volume(volume);
   return error;

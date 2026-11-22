@@ -23,7 +23,7 @@ int whu_lwext4_open_same_object(const struct whu_lwext4_open *a,
 /* Pin the inode page source independently of the descriptor's lifetime. */
 int whu_lwext4_mapping_pin(struct whu_lwext4_open *open_file,
                            uint64_t offset, uint64_t length,
-                           int shared_writable);
+                           int mode);
 int64_t whu_lwext4_read_at(struct whu_lwext4_open *open_file, uint64_t offset,
                            void *kernel_buffer, size_t length);
 /* Query inode metadata through the open identity, including after unlink. */

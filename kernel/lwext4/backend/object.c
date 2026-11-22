@@ -17,7 +17,7 @@ struct whu_lwext4_object {
   struct {
     uint64_t start, end;
     uint32_t references;
-    uint8_t shared_writable;
+    uint8_t mode;
   } mappings[WHU_LWEXT4_MAPPING_LIMIT];
   char orphan_path[WHU_LWEXT4_ORPHAN_PATH_MAX];
   char orphan_restore_path[WHU_LWEXT4_ORPHAN_RESTORE_PATH_MAX];
@@ -309,7 +309,7 @@ whu_lwext4_object_exec_pin(struct whu_lwext4_object *object)
     error = 0;
     for (unsigned i = 0; i < WHU_LWEXT4_MAPPING_LIMIT; i++)
       if (object->mappings[i].references &&
-          object->mappings[i].shared_writable) {
+          (object->mappings[i].mode & WHU_LWEXT4_MAP_WRITE)) {
         error = -26;
         break;
       }
@@ -346,13 +346,14 @@ whu_lwext4_object_exec_unpin(struct whu_lwext4_object *object)
 int
 whu_lwext4_object_mapping_pin(struct whu_lwext4_object *object,
                               uint64_t offset, uint64_t length,
-                              int shared_writable)
+                              int mode)
 {
   struct whu_lwext4_volume *volume;
   unsigned free_slot = WHU_LWEXT4_MAPPING_LIMIT;
   uint64_t end;
   int error;
-  if (!object || !length || offset > UINT64_MAX - length) return -22;
+  if (!object || !length || offset > UINT64_MAX - length ||
+      (mode & ~(WHU_LWEXT4_MAP_WRITE | WHU_LWEXT4_MAP_DYNAMIC))) return -22;
   end = offset + length;
   volume = object->volume;
   error = lock_volume(volume);
@@ -363,20 +364,20 @@ whu_lwext4_object_mapping_pin(struct whu_lwext4_object *object,
       continue;
     }
     if (object->mappings[i].start == offset && object->mappings[i].end == end &&
-        object->mappings[i].shared_writable == !!shared_writable) {
+        object->mappings[i].mode == mode) {
       free_slot = i;
       break;
     }
   }
   if (object_slot(object) == WHU_LWEXT4_OBJECT_LIMIT) error = -22;
-  else if (shared_writable && object->exec_refs) error = -26;
+  else if ((mode & WHU_LWEXT4_MAP_WRITE) && object->exec_refs) error = -26;
   else if (free_slot == WHU_LWEXT4_MAPPING_LIMIT ||
            object->mappings[free_slot].references == UINT32_MAX ||
            object->references == UINT32_MAX) error = -24;
   else {
     object->mappings[free_slot].start = offset;
     object->mappings[free_slot].end = end;
-    object->mappings[free_slot].shared_writable = !!shared_writable;
+    object->mappings[free_slot].mode = mode;
     object->mappings[free_slot].references++;
     object->references++;
     error = 0;
@@ -440,7 +441,7 @@ whu_lwext4_object_mapping_get_source(struct whu_lwext4_object *object,
 int
 whu_lwext4_object_mapping_unpin(struct whu_lwext4_object *object,
                                 uint64_t offset, uint64_t length,
-                                int shared_writable)
+                                int mode)
 {
   struct whu_lwext4_volume *volume;
   uint64_t end;
@@ -453,7 +454,7 @@ whu_lwext4_object_mapping_unpin(struct whu_lwext4_object *object,
   for (unsigned i = 0; i < WHU_LWEXT4_MAPPING_LIMIT; i++) {
     if (object->mappings[i].references && object->mappings[i].start == offset &&
         object->mappings[i].end == end &&
-        object->mappings[i].shared_writable == !!shared_writable) {
+        object->mappings[i].mode == mode) {
       object->mappings[i].references--;
       {
         int still_mapped = 0;
@@ -492,7 +493,7 @@ whu_lwext4_object_mapping_check(struct whu_lwext4_object *object,
           object->mappings[i].start <= offset &&
           object->mappings[i].end >= end &&
           (!require_shared_writable ||
-           object->mappings[i].shared_writable)) {
+           (object->mappings[i].mode & WHU_LWEXT4_MAP_WRITE))) {
         error = 0;
         break;
       }
@@ -516,7 +517,9 @@ whu_lwext4_object_truncate_check(struct whu_lwext4_object *object,
   if (error) return error;
   if (object_slot(object) == WHU_LWEXT4_OBJECT_LIMIT) error = -22;
   else for (unsigned i = 0; i < WHU_LWEXT4_MAPPING_LIMIT; i++)
-    if (object->mappings[i].references && object->mappings[i].end > new_size) {
+    if (object->mappings[i].references &&
+        !(object->mappings[i].mode & WHU_LWEXT4_MAP_DYNAMIC) &&
+        object->mappings[i].end > new_size) {
       error = -16;
       break;
     }

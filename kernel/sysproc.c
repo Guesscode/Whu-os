@@ -90,6 +90,17 @@ sys_linux_madvise(void)
 }
 
 uint64
+sys_linux_msync(void)
+{
+  uint64 address, length;
+  int flags;
+  argaddr(0, &address);
+  argaddr(1, &length);
+  argint(2, &flags);
+  return linux_msync(myproc(), address, length, flags);
+}
+
+uint64
 sys_linux_mmap(void)
 {
   struct proc *p = myproc();

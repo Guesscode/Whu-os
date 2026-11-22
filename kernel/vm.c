@@ -422,6 +422,15 @@ uvmclear(pagetable_t pagetable, uint64 va)
   pt_leave(locked);
 }
 
+// A file fault may wait for disk I/O. Locked callers retain the existing
+// non-sleeping copy contract and can prepare their buffers before locking.
+static int
+copy_file_fault(pagetable_t root,uint64 address,uint access)
+{
+  if (!intr_get() || !current_mm(root)) return 0;
+  return linux_mmap_file_fault(myproc(), address, access) > 0;
+}
+
 // Copy from kernel to user.
 // Copy len bytes from src to virtual address dstva in a given page table.
 // Return 0 on success, -1 on error.
@@ -433,7 +442,11 @@ copyout(pagetable_t root,uint64 psz,uint64 dst,char *src,uint64 len)
     uint64 page=PGROUNDDOWN(dst),pa=walkaddr(root,page);
     if(!pa)pa=vmfault(root,psz,page,0);
     pte_t *pte=pa?walk(root,page,0):0;
-    if(!pte || !(*pte&PTE_W)) {pt_leave(locked);return -1;}
+    if(!pte || !(*pte&PTE_W)) {
+      pt_leave(locked);
+      if (copy_file_fault(root, page, 2)) continue;
+      return -1;
+    }
     uint64 n=PGSIZE-(dst-page);if(n>len)n=len;
     memmove((void *)(pa+dst-page),src,n);
     struct mm_context *mm=current_mm(root);
@@ -444,8 +457,8 @@ copyout(pagetable_t root,uint64 psz,uint64 dst,char *src,uint64 len)
   return 0;
 }
 
-// No VM sleep lock or user gate is acquired by a copy. Callers include pipe
-// and wait spinlock paths and inode/OFD-locked file operations.
+// Copy never waits for the user gate. A file fault snapshots its backing before
+// dropping PT for disk I/O and revalidates the address before installation.
 int
 copyin(pagetable_t root,uint64 psz,char *dst,uint64 src,uint64 len)
 {
@@ -453,7 +466,11 @@ copyin(pagetable_t root,uint64 psz,char *dst,uint64 src,uint64 len)
     struct mm_context *locked=pt_enter(root);
     uint64 page=PGROUNDDOWN(src),pa=walkaddr(root,page);
     if(!pa)pa=vmfault(root,psz,page,1);
-    if(!pa) {pt_leave(locked);return -1;}
+    if(!pa) {
+      pt_leave(locked);
+      if (copy_file_fault(root, page, 1)) continue;
+      return -1;
+    }
     uint64 n=PGSIZE-(src-page);if(n>len)n=len;
     memmove(dst,(void *)(pa+src-page),n);
     pt_leave(locked);
@@ -468,7 +485,11 @@ copyinstr(pagetable_t root,uint64 psz,char *dst,uint64 src,uint64 max)
     struct mm_context *locked=pt_enter(root);
     uint64 page=PGROUNDDOWN(src),pa=walkaddr(root,page);
     if(!pa)pa=vmfault(root,psz,page,1);
-    if(!pa) {pt_leave(locked);return -1;}
+    if(!pa) {
+      pt_leave(locked);
+      if (copy_file_fault(root, page, 1)) continue;
+      return -1;
+    }
     uint64 n=PGSIZE-(src-page);if(n>max)n=max;
     const char *from=(void *)(pa+src-page);
     while(n--) {

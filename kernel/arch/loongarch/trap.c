@@ -45,14 +45,15 @@ uint64 usertrap(void)
   uint64 status=la_estat();
   uint ecode=(status>>16)&0x3f;
   p->trapframe->epc=la_era();
-  int device=0,handled=0;
+  uint64 fault_address=la_badv();
+  int device=0,handled=0,file_result=0;
   if(ecode==0xb) {
     if(killed(p))kexit(-1);
     p->trapframe->epc+=4;
     intr_on();syscall();handled=1;
   } else if((device=devintr(status))!=0)handled=1;
   else if(ecode>=1 && ecode<=7) {
-    uint64 va=la_badv();
+    uint64 va=fault_address;
     mm_pt_lock(p->mm);
     pte_t *pte=va<MAXVA?walk(p->mm->root,va,0):0;
     if(pte && (*pte&PTE_V) && pte_is_user(*pte)) {
@@ -65,16 +66,23 @@ uint64 usertrap(void)
       }
     }
     mm_pt_unlock(p->mm);
-    if(!handled && (ecode==1 || ecode==2 || ecode==3) &&
-       vmfault_access(p->mm->root,p->mm->sz,va,ecode==3?4:ecode==1?1:2))handled=1;
+    if (!handled && ecode <= 3) {
+      uint access = ecode==3 ? 4 : ecode==1 ? 1 : 2;
+      if (vmfault_access(p->mm->root,p->mm->sz,va,access)) handled=1;
+      else if (p->syscall_abi == ABI_LINUX) {
+        intr_on();
+        file_result = linux_mmap_file_fault(p,va,access);
+        handled = file_result > 0;
+      }
+    }
   }
   if(!handled) {
-    uint64 pc=la_era();uint instruction=0;
+    uint64 pc=p->trapframe->epc;uint instruction=0;
     int have_instruction=!(pc&3) && copyin(p->mm->root,p->mm->sz,(char *)&instruction,pc,sizeof(instruction))==0;
-    printk("usertrap: ecode=%u era=%lx badv=%lx pid=%d instruction=%x\n",ecode,pc,la_badv(),p->pid,
+    printk("usertrap: ecode=%u era=%lx badv=%lx pid=%d instruction=%x\n",ecode,pc,fault_address,p->pid,
       instruction);
     if(p->syscall_abi==ABI_LINUX) {
-      int sig=11,code=1;uint64 address=la_badv();
+      int sig=11,code=1;uint64 address=fault_address;
       if(ecode>=1 && ecode<=7) {
         mm_pt_lock(p->mm);
         pte_t *pte=address<MAXVA?walk(p->mm->root,address,0):0;
@@ -83,6 +91,8 @@ uint64 usertrap(void)
         uint access=ecode==3 || ecode==6?4:ecode==2 || ecode==4?2:1;
         int mapped_signal=linux_mmap_fault_signal(p,address,access);
         if(mapped_signal){sig=mapped_signal;code=2;}
+        if(file_result==-6) {sig=7;code=2;}
+        else if(file_result<0 && file_result!=-12) {sig=7;code=3;}
       } else if(ecode==8 || ecode==9) {sig=7;code=ecode==8?2:1;}
       else if(ecode==12) {
         address=pc;

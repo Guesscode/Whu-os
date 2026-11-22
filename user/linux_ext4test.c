@@ -104,7 +104,6 @@ static void temporary_file(void)
   word map=call(222,0,PAGE,3,2,fd,0);CHECK(map<(word)-4095);
   CHECK(*(volatile unsigned char*)map==pattern(0));*(volatile char*)map=99;
   verify(fd,0,1);CHECK(call(46,fd,0,0,0,0,0)==-16);
-  CHECK(call(222,0,PAGE,3,1,fd,0)==(word)-95);
   CHECK(call(215,map,PAGE,0,0,0,0)==0);
   CHECK(call(46,fd,2*PAGE+37,0,0,0,0)==0 && seek(fd,0,1)==5000000);
   CHECK(call(46,fd,3*PAGE,0,0,0,0)==0);
@@ -256,7 +255,12 @@ static void mapping_tests(void)
   CHECK(call(64,append,(word)"x",1,0,0,0)==-16);closefile(append);
   CHECK(call(215,tail,3*PAGE,0,0,0,0)==0 && call(46,fd,3*PAGE,0,0,0,0)==0);
   CHECK(call(46,fd,2*PAGE,0,0,0,0)==0);
-  CHECK(call(46,fd,0,0,0,0,0)==-16 && call(222,0,PAGE,3,1,fd,0)==(word)-95);
+  CHECK(call(46,fd,0,0,0,0,0)==-16);
+  // A kernel copy must resolve an untouched file page as well as a user load.
+  CHECK(call(67,fd,p+PAGE,1,0,0,0)==1);
+  CHECK(*(volatile unsigned char *)(p+PAGE)==pattern(0));
+  CHECK(call(233,p+PAGE,PAGE,4,0,0,0)==0);
+  CHECK(*(volatile unsigned char *)(p+PAGE)==pattern(PAGE));
   CHECK(*(volatile unsigned char*)p==pattern(0));*(volatile char*)p=31;verify(fd,0,1);
   CHECK(call(226,p+PAGE,PAGE,1,0,0,0)==0);
   closefile(fd);CHECK(removefile(path,0)==0 && unmount()==-16);
@@ -268,6 +272,86 @@ static void mapping_tests(void)
   fd=openfile(path,0xc2);CHECK(fd>=0 && call(46,fd,0,0,0,0,0)==0);closefile(fd);CHECK(removefile(path,0)==0);
   print("linux_ext4test: PRIVATE EOF/SIGBUS/size pin/source/close/unlink/fork/split/release PASS\n");
 }
+
+static void shared_mapping_tests(void)
+{
+  const char *path = POINT "/shared-mapping";
+  long fd = openfile(path, 0xc2), reader = openfile(path, 0);
+  CHECK(fd >= 0 && reader >= 0);
+  EXPECT(call(46,fd,2*PAGE,0,0,0,0),0);
+  word a = call(222,0,3*PAGE,1,1,fd,0), b = call(222,0,3*PAGE,1,1,reader,0);
+  CHECK(a < (word)-4095 && b < (word)-4095 && a != b);
+  volatile unsigned char *write = (void *)a, *read = (void *)b;
+  CHECK(write[PAGE] == 0 && read[PAGE] == 0);
+  EXPECT(call(226,b,PAGE,3,0,0,0),-13);
+  EXPECT(call(226,a,3*PAGE,3,0,0,0),0);
+  write[3] = 'a';
+  CHECK(read[3] == 'a');
+  EXPECT(call(67,reader,(word)buffer,1,3,0,0),1);
+  CHECK(buffer[0] == 'a');
+  EXPECT(call(68,fd,(word)"b",1,3,0,0),1);
+  CHECK(write[3] == 'b' && read[3] == 'b');
+  EXPECT(call(227,a+1,PAGE,4,0,0,0),-22);
+  EXPECT(call(227,a,PAGE,5,0,0,0),-22);
+  EXPECT(call(227,b,4*PAGE,4,0,0,0),-12);
+  EXPECT(call(227,b,PAGE,4,0,0,0),0);
+
+  int ready[2], proceed[2];
+  EXPECT(call(59,(word)ready,0,0,0,0,0),0);
+  EXPECT(call(59,(word)proceed,0,0,0,0,0),0);
+  long child = call(220,17,0,0,0,0,0);
+  CHECK(child >= 0);
+  if (!child) {
+    closefile(ready[0]); closefile(proceed[1]);
+    CHECK(read[3] == 'b' && read[PAGE] == 0);
+    write[3] = 'c';
+    EXPECT(call(64,ready[1],(word)"1",1,0,0,0),1);
+    word timeout[] = {3, 0};
+    EXPECT(call(98,b+64,0,0,(word)timeout,0,0),0);
+    EXPECT(call(63,proceed[0],(word)buffer,1,0,0,0),1);
+    unsigned char byte = read[PAGE];
+    quit(byte ? 98 : 99);
+  }
+  closefile(ready[1]); closefile(proceed[0]);
+  EXPECT(call(63,ready[0],(word)buffer,1,0,0,0),1);
+  CHECK(write[3] == 'c' && read[3] == 'c');
+  long woke = 0;
+  word retry[] = {0, 1000000};
+  for (int i = 0; i < 1000 && !woke; i++) {
+    woke = call(98,a+64,1,1,0,0,0);
+    if (!woke) call(101,(word)retry,0,0,0,0,0);
+  }
+  EXPECT(woke,1);
+  EXPECT(call(46,fd,4,0,0,0,0),0);
+  EXPECT(call(64,proceed[1],(word)"1",1,0,0,0),1);
+  int status = -1;
+  CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==7);
+  closefile(ready[0]); closefile(proceed[1]);
+  CHECK(read[3] == 'c' && read[4] == 0);
+  write[4] = 42; // A store past EOF cannot survive an extension of the file.
+  EXPECT(call(46,fd,3*PAGE,0,0,0,0),0);
+  CHECK(read[4] == 0 && read[PAGE] == 0 && read[2*PAGE] == 0);
+  long truncated = openfile(path, 0x202);
+  CHECK(truncated >= 0);
+  closefile(truncated);
+  EXPECT(call(46,fd,3*PAGE,0,0,0,0),0);
+  CHECK(read[3] == 0);
+  write[PAGE+3] = 'd';
+  EXPECT(call(227,b+PAGE,PAGE,4,0,0,0),0);
+  EXPECT(call(215,a,3*PAGE,0,0,0,0),0);
+  EXPECT(call(215,b,3*PAGE,0,0,0,0),0);
+  closefile(reader); closefile(fd);
+  EXPECT(unmount(),0);
+  EXPECT(mount(),0);
+  fd = openfile(path, 0);
+  CHECK(fd >= 0);
+  EXPECT(call(67,fd,(word)buffer,1,PAGE+3,0,0),1);
+  CHECK(buffer[0] == 'd');
+  closefile(fd);
+  EXPECT(removefile(path,0),0);
+  print("linux_ext4test: SHARED coherence/futex/fork/truncate/SIGBUS/msync PASS\n");
+}
+
 void entry(word *stack)
 {
   if(stack[0]==2 && same((char*)stack[2],"exec-pin")) {
@@ -285,7 +369,7 @@ void entry(word *stack)
   long raw=openfile("/dev/vda3",2);CHECK(raw>=0);
   CHECK(call(40,(word)"/dev/vda2",(word)POINT,(word)"ext4",0,0,0)==-22);
   long marker=openfile(POINT "/covered-native-file",0x42);CHECK(marker>=0);closefile(marker);
-  CHECK(mount()==0);exec_tests();mapping_tests();
+  CHECK(mount()==0);exec_tests();mapping_tests();shared_mapping_tests();
   writable_links();
   if(stack[0]==2 && same((char*)stack[2],"interfaces")){
     CHECK(call(81,0,0,0,0,0,0)==0 && unmount()==0);closefile(raw);

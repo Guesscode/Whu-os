@@ -24,9 +24,9 @@ struct linux_vma {
   uint64 start, end, offset;
   struct file *file;
   uint prot;
-  uint flags:31, discarded:1; // Anonymous demand-zero holes: DONTNEED or PROT_NONE reservation.
+  uint flags:30, detached:1, discarded:1; // Detached intervals cannot be faulted back in.
   struct linux_shm_attachment *shm; // SysV attachment, independent of an OFD.
-  struct ext4_rw_mapping *rw_mapping; // Original PRIVATE source range pin.
+  struct ext4_rw_mapping *rw_mapping; // Original writable-ext4 source range pin.
 };
 _Static_assert(sizeof(struct linux_vma) == 56, "VMA layout stays bounded");
 // Tables use independent order-0 pages; no physical contiguity is required.
@@ -46,6 +46,7 @@ uint64 linux_mmap(struct proc *, uint64, uint64, uint64, uint64, uint64, uint64)
 int linux_munmap(struct proc *, uint64, uint64);
 int linux_mprotect(struct proc *, uint64, uint64, uint64);
 int linux_madvise(struct proc *, uint64, uint64, int);
+int linux_msync(struct proc *, uint64, uint64, int);
 // Flush only; retains every mapping/reference on both success and failure.
 int linux_mmap_flush(struct proc *);
 // Write back possibly modified native SHARED cache pages for this inode across
@@ -64,7 +65,11 @@ int linux_mmap_fork(struct proc *, struct proc *);
 // Only discarded anonymous PRIVATE holes can be restored. Caller holds PT;
 // this takes no VM transaction or filesystem lock, including for user copies.
 uint64 linux_mmap_fault_locked(struct proc *, uint64, uint);
-// Fault classification; initial mappings remain eagerly populated.
+// Resolves a lazy file page with no PT lock held by the caller. May sleep.
+int linux_mmap_file_fault(struct proc *, uint64, uint);
+// The ext4 mount lock serializes cache lifetime and size changes.
+int linux_mmap_ext4_alias(struct mm_context *,struct ext4_rw_mapping *,uint64,int);
+// Fault classification for an access that could not be repaired.
 int linux_mmap_fault_signal(struct proc *, uint64, uint);
 uint64 linux_mmap_hole_pages(struct mm_context *);
 #endif

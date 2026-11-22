@@ -6,6 +6,9 @@
 
 #define WHU_LWEXT4_OBJECT_LIMIT 128U
 #define WHU_LWEXT4_MAPPING_LIMIT 16U
+#define WHU_LWEXT4_MAP_WRITE 1
+/* The caller of a dynamic pin serializes resizing with mapping invalidation. */
+#define WHU_LWEXT4_MAP_DYNAMIC 2
 #define WHU_LWEXT4_ORPHAN_PATH_MAX 160U
 #define WHU_LWEXT4_ORPHAN_RESTORE_PATH_MAX 1024U
 #define WHU_LWEXT4_ORPHAN_PREFIX ".whu-orphan-"
@@ -44,7 +47,7 @@ int whu_lwext4_object_exec_pin(struct whu_lwext4_object *object);
 int whu_lwext4_object_exec_unpin(struct whu_lwext4_object *object);
 int whu_lwext4_object_mapping_pin(struct whu_lwext4_object *object,
                                   uint64_t offset, uint64_t length,
-                                  int shared_writable);
+                                  int mode);
 int whu_lwext4_object_mapping_set_source(
     struct whu_lwext4_object *object, const ext4_file *source);
 int whu_lwext4_object_mapping_get_source(
@@ -52,7 +55,7 @@ int whu_lwext4_object_mapping_get_source(
     struct whu_lwext4_volume **volume);
 int whu_lwext4_object_mapping_unpin(struct whu_lwext4_object *object,
                                     uint64_t offset, uint64_t length,
-                                    int shared_writable);
+                                    int mode);
 int whu_lwext4_object_mapping_check(struct whu_lwext4_object *object,
                                     uint64_t offset, uint64_t length,
                                     int require_shared_writable);
