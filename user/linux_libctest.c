@@ -250,8 +250,8 @@ static void prepared(struct alias_state *state,int ok,int alias)
 }
 static int supported(const char *name)
 {
-  // Scope validation only; all five use the same unmodified runner path.
-  static const char *names[]={"argv","clock_gettime","env","fdopen","string"};
+  // Scope validation only; all cases use the same unmodified runner path.
+  static const char *names[]={"argv","clock_gettime","env","fdopen","socket","string"};
   for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++)
     if(equal(name,names[i])) return 1;
   return 0;
@@ -469,7 +469,7 @@ void __attribute__((noreturn)) libctest_entry(word *stack)
   long pid=-1,rc;
   if(!failed) {
     // No CLOEXEC: the original runner and its single entry retain the writer.
-    // Fixed argv/clock_gettime/env/fdopen/string and entry.c do not close unknown
+    // The selected cases and entry.c do not close unknown
     // fds or spawn background work. EOF after runner wait covers even its
     // waitpid-error path (which also returns 1); ECHILD alone cannot do that.
     rc=call(59,(word)pipes,0,0,0,0);
