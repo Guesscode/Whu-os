@@ -30,8 +30,11 @@ BUILD_ENV = dict(os.environ, LC_ALL='C', LANG='C', SOURCE_DATE_EPOCH='0')
 
 
 def sha(path):
+    digest = hashlib.sha256()
     with Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+        for block in iter(lambda: stream.read(256 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def stable_json(value):
@@ -97,7 +100,7 @@ def checked_sources(source_root):
     for name, info in manifest['files'].items():
         relative = PurePosixPath(name)
         path = src / relative
-        if relative.is_absolute() or '..' in relative.parts or not path.resolve().is_relative_to(src):
+        if relative.is_absolute() or '..' in relative.parts or src not in path.resolve().parents:
             raise RuntimeError('invalid source manifest path: ' + name)
         if not path.is_file() or sha(path) != info['sha256'] or path.stat().st_size != info['bytes']:
             raise RuntimeError('vendored GCC source hash mismatch: ' + name)
@@ -297,7 +300,7 @@ def compile_resource(source_root, profile, out, record):
 
 def build_resource(source_root, profile, out):
     src, manifest, manifest_sha = checked_sources(source_root)
-    if out.is_relative_to(source_root):
+    if out == source_root or source_root in out.parents:
         raise RuntimeError('runtime output must not be inside vendored sources')
     identity, tool_id = tool_identity(profile)
     inputs = {'source_manifest_sha256': manifest_sha, 'builder_sha256': sha(__file__),
