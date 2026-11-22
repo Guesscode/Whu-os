@@ -15,6 +15,7 @@ P4公共层已在`kernel/ext4_rw.c`、Makefile和p3接线，并完成本批guest
 - 仅对 `include/ext4.h` 与 `src/ext4.c` 做可审查的 WHU 扩展：`ext4_times_set_full()` 以 inode 引用事务持久写入 ext4 epoch/nanosecond 字段；`ext4_raw_inode_fill_file()` 从现有打开句柄身份读取 raw inode，支持 open-unlink 后的 fstat 且不按可能已替换的路径重开。
 - [upstream.json](upstream.json)记录每个文件 SHA-256、明确的本地修改原因和编译清单。
   不导入上游 Git 数据、工具链、测试盘、预编译产物或示例块设备。
+- `src/ext4.c` 还确保长软链接目标写入失败时释放写回缓存层次，后端随后移除失败的目录项。
 - 其他 WHU 声明头和编译配置在 `port/`，验证入口在
   [scripts/lwext4-build.py](../../scripts/lwext4-build.py)。
 
