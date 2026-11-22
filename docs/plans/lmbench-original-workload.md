@@ -133,6 +133,17 @@ IPv4 回环使用客体内的端口表，地址范围为 `127.0.0.0/8`。UDP 接
 
 独立 `linux_lmbench` 入口用 `TEST_PROGRAMS=linux_lmbench` 构建。用 `CPUS=1`、`QEMU_MEM=1G` 和 `XV6_EXT4_IMAGE` 启动对应架构的 Docker 开发入口后，在客体里运行 `linux_lmbench musl` 或 `linux_lmbench glibc`。运行器使用原盘的 BusyBox ash，准备可写临时路径，并核对子进程退出和清理。每个组合都保留脚本结束、清理结果及逐项输出。
 
-`lat_proc exec` 直接执行 `/tmp/hello`。四份原盘提供的 `hello` 都是没有解释器声明的文本，原程序收到 `ENOEXEC` 后仍会打印耗时。私有副本加上 `#!` 后，两架构都能真实执行到脚本内调用的 lmbench 程序。默认第七组入口依赖有效的正式输入以及四组合的完整逐项验收。
+`lat_proc exec` 直接执行 `/tmp/hello`。两张正式盘上的四份 `hello` 都是没有解释器声明的文本，原程序收到 `ENOEXEC` 后仍会打印耗时。
+官方打包规则把构建树里的包装脚本复制进测试盘，原测量脚本也在 `exec` 之后才复制 `hello`。
+[原打包规则](https://github.com/oscomp/testsuits-for-oskernel/blob/4b40ee92e8b594fb20e3957ebc2f79ad43aca538/Makefile.sub#L65-L68) ·
+[原测量脚本](https://github.com/oscomp/testsuits-for-oskernel/blob/4b40ee92e8b594fb20e3957ebc2f79ad43aca538/scripts/lmbench/lmbench_testcode.sh#L19-L22)
+
+候选补丁使用现有 `hello_main` 构建独立的静态 ELF，测量脚本在执行前将它复制到 `/tmp/hello`。
+两张私有候选盘沿用了原 `lmbench_all` 和原参数。单独运行 `lat_proc exec` 与 `lat_proc shell` 时，四组合共 1,506 次装载成功并正常退出。
+用本机竞赛镜像跑完整候选脚本时，四组合各有 24 个子项和 `lat_ctx` 八档输出，均正常结束并清理资源。原盘和候选盘各自的前后哈希一致。
+候选补丁和两轮收据在 `logs/run/pr11-followup/official-lmbench-fixture/`，文件名分别为
+`upstream-hello-executable.patch`、`hello-elf-receipt.json` 和 `candidate-full-receipt.json`。
+正式评测配置仍引用 `pre-20250615`。默认第七组接入要等修复后的正式测试盘发布，再用该盘完成四组合逐项验收。
+[官方评测运行说明](https://github.com/oscomp/autotest-for-oskernel#3-prepare-auxiliary-test-data)
 
 提交前比较原六组的逐项得分、工作负载输出、自然关机结果和镜像哈希。通过验证的实现先推送到 `Guesscode/Whu-os` 的主题分支，再以 PR #11 的头分支为基底向 `sevailen/Whu-os` 提交跟进 PR。若 #11 已合入，则以包含该提交的上游目标分支为基底。

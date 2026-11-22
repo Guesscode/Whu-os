@@ -69,11 +69,11 @@ libctest维持792/868，真实FAIL保留。P4约定的原负载与修复验收�
 
 默认提交现为basic、BusyBox、Lua、libctest、libcbench、iozone六组，双架构完整回归完成；
 原27项libcbench工作量另经私有诊断核验，iozone四组合各7项输出完成、1项原向量模式不支持。
-新后端exec/PRIVATE已接，文件SHARED、完整软链接和文件按需缺页仍有限制。
 P4与iozone代码已按已验收阶段形成项目提交，统一见[iozone交接](iozone-public-integration.md#8-续接与交付边界)。
 
-下一步建议先审阅[lmbench原负载路线](lmbench-original-workload.md)，仅规划前静态核对已完成，LM0尚未执行。
-先固定原24调用的真实失败与资源/harness，再按证据审阅select、任务/文件资源和文件共享/缺页的最小扩展。
-网络继续暂缓，仍单独规划真实IPv4回环socket；本草案不是批准新模型或第七组入口。
+[原版 lmbench 跟进计划](lmbench-original-workload.md#跟进实施从原盘取证走到默认入口验收)已实现
+文件描述符等待、IPv4 回环 TCP/UDP、实时计时器、可写 ext4 符号链接、文件共享映射和按需缺页。
+[PR #12](https://github.com/sevailen/Whu-os/pull/12) 已验证独立 lmbench 入口和默认六组回归。
+原盘 `lat_proc exec` 的执行文件存在打包缺陷，默认第七组接入待正式测试盘修复。
 性能候选仅在功能基线稳定并有热点测量后选取；登记候选不代表实施或取得收益。
 团队计划只维护项目目标、依赖、验收和状态，不记录个人开发环境或操作流水。
