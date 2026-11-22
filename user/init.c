@@ -30,6 +30,7 @@ main(void)
   mkdir("/dev");
   mknod("/dev/null",LINUX_DEVICE_NULL,0);
   mknod("/dev/zero",LINUX_DEVICE_ZERO,0);
+  mknod("/dev/urandom",LINUX_DEVICE_URANDOM,0);
   mknod("/dev/tty",CONSOLE,0);
   mknod("/dev/rtc",LINUX_DEVICE_RTC,0);
   mknod("/dev/rtc0",LINUX_DEVICE_RTC,0);

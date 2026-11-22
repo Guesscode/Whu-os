@@ -148,6 +148,7 @@ group_alloc_single(int tgid)
   struct task_group *g=(struct task_group *)kalloc();
   if(g) {
     memset(g,0,sizeof(*g));g->ref=1;g->tgid=tgid;g->epoch=1;
+    g->pgid=g->sid=tgid;
     g->stack_cur=g->stack_max=(uint64)LINUX_USERSTACK*PGSIZE;
     initlock(&g->sig_lock,"group signals");
   }
@@ -159,6 +160,22 @@ int proc_parent_tgid(struct proc *p)
 {
   acquire(&wait_lock);int id=parent_tgid_locked(p);release(&wait_lock);return id;
 }
+int
+proc_new_session(void)
+{
+  struct task_group *group = myproc()->group;
+  acquire(&wait_lock);
+  // A PGID is created only with its leader's unique TGID. The only way
+  // for our TGID to name a current process group is to already lead it.
+  int result = -1;
+  if (group->pgid != group->tgid) {
+    result = group->tgid;
+    group->pgid = group->sid = result;
+  }
+  release(&wait_lock);
+  return result;
+}
+
 struct proc *
 proc_parent_anchor_locked(struct proc *p)
 {
@@ -830,6 +847,7 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
   if(flags&LINUX_CLONE_THREAD) {
     group_put(np->group);np->group=src;group_get(src);
   } else {
+    np->group->pgid=src->pgid;np->group->sid=src->sid;
     np->group->stack_cur=src->stack_cur;np->group->stack_max=src->stack_max;
     np->group->preparing++;
   }
@@ -1618,6 +1636,7 @@ linux_process_info(int pid,struct linux_process_info *out)
     if(!p)p=g->anchor;
     acquire(&p->lock);memset(out,0,sizeof(*out));
     out->pid=g->tgid;out->ppid=parent_tgid_locked(p);
+    out->pgid=g->pgid;out->sid=g->sid;
     out->num_threads=g->zombie?1:g->live;
     out->state=g->zombie?'Z':g->live && g->stopped==g->live?'T':p->state==SLEEPING?'S':'R';
     safestrcpy(out->name,p->name,sizeof(out->name));

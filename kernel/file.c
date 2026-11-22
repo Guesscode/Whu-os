@@ -432,9 +432,12 @@ filevector(struct file *f, struct file_iovec **pages, int count, int total,
     int len = v->len < (uint)(total - done) ? v->len : total - done;
     if (!len) continue;
     if (v->base > ~0UL - (uint)len) { error = -14; break; }
-    // Device readv is outside the current contract: repeated console reads
-    // can block again after progress. Scalar console reads remain supported.
-    if (!writing && f->type == FD_DEVICE && count > 1) { error = -95; break; }
+    // The boot-seeded random device cannot block. Other devices can wait
+    // during a second read after a completed prefix, so retain their limit.
+    if (!writing && f->type == FD_DEVICE && f->major != LINUX_DEVICE_URANDOM && count > 1) {
+      error = -95;
+      break;
+    }
     int n = writing ? file_write_locked(f, v->base, len) :
                       file_read_locked(f, v->base, len);
     if (n < 0) { error = n; break; }

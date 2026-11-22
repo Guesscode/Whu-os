@@ -54,10 +54,10 @@ static long open_raw(const char *path,int flags)
 static long open_device(const char *path,int flags)
 { long fd=open_raw(path,flags);CHECK(fd>=0);return fd; }
 static void close_device(long fd) { CHECK(call(57,fd,0,0,0,0,0)==0); }
-static void device_number(long fd,int major)
+static void device_number(long fd,word rdev)
 {
   struct stat64 st;CHECK(call(80,fd,(word)&st,0,0,0,0)==0);
-  CHECK((st.mode&0170000)==0020000 && st.rdev==((word)major<<8));
+  CHECK((st.mode&0170000)==0020000 && st.rdev==rdev);
 }
 static long ioctl(long fd,word request,word address)
 { return call(29,fd,request,address,0,0,0); }
@@ -84,7 +84,7 @@ static long rtc_seconds(const struct rtc_time *t)
 
 static void null_tests(void)
 {
-  long fd=open_device("/dev/null",2|NONBLOCK);device_number(fd,LINUX_DEVICE_NULL);
+  long fd=open_device("/dev/null",2|NONBLOCK);device_number(fd,(1U<<8)|3);
   char data[16];for(int i=0;i<16;i++)data[i]='!';
   CHECK(call(63,fd,(word)data,sizeof(data),0,0,0)==0);
   for(int i=0;i<16;i++)CHECK(data[i]=='!');
@@ -103,7 +103,7 @@ static void null_tests(void)
 
 static void zero_tests(void)
 {
-  long fd=open_device("/dev/zero",2|NONBLOCK);device_number(fd,LINUX_DEVICE_ZERO);
+  long fd=open_device("/dev/zero",2|NONBLOCK);device_number(fd,LINUX_DEVICE_ZERO<<8);
   unsigned char bytes[33];for(unsigned i=0;i<sizeof(bytes);i++)bytes[i]=0xa5;
   CHECK(call(63,fd,(word)bytes,sizeof(bytes),0,0,0)==sizeof(bytes));
   for(unsigned i=0;i<sizeof(bytes);i++)CHECK(bytes[i]==0);
@@ -131,7 +131,7 @@ static void zero_tests(void)
 
 static void tty_tests(void)
 {
-  long fd=open_device("/dev/tty",2);device_number(fd,1);
+  long fd=open_device("/dev/tty",2);device_number(fd,1<<8);
   CHECK(ioctl(fd,0x5401,~0UL)==-25 && ioctl(fd,0x5413,~0UL)==-25);
   CHECK(ioctl(fd,LINUX_RTC_RD_TIME,~0UL)==-25);
   long old=call(25,fd,3,0,0,0,0);CHECK(old>=0);
@@ -141,8 +141,8 @@ static void tty_tests(void)
 
 static void rtc_tests(void)
 {
-  long fd=open_device("/dev/rtc",0);device_number(fd,LINUX_DEVICE_RTC);
-  long other=open_device("/dev/rtc0",0);device_number(other,LINUX_DEVICE_RTC);close_device(other);
+  long fd=open_device("/dev/rtc",0);device_number(fd,LINUX_DEVICE_RTC<<8);
+  long other=open_device("/dev/rtc0",0);device_number(other,LINUX_DEVICE_RTC<<8);close_device(other);
   CHECK(open_raw("/dev/rtc",1)==-13 && open_raw("/dev/rtc",2)==-13);
   CHECK(open_raw("/dev/rtc",NONBLOCK)==-95);
   struct {word before;struct rtc_time value;uint after;} guarded;
