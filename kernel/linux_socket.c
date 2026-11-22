@@ -20,10 +20,13 @@ enum {
   SOCK_NONBLOCK = 0x800, SOCK_CLOEXEC = 0x80000,
   MSG_PEEK = 2, MSG_TRUNC = 0x20, MSG_DONTWAIT = 0x40,
   MSG_WAITALL = 0x100, MSG_NOSIGNAL = 0x4000,
-  SOL_SOCKET = 1, SO_TYPE = 3, SO_ERROR = 4,
+  SOL_SOCKET = 1, SO_REUSEADDR = 2, SO_TYPE = 3, SO_ERROR = 4,
+  SO_SNDBUF = 7, SO_RCVBUF = 8,
+  TCP_NODELAY = 1, TCP_MAXSEG = 2, TCP_INFO = 11, TCP_CONGESTION = 13,
   SO_RCVTIMEO_OLD = 20, SO_SNDTIMEO_OLD = 21,
   SO_PROTOCOL = 38, SO_DOMAIN = 39, SO_RCVTIMEO_NEW = 66, SO_SNDTIMEO_NEW = 67,
   UDP_LIMIT = 65507, UDP_QUEUE_LIMIT = 32, UDP_BYTES_LIMIT = 256 * 1024,
+  STREAM_LIMIT = 64 * 1024, LOOPBACK_MSS = 32768,
   BACKLOG_LIMIT = 32, EPHEMERAL_FIRST = 32768, EPHEMERAL_LAST = 60999,
 };
 #define LOCAL_ADDRESS 0x7f000001U
@@ -61,13 +64,15 @@ struct linux_socket {
   struct inet_address local, remote;
   uint64 inode;
   int type, owns_port, connected, listening, read_closed, write_closed, error;
+  int reuse_address, nodelay;
+  uint send_buffer, receive_buffer;
   struct socket_time receive_time, send_time;
   struct udp_packet *head, *tail;
   uint packets, bytes;
   struct linux_socket *peer, *pending_head, *pending_tail, *pending_next;
   struct linux_socket *connect_head, *connect_tail, *connect_next, *connecting_to;
   uint pending_count, backlog;
-  char *stream;
+  char *stream[STREAM_LIMIT / PGSIZE];
   uint stream_start, stream_count;
 };
 
@@ -98,14 +103,45 @@ local_ip(uint ip)
   return (ip >> 24) == 127;
 }
 
+static int
+port_matches(struct linux_socket *s, int type, struct inet_address addr)
+{
+  return s->type == type && s->owns_port && s->local.port == addr.port &&
+         (!addr.ip || !s->local.ip || s->local.ip == addr.ip);
+}
+
+static int
+port_busy(struct linux_socket *s, struct inet_address addr, int reuse)
+{
+  for (struct linux_socket *other = loopback.sockets; other; other = other->next) {
+    if (other == s || !port_matches(other, s->type, addr)) continue;
+    if (!reuse || !other->reuse_address || s->type == SOCK_STREAM)
+      return 1;
+  }
+  return 0;
+}
+
 static struct linux_socket *
-find_port(int type, struct inet_address addr)
+tcp_listener(struct inet_address addr)
 {
   for (struct linux_socket *s = loopback.sockets; s; s = s->next)
-    if (s->type == type && s->owns_port && s->local.port == addr.port &&
-        (!addr.ip || !s->local.ip || s->local.ip == addr.ip))
-      return s;
+    if (s->listening && port_matches(s, SOCK_STREAM, addr)) return s;
   return 0;
+}
+
+static struct linux_socket *
+udp_destination(struct inet_address addr, struct inet_address from)
+{
+  struct linux_socket *fallback = 0;
+  for (struct linux_socket *s = loopback.sockets; s; s = s->next) {
+    if (!port_matches(s, SOCK_DGRAM, addr)) continue;
+    if (s->connected) {
+      if (s->remote.ip == from.ip && s->remote.port == from.port) return s;
+    } else if (!fallback || (!fallback->local.ip && s->local.ip)) {
+      fallback = s;
+    }
+  }
+  return fallback;
 }
 
 static int
@@ -114,12 +150,12 @@ bind_port(struct linux_socket *s, struct inet_address addr)
   if (s->owns_port || s->listening || s->connected) return -22;
   if (addr.ip && !local_ip(addr.ip)) return -99;
   if (addr.port) {
-    if (find_port(s->type, addr)) return -98;
+    if (port_busy(s, addr, s->reuse_address)) return -98;
   } else {
     for (uint attempts = 0; attempts <= EPHEMERAL_LAST - EPHEMERAL_FIRST; attempts++) {
       addr.port = loopback.next_port++;
       if (loopback.next_port > EPHEMERAL_LAST) loopback.next_port = EPHEMERAL_FIRST;
-      if (!find_port(s->type, addr)) goto available;
+      if (!port_busy(s, addr, 0)) goto available;
     }
     return -98;
   }
@@ -207,6 +243,7 @@ new_socket(int type)
   if (!s) return 0;
   memset(s, 0, sizeof(*s));
   s->type = type;
+  s->send_buffer = s->receive_buffer = type == SOCK_STREAM ? PGSIZE : UDP_BYTES_LIMIT;
   s->inode = ++loopback.next_inode;
   s->next = loopback.sockets;
   loopback.sockets = s;
@@ -255,7 +292,8 @@ close_endpoint(struct linux_socket *s)
     close_endpoint(pending);
   }
   discard_packets(s);
-  if (s->stream) kfree(s->stream);
+  for (uint i = 0; i < NELEM(s->stream); i++)
+    if (s->stream[i]) kfree(s->stream[i]);
   wakeup(s);
   kfree(s);
 }
@@ -274,6 +312,13 @@ linux_socket_inode(struct linux_socket *s)
   return s->inode;
 }
 
+static uint
+stream_window(struct linux_socket *s)
+{
+  uint receive = s->peer ? s->peer->receive_buffer : s->receive_buffer;
+  return s->send_buffer < receive ? s->send_buffer : receive;
+}
+
 int
 linux_socket_poll(struct linux_socket *s)
 {
@@ -289,7 +334,7 @@ linux_socket_poll(struct linux_socket *s)
     if (s->stream_count || eof) events |= READ_EVENTS;
     if (eof) events |= LINUX_POLLRDHUP;
     if (!s->peer || (eof && s->write_closed)) events |= LINUX_POLLHUP;
-    if (!s->peer || s->peer->stream_count < PGSIZE) events |= WRITE_EVENTS;
+    if (!s->peer || s->peer->stream_count < stream_window(s)) events |= WRITE_EVENTS;
   } else if (!s->connecting_to) {
     events |= WRITE_EVENTS | LINUX_POLLHUP;
   }
@@ -443,8 +488,8 @@ establish_stream(struct linux_socket *s, struct linux_socket *listener,
     return -12;
   }
   if (!s->local.ip) s->local.ip = LOCAL_ADDRESS;
-  s->stream = incoming;
-  peer->stream = outgoing;
+  s->stream[0] = incoming;
+  peer->stream[0] = outgoing;
   s->remote = peer->local = remote;
   peer->remote = s->local;
   peer->peer = s;
@@ -453,6 +498,9 @@ establish_stream(struct linux_socket *s, struct linux_socket *listener,
   s->error = 0;
   peer->receive_time = listener->receive_time;
   peer->send_time = listener->send_time;
+  peer->send_buffer = listener->send_buffer;
+  peer->receive_buffer = listener->receive_buffer;
+  peer->nodelay = listener->nodelay;
   if (listener->pending_tail) listener->pending_tail->pending_next = peer;
   else listener->pending_head = peer;
   listener->pending_tail = peer;
@@ -483,8 +531,8 @@ connect_stream(struct linux_socket *s, struct inet_address remote, int nonblock)
     if (s->connected) return -106;
     if (s->connecting_to) return -114;
     if (s->listening) return -22;
-    struct linux_socket *listener = find_port(SOCK_STREAM, remote);
-    if (!listener || !listener->listening) return -111;
+    struct linux_socket *listener = tcp_listener(remote);
+    if (!listener) return -111;
     if (listener->pending_count < listener->backlog)
       return establish_stream(s, listener, remote);
     if (nonblock) {
@@ -642,7 +690,7 @@ send_datagram(struct linux_socket *s, struct socket_iov *iov, uint len,
               const struct inet_address *address)
 {
   if (!address && !s->connected) return -89;
-  if (len > UDP_LIMIT) return -90;
+  if (len > UDP_LIMIT || len > s->send_buffer) return -90;
   if (s->write_closed) return -32;
   if (s->error) {
     int error = s->error;
@@ -659,9 +707,7 @@ send_datagram(struct linux_socket *s, struct socket_iov *iov, uint len,
   }
   struct inet_address from = s->local;
   if (!from.ip) from.ip = LOCAL_ADDRESS;
-  struct linux_socket *dest = find_port(SOCK_DGRAM, remote);
-  if (dest && dest->connected &&
-      (dest->remote.ip != from.ip || dest->remote.port != from.port)) dest = 0;
+  struct linux_socket *dest = udp_destination(remote, from);
   // Validate and copy the datagram before publishing it or reporting a drop.
   struct udp_packet *packet = (void *)kalloc();
   if (!packet) return -12;
@@ -679,7 +725,7 @@ send_datagram(struct linux_socket *s, struct socket_iov *iov, uint len,
     left -= n;
   }
   if (!dest || dest->read_closed || dest->packets >= UDP_QUEUE_LIMIT ||
-      dest->bytes + len > UDP_BYTES_LIMIT) {
+      dest->bytes + len > dest->receive_buffer) {
     if (!dest && s->connected &&
         remote.ip == s->remote.ip && remote.port == s->remote.port) {
       s->error = 111;
@@ -749,17 +795,21 @@ send_stream(struct linux_socket *s, struct socket_iov *iov, uint len, int nonblo
     }
     if (s->write_closed || !peer || peer->read_closed)
       return done ? (long)done : -32;
-    if (peer->stream_count == PGSIZE) {
+    uint window = stream_window(s);
+    if (peer->stream_count >= window) {
       if (nonblock && done) break;
       int error = socket_wait(s, nonblock, s->send_time);
       if (error) return done ? (long)done : error;
       continue;
     }
-    uint end = (peer->stream_start + peer->stream_count) % PGSIZE;
-    uint n = PGSIZE - peer->stream_count;
-    if (n > PGSIZE - end) n = PGSIZE - end;
+    uint end = (peer->stream_start + peer->stream_count) % STREAM_LIMIT;
+    uint offset = end % PGSIZE;
+    char **page = &peer->stream[end / PGSIZE];
+    if (!*page && !(*page = kalloc())) return done ? (long)done : -12;
+    uint n = window - peer->stream_count;
+    if (n > PGSIZE - offset) n = PGSIZE - offset;
     if (n > len - done) n = len - done;
-    int error = socket_copy(iov, peer->stream + end, n, 0);
+    int error = socket_copy(iov, *page + offset, n, 0);
     if (error) return done ? (long)done : error;
     peer->stream_count += n;
     done += n;
@@ -795,15 +845,17 @@ receive_stream(struct linux_socket *s, struct socket_iov *iov, uint len,
       int error = write_address(address, length, s->remote);
       if (error) return error;
     }
-    uint start = (s->stream_start + skipped) % PGSIZE;
-    uint n = PGSIZE - start;
+    uint start = (s->stream_start + skipped) % STREAM_LIMIT;
+    uint offset = start % PGSIZE;
+    uint n = PGSIZE - offset;
     if (n > ready) n = ready;
     if (n > len - done) n = len - done;
-    int error = socket_copy(iov, s->stream + start, n, 1);
+    int error = socket_copy(iov, s->stream[start / PGSIZE] + offset, n, 1);
     if (error) return done ? (long)done : error;
     if (!(flags & MSG_PEEK)) {
-      s->stream_start = (s->stream_start + n) % PGSIZE;
+      s->stream_start = (s->stream_start + n) % STREAM_LIMIT;
       s->stream_count -= n;
+      if (!s->stream_count) s->stream_start = 0;
       if (s->peer) wakeup(s->peer);
     }
     done += n;
@@ -910,6 +962,38 @@ socket_timeout(struct linux_socket *s, int option)
   return 0;
 }
 
+static int
+socket_int_supported(const struct linux_socket *s, int level, int option)
+{
+  if (level == IPPROTO_TCP) return s->type == SOCK_STREAM && option == TCP_NODELAY;
+  return level == SOL_SOCKET &&
+         (option == SO_REUSEADDR || option == SO_SNDBUF || option == SO_RCVBUF);
+}
+
+static void
+set_socket_int(struct linux_socket *s, int level, int option, int value)
+{
+  if (level == IPPROTO_TCP) {
+    s->nodelay = !!value;
+    return;
+  }
+  if (option == SO_REUSEADDR) {
+    s->reuse_address = !!value;
+    return;
+  }
+  uint limit = s->type == SOCK_STREAM ? STREAM_LIMIT : UDP_BYTES_LIMIT;
+  uint size = value < 0 ? 0 : (uint)value;
+  size = size > limit / 2 ? limit : size * 2;
+  if (size < PGSIZE) size = PGSIZE;
+  if (option == SO_SNDBUF) {
+    s->send_buffer = size;
+    wakeup(s);
+  } else {
+    s->receive_buffer = size;
+    if (s->peer) wakeup(s->peer);
+  }
+}
+
 uint64
 sys_linux_setsockopt(void)
 {
@@ -919,21 +1003,73 @@ sys_linux_setsockopt(void)
   argaddr(3, &address); argint(4, &len);
   struct file *file = get_socket(fd, &result);
   if (!file) return result;
-  struct socket_time *timeout = level == SOL_SOCKET ? socket_timeout(file->socket, option) : 0;
-  struct socket_time value;
-  if (!timeout) result = -92;
-  else if (len < (int)sizeof(value)) result = -22;
-  else if (copyin(myproc()->mm->root, myproc()->mm->sz, (char *)&value,
-                   address, sizeof(value)) < 0) result = -14;
-  else if (value.seconds < 0 || value.micros < 0 || value.micros >= 1000000) result = -33;
-  else {
-    acquire(&loopback.lock);
-    *timeout = value;
-    release(&loopback.lock);
-    result = 0;
+  struct linux_socket *s = file->socket;
+  struct proc *p = myproc();
+  struct socket_time *timeout = level == SOL_SOCKET ? socket_timeout(s, option) : 0;
+  if (timeout) {
+    struct socket_time value;
+    if (len < (int)sizeof(value)) result = -22;
+    else if (copyin(p->mm->root, p->mm->sz, (char *)&value, address, sizeof(value)) < 0)
+      result = -14;
+    else if (value.seconds < 0 || value.micros < 0 || value.micros >= 1000000)
+      result = -33;
+    else {
+      acquire(&loopback.lock);
+      *timeout = value;
+      release(&loopback.lock);
+      result = 0;
+    }
+  } else {
+    int value;
+    if (!socket_int_supported(s, level, option)) result = -92;
+    else if (len < (int)sizeof(value)) result = -22;
+    else if (copyin(p->mm->root, p->mm->sz, (char *)&value, address, sizeof(value)) < 0)
+      result = -14;
+    else {
+      acquire(&loopback.lock);
+      set_socket_int(s, level, option, value);
+      result = 0;
+      release(&loopback.lock);
+    }
   }
   fileclose(file);
   return result;
+}
+
+static int
+get_tcp_option(struct linux_socket *s, int option, uint64 address, uint64 length)
+{
+  int value;
+  switch (option) {
+  case TCP_NODELAY:
+    value = s->nodelay;
+    break;
+  case TCP_MAXSEG:
+    value = LOOPBACK_MSS;
+    break;
+  case TCP_INFO: {
+    // Linux tcp_info through tcpi_total_retrans. This byte stream has no
+    // network packets, congestion window, RTT samples or retransmissions.
+    struct {
+      uchar state, header[7];
+      uint timing[2], send_mss, receive_mss, stats[14];
+      uint send_cwnd, advmss, reordering, receive_rtt, receive_space, total_retrans;
+    } info = {0};
+    _Static_assert(sizeof(info) == 104, "tcp_info prefix");
+    info.state = s->listening ? 10 : s->connecting_to ? 2 :
+                 !s->connected || !s->peer ? 7 : s->write_closed ? 4 :
+                 s->peer->write_closed ? 8 : 1;
+    info.send_mss = info.receive_mss = LOOPBACK_MSS;
+    info.advmss = LOOPBACK_MSS;
+    info.receive_space = s->receive_buffer;
+    return copy_socket_value(address, length, &info, sizeof(info), 0);
+  }
+  case TCP_CONGESTION:
+    return copy_socket_value(address, length, "none", 5, 0);
+  default:
+    return -92;
+  }
+  return copy_socket_value(address, length, &value, sizeof(value), 0);
 }
 
 uint64
@@ -949,6 +1085,8 @@ sys_linux_getsockopt(void)
   acquire(&loopback.lock);
   struct socket_time *timeout = level == SOL_SOCKET ? socket_timeout(s, option) : 0;
   if (timeout) result = copy_socket_value(address, length, timeout, sizeof(*timeout), 0);
+  else if (level == IPPROTO_TCP && s->type == SOCK_STREAM)
+    result = get_tcp_option(s, option, address, length);
   else if (level == SOL_SOCKET) {
     int value;
     switch (option) {
@@ -956,6 +1094,9 @@ sys_linux_getsockopt(void)
     case SO_ERROR: value = s->error; break;
     case SO_DOMAIN: value = AF_INET; break;
     case SO_PROTOCOL: value = s->type == SOCK_DGRAM ? IPPROTO_UDP : IPPROTO_TCP; break;
+    case SO_REUSEADDR: value = s->reuse_address; break;
+    case SO_SNDBUF: value = s->send_buffer; break;
+    case SO_RCVBUF: value = s->receive_buffer; break;
     default: result = -92; goto out;
     }
     result = copy_socket_value(address, length, &value, sizeof(value), 0);

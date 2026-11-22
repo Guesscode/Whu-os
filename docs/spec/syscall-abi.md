@@ -16,7 +16,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 ## Linux 已分派接口
 
-分派表共 **97 个入口**。其中回环 socket 新增 13 个入口。此前 iozone 新增 pselect6(72)、sync(81) 与 SysV(194–197)；P3 新增 robust99/100；PR #8 新增 futex98，PR #4 新增 madvise233；P2 新增普通信号 tkill/tgkill，PR #3 接入 truncate/ftruncate、fsync/fdatasync 及定位写68；阶段10为67、阶段8为62、A+B为61、
+分派表共 **98 个入口**。其中回环 socket 占 13 个入口，会话创建使用 setsid(157)。此前 iozone 新增 pselect6(72)、sync(81) 与 SysV(194–197)；P3 新增 robust99/100；PR #8 新增 futex98，PR #4 新增 madvise233；P2 新增普通信号 tkill/tgkill，PR #3 接入 truncate/ftruncate、fsync/fdatasync 及定位写68；阶段10为67、阶段8为62、A+B为61、
 137轮为60、阶段6G为59、阶段5B为32）。阶段10还在既有mmap/mprotect/prlimit等入口
 补真实语义，不因扩展能力重复计算syscall数量；
 历史小集合和最新全量结果分别见[当前状态](official-test-status.md)。P2线程组已完成约定验收（E69）；本节描述接口，不能代替当前快照的guest及官方测试证据。
@@ -43,7 +43,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 48、79、88 | `faccessat`、`newfstatat`、`utimensat` | raw faccessat 旧三参 ABI；root 单用户检查、持久 mode/time、NOFOLLOW / EMPTY_PATH，见下节 |
 | 80、291 | `fstat`、`statx` | 转换原生 / ext4 元数据；`statx` 支持限定 path / fd / flags，不能外推完整身份、时间戳或文件系统能力 |
 | 81 | `sync` | 写回原生共享页、等待日志提交、同步活跃可写ext4缓存及辅助设备FLUSH；真实分配/I/O/能力错误继续返回，不影响原生sys_sync合同 |
-| 72 | `pselect6` | 当前仅nfds=0的真实定时/无限信号等待；LP64 mask描述符沿ppoll期限、临时mask、EINTR及内部暂停协议；负nfds为EINVAL，正nfds的fd集合EOPNOTSUPP |
+| 72 | `pselect6` | 读取 LP64 的读、写、异常描述符集合，返回各集合就绪位数。无效描述符返回 EBADF。期限、临时信号掩码和内部暂停沿用 ppoll |
 | 82、83 | `fsync`、`fdatasync` | native先写回共享映射缓存、等待日志提交，再发送virtio FLUSH；FAT在挂载锁内FLUSH；可写ext4同步真实后端缓存和设备；未协商能力返回EOPNOTSUPP，管道返回EINVAL |
 | 93、94 | `exit`、`exit_group` | raw exit只退当前task；exit_group固定一次组退出原因并终止全部成员，普通状态取低8位 |
 | 96、178 | `set_tid_address`、`gettid` | 登记4字节退出清零目标并返回task TID；旧mm有其他live使用者时真实清零并唤醒一个非PRIVATE futex等待者 |
@@ -57,6 +57,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 137 | `rt_sigtimedwait` | 普通1—31同步pending消费、128B info、单调超时及EINTR；高32—64等待集合EOPNOTSUPP，详细顺序见下节 |
 | 153 | `times` | 累计组内存活/已退出成员及任意成员回收的子组tick，转换为Linux时钟单位；精度受调度tick限制 |
 | 160 | `uname` | 返回当前架构及兼容 ABI 标识，不表示内核源自所报 Linux 版本 |
+| 157 | `setsid` | 组长返回 EPERM，其余调用者创建会话和进程组，ID 为调用者 TGID。进程继承遵循 fork/clone 关系，exec 保留身份 |
 | 172、173 | `getpid`、`getppid` | 读取当前组TGID及父组TGID；gettid可与TGID不同，组身份独立于mm |
 | 174—177 | `getuid`、`geteuid`、`getgid`、`getegid` | 暴露既有单用户模型的真实固定root身份0；无身份setter、set-id exec或能力切换，不宣称多用户凭据 |
 | 194—197 | `shmget`、`shmctl`、`shmat`、`shmdt` | 最小IPC_PRIVATE、IPC_RMID、自动附接与READONLY；64段/每段32MiB，真实fork共享及exec/退出引用；具体错误/限制见[映射合同](linux-memory-mapping.md#iozone公共接线) |
@@ -81,10 +82,21 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 绑定支持 `127.0.0.0/8`、通配地址与端口 0 自动分配。端点只在本客体内传递数据，
 没有路由到外部网络的路径。内核维护端口分配和队列状态。
 
-UDP 保留数据报边界，支持源地址、`MSG_PEEK` 和 `MSG_TRUNC`，接收队列满时丢弃新报文。
-TCP 有监听队列、非阻塞建连及双向字节流。单向关闭后，对端可读完已排队数据再读到 EOF。
+UDP 保留数据报边界，支持源地址、`MSG_PEEK` 和 `MSG_TRUNC`。双方均设置
+`SO_REUSEADDR` 时可以共享 UDP 端口。收包先匹配已连接端点的对端，再匹配同端口的未连接端点。
+接收队列最多容纳 32 个数据报，达到包数或字节限制后丢弃新包。
+
+TCP 提供监听队列、非阻塞建连及双向字节流。监听绑定保持排他。单向关闭后，对端可读完
+已排队数据再读到 EOF。内核按需为字节环分配页，端点关闭时回收。写入的容量取发送端
+`SO_SNDBUF` 和接收端 `SO_RCVBUF` 的较小值。默认每方向 4 KiB，设置值按惯例翻倍后
+限制在 4–64 KiB 内。UDP 的收发字节预算默认 256 KiB，配置上限同为 256 KiB。
+
 普通 `read`、`write`、向量 I/O、`ppoll` 和 `pselect6` 共用端点状态。
-`SOL_SOCKET` 提供收发超时及 `SO_ERROR`、类型、协议和域查询，其他选项返回 `ENOPROTOOPT`。
+`SOL_SOCKET` 提供上述选项、收发超时及 `SO_ERROR`、类型、协议和域查询。
+TCP 层保留 `TCP_NODELAY` 设置，回环字节流直接入队。还可查询 `TCP_MAXSEG`、
+`TCP_CONGESTION` 和 `TCP_INFO` 的前 104 字节。该传输模型没有拥塞控制或重传，
+`TCP_CONGESTION` 返回 `none`，`TCP_INFO` 提供当前状态和接收容量。
+其他选项返回 `ENOPROTOOPT`。原版负载的参数和判定见[独立运行入口](workload-probes.md#回环网络原版负载)。
 
 ### futex 初始切片
 
@@ -304,7 +316,12 @@ ppoll保留重复和负fd槽，坏fd为POLLNVAL，ERR/HUP无须显式请求，�
 后端在自己的锁下检查真实状态。复用现有tick观察就绪，信号可以立即唤醒；超时比较
 硬件时钟已逝时间而非tick增量，不提前返回。临时mask在选择handler前保留，frame保存
 原mask，sigreturn恢复原mask。raw非零timeout写回剩余时间；与Linux一致，该特殊写回
-失败不覆盖原结果，pollfd输出失败仍为EFAULT。尚无select/epoll。
+失败不覆盖原结果，pollfd 输出失败仍为 EFAULT。
+
+`pselect6` 将 LP64 位图转换为同一套就绪扫描。一个描述符同时可读可写时，计两个就绪位。
+EOF 对读集合就绪，普通错误可使读和写集合就绪，异常集合只匹配优先数据。无效描述符
+返回 EBADF，不回写集合。内核扫描到 NOFILE，超过上限的位图字不读取。
+用户态 libc 的 `select` 可使用 `pselect6`，另行分派的 epoll ABI 尚未实现。
 
 
 ### 阶段8：普通信号同步等待
@@ -457,7 +474,8 @@ PID/PPID/state来自组/任务表，VM/RSS由共享mm统一发布；观察者pin
 受PT锁保护的统计，不跨CPU扫描正在变更的PTE。exec/fork/brk/mmap/munmap等按实际
 PTLEVELS及VMA空洞重新计数；native成功非零sbrk也重新发布，VM为PGROUNDUP(sz)。
 lazy增长不增加驻留页，实际fault成功后在PT锁内增加RSS；失败及零增量sbrk不改统计。
-无POSIX作业控制进程组/session/controlling tty或fault accounting模型的字段为0，tpgid=-1；不是完整procfs。
+PGID 和 SID 来自进程组元数据。当前没有作业控制/终端绑定，tty 字段为 0，tpgid=-1。
+fault accounting 字段为 0。
 
 `/proc/self`动态指向当前PID目录；self或本进程数字PID的exe为真实执行对象magic link。
 native inode/ext4 volume+inode由独立file引用pin住，fork继承、成功exec替换、失败保留、
@@ -474,14 +492,19 @@ sysinfo LP64为112字节，mem_unit4096，total/free取真实allocator managed/f
 printk独立4096字节ring只收内核输出，不截获consputc用户stdout；syslog3非破坏读，10返回容量，
 其他action不支持，锁内snapshot、锁外copyout。
 
-/dev/null为major2/minor0，真实丢弃write/EOF read且无需解引用buffer；/dev/tty为既有console
+/dev/null 以原生 major2/minor0 查设备表，Linux stat 读取到标准设备号 1:3。
+它真实丢弃 write，read 返回 EOF，并且无需解引用 buffer。/dev/tty 为既有 console
 major1/minor0，未知terminal ioctl ENOTTY，不伪造TTY；/dev/rtc和rtc0为major3/minor0，
 RTC_RD_TIME九int/36字节取boot_realtime_ns校准UTC。RTC仅只读ioctl、不提供event stream/写时钟，
 console/RTC NONBLOCK不支持，null/zero允许。`/dev/zero`为实际major5/minor0节点，
 read按用户页复制真实零字节、后续坏页返回已完成前缀；无进展EFAULT，零长度不访问buffer。
 支持普通信号中断/重启，write与null一样真实丢弃且不读取源；poll可立即读写，未知ioctl ENOTTY。
 不支持zero文件映射或seek/pread，不把零字节当随机源。节点check/poll/ioctl均按实际major/minor，不能按文件名
-返回假设备；字符节点rdev编码真实身份，逻辑块设备见挂载契约。
+返回假设备。逻辑块设备见挂载契约。
+
+`/dev/urandom` 使用真实字符节点，Linux stat 设备号为 1:9。它与 `getrandom(278)`
+共享同一个由启动种子初始化的用户随机域，独立于 ELF 的 AT_RANDOM 域。
+每个读片段最多 256 字节，支持 readv、读就绪和非阻塞打开。未初始化的随机源返回 EAGAIN。
 
 阶段6G实测RV ash wait还要求133 rt_sigsuspend；已实现并通过双架构定点及旧signal回归，
 完整最终平台与增量源码版本仍按阶段计划区分。
