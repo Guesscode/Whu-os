@@ -48,6 +48,7 @@ if [ -n "${XV6_EXT4_IMAGE:-}" ]; then
     -e XV6_TEST_EXT4=/oscomp/disk.img
 fi
 set -- --rm "$tty" "$@" -e XV6_CONTAINER_TIMEOUT -e XV6_RO_FAULT -e TEST_PROGRAMS \
+  -e CPUS -e QEMU_MEM \
   -e WHU_PROFILE="$profile" -e WHU_QEMU="$qemu" \
   --mount "type=bind,src=$root,dst=/source,readonly" \
   -w /tmp "$image" sh -eu -c '

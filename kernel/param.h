@@ -1,9 +1,9 @@
-#define NPROC       64                // maximum number of processes
+#define NPROC       128               // 96 ring participants plus runner and other tasks
 #ifndef NCPU
 #define NCPU        8                 // profile may override the CPU capacity
 #endif
-#define NOFILE      128               // open file descriptors per process
-#define NFILE       100               // open files per system
+#define NOFILE      256               // 192 ring pipe descriptors plus inherited descriptors
+#define NFILE       320               // system-wide open file descriptions
 #define NINODE      50                // maximum number of active i-nodes
 #define NDEV        10                // maximum major device number
 #define ROOTDEV     1                 // device number of file system root disk

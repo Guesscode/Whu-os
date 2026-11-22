@@ -3,6 +3,7 @@
 #include "kernel/types.h"
 #include "user/user.h"
 #include "kernel/fcntl.h"
+#include "kernel/param.h"
 
 // Parsed command representation
 #define EXEC  1
@@ -11,16 +12,14 @@
 #define LIST  4
 #define BACK  5
 
-#define MAXARGS 10
-
 struct cmd {
   int type;
 };
 
 struct execcmd {
   int type;
-  char *argv[MAXARGS];
-  char *eargv[MAXARGS];
+  char *argv[MAXARG];
+  char *eargv[MAXARG];
 };
 
 struct redircmd {
@@ -442,7 +441,7 @@ parseexec(char **ps, char *es)
     cmd->argv[argc] = q;
     cmd->eargv[argc] = eq;
     argc++;
-    if (argc >= MAXARGS)
+    if (argc >= MAXARG)
       panic("too many args");
     ret = parseredirs(ret, ps, es);
   }
