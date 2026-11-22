@@ -704,6 +704,12 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
     st->blocks = iblocks(f->ip);
     if ((f->ip->type == T_DEVICE || f->ip->type == T_BLOCK)) {
       uint maj = (ushort)f->ip->major, min = (ushort)f->ip->minor;
+      // Keep inode/device-table keys native. Linux libc verifies the standard
+      // /dev/null identity before redirecting daemon descriptors.
+      if (f->ip->type == T_DEVICE && min == 0) {
+        if (maj == LINUX_DEVICE_NULL) { maj = 1; min = 3; }
+        else if (maj == LINUX_DEVICE_URANDOM) { maj = 1; min = 9; }
+      }
       st->rdev = (min & 255) | ((uint64)maj << 8) | ((uint64)(min & ~255U) << 12);
     }
     st->atime = f->ip->atime; st->atime_ns = f->ip->atime_ns;

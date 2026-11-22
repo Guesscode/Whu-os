@@ -79,6 +79,7 @@
 #define LINUX_SYS_times       153
 #define LINUX_SYS_uname       160
 #define LINUX_SYS_gettimeofday 169
+#define LINUX_SYS_setsid      157
 #define LINUX_SYS_getpid      172
 #define LINUX_SYS_getppid     173
 #define LINUX_SYS_getuid      174

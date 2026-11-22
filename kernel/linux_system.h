@@ -5,7 +5,7 @@
 struct file;
 
 struct linux_process_info {
-  int pid, ppid;
+  int pid, ppid, pgid, sid;
   uint num_threads;
   char state, name[16];
   uint64 user_ticks, system_ticks, child_user_ticks, child_system_ticks;
@@ -32,6 +32,7 @@ int linux_proc_stat(struct file*, uint64*, uint*, uint64*);
 uint64 sys_linux_sysinfo(void);
 uint64 sys_linux_syslog(void);
 uint64 sys_linux_prlimit64(void);
+int linux_random_read(int, uint64, int);
 uint64 sys_linux_getrandom(void);
 int kernel_log_read(uint64, int);
 int kernel_log_size(void);

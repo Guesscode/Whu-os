@@ -261,11 +261,12 @@ proc_stat_text(char *data, const struct linux_process_info *p)
   text_string(&b, p->name);
   text_string(&b, ") ");
   text_char(&b, p->state);
-  // The supported stat record ends at field 24 (RSS). There is no process
-  // group/session/controlling-tty or fault-accounting model; those fields are
-  // zero. A task has one thread and fixed default scheduling priority/nice.
+  // The supported stat record ends at field 24 (RSS). Controlling tty and
+  // fault-accounting fields are zero. Scheduling priority and nice are fixed.
   uint64 fields[21] = {0}; // fields 4 through 24
   fields[0] = p->ppid;
+  fields[1] = p->pgid;
+  fields[2] = p->sid;
   fields[10] = p->user_ticks * 10; // native 10 Hz ticks -> Linux USER_HZ 100
   fields[11] = p->system_ticks * 10;
   fields[12] = p->child_user_ticks * 10;
@@ -533,6 +534,26 @@ sys_linux_prlimit64(void)
   return 0;
 }
 
+int
+linux_random_read(int user, uint64 address, int count)
+{
+  if (count <= 0) return count < 0 ? -22 : 0;
+  uchar bytes[256];
+  uint n = count > sizeof(bytes) ? sizeof(bytes) : (uint)count;
+  int rc = user_random(bytes, n);
+  uint done = 0;
+  while (!rc && done < n) {
+    uint size = PGSIZE - (address + done) % PGSIZE;
+    if (size > n - done) size = n - done;
+    if (address + done < address ||
+        either_copyout(user, address + done, bytes + done, size) < 0) break;
+    done += size;
+  }
+  // Allocated blocks are consumed even when copying fails.
+  for (uint i = 0; i < sizeof(bytes); i++) ((volatile uchar *)bytes)[i] = 0;
+  return rc ? rc : done ? (int)done : -14;
+}
+
 uint64
 sys_linux_getrandom(void)
 {
@@ -541,26 +562,8 @@ sys_linux_getrandom(void)
   argaddr(0, &address); argaddr(1, &length); argint(2, &raw_flags);
   uint flags = (uint)raw_flags;
   if (flags & ~7U) return -22;
-  // GRND_RANDOM and GRND_INSECURE require policies this boot-seeded subset
-  // does not provide. Zero length still validates flags before returning.
+  // GRND_RANDOM and GRND_INSECURE need policies beyond the boot-seeded pool.
   if (flags & 6U) return -95;
-  if (!length) return 0;
-  uint n = length > 256 ? 256 : (uint)length;
-  uchar bytes[256];
-  int rc = user_random(bytes, n);
-  struct proc *p = myproc();
-  uint done = 0;
-  while (!rc && done < n) {
-    uint count = PGSIZE - (address + done) % PGSIZE;
-    if (count > n - done) count = n - done;
-    if (address + done < address ||
-        copyout(p->mm->root, p->mm->sz, address + done,
-                  (char *)bytes + done, count) < 0) break;
-    done += count;
-  }
-  // Allocated blocks are consumed even when the user pointer fails. Wipe all
-  // temporary output before returning, and report only the copied prefix.
-  for (uint i = 0; i < sizeof(bytes); i++) ((volatile uchar *)bytes)[i] = 0;
-  if (rc) return rc == -11 && !(flags & 1U) ? -5 : rc;
-  return done ? (uint64)done : (uint64)-14;
+  int rc = linux_random_read(1, address, length > 256 ? 256 : (int)length);
+  return rc == -11 && !(flags & 1U) ? -5 : rc;
 }
