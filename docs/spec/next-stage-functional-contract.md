@@ -308,3 +308,27 @@ libcbench 可在当前文件系统下先运行以定位非 FS 缺口；iozone/lm
 TCP listen/connect/accept/收发/关闭、NONBLOCK、poll、信号和资源耗尽必须
 真实工作。首批不承诺外部网络、路由或完整 socket API；具体调用按原
 functional/socket 程序取证后写入其独立规格。
+
+## B 的网络与文件后端待 A 接入项
+
+**交接基线（2026-11-23）**　`xv6-test` 的 `1c01d1d` 已包含 lwext4 符号链接后端修复和构建工具修复。B 的回环网络、设备端和专项测试保存在 `7a15359`。这个提交在 RV、LA 上均因公共 fd 接口缺失而编译失败。比赛快照 `1cff28b` 可供 A 对照已运行过的接线；下表最后一项的 netperf 信号与定时器缺口在该快照上仍存在。[B 的后端源码](https://github.com/Guesscode/Whu-os/tree/7a15359ba7c7433c272ae2329f13b9d527a7f027) · [比赛快照](https://github.com/Guesscode/Whu-os/tree/1cff28baaecf77830c14f69d32942d06519cbd15)
+
+| A 待接入的公共接口 | B 的消费者与当前缺口 | 接入后的验收 |
+| --- | --- | --- |
+| **文件描述符类型与安装** · `kernel/file.h`、`defs.h`、`sysfile.c` | B 的 `linux_socket.c` 需要 `FD_SOCKET`、`struct file.socket` 和可跨文件调用的 `int fdalloc_from(struct file *, int first, int cloexec)`。基线中该函数是 `static`。成功安装才移交文件引用，失败由调用方回收。 | RV、LA 均能编译 socket 对象。建连和 accept 后获得有效 fd，fd 用尽时正确报错并释放端点。 |
+| **文件操作与 syscall 分发** · `kernel/file.c`、`sysfile.c`、`syscall.[ch]` | 在文件层接入初始化、最后一次 close、标量及向量 I/O、poll 和 stat。保留零长度 UDP 报文。两架构分发 socket（198）、bind 至 shutdown（200–210）及 accept4（242）到 B 的处理函数。 | `linux_socktest` 验证 TCP/UDP 收发、关闭与重绑，重复建连 200 次后仍能释放端口。 |
+| **随机设备公共读取与设备号** · `kernel/linux_system.[ch]`、`file.c`、`sysfile.c` | B 已提供随机设备节点和设备表回调。A 提供 `int linux_random_read(int user, uint64 address, int count)`，复用已有随机源；允许该设备的多段 readv。在 Linux stat 中报告 null 的主次设备号 1:3、urandom 的 1:9。 | 两架构设备对象通过编译，`linux_devtest`、`linux_randomtest` 通过；原版 daemon 能打开并使用这些设备。 |
+| **描述符等待与会话** · `kernel/linux_poll.c`、`proc.[ch]`、`sysproc.c`、`linux_system.c` | pselect6 按读、写、异常位图查询真实就绪状态，沿用 ppoll 的期限与信号掩码处理。setsid（157）创建会话和进程组，fork 继承 PGID/SID，向 /proc/PID/stat 第 5、6 字段报告。 | 同一 fd 同时可读可写时返回 2，选中已关闭 fd 返回 EBADF。glibc iperf3 能作为 daemon 启动，超时清理后端口可重绑。 |
+| **原版 netperf 的信号与计时** · `kernel/linux_signal.c`、定时与 syscall 分发 | glibc 安装带 `SA_INTERRUPT`（0x20000000）的 SIGALRM handler 时收到 EINVAL；musl 调用 `setitimer(ITIMER_REAL)`（103）时收到 ENOSYS。A 需核对标志位的安装与读回，以及定时、取消、fork/exec 生命周期和阻塞 I/O 期间的 SIGALRM 交付。 | 分别用原 glibc、musl 脚本复跑五个场景，核对真实吞吐或事务数、退出状态和回收结果。比赛快照首轮为 10 失败、2 超时、8 未运行。 |
+
+**构建与联调顺序。** A 在 Makefile 的 `TEST_PROGRAMS` 清单和 Linux 用户程序链接规则中接入 `linux_socktest`、`linux_netbench`。先运行双架构 socket、设备和随机源专项，再用两套原盘运行两个 libc 的网络脚本。以下为接线完成后的 RV 命令，LA 替换 profile、盘和日志目录。iperf3 的参考结果是比赛快照两轮各 24/24，集成后应在新提交上重新取证。
+
+```sh
+make -j4 build PROFILE=riscv-qemu TEST_PROGRAMS=linux_netbench
+python3 scripts/boot/netbench.py --profile riscv-qemu --disk /evaluation/sdcard-rv.img \
+  --suite iperf --repeat 2 --check-timeout-cleanup --logs logs/run/iperf-rv
+python3 scripts/boot/netbench.py --profile riscv-qemu --disk /evaluation/sdcard-rv.img \
+  --suite netperf --repeat 2 --guest-timeout 15 --logs logs/run/netperf-rv
+```
+
+**另有一项独立的文件系统接线。** B 的 lwext4 私有镜像已验证符号链接元数据与创建失败回滚。A 需在 `kernel/ext4_rw.[ch]`、`sysfile.c` 把可写 ext4 上的 symlinkat 路由到 `whu_lwext4_symlink`，并核对不跟随最终链接的 stat、readlink、unlink 及过长目标的处理。在客体中用 `linux_ext4test` 验证创建、读回、删除和重挂后的表现。这项工作可与网络接线独立进行。[已有公共接线与测试对照](https://github.com/Guesscode/Whu-os/commit/2cc80cda112ef92af7dd102fd0eacb1c1a978aa4)
