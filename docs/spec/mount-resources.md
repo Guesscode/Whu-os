@@ -74,8 +74,9 @@ open-unlink沿用B对象引用，名字消失后旧fd仍有效，最后关闭才
 正数短写仍保留已完成前缀，未报告的设备错误由后续sync传播。最后close先摘fd，
 即使释放过程报错也不恢复失效fd；重复close返回EBADF。
 
-B的stat_path/unlink只打开普通文件/目录，因此本轮不开放symlink创建/删除及最终链接lstat；
-已有链接的lookup/readlink可读，原生软链接契约保持。P4/libcbench不复制测试树；IO-ENTRY仅在snapshot中复制原iozone及必要原资源到独占p3，
+可写 ext4 支持创建、读取、删除和重命名软链接，最终链接可用 `AT_SYMLINK_NOFOLLOW` 查看真实元数据。
+路径解析按链接所在目录解释相对目标，也允许绝对目标跨挂载。已有目录项上的创建返回 `EEXIST`，
+删除或重命名操作链接自身。P4/libcbench不复制测试树；IO-ENTRY仅在snapshot中复制原iozone及必要原资源到独占p3，
 保持原字节/cwd/argv，详见[iozone计划](../plans/iozone-public-integration.md)。未替换官方源盘程序。
 递归挂载锁由sleeplock的task cookie和深度组成；namespace→mount→后端/块锁，
 OFD位置锁包住完整用户IO。没有PT锁跨磁盘IO。卸载同步失败保留租约和失败路由，不能回退下层。

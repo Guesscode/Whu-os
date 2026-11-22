@@ -38,6 +38,8 @@ static long seek(long fd,word p,int whence){return call(62,fd,p,whence,0,0,0);}
 static long unmount(void){return call(39,(word)POINT,0,0,0,0,0);}
 static long mount(void){return call(40,(word)"/dev/vda3",(word)POINT,(word)"ext4",0,0,0);}
 static long removefile(const char *s,int dir){return call(35,-100,(word)s,dir?0x200:0,0,0,0);}
+static long makelink(const char *target, const char *path)
+{return call(36,(word)target,-100,(word)path,0,0,0);}
 struct stat64 {
   word dev,ino;unsigned mode,nlink,uid,gid;word rdev,pad,size;
   int blksize,pad2;word blocks,atime,atime_ns,mtime,mtime_ns,ctime,ctime_ns;unsigned unused[2];
@@ -58,7 +60,14 @@ static void verify(long fd,word offset,word n)
 static void persistence(int writing)
 {
   long fd=openfile(POINT "/persist.bin",writing?0x242:0);CHECK(fd>=0);
-  if(writing){fill(0,sizeof(data));CHECK(call(64,fd,(word)data,sizeof(data),0,0,0)==sizeof(data));CHECK(call(81,0,0,0,0,0,0)==0);}
+  if(writing){
+    fill(0,sizeof(data));
+    CHECK(call(64,fd,(word)data,sizeof(data),0,0,0)==sizeof(data));
+    CHECK(makelink("persist.bin",POINT "/persist.link")==0);
+    CHECK(call(81,0,0,0,0,0,0)==0);
+  }
+  verify(fd,0,sizeof(data));closefile(fd);
+  fd=openfile(POINT "/persist.link",0);CHECK(fd>=0);
   verify(fd,0,sizeof(data));closefile(fd);
 }
 static void temporary_file(void)
@@ -117,11 +126,6 @@ static void namespace_tests(void)
   long other=openfile(POINT "/renamed/data",0x401);CHECK(other>=0);
   CHECK(call(68,other,(word)"END",3,0,0,0)==3);closefile(other);
   CHECK(seek(fd,0,2)==6);
-  // This first public profile does not expose symlink mutation: B's current
-  // unlink/stat APIs only open ordinary files/directories. Check refusal and
-  // retain positive legacy link coverage on the native backend below.
-  EXPECT(call(36,(word)"data",-100,(word)(POINT "/renamed/link"),0,0,0),-95);
-  CHECK(openfile(POINT "/renamed/link",0)==-2);
   CHECK(call(49,(word)(POINT "/renamed"),0,0,0,0,0)==0);
   CHECK(call(17,(word)buffer,sizeof(buffer),0,0,0,0)>0 && same((char *)buffer,POINT "/renamed"));
   CHECK(unmount()==-16 && removefile(POINT "/renamed",1)==-16);
@@ -130,6 +134,54 @@ static void namespace_tests(void)
   closefile(dir);closefile(fd);
   CHECK(removefile(POINT "/renamed/data",0)==0);
   CHECK(removefile(POINT "/renamed",1)==0);
+}
+static void writable_links(void)
+{
+  const char *file = POINT "/link-target";
+  const char *link = POINT "/link";
+  const char *alias = POINT "/alias";
+  const char *cycle = POINT "/cycle";
+  const char *long_target =
+    "././././././././././././././././././././././././././././././././link-target";
+  struct stat64 st;
+  long fd = openfile(file, 0xc2);
+  CHECK(fd >= 0);
+  CHECK(call(64,fd,(word)"ok",2,0,0,0)==2);
+  closefile(fd);
+  EXPECT(makelink("link-target", link),0);
+  EXPECT(makelink("other", link),-17);
+  EXPECT(makelink("other", file),-17);
+  EXPECT(makelink("other", POINT "/missing/"),-2);
+  EXPECT(call(78,-100,(word)file,(word)buffer,sizeof(buffer),0,0),-22);
+  buffer[4]='!';
+  EXPECT(call(78,-100,(word)link,(word)buffer,4,0,0),4);
+  CHECK(buffer[0]=='l' && buffer[3]=='k' && buffer[4]=='!');
+  EXPECT(call(79,-100,(word)link,(word)&st,0x100,0,0),0);
+  CHECK((st.mode&0177777)==0120777 && st.size==length("link-target") && st.nlink==1);
+  EXPECT(call(79,-100,(word)link,(word)&st,0,0,0),0);
+  CHECK((st.mode&0170000)==0100000 && st.size==2);
+  EXPECT(openfile(link,0x20000),-40);
+  EXPECT(removefile(link,1),-20);
+  EXPECT(removefile(POINT "/link/",0),-20);
+  EXPECT(makelink("absent", alias),0);
+  EXPECT(openfile(alias,0),-2);
+  EXPECT(call(276,-100,(word)link,-100,(word)alias,1,0),-17);
+  EXPECT(call(38,-100,(word)link,-100,(word)alias,0,0),0);
+  EXPECT(openfile(link,0),-2);
+  fd=openfile(alias,0);CHECK(fd>=0);closefile(fd);
+  EXPECT(removefile(alias,0),0);
+  EXPECT(makelink("cycle",cycle),0);
+  EXPECT(openfile(cycle,0),-40);
+  EXPECT(removefile(cycle,0),0);
+  EXPECT(makelink(long_target, link),0);
+  EXPECT(call(78,-100,(word)link,(word)buffer,sizeof(buffer),0,0),(long)length(long_target));
+  fd=openfile(link,0);CHECK(fd>=0);closefile(fd);
+  EXPECT(removefile(link,0),0);
+  EXPECT(makelink("/",link),0);
+  fd=openfile(POINT "/link/",0x10000);CHECK(fd>=0);closefile(fd);
+  EXPECT(removefile(link,0),0);
+  EXPECT(removefile(file,0),0);
+  print("linux_ext4test: writable symlinks PASS\n");
 }
 static void native_links(void)
 {
@@ -234,6 +286,7 @@ void entry(word *stack)
   CHECK(call(40,(word)"/dev/vda2",(word)POINT,(word)"ext4",0,0,0)==-22);
   long marker=openfile(POINT "/covered-native-file",0x42);CHECK(marker>=0);closefile(marker);
   CHECK(mount()==0);exec_tests();mapping_tests();
+  writable_links();
   if(stack[0]==2 && same((char*)stack[2],"interfaces")){
     CHECK(call(81,0,0,0,0,0,0)==0 && unmount()==0);closefile(raw);
     CHECK(removefile(POINT "/covered-native-file",0)==0 && removefile(POINT,1)==0);

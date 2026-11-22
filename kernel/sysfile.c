@@ -1566,7 +1566,8 @@ linux_symlinkat_impl(void)
   if (!target[0]) return -2;
   int rc = linux_resolve_at_flags(dirfd, input, path, 0);
   if (rc) return rc;
-  if(ext4_rw_covered(path))return -95;
+  int rw = ext4_rw_symlink(target, path);
+  if (rw != 1) return rw;
   struct linux_mount *m;struct fat16_node node;
   int fat=linux_fat_lookup(path,&m,&node);
   if(fat!=1){if(!fat)linux_mount_put(m);return fat==-2?-95:!fat?-17:fat;}
