@@ -286,7 +286,8 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   int group_prepared = 0, old_vm_locked = 0;
   struct linux_sighand *new_sighand = 0;
   struct files_context *new_files = 0, *old_files;
-  struct file *closing[NOFILE];
+  struct file **closing = 0;
+  _Static_assert(NOFILE * sizeof(*closing) <= PGSIZE, "exec close list fits one page");
   struct proc *p = myproc();
   struct exec_scripts *scripts = 0;
   struct file *new_exe = 0;
@@ -591,6 +592,10 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   // Snapshot a shared descriptor table without changing its slots or flags.
   // Until all preparation succeeds, a failed exec still uses the old table.
   if (proc_files_exec_prepare(p, &new_files) < 0) { error = -12; goto bad; }
+  // The descriptor limit grows independently of the fixed kernel stack.
+  // Reserve the close list while the old process can still receive ENOMEM.
+  closing = (void *)kalloc();
+  if (!closing) { error = -12; goto bad; }
 
   // Peers are parked at safe return boundaries before acquiring the VM
   // transaction: a peer may itself be completing a VM operation. The lock
@@ -664,6 +669,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   old_vm_locked = 0;
   mm_put(oldmm);
   for (i = 0; i < nclosing; i++) fileclose(closing[i]);
+  kfree(closing);
   proc_files_exec_discard(old_files);
   struct file *old_exe = p->exe_file;
   p->exe_file = new_exe;
@@ -692,6 +698,7 @@ bad:
   execclose(&file);
   // Dropping the snapshot's last OFD references may sleep in inode teardown.
   proc_files_exec_discard(new_files);
+  if (closing) kfree(closing);
   if (new_exe) fileclose(new_exe);
   if (scripts) kfree(scripts);
   return error;
