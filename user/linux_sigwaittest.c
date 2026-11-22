@@ -272,7 +272,7 @@ static void pselect_tests(void)
   struct timespec64 t={0,0},a,b;
   word temporary=0,args[2]={(word)&temporary,8};
   CHECK(call(72,-1,0,0,0,(word)&t,0)==-22);
-  CHECK(call(72,1,0,0,0,(word)&t,0)==-95);
+  CHECK(call(72,1,0,0,0,(word)&t,0)==0);
   CHECK(call(72,0,0,0,0,~0UL,0)==-14);
   CHECK(call(72,0,0,0,0,(word)&t,~0UL)==-14);
   args[1]=7;CHECK(call(72,0,0,0,0,(word)&t,(word)args)==-22);args[1]=8;
@@ -292,6 +292,33 @@ static void pselect_tests(void)
   print("linux_sigwaittest: pselect6 zero-fd timeout/errors/EINTR/mask/stop-cont PASS\n");
 }
 
+static void pselect_descriptors(void)
+{
+  struct timespec64 zero={0,0};
+  int pipefd[2];
+  CHECK(call(59,(word)pipefd,0,0,0,0,0)==0);
+  long readfd=call(25,pipefd[0],0,64,0,0,0);
+  CHECK(readfd>=64 && readfd<128 && pipefd[1]<64);
+  word read_set[2]={0,1UL<<(readfd-64)};
+  word write_set[2]={1UL<<pipefd[1],0};
+  word except_set[2]={0,read_set[1]};
+  CHECK(call(72,readfd+1,(word)read_set,(word)write_set,(word)except_set,(word)&zero,0)==1);
+  CHECK(!read_set[1] && write_set[0]==(1UL<<pipefd[1]) && !except_set[1]);
+  char byte='x';
+  CHECK(call(64,pipefd[1],(word)&byte,1,0,0,0)==1);
+  read_set[1]=1UL<<(readfd-64);
+  CHECK(call(72,readfd+1,(word)read_set,0,0,(word)&zero,0)==1 && read_set[1]);
+  CHECK(call(63,readfd,(word)&byte,1,0,0,0)==1 && byte=='x');
+  CHECK(call(57,pipefd[1],0,0,0,0,0)==0);
+  CHECK(call(72,readfd+1,(word)read_set,0,0,(word)&zero,0)==1 && read_set[1]);
+  CHECK(call(63,readfd,(word)&byte,1,0,0,0)==0);
+  CHECK(call(57,pipefd[0],0,0,0,0,0)==0);
+  CHECK(call(57,readfd,0,0,0,0,0)==0);
+  CHECK(call(72,readfd+1,(word)read_set,0,0,(word)&zero,0)==-9 && read_set[1]);
+  CHECK(call(72,readfd+1,~0UL,0,0,(word)&zero,0)==-14);
+  print("linux_sigwaittest: pselect6 descriptor sets PASS\n");
+}
+
 void __attribute__((noreturn)) sigwait_entry(word *stack)
 {
   CHECK(stack[0] == 1);
@@ -299,6 +326,7 @@ void __attribute__((noreturn)) sigwait_entry(word *stack)
   for (int attempt = 0; attempt < 4; attempt++) asynchronous(0);
   asynchronous(1); stopped_pending(); fatal();
   pselect_tests();
+  pselect_descriptors();
   print("linux_sigwaittest: PASS errors pending masks async ignored stop-cont fatal\n");
   quit(0);
 }
