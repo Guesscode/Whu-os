@@ -1,6 +1,7 @@
 // Exercise the Linux ABI directly on both architectures with no libc aliases.
 #include "syscall_arch.h"
 #include "kernel/syscall.h"
+#include "kernel/param.h"
 
 typedef unsigned long word;
 #if defined(__loongarch__)
@@ -120,6 +121,47 @@ datagrams(void)
 }
 
 static void
+set_int(int fd, int option, int value)
+{
+  CHECK(SYS(setsockopt,fd,1,option,&value,sizeof(value),0) == 0);
+}
+
+static void
+udp_reuse(void)
+{
+  int ingress = SYS(socket,2,2,0,0,0,0);
+  int stream = SYS(socket,2,2 | 0x800,0,0,0,0);
+  int first = SYS(socket,2,2,0,0,0,0);
+  int second = SYS(socket,2,2,0,0,0,0);
+  CHECK(ingress >= 0 && stream >= 0 && first >= 0 && second >= 0);
+  struct sockaddr_in dest = bound_address(ingress);
+  struct sockaddr_in source = bound_address(first);
+  CHECK(SYS(bind,stream,&dest,sizeof(dest),0,0,0) == -98);
+  set_int(ingress, 2, 1);
+  set_int(stream, 2, 1);
+  CHECK(SYS(bind,stream,&dest,sizeof(dest),0,0,0) == 0);
+  CHECK(SYS(connect,stream,&source,sizeof(source),0,0,0) == 0);
+  CHECK(SYS(sendto,first,"a",1,0,&dest,sizeof(dest)) == 1);
+  CHECK(SYS(sendto,second,"b",1,0,&dest,sizeof(dest)) == 1);
+  CHECK(SYS(read,stream,receive,1,0,0,0) == 1 && receive[0] == 'a');
+  CHECK(SYS(read,stream,receive,1,0,0,0) == -11);
+  CHECK(SYS(read,ingress,receive,1,0,0,0) == 1 && receive[0] == 'b');
+  close_fd(first); close_fd(second); close_fd(stream); close_fd(ingress);
+}
+
+static void
+select_socket(int fd)
+{
+  CHECK(fd >= 0 && fd < 63);
+  word mask = 1UL << fd, reads = mask, writes = mask, except = mask;
+  struct time64 zero = {0, 0};
+  CHECK(SYS(pselect6,fd+1,&reads,&writes,&except,&zero,0) == 2);
+  CHECK(reads == mask && writes == mask && except == 0);
+  word bad = 1UL << 63;
+  CHECK(SYS(pselect6,64,&bad,0,0,&zero,0) == -9 && bad == (1UL << 63));
+}
+
+static void
 streams(void)
 {
   int listener = SYS(socket,2,1 | 0x800,6,0,0,0);
@@ -186,13 +228,44 @@ blocking_stream(void)
   close_fd(accepted); close_fd(listener);
 }
 
+static void
+reconnect_streams(void)
+{
+  int listener = SYS(socket,2,1,0,0,0,0);
+  CHECK(listener >= 0);
+  set_int(listener, 8, 16 * 1024);
+  struct sockaddr_in addr = bound_address(listener);
+  CHECK(SYS(listen,listener,1,0,0,0,0) == 0);
+  for (int iteration = 0; iteration < NFILE * 2; iteration++) {
+    int client = SYS(socket,2,1 | 0x800,0,0,0,0);
+    CHECK(client >= 0);
+    set_int(client, 7, 16 * 1024);
+    CHECK(SYS(connect,client,&addr,sizeof(addr),0,0,0) == 0);
+    int accepted = SYS(accept,listener,0,0,0,0,0);
+    CHECK(accepted >= 0);
+    CHECK(SYS(write,client,data,sizeof(data),0,0,0) == sizeof(data));
+    if (!iteration) select_socket(accepted);
+    CHECK(SYS(read,accepted,receive,sizeof(receive),0,0,0) == sizeof(receive));
+    for (unsigned i = 0; i < sizeof(data); i++) CHECK(receive[i] == data[i]);
+    CHECK(SYS(write,accepted,receive,1,0,0,0) == 1);
+    CHECK(SYS(read,client,receive,1,0,0,0) == 1 && receive[0] == data[0]);
+    close_fd(client); close_fd(accepted);
+  }
+  close_fd(listener);
+  listener = SYS(socket,2,1,0,0,0,0);
+  CHECK(listener >= 0 && SYS(bind,listener,&addr,sizeof(addr),0,0,0) == 0);
+  close_fd(listener);
+}
+
 void __attribute__((noreturn))
 socktest_main(void)
 {
   for (word i = 0; i < sizeof(data); i++) data[i] = (char)(i * 13 + i / 63);
   datagrams();
+  udp_reuse();
   streams();
   blocking_stream();
-  print("linux_socktest: PASS datagrams, timeout, backlog, blocking IO, half-close\n");
+  reconnect_streams();
+  print("linux_socktest: PASS datagrams, reuse, timeout, backlog, fd readiness, IO, half-close, rebind\n");
   exit_test(0);
 }
