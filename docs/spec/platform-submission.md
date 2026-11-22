@@ -38,7 +38,7 @@
 `-4`。在 WHU-OS 上，RV（GCC 12.3）和 LA（GCC 13.2）均通过官方盘 glibc 动态
 `pthread_cancel`、`pthread_exit_cancel`。RV GCC 13.3 和 LA GCC 13.2 产出的展开库与修复前逐字节一致。
 该资源只提供GCC C展开/personality接口，不宣称完整算术libgcc或C++运行库；来源与许可见
-[固定源码清单](../../user/runtime/gcc-unwind/SOURCE.json)。本轮新资源的最终实测仍查状态表。
+[固定源码清单](../../user/runtime/gcc-unwind/SOURCE.json)。两次线上构建报错、修复版本和本地运行证据见[比赛分支构建回执](official-test-status.md#比赛分支构建回执)。
 
 
 LA 辅助盘名称按用户提供的平台示例使用 `disk-la.img`。重新提交时应在实际 QEMU
