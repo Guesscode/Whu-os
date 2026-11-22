@@ -183,3 +183,37 @@ P4验证可通过现有入口复用已确认空闲的同镜像服务容器：设
 创建量及500万字节读写由私有诊断单列，内存统计尚不可用，不从计时推断性能收益或工作量。
 平台错序、缺项、重复、错误身份、残余生命周期、外层非零和未知输出均应失败；
 对应混合日志测试在`scripts/test-submission.py`，实际原盘及故障结果见统一测试表。
+
+## 回环网络原版负载
+
+`linux_netbench` 通过 `TEST_PROGRAMS` 装入交互盘。它在私有客体中用对应 libc 的
+BusyBox ash 启动盘内 `iperf_testcode.sh` 或 `netperf_testcode.sh`。cwd、加载库和
+PATH 指向同一个 libc 目录。musl 需要的解释器链接放在私有辅助盘。脚本仍从原盘读取，
+保留原来的端口、场景、参数和分组标记。iperf3 的 UDP 目标速率仍为 `1000G`。
+
+在缓存 Docker 镜像 `zhouzhouyi/os-contest:20260510` 的独立源码目录中运行以下命令。
+示例使用 RISC-V。LoongArch 使用 `loongarch-qemu`、对应原盘和 `QEMU_LOONGARCH`。
+
+```sh
+make -j4 build PROFILE=riscv-qemu TEST_PROGRAMS=linux_netbench
+export QEMU_RISCV=/submission-qemu/bin/qemu-system-riscv64
+python3 scripts/boot/netbench.py --profile riscv-qemu --disk /evaluation/sdcard-rv.img \
+  --suite iperf --repeat 2 --check-timeout-cleanup --logs logs/run/iperf-rv
+python3 scripts/boot/netbench.py --profile riscv-qemu --disk /evaluation/sdcard-rv.img \
+  --suite netperf --repeat 2 --guest-timeout 15 --logs logs/run/netperf-rv
+```
+
+`netbench-inputs.json` 固定原盘和两套程序的脚本、ELF 及 BusyBox 哈希，也记录了 DNS 对照
+采用的 glibc 原 ELF、加载器和库。原盘以只读 VirtIO 盘接入，辅助盘使用 QEMU snapshot。
+宿主运行器保留串口原始输出，并在结束后复验原盘哈希。
+
+启动器等待原脚本退出，超限时终止其工作负载。私有客体在此期间只执行这一组测试，启动器按
+单调分配的 PID 检查 `/proc`，清理脚本退出后仍存在的后代，再用真实 TCP 和 UDP socket
+绑定测试端口。正常退出和超时均检查进程清理与端口回收。`--repeat 2` 在同一客体重复执行，
+`--check-timeout-cleanup` 额外测试超时清理并复用同一个客体。
+
+原 shell 的退出码可能为 0，即使场景内部返回了失败。运行器在 `results.json` 中记录
+原标记、启动器退出码、清理结果和每个场景的状态。iperf3 需要每条流的发送和接收报告
+均为正数，五路测试还核对聚合行。UDP 保留收发吞吐和精确丢包分子、分母。netperf 流测试
+要求实际吞吐，UDP 还要求收发报文数为正。请求响应测试根据程序报告的速率和耗时检查
+是否发生事务。最新逐项结果与共享接口的复现见[测试状态](official-test-status.md)。
