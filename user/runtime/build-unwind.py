@@ -203,6 +203,51 @@ def package_native_eof(lib,expected_machine):
  return {'purpose':'native mmap initial LOAD reservation EOF contract; no ELF or CFI changes','before_bytes':len(before),'before_sha256':hashlib.sha256(before).hexdigest(),'before_rounded_bytes':round_page(len(before)),'padding_zero_bytes':padding,'after_bytes':len(after),'after_sha256':hashlib.sha256(after).hexdigest(),'unchanged_original_prefix':True,'layout':layout}
 
 
+def target_define(header, name):
+    """Copy a complete upstream macro, including continuation lines."""
+    lines = iter(header.splitlines(keepends=True))
+    definitions = set()
+    for line in lines:
+        if re.match(r'^#define ' + re.escape(name) + r'(?:\s|\()', line):
+            while line.rstrip('\n').endswith('\\'):
+                line += next(lines)
+            definitions.add(line)
+    if len(definitions) != 1:
+        raise RuntimeError('missing or conflicting target definition: ' + name)
+    return definitions.pop()
+
+
+def write_column_headers(src, gen, target, predefines):
+    macros = dict(re.findall(r'^#define (\w+) (\d+)$', predefines, re.M))
+    frames = int(macros['__LIBGCC_DWARF_FRAME_REGISTERS__'])
+    return_column = int(macros['__LIBGCC_DWARF_ALT_FRAME_RETURN_COLUMN__'])
+    stack_column = int(macros['__LIBGCC_STACK_POINTER_REGNUM__'])
+    header = 'gcc/defaults.h'
+    names = ['DWARF_REG_TO_UNWIND_COLUMN']
+    hook = ''
+    if target == 'riscv':
+        # GCC's scalar layout uses the default identity map. The newer layout
+        # adds a column for the VLENB CSR and must use its matching value hook.
+        if frames not in (66, 129) or (return_column, stack_column) != (64, 2):
+            raise RuntimeError(f'unsupported RISC-V unwind layout: frame registers={frames}, '
+                               f'alternate return column={return_column}, stack column={stack_column}')
+        if frames == 129:
+            header = 'gcc/config/riscv/riscv.h'
+            names = ['FIRST_PSEUDO_REGISTER', 'RISCV_DWARF_VLENB',
+                     'DWARF_FRAME_REGISTERS', 'DWARF_REG_TO_UNWIND_COLUMN']
+            hook = 'config/riscv/value-unwind.h'
+
+    upstream = (src / header).read_text()
+    tm = ''.join(target_define(upstream, name) for name in names)
+    if hook:
+        tm += ('#if DWARF_FRAME_REGISTERS != __LIBGCC_DWARF_FRAME_REGISTERS__\n'
+               '#error "compiler and vendored RISC-V unwind layouts differ"\n#endif\n')
+    (gen / 'tm.h').write_text(tm)
+    (gen / 'libgcc_tm.h').write_text(f'#include "{hook}"\n' if hook else '')
+    return {'frame_registers': frames, 'alternate_return_column': return_column,
+            'stack_column': stack_column, 'column_header': header, 'value_hook': hook or None}
+
+
 def compile_resource(source_root, profile, out, record):
  src=source_root/'source'
  prefix,arch=PROFILES[profile];cc=prefix+'gcc';gen=out/'generated';gen.mkdir()
@@ -236,39 +281,24 @@ def compile_resource(source_root, profile, out, record):
 #define HAVE_GETIPINFO 1
 #endif
 '''
+  # Older GCC emits this factor in .eh_frame but does not predefine it for
+  # libgcc. Read the target compiler's own CIE before building the unwinder.
+  if '#define __LIBGCC_DWARF_CIE_DATA_ALIGNMENT__ ' not in defs:
+   cfi = run('probe-cfi', [prefix+'readelf', '--debug-dump=frames', str(out/'platform-probe.so')])
+   factors = set(re.findall(rb'^\s*Data alignment factor:\s*(-?\d+)\s*$', cfi, re.M))
+   if len(factors) != 1:
+    raise RuntimeError('cannot determine a unique CIE data alignment factor from platform-probe.so')
+   factor = int(factors.pop())
+   record['probed_cie_data_alignment'] = factor
+   common += f'#define __LIBGCC_DWARF_CIE_DATA_ALIGNMENT__ ({factor})\n'
   (gen/'config-common.h').write_text(common)
   (gen/'tconfig.h').write_text('#include "config-common.h"\n');(gen/'auto-target.h').write_text('#include "config-common.h"\n')
-  # All other __LIBGCC_* ABI constants come directly from the actual compiler.
-  # GCC13 RISC-V's lazy VLENB value hook also needs this public target constant.
-  tm='/* Public target constant extracted verbatim from the fixed GCC source. */\n'
-  target_header=src/('gcc/config/riscv/riscv.h' if profile=='riscv-qemu' else 'gcc/defaults.h')
-  header=target_header.read_text().splitlines()
-  def target_define(name):
-   matches=[]
-   for i,line in enumerate(header):
-    if not re.match(r'^#define '+re.escape(name)+r'(?:\s|\()',line):continue
-    block=line
-    while block.endswith('\\'):
-     i+=1;block+='\n'+header[i]
-    matches.append(block)
-   values=set(matches);assert len(values)==1,(name,values)
-   return values.pop()+'\n'
-  if profile=='riscv-qemu':
-   for name in ['FIRST_PSEUDO_REGISTER','RISCV_DWARF_VLENB','DWARF_FRAME_REGISTERS','DWARF_REG_TO_UNWIND_COLUMN']:
-    tm+=target_define(name)
-   first=int(re.search(r'^#define FIRST_PSEUDO_REGISTER (\d+)',tm,re.M).group(1))
-   frames=int(re.search(r'^#define __LIBGCC_DWARF_FRAME_REGISTERS__ (\d+)',defs,re.M).group(1))
-   assert frames==first+1,(frames,first)
-  else:
-   # LoongArch does not override this macro; use GCC's real default identity.
-   tm+=target_define('DWARF_REG_TO_UNWIND_COLUMN')
-  (gen/'tm.h').write_text(tm)
-  target='riscv' if profile=='riscv-qemu' else 'loongarch'
-  (gen/'libgcc_tm.h').write_text('#include "config/riscv/value-unwind.h"\n' if target=='riscv' else '/* config.host specifies no extra libgcc_tm header for Linux LoongArch. */\n')
+  target = 'riscv' if profile == 'riscv-qemu' else 'loongarch'
+  record['unwind_columns'] = write_column_headers(src, gen, target, defs)
   (gen/'md-unwind-support.h').write_text('#include "config/'+target+'/linux-unwind.h"\n')
   (gen/'unwind.h').write_text('#include "unwind-generic.h"\n')
   (gen/'gthr-default.h').write_text('#include "gthr-posix.h"\n')
-  record['configuration_sources']={'common':'probes + libgcc target compilation role + selected upstream _Unwind_GetIPInfo definition','tm.h':'actual compiler predefined __LIBGCC_* values; RV FIRST_PSEUDO_REGISTER/VLENB/frame count/column map from fixed source/gcc/config/riscv/riscv.h with compiler consistency check; LA column identity from fixed source/gcc/defaults.h','libgcc_tm.h':'source/libgcc/config.host rules: RV value-unwind, LA none','md-unwind-support.h':'unmodified target Linux sigframe support','gthr-default.h':'unmodified upstream POSIX mutex/once/thread implementation via actual libc'}
+  record['configuration_sources']={'common':'probes + libgcc target compilation role + selected upstream _Unwind_GetIPInfo definition','tm.h and libgcc_tm.h':'see unwind_columns for compiler layout and selected upstream configuration','md-unwind-support.h':'unmodified target Linux sigframe support','gthr-default.h':'unmodified upstream POSIX mutex/once/thread implementation via actual libc'}
   path_flags=['-ffile-prefix-map='+str(source_root)+'=user/runtime/gcc-unwind', '-fmacro-prefix-map='+str(source_root)+'=user/runtime/gcc-unwind', '-ffile-prefix-map='+str(out)+'=build/runtime/gcc-unwind', '-fmacro-prefix-map='+str(out)+'=build/runtime/gcc-unwind']
   flags=[*arch,*path_flags,'-Os','-g0','-fPIC','-fexceptions','-fasynchronous-unwind-tables','-fno-stack-protector','-fbuilding-libgcc','-DIN_LIBGCC2','-DSHARED','-Wall','-Werror=implicit-function-declaration','-Werror=implicit-int','-I'+str(gen),'-I'+str(src/'libgcc'),'-I'+str(src/'gcc'),'-I'+str(src/'include')]
   objects=[]
