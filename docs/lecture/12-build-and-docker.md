@@ -110,6 +110,10 @@ Makefile、README 和 mkfs 等。相同输入复用已有对应镜像，输入�
 这是教学文件名。它帮助避免误用旧盘，不是把当前可写文件系统的所有内容都做成不可变对象。
 QEMU 快照等机制继续保护测试运行中的基盘。
 
+`mkfs.c` 取路径的 basename。例如 `build/loongarch-qemu/user/_sh` 先得到 `_sh`，再沿用原生程序命名规则写入盘中。旧代码只会去掉开头的 `user/`，无法处理带构建目录的路径。
+
+### 展开库构建失败时怎样读日志
+
 比赛日志里，Python 先报 `hashlib` 缺少 `file_digest`，
 随后 Make 报“无法识别展开库构建工具”。读这段日志要从第一条异常开始。
 Make 在读取规则时就会运行 `build-unwind.py --tool-id`，让宿主 Python 给交叉编译器等工具计算摘要。
@@ -130,8 +134,11 @@ Make 在读取规则时就会运行 `build-unwind.py --tool-id`，让宿主 Pyth
 并把选择写入 `build-record.json` 的 `unwind_columns`。线程取消会沿栈调用清理函数，因此可以用它检验
 生成的库能否真正回溯到调用者。[GCC 12 的寄存器定义](https://raw.githubusercontent.com/gcc-mirror/gcc/releases/gcc-12.2.0/gcc/config/riscv/riscv.h) · [项目固定的 GCC 13 定义](../../user/runtime/gcc-unwind/source/gcc/config/riscv/riscv.h)
 
-`mkfs.c` 改为取路径 basename：`build/loongarch-qemu/user/_sh` 最后取 `_sh`，
-再沿用已有用户文件命名处理。否则旧代码只会去掉开头的 `user/`，无法接受新目录。
+还有一个参数要核对。DWARF 用数据对齐因子把规则里的偏移换算为字节数。本次 GCC 12.3
+没有预定义这个因子，但它生成的探针 ELF 已经包含该值。构建脚本用目标架构的 `readelf --debug-dump=frames`
+读取公共信息条目（CIE），实测因子为 `-4`。例如，一条保存寄存器的偏移规则若编码为 2，
+则保存位置相对规范帧地址（CFA）的偏移是 −8 字节。构建记录中的 `probed_cie_data_alignment` 可用于复核。
+各次线上报错、修复提交和本地运行结果见[比赛分支构建回执](../spec/official-test-status.md#比赛分支构建回执)。
 
 ## 6. clean 为什么不等于删掉所有东西
 

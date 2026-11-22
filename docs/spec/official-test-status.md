@@ -2,7 +2,7 @@
 
 维护日期：2026-11-22（Asia/Shanghai）。PR #13 后续回环分支已复跑双架构默认六组，1,252 个计分测点零回退。
 用户确认服务器与本地使用相同测试集；环境、源码绑定和原评分器仍需分别核对。
-**当前完整libctest未全通过，线上最新回执仍为587分。**
+**比赛分支 `followup/network-benchmarks` 的构建修复 `df5cef6` 已通过本地双架构编译和线程取消专项，尚无该版本的线上评分回执。** 最近一次有记录的线上得分为 2026-11-15 的 587 分。最近一次完整本地评分为 1,460/1,544，对应构建修复前的 `5264e5d`。完整 libctest 仍有失败项。
 原PR #3已在P2基线上修复并合入`xv6-test`，交付提交`aa26609`。
 历史 IO-ENTRY 平台为 libctest 792/868，保留 76 个失败；iozone 四组合各有 7 项输出完成、1 项原向量模式不支持；
 相对上一批P4的1252个原身份及1544个原评分断言均零回退、零增益。每项原5秒预算保持，未拼接窄测成绩。
@@ -24,6 +24,18 @@ musl213项、glibc179项setup-blocked，另有4/38项FAIL，候选未通过；�
 868项全部执行，792通过/76原失败/0初始化阻塞，四个glibc取消点仍到原第141行断言；原评分1452/1544零回退。
 `smaps`未支持，原零内存统计不可用；LA musl仍保留受保护brk区域的固定NONE拒绝和正常分配回退。
 旧失败与修复后的整轮分开保留；final5同源libcbench八轮再次通过工作量核验，该批尚未接默认提交入口；后续P4-ENTRY已接线并复验，线上回执仍587分。
+
+## 比赛分支构建回执
+
+| 被测代码 | 已观察到的结果 |
+| --- | --- |
+| `5264e5d` | 本地默认六组评分为 1,460/1,544。随后线上在识别工具链时因 Python 缺少 `hashlib.file_digest` 停止构建。 |
+| `1937523` | Python 3.8.20 下本地双架构构建通过。下一份线上日志已进入 RV 展开库编译，在 `AssertionError: (66, 128)` 停止。 |
+| `df5cef6` | 本地以 RV GCC 12.3、13.3 分别搭配 LA GCC 13.2，两次干净的 `make all` 均生成两套内核和辅助盘。本轮只做构建与展开库专项，线上复评待回执。 |
+
+在 WHU-OS 的 QEMU 系统模拟器中，RV GCC 12.3 和 LA GCC 13.2 构建的展开库都跑过官方盘 glibc 动态用例 `pthread_cancel` 和 `pthread_exit_cancel`，四次退出码均为 0。另在 Linux 上用 LoongArch QEMU-user 运行原版 `pthread_cancel` 时收到 SIGSEGV，原因尚未确认。LA 展开库的 SHA-256 与修复前一致。
+
+本地记录位于 `logs/run/unwind-layout/`。其中 `old-gcc12.log` 保存旧版断言，`gcc12/` 和 `gcc13/` 保存构建记录与四个产物的摘要，`gcc12/*-guest.log` 保存 WHU-OS 的用例输出，`original-loongarch/gcc12/pthread_cancel.log` 保存用户态模拟器错误。[提交构建契约](platform-submission.md#构建与交付) · [第 12 讲](../lecture/12-build-and-docker.md#展开库构建失败时怎样读日志)
 
 ## PR #13 后续回环负载
 
