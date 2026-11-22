@@ -459,6 +459,22 @@ static int filesystem_enospc_test(struct whu_lwext4_volume *volume)
     error = EIO;
     goto cleanup;
   }
+  {
+    const char *link = "/whu/enospc-link";
+    const char *large_target =
+      "a-symlink-target-longer-than-sixty-bytes-must-allocate-a-data-block";
+    struct whu_lwext4_stat stat;
+    unsigned cache_depth = volume->blockdev.device.cache_write_back;
+    int created = whu_lwext4_symlink(volume, large_target, link);
+    int present = whu_lwext4_stat_path(volume, link, &stat);
+    if (created != -28 || present != -2 ||
+        volume->blockdev.device.cache_write_back != cache_depth) {
+      fprintf(stderr, "symlink ENOSPC: create=%d stat=%d writeback depth=%u (was %u)\n",
+              created, present, volume->blockdev.device.cache_write_back, cache_depth);
+      error = EIO;
+      goto cleanup;
+    }
+  }
 
 cleanup:
   if (file) {
