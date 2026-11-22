@@ -1191,6 +1191,29 @@ create(char *path, short type, short major, short minor)
   return create_mode(path, type, major, minor, 0777, 0, &error);
 }
 
+static uint
+creation_mode(uint mode)
+{
+  struct fs_context *fs = myproc()->fs;
+  acquire(&fs->lock);
+  uint result = mode & ~fs->umask;
+  release(&fs->lock);
+  return result;
+}
+
+uint64
+sys_linux_umask(void)
+{
+  int mask;
+  argint(0, &mask);
+  struct fs_context *fs = myproc()->fs;
+  acquire(&fs->lock);
+  uint previous = fs->umask;
+  fs->umask = mask & 0777;
+  release(&fs->lock);
+  return previous;
+}
+
 static struct inode *
 create_linux(char *path, short type, uint mode, int exclusive, int *error)
 {
@@ -1199,7 +1222,7 @@ create_linux(char *path, short type, uint mode, int exclusive, int *error)
     return 0;
   }
   return create_mode(path, type, 0, 0,
-                     type == T_SYMLINK ? 0777 : mode & ~022U, exclusive, error);
+                     type == T_SYMLINK ? 0777 : creation_mode(mode), exclusive, error);
 }
 
 // Materialise directory ancestors in the writable xv6 overlay, after the
@@ -1328,7 +1351,7 @@ linux_mkdirat_impl(void)
   if (argstr(1, input, sizeof(input)) < 0) return -14;
   int rc = linux_resolve_at_flags(dirfd, input, path, 0);
   if (rc) return rc;
-  int rw=ext4_rw_mkdir(path,mode);if(rw!=1)return rw;
+  int rw=ext4_rw_mkdir(path,creation_mode(mode));if(rw!=1)return rw;
   struct linux_mount *mount;struct fat16_node node;
   int fat=linux_fat_create(path,1,1,&mount,&node);
   if(fat!=1){if(!fat)linux_mount_put(mount);return fat;}
@@ -1453,7 +1476,7 @@ linux_openat_impl(void)
   }
   if(ext4_rw_covered(path)) {
   f=filealloc();if(!f)return -23;
-  rc=ext4_rw_open_path(path,flags,permissions,f);
+  rc=ext4_rw_open_path(path,flags,creation_mode(permissions),f);
   if(rc!=1) {
     if(rc){fileclose(f);return rc;}
     f->status_flags=(flags&3)|(flags&(LINUX_O_APPEND|LINUX_O_NONBLOCK|LINUX_O_LARGEFILE|0x10000));

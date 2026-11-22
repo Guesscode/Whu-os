@@ -106,6 +106,21 @@ pipevector(struct pipe *pi, struct file_iovec **pages, int count, int total,
   int done = 0, error = 0, index = 0, broken = 0;
   uint64 position = 0;
   if (!total) return 0;
+  // Keep small writes atomic. File-backed input may need sleeping I/O, so
+  // prepare it before holding the pipe lock across the complete write.
+  if (writing && total <= PIPESIZE && pr->syscall_abi == ABI_LINUX) {
+    uint left = total;
+    for (int i = 0; i < count && left; i++) {
+      struct file_iovec *v = file_iov_at(pages, i);
+      uint n = v->len < left ? v->len : left;
+      if (!n) continue;
+      if (v->base > ~0UL - n) break;
+      linux_mmap_file_fault(pr, v->base, 1);
+      if (PGROUNDDOWN(v->base) != PGROUNDDOWN(v->base + n - 1))
+        linux_mmap_file_fault(pr, v->base + n - 1, 1);
+      left -= n;
+    }
+  }
   acquire(&pi->lock);
   while (done < total) {
     while (index < count && position == file_iov_at(pages, index)->len) {
@@ -143,6 +158,13 @@ pipevector(struct pipe *pi, struct file_iovec **pages, int count, int total,
       }
       char ch;
       if (copyin(pr->mm->root, pr->mm->sz, &ch, v->base + position, 1) < 0) {
+        if (total > PIPESIZE && pr->syscall_abi == ABI_LINUX) {
+          if (done) wakeup(&pi->nread);
+          release(&pi->lock);
+          int resolved = linux_mmap_file_fault(pr, v->base + position, 1);
+          acquire(&pi->lock);
+          if (resolved > 0) continue;
+        }
         error = -14;
         break;
       }
@@ -163,6 +185,13 @@ pipevector(struct pipe *pi, struct file_iovec **pages, int count, int total,
       }
       char ch = pi->data[pi->nread % PIPESIZE];
       if (copyout(pr->mm->root, pr->mm->sz, v->base + position, &ch, 1) < 0) {
+        if (pr->syscall_abi == ABI_LINUX) {
+          if (done) wakeup(&pi->nwrite);
+          release(&pi->lock);
+          int resolved = linux_mmap_file_fault(pr, v->base + position, 2);
+          acquire(&pi->lock);
+          if (resolved > 0) continue;
+        }
         error = -14;
         break;
       }

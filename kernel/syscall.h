@@ -57,6 +57,7 @@
 #define LINUX_SYS_fsync       82
 #define LINUX_SYS_fdatasync   83
 #define LINUX_SYS_utimensat   88
+#define LINUX_SYS_umask       166
 #define LINUX_SYS_exit        93
 #define LINUX_SYS_exit_group  94
 #define LINUX_SYS_set_tid_address 96

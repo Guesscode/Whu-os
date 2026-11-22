@@ -143,8 +143,11 @@ static void writable_links(void)
   const char *long_target =
     "././././././././././././././././././././././././././././././././link-target";
   struct stat64 st;
+  EXPECT(call(166,077,0,0,0,0,0),022);
   long fd = openfile(file, 0xc2);
   CHECK(fd >= 0);
+  statfile(fd,&st);CHECK((st.mode&0777)==0600);
+  EXPECT(call(166,022,0,0,0,0,0),077);
   CHECK(call(64,fd,(word)"ok",2,0,0,0)==2);
   closefile(fd);
   EXPECT(makelink("link-target", link),0);
@@ -261,6 +264,14 @@ static void mapping_tests(void)
   CHECK(*(volatile unsigned char *)(p+PAGE)==pattern(0));
   CHECK(call(233,p+PAGE,PAGE,4,0,0,0)==0);
   CHECK(*(volatile unsigned char *)(p+PAGE)==pattern(PAGE));
+  word source=call(222,0,PAGE,1,2,fd,0);CHECK(source<(word)-4095);
+  int pipefd[2];
+  EXPECT(call(59,(word)pipefd,0,0,0,0,0),0);
+  EXPECT(call(64,pipefd[1],source+8,2,0,0,0),2);
+  EXPECT(call(63,pipefd[0],p+16,2,0,0,0),2);
+  CHECK(*(volatile unsigned char *)(p+16)==pattern(8));
+  closefile(pipefd[0]); closefile(pipefd[1]);
+  EXPECT(call(215,source,PAGE,0,0,0,0),0);
   CHECK(*(volatile unsigned char*)p==pattern(0));*(volatile char*)p=31;verify(fd,0,1);
   CHECK(call(226,p+PAGE,PAGE,1,0,0,0)==0);
   closefile(fd);CHECK(removefile(path,0)==0 && unmount()==-16);
@@ -295,6 +306,8 @@ static void shared_mapping_tests(void)
   EXPECT(call(227,a,PAGE,5,0,0,0),-22);
   EXPECT(call(227,b,4*PAGE,4,0,0,0),-12);
   EXPECT(call(227,b,PAGE,4,0,0,0),0);
+  EXPECT(call(233,b,PAGE,4,0,0,0),0);
+  CHECK(read[3] == 'b');
 
   int ready[2], proceed[2];
   EXPECT(call(59,(word)ready,0,0,0,0,0),0);
