@@ -54,10 +54,10 @@ static long open_raw(const char *path,int flags)
 static long open_device(const char *path,int flags)
 { long fd=open_raw(path,flags);CHECK(fd>=0);return fd; }
 static void close_device(long fd) { CHECK(call(57,fd,0,0,0,0,0)==0); }
-static void device_number(long fd,int major)
+static void device_number(long fd,word rdev)
 {
   struct stat64 st;CHECK(call(80,fd,(word)&st,0,0,0,0)==0);
-  CHECK((st.mode&0170000)==0020000 && st.rdev==((word)major<<8));
+  CHECK((st.mode&0170000)==0020000 && st.rdev==rdev);
 }
 static long ioctl(long fd,word request,word address)
 { return call(29,fd,request,address,0,0,0); }
@@ -82,9 +82,31 @@ static long rtc_seconds(const struct rtc_time *t)
   return ((days*24+t->hour)*60+t->min)*60+t->sec;
 }
 
+static void random_tests(void)
+{
+  long fd=open_device("/dev/urandom",NONBLOCK);device_number(fd,(1U<<8)|9);
+  CHECK(open_raw("/dev/urandom",1)==-13 && open_raw("/dev/urandom",2)==-13);
+  unsigned char bytes[520];for(int i=0;i<520;i++)bytes[i]=0xa5;
+  CHECK(call(63,fd,(word)bytes,512,0,0,0)==256 && bytes[256]==0xa5);
+  unsigned char second[32];CHECK(call(63,fd,(word)second,sizeof(second),0,0,0)==32);
+  int different=0;for(int i=0;i<32;i++)different|=bytes[i]!=second[i];CHECK(different);
+  struct{word base,len;}v[2]={{(word)bytes,16},{(word)(bytes+16),16}};
+  CHECK(call(65,fd,(word)v,2,0,0,0)==32);
+  CHECK(call(64,fd,(word)bytes,1,0,0,0)==-9);
+  CHECK(call(63,fd,1,1,0,0,0)==-14 && call(63,fd,~0UL,0,0,0,0)==0);
+  word a=call(222,0,8192,3,0x22,-1,0);CHECK(a<(word)-4095);
+  CHECK(call(215,a+4096,4096,0,0,0,0)==0);
+  CHECK(call(63,fd,a+4096-17,34,0,0,0)==17);
+  CHECK(call(215,a,4096,0,0,0,0)==0);
+  struct pollfd64 poll={(int)fd,5,0};struct timespec64 zero={0,0};
+  CHECK(call(73,(word)&poll,1,(word)&zero,0,0,0)==1 && poll.revents==1);
+  close_device(fd);
+  print("linux_devtest: random device bounds/vector/fault PASS\n");
+}
+
 static void null_tests(void)
 {
-  long fd=open_device("/dev/null",2|NONBLOCK);device_number(fd,LINUX_DEVICE_NULL);
+  long fd=open_device("/dev/null",2|NONBLOCK);device_number(fd,(1U<<8)|3);
   char data[16];for(int i=0;i<16;i++)data[i]='!';
   CHECK(call(63,fd,(word)data,sizeof(data),0,0,0)==0);
   for(int i=0;i<16;i++)CHECK(data[i]=='!');
@@ -103,7 +125,7 @@ static void null_tests(void)
 
 static void zero_tests(void)
 {
-  long fd=open_device("/dev/zero",2|NONBLOCK);device_number(fd,LINUX_DEVICE_ZERO);
+  long fd=open_device("/dev/zero",2|NONBLOCK);device_number(fd,LINUX_DEVICE_ZERO<<8);
   unsigned char bytes[33];for(unsigned i=0;i<sizeof(bytes);i++)bytes[i]=0xa5;
   CHECK(call(63,fd,(word)bytes,sizeof(bytes),0,0,0)==sizeof(bytes));
   for(unsigned i=0;i<sizeof(bytes);i++)CHECK(bytes[i]==0);
@@ -131,7 +153,7 @@ static void zero_tests(void)
 
 static void tty_tests(void)
 {
-  long fd=open_device("/dev/tty",2);device_number(fd,1);
+  long fd=open_device("/dev/tty",2);device_number(fd,1<<8);
   CHECK(ioctl(fd,0x5401,~0UL)==-25 && ioctl(fd,0x5413,~0UL)==-25);
   CHECK(ioctl(fd,LINUX_RTC_RD_TIME,~0UL)==-25);
   long old=call(25,fd,3,0,0,0,0);CHECK(old>=0);
@@ -141,8 +163,8 @@ static void tty_tests(void)
 
 static void rtc_tests(void)
 {
-  long fd=open_device("/dev/rtc",0);device_number(fd,LINUX_DEVICE_RTC);
-  long other=open_device("/dev/rtc0",0);device_number(other,LINUX_DEVICE_RTC);close_device(other);
+  long fd=open_device("/dev/rtc",0);device_number(fd,LINUX_DEVICE_RTC<<8);
+  long other=open_device("/dev/rtc0",0);device_number(other,LINUX_DEVICE_RTC<<8);close_device(other);
   CHECK(open_raw("/dev/rtc",1)==-13 && open_raw("/dev/rtc",2)==-13);
   CHECK(open_raw("/dev/rtc",NONBLOCK)==-95);
   struct {word before;struct rtc_time value;uint after;} guarded;
@@ -167,7 +189,7 @@ static void rtc_tests(void)
 
 void __attribute__((noreturn)) device_entry(word *stack)
 {
-  CHECK(stack[0]==1);null_tests();zero_tests();tty_tests();rtc_tests();
+  CHECK(stack[0]==1);random_tests();null_tests();zero_tests();tty_tests();rtc_tests();
   CHECK(ioctl(-1,LINUX_RTC_RD_TIME,~0UL)==-9);
   print("linux_devtest: PASS null zero tty rtc\n");quit(0);
 }

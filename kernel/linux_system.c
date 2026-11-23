@@ -533,6 +533,26 @@ sys_linux_prlimit64(void)
   return 0;
 }
 
+int
+linux_random_read(int user, uint64 address, int count)
+{
+  if (count <= 0) return count < 0 ? -22 : 0;
+  uint n = count > 256 ? 256 : (uint)count;
+  uchar bytes[256];
+  int rc = user_random(bytes, n);
+  uint done = 0;
+  while (!rc && done < n) {
+    uint size = PGSIZE - (address + done) % PGSIZE;
+    if (size > n - done) size = n - done;
+    if (address + done < address ||
+        either_copyout(user, address + done, bytes + done, size) < 0) break;
+    done += size;
+  }
+  // All allocated blocks are consumed, including on a failed copy.
+  for (uint i = 0; i < sizeof(bytes); i++) ((volatile uchar *)bytes)[i] = 0;
+  return rc ? rc : done ? (int)done : -14;
+}
+
 uint64
 sys_linux_getrandom(void)
 {
@@ -541,26 +561,7 @@ sys_linux_getrandom(void)
   argaddr(0, &address); argaddr(1, &length); argint(2, &raw_flags);
   uint flags = (uint)raw_flags;
   if (flags & ~7U) return -22;
-  // GRND_RANDOM and GRND_INSECURE require policies this boot-seeded subset
-  // does not provide. Zero length still validates flags before returning.
   if (flags & 6U) return -95;
-  if (!length) return 0;
-  uint n = length > 256 ? 256 : (uint)length;
-  uchar bytes[256];
-  int rc = user_random(bytes, n);
-  struct proc *p = myproc();
-  uint done = 0;
-  while (!rc && done < n) {
-    uint count = PGSIZE - (address + done) % PGSIZE;
-    if (count > n - done) count = n - done;
-    if (address + done < address ||
-        copyout(p->mm->root, p->mm->sz, address + done,
-                  (char *)bytes + done, count) < 0) break;
-    done += count;
-  }
-  // Allocated blocks are consumed even when the user pointer fails. Wipe all
-  // temporary output before returning, and report only the copied prefix.
-  for (uint i = 0; i < sizeof(bytes); i++) ((volatile uchar *)bytes)[i] = 0;
-  if (rc) return rc == -11 && !(flags & 1U) ? -5 : rc;
-  return done ? (uint64)done : (uint64)-14;
+  int rc = linux_random_read(1, address, length > 256 ? 256 : (int)length);
+  return rc == -11 && !(flags & 1U) ? -5 : rc;
 }

@@ -33,6 +33,8 @@ uint64 sys_linux_sysinfo(void);
 uint64 sys_linux_syslog(void);
 uint64 sys_linux_prlimit64(void);
 uint64 sys_linux_getrandom(void);
+// Shared bounded reader for syscall278 and the read-only random device.
+int linux_random_read(int user, uint64 address, int count);
 int kernel_log_read(uint64, int);
 int kernel_log_size(void);
 int linux_mounts_text(char *, uint);
