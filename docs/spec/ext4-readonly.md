@@ -1,7 +1,7 @@
 # 官方测试盘的 ext4 只读契约
 
 实现为 `kernel/ext4_ro.c`、`ext4_read.c` 和 `virtio_ro.c`。Linux 文件访问、exec 和
-ext4 PRIVATE 映射已经消费该读取器；这不是完整 VFS、可写 ext4 或不可信镜像执行门禁。
+ext4 PRIVATE及官方只读源的只读SHARED映射已消费该读取器；这不是完整VFS、可写ext4或不可信镜像执行门禁。
 实际资源路径/来源/SHA 以[资源清单](test-inventory.md)为准，实测结果见[状态表](official-test-status.md)。
 
 ## 资源与特性
@@ -48,7 +48,10 @@ RV 适配真实 MMIO version 1/2，LA 走 PCI transport；软件只读不要求�
 不能据此创建 upper 同名对象来掩盖下层故障。
 
 exec 与文件映射必须持有真实文件身份并传播读取失败；映射不通过路径字符串重新打开文件，
-不修改共享 fd 偏移，也不向官方盘写回。ext4 仅支持 PRIVATE 映射，详见
+不修改共享fd偏移，也不向官方盘写回。LM2-R增加NONE/R/RX的真实SHARED：
+按固定卷、inode和页偏移共享帧，独立128页表持文件身份及映射页引用；写映射/升W仍拒绝。
+该文件共享表计入Cached，与上节计入Buffers的磁盘块缓存分开，不能用块缓存替代真实PTE共享。
+PRIVATE及只读SHARED的EOF、fork/exec、回滚和回收边界详见
 [ELF](linux-dynamic-elf.md)与[映射](linux-memory-mapping.md)。
 
 ## 元数据校验的真实边界

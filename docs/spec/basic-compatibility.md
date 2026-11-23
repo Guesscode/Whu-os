@@ -55,7 +55,7 @@ basic 主要覆盖成功路径。映射读出字符串不证明全部 SHARED 写
   源码构建的展开库已解除glibc动态取消缺库，但static/dynamic取消点仍有原运行库断言差异；
   不能由接口存在推定完整pthread通过，最终验收见测试表E76。
 - ELF/auxv/AT_RANDOM、解释器与执行文件身份见[装载契约](linux-dynamic-elf.md)；
-  PRIVATE/SHARED、ext4 PRIVATE、FIXED、NONE 和 EOF 故障见[映射契约](linux-memory-mapping.md)。
+  原生PRIVATE/SHARED、ext4 PRIVATE及官方只读源的只读SHARED、FIXED、NONE和EOF故障见[映射契约](linux-memory-mapping.md)。
 - 原生名称分量上限 62 字节、路径缓冲 128 字节及磁盘格式见[名称契约](native-filenames.md)。
   自有 MBR/FAT16 资源和真实挂载边界见[挂载契约](mount-resources.md)。
 - 官方 ext4 软件只读，元数据校验尚不完整，仅支持可信测试镜像，见[只读契约](ext4-readonly.md)。
