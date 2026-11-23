@@ -112,3 +112,18 @@
 
 #define LINUX_SYS_statfs 43
 #define LINUX_SYS_fstatfs 44
+
+// Linux asm-generic IPv4 socket entry points.
+#define LINUX_SYS_socket 198
+#define LINUX_SYS_bind 200
+#define LINUX_SYS_listen 201
+#define LINUX_SYS_accept 202
+#define LINUX_SYS_connect 203
+#define LINUX_SYS_getsockname 204
+#define LINUX_SYS_getpeername 205
+#define LINUX_SYS_sendto 206
+#define LINUX_SYS_recvfrom 207
+#define LINUX_SYS_setsockopt 208
+#define LINUX_SYS_getsockopt 209
+#define LINUX_SYS_shutdown 210
+#define LINUX_SYS_accept4 242

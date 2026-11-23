@@ -20,10 +20,11 @@
 #include "linux_system.h"
 #include "linux_mount.h"
 #include "disk.h"
+#include "linux_socket.h"
 
 // Allocate a file descriptor for the given file.
 // Takes over file reference from caller on success.
-static int
+int
 fdalloc_from(struct file *f, int first, int cloexec)
 {
   int fd;
@@ -416,7 +417,7 @@ sys_linux_write(void)
   if ((f = proc_fdget(myproc(), fd)) == 0) return -9;
   if (!f->writable) { fileclose(f); return -9; }
   if (count > 0x7ffff000ULL) count = 0x7ffff000ULL;
-  if (!count) { fileclose(f); return 0; }
+  if (!count && f->type != FD_SOCKET) { fileclose(f); return 0; }
   if (addr > ~(uint64)0 - count) { fileclose(f); return -14; }
   int n = filewrite(f, addr, (int)count);
   fileclose(f);
@@ -571,6 +572,10 @@ linux_metadata_at(int dirfd, const char *input, int flags, struct file *metadata
       } else if (f->type == FD_PROC) {
         metadata->special_kind=f->special_kind;metadata->special_pid=f->special_pid;
         metadata->special_size=f->special_size;
+      } else if (f->type == FD_SOCKET) {
+        // Snapshot immutable inode under an OFD pin. No endpoint alias
+        // survives this metadata handle; off is not an IO position here.
+        metadata->off = linux_socket_inode(f->socket);
       } else if (f->type != FD_PIPE) { fileclose(f); return -9; }
       fileclose(f);
       return 0;
@@ -712,6 +717,9 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
     iunlock(f->ip);
   } else if (f->type == FD_PIPE) {
     st->mode = 0010000 | 0600; st->nlink = 1; st->blksize = PGSIZE;
+  } else if (f->type == FD_SOCKET) {
+    st->ino = f->socket ? linux_socket_inode(f->socket) : f->off;
+    st->mode = 0140000 | 0777; st->nlink = 1; st->blksize = PGSIZE;
   } else return -9;
   return 0;
 }

@@ -19,6 +19,7 @@
 #include "linux_mount.h"
 #include "linux_mmap.h"
 #include "disk.h"
+#include "linux_socket.h"
 
 struct devsw devsw[NDEV];
 struct {
@@ -90,6 +91,7 @@ filesetflags(struct file *f, uint64 flags)
 int
 filepoll(struct file *f)
 {
+  if (f->type == FD_SOCKET) return linux_socket_poll(f->socket);
   if (f->type == FD_PIPE) return pipepoll(f->pipe, f->readable, f->writable);
   if (f->type == FD_DEVICE)
     return f->major==LINUX_BLOCK_MAJOR ? linux_block_poll(f->ip->minor) : linux_device_poll(f->major,f->ip->minor);
@@ -106,6 +108,7 @@ fileinit(void)
   linux_mount_init();
   ext4_rw_init();
   linux_mmap_init();
+  linux_socket_init();
   for (int i = 0; i < NFILE; i++)
     initsleeplock(&ftable.file[i].ext4_lock, "file offset");
 }
@@ -124,6 +127,7 @@ filealloc(void)
       f->special_data = 0;
       f->mount = 0;
       f->rw_handle = 0;
+      f->socket = 0;
       f->special_kind = f->special_pid = f->special_size = 0;
       f->readable = f->writable = 0;
       f->off = 0;
@@ -168,6 +172,7 @@ fileclose(struct file *f)
   release(&ftable.lock);
 
   int error=ff.type==FD_EXT4_RW?ext4_rw_put(&ff):0;
+  if (ff.type == FD_SOCKET) linux_socket_close(ff.socket);
   if (ff.type == FD_FAT) linux_mount_put(ff.mount);
   if (ff.type == FD_PROC && ff.special_data) kfree(ff.special_data);
   if (ff.type == FD_PIPE) {
@@ -407,6 +412,8 @@ filevector(struct file *f, struct file_iovec **pages, int count, int total,
   _Static_assert(sizeof(struct file_iovec) * FILE_IOV_PER_PAGE == PGSIZE,
                  "iovec page layout");
   if (writing ? !f->writable : !f->readable) return -9;
+  if (f->type == FD_SOCKET)
+    return linux_socket_vector(f, pages, count, total, writing);
   if (!total) return 0;
   if (f->type == FD_PIPE)
     return pipevector(f->pipe, pages, count, total, writing,

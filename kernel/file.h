@@ -5,11 +5,12 @@
 struct linux_mount;
 
 struct file {
-  enum { FD_NONE, FD_PIPE, FD_INODE, FD_DEVICE, FD_EXT4, FD_PROC, FD_FAT, FD_EXT4_RW } type;
+  enum { FD_NONE, FD_PIPE, FD_INODE, FD_DEVICE, FD_EXT4, FD_PROC, FD_FAT, FD_EXT4_RW, FD_SOCKET } type;
   int ref; // reference count
   char readable;
   char writable;
   uint status_flags; // Linux access/status bits, shared by dup/fork; ftable.lock
+  struct linux_socket *socket; // FD_SOCKET; owned by the open description
   struct pipe *pipe; // FD_PIPE
   struct inode *ip;  // FD_INODE and FD_DEVICE
   int special_kind, special_pid; // FD_PROC
