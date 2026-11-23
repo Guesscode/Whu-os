@@ -18,6 +18,13 @@ struct poll_time {
   long sec, nsec;
 };
 
+#define SELECT_WORDS ((NOFILE + 63) / 64)
+struct select_bits {
+  uint64 input[3][SELECT_WORDS];
+  uint64 output[3][SELECT_WORDS];
+};
+_Static_assert(sizeof(struct select_bits) <= PGSIZE, "select sets fit one scratch page");
+
 _Static_assert(sizeof(struct linux_pollfd) == 8, "Linux pollfd size");
 _Static_assert(__builtin_offsetof(struct linux_pollfd, revents) == 6,
                "Linux pollfd revents offset");
@@ -73,13 +80,51 @@ poll_scan(struct proc *p, struct linux_pollfd *fds, uint nfds)
   return ready;
 }
 
+static int
+select_scan(struct proc *p, struct select_bits *sets, uint nfds)
+{
+  if (!nfds) return 0;
+  memset(sets->output, 0, sizeof(sets->output));
+  int ready = 0;
+  for (uint fd = 0; fd < nfds; fd++) {
+    uint slot = fd / 64;
+    uint64 bit = 1UL << (fd % 64);
+    if (!((sets->input[0][slot] | sets->input[1][slot] |
+           sets->input[2][slot]) & bit)) continue;
+    // Like ppoll, pin only the object being sampled. No file reference
+    // survives a sleep or internal exec pause; wait_reset remains pure kfree.
+    struct file *f = proc_fdget(p, fd);
+    if (!f) return -9;
+    int events = filepoll(f);
+    fileclose(f);
+    if (events & LINUX_POLLNVAL) return -9;
+    const int masks[3] = {
+      LINUX_POLLIN | LINUX_POLLRDNORM | LINUX_POLLRDBAND | LINUX_POLLHUP | LINUX_POLLERR,
+      LINUX_POLLOUT | LINUX_POLLWRNORM | LINUX_POLLWRBAND | LINUX_POLLERR,
+      LINUX_POLLPRI,
+    };
+    for (int i = 0; i < 3; i++) {
+      if ((sets->input[i][slot] & bit) && (events & masks[i])) {
+        sets->output[i][slot] |= bit;
+        ready++;
+      }
+    }
+  }
+  return ready;
+}
+
 static uint64
-poll_wait(uint64 address,uint64 count,uint64 timeaddr,uint64 maskaddr,uint64 masksize)
+poll_wait(uint64 address,uint64 count,uint64 timeaddr,uint64 maskaddr,uint64 masksize,
+          const uint64 *setaddr)
 {
   // Check the complete register value before narrowing or multiplying.
   if (count > NOFILE) return -22;
-  uint64 bytes = count * sizeof(struct linux_pollfd);
-  if (bytes && address > ~0UL - bytes) return -14;
+  uint64 bytes = setaddr ? ((count + 63) / 64) * sizeof(uint64) :
+                          count * sizeof(struct linux_pollfd);
+  if (!setaddr && bytes && address > ~0UL - bytes) return -14;
+  if (setaddr && bytes)
+    for (int i = 0; i < 3; i++)
+      if (setaddr[i] && setaddr[i] > ~0UL - bytes) return -14;
 
   struct proc *p = myproc();
   struct linux_wait_restart *saved = &p->wait_restart;
@@ -110,7 +155,16 @@ poll_wait(uint64 address,uint64 count,uint64 timeaddr,uint64 maskaddr,uint64 mas
     if (bytes) {
       saved->buffer = kalloc();
       if (!saved->buffer) { result = -12; goto out; }
-      if (copyin(p->mm->root, p->mm->sz, saved->buffer, address, bytes) < 0) {
+      if (setaddr) {
+        struct select_bits *sets = saved->buffer;
+        memset(sets, 0, sizeof(*sets));
+        for (int i = 0; i < 3; i++)
+          if (setaddr[i] && copyin(p->mm->root, p->mm->sz, (char *)sets->input[i],
+                                  setaddr[i], bytes) < 0) {
+            result = -14;
+            goto out;
+          }
+      } else if (copyin(p->mm->root, p->mm->sz, saved->buffer, address, bytes) < 0) {
         result = -14;
         goto out;
       }
@@ -121,7 +175,8 @@ poll_wait(uint64 address,uint64 count,uint64 timeaddr,uint64 maskaddr,uint64 mas
   fds = saved->buffer;
 
   for (;;) {
-    result = poll_scan(p, fds, (uint)count);
+    result = setaddr ? select_scan(p, saved->buffer, (uint)count) :
+                       poll_scan(p, fds, (uint)count);
     if (result || (timeaddr && !poll_time_left(start, &requested, &left)))
       break;
     result = linux_signal_wait_interrupt(p);
@@ -171,7 +226,18 @@ poll_wait(uint64 address,uint64 count,uint64 timeaddr,uint64 maskaddr,uint64 mas
 
   // Preserve every input slot, including negative and duplicate descriptors.
   // Only revents is an output; a bad slot is POLLNVAL, a bad array is EFAULT.
-  for (uint i = 0; i < count; i++) {
+  if (setaddr) {
+    // Inputs were snapshotted before any write. Aliased sets therefore have
+    // Linux's read/write/except copyout order; errors/EINTR leave them alone.
+    struct select_bits *sets = saved->buffer;
+    if (result >= 0 && bytes)
+      for (int i = 0; i < 3; i++)
+        if (setaddr[i] && copyout(p->mm->root, p->mm->sz, setaddr[i],
+                                 (char *)sets->output[i], bytes) < 0) {
+          result = -14;
+          break;
+        }
+  } else for (uint i = 0; i < count; i++) {
     uint64 dest = address + i * sizeof(*fds) +
                   __builtin_offsetof(struct linux_pollfd, revents);
     if (copyout(p->mm->root, p->mm->sz, dest, (char *)&fds[i].revents,
@@ -204,19 +270,20 @@ uint64 sys_linux_ppoll(void)
   uint64 address,count,timeaddr,maskaddr,masksize;
   argaddr(0,&address);argaddr(1,&count);argaddr(2,&timeaddr);
   argaddr(3,&maskaddr);argaddr(4,&masksize);
-  return poll_wait(address,count,timeaddr,maskaddr,masksize);
+  return poll_wait(address,count,timeaddr,maskaddr,masksize,0);
 }
 
-// iozone's select(0,...,&nap_time) is a timed signal wait. Reuse ppoll's
-// actual deadline/mask/quiescence protocol; descriptor sets remain unsupported.
+// The Linux fd table is fixed at NOFILE. As with max_fds in Linux select,
+// higher nfds is clipped to allocated table capacity, not the soft rlimit.
 uint64 sys_linux_pselect6(void)
 {
-  int nfds;uint64 timeaddr,maskarg,mask[2]={0};
+  int nfds;uint64 timeaddr,maskarg,mask[2]={0},sets[3];
   argint(0,&nfds);argaddr(4,&timeaddr);argaddr(5,&maskarg);
   if(nfds<0)return -22;
-  if(nfds)return -95;
+  if(nfds>NOFILE)nfds=NOFILE;
+  for(int i=0;i<3;i++)argaddr(i+1,&sets[i]);
   struct proc *p=myproc();
   if(!p->wait_restart.active && maskarg &&
      copyin(p->mm->root,p->mm->sz,(char *)mask,maskarg,sizeof(mask))<0)return -14;
-  return poll_wait(0,0,timeaddr,mask[0],mask[1]);
+  return poll_wait(0,nfds,timeaddr,mask[0],mask[1],sets);
 }
