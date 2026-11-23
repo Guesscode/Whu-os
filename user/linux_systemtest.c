@@ -63,6 +63,7 @@ static void print(const char *s) { call(64,1,(word)s,length(s),0,0,0); }
 static void __attribute__((noreturn)) quit(int status)
 { call(94,status,0,0,0,0,0);for(;;){} }
 static long own,child;
+static long expected_pgid,expected_sid;
 static const char *group="entry";
 static const char *executable;
 static char own_path[64],own_number[24],expected_comm[16];
@@ -140,7 +141,8 @@ static struct process_stat process(long pid)
 static void valid_process(const struct process_stat *p,long pid,long ppid)
 {
   CHECK(p->pid==pid && p->field[4]==ppid && same(p->comm,expected_comm));
-  CHECK(p->field[5]==0 && p->field[6]==0 && p->field[7]==0 && p->field[8]==-1);
+  CHECK(p->field[5]==expected_pgid && p->field[6]==expected_sid &&
+        p->field[7]==0 && p->field[8]==-1);
   CHECK(p->field[14]>=0 && p->field[15]>=0 && p->field[18]==20 &&
         p->field[19]==0 && p->field[20]==1);
   CHECK(p->field[22]>=0 && (word)p->field[22]<=elapsed_ns()/10000000UL);
@@ -398,6 +400,9 @@ static void readonly_tests(void)
 void __attribute__((noreturn)) system_entry(word *stack)
 {
   CHECK(stack[0]==1);own=call(172,0,0,0,0,0,0);CHECK(own>0);
+  struct process_stat inherited=process(call(173,0,0,0,0,0,0));
+  expected_pgid=inherited.field[5];expected_sid=inherited.field[6];
+  CHECK(expected_pgid>0 && expected_sid>0);
   decimal(own_number,own);proc_path(own_path,own,"/stat");
   executable=(char *)stack[1];
   const char *name=executable;for(const char *p=name;*p;p++)if(*p=='/')name=p+1;

@@ -5,7 +5,7 @@
 struct file;
 
 struct linux_process_info {
-  int pid, ppid;
+  int pid, ppid, pgid, sid;
   uint num_threads;
   char state, name[16];
   uint64 user_ticks, system_ticks, child_user_ticks, child_system_ticks;

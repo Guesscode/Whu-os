@@ -261,11 +261,12 @@ proc_stat_text(char *data, const struct linux_process_info *p)
   text_string(&b, p->name);
   text_string(&b, ") ");
   text_char(&b, p->state);
-  // The supported stat record ends at field 24 (RSS). There is no process
-  // group/session/controlling-tty or fault-accounting model; those fields are
-  // zero. A task has one thread and fixed default scheduling priority/nice.
+  // Record ends at field 24. No controlling tty or fault accounting;
+  // process group/session identities come from the actual task group.
   uint64 fields[21] = {0}; // fields 4 through 24
   fields[0] = p->ppid;
+  fields[1] = p->pgid;
+  fields[2] = p->sid;
   fields[10] = p->user_ticks * 10; // native 10 Hz ticks -> Linux USER_HZ 100
   fields[11] = p->system_ticks * 10;
   fields[12] = p->child_user_ticks * 10;

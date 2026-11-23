@@ -127,3 +127,5 @@
 #define LINUX_SYS_getsockopt 209
 #define LINUX_SYS_shutdown 210
 #define LINUX_SYS_accept4 242
+
+#define LINUX_SYS_setsid 157

@@ -134,6 +134,12 @@ sys_linux_gettid(void)
 }
 
 uint64
+sys_linux_setsid(void)
+{
+  return proc_new_session();
+}
+
+uint64
 sys_linux_getppid(void)
 {
   return proc_parent_tgid(myproc());
