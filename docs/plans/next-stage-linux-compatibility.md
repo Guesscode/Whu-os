@@ -49,7 +49,7 @@ B0/B1可与P3并行；线程功能用现有后端独立回归，不等lwext4。B
 | P3.1：最小REQUEUE（本批已完成） | 复用D的3/131、key/计数、原子wake+迁移及引用/原期限合同，不重复实现；CMP/PI等仍未支持 | 公共/生命周期、原cond/cond_smasher及完整平台约定验收已完成，见E73；后续扩展须有新真实消费者与独立范围 |
 | P3.2：99/100 robust（内核已交付） | 实现注册、注销、查询及访问检查；按LP64用户结构读取有符号offset、pending和链表 | 有界用户遍历，坏指针/循环不阻断退出；OWNER_DIED与唤醒正确；robust先于clear-TID；fork/exec/reset及失败路径有证据 |
 | P3.3：取消32/33（内核已交付） | 依据原musl/glibc路径接入所需内部信号、定向发送及真实handler；保留SI_TKILL/发送者TGID | cancel/detach/once与普通信号、STOP/exec、阻塞及清理交错通过；不扩大为完整实时信号排队；原盘缺libgcc_s等资源问题单列 |
-| P3.4：TLS与四组合收口（原身份验收未完成） | 回归RV/LA各自参数槽、TLS/TP、4字节TID、FP/信号帧及join所需退出顺序 | 原static107/dynamic110四组合逐身份完整运行；TLS、join、mutex、cond、sem、robust、cancel按原断言逐项记账，未通过项有真实分类 |
+| P3.4：TLS与四组合收口（内核已完成，原身份验收未完成） | 回归RV/LA各自参数槽、TLS/TP、4字节TID、FP/信号帧及join所需退出顺序 | 原static107/dynamic110四组合逐身份完整运行；TLS、join、mutex、cond、sem、robust、cancel按原断言逐项记账，未通过项有真实分类 |
 
 P3初始切片的持久等待节点及原期限协议必须延续：EQ513/STOP不得丢WAKE、到期或REQUEUE结果。
 WAKE/退出清理不得因获取旧mm的可睡眠VM事务而与exec等待peer形成环；引用释放保持在允许睡眠的锁外。
@@ -364,6 +364,77 @@ E76完整平台792/868、四个P3原FAIL及其他72个非P3失败均保留，本
 本方案扩大到用户态运行库修复，依据本轮最初的范围要求及本计划第12节的既定边界，须先确认再实施。
 若坚持原盘、原ELF及原身份全部不变，当前没有已证明可行且正确的内核修复能闭合这四项；应保留外部库问题。
 P4/libcbench、lwext4公共接线与socket分别属于下一阶段，不因“继续P3”自动启动。
+
+### 13.3 已批准的交付划分与内核子阶段收口
+
+2026-11-19已明确批准“分开交付，收口内核子阶段”。按此决定，状态分别维护：
+
+| 交付项 | 状态 | 范围与证据 |
+| --- | --- | --- |
+| P3内核功能子阶段 | 已完成 | WAIT/WAKE/BITSET与最小REQUEUE、clear-TID、非PI robust、内部32/33、TLS及必要映射/展开资源；E76规定回归、E77发布绑定与E78因果取证共同支持 |
+| 原glibc取消点符合性 | 未完成 | 原库零TID join分支对应上游BZ33717；RV/LA static/dynamic共四项FAIL保留 |
+| P3原线程身份验收 | 未完成 | 保持全部原断言及分母，不把上述四项改为PASS；最新完整libctest仍792/868 |
+
+内核子阶段收口不等于原身份全过或完整libctest通过。本次只登记交付状态，不改内核、原盘、
+原ELF、脚本或原5秒期限，不安装新版glibc，不新增官方通过数；原总门槛与未满足状态保留。
+E76覆盖双架构规定专项、生命周期、公开入口19/19和完整平台；E77绑定发布树及独立分段验证；
+E78补四份原代码、上游缺陷与12条私有因果观察。它们各自绑定原快照，本次文档登记不冒充新客体实跑。
+
+续接时先复核本节交付划分及测试表：原库符合性事项继续单列，任何替换原库、修改静态ELF或
+验收口径变更都须另行审阅。本次P3收口未自动授权后续阶段；P4、lwext4和当前网络的实际授权见各自后续计划。
+
+#### 13.3.1 四份原ELF的真实指令
+
+本批重新读取原static ELF及与原dynamic入口配套的libc，核对SHA并用LLVM18.1.3作只读反汇编。
+它不是新编译程序或QEMU运行。四份代码都先读目标四字节TID，仅非零时跳到可取消futex等待：
+
+| 架构/形式 | 读取TID | 条件分支 | 可取消等待调用点 |
+| --- | --- | --- | --- |
+| RV static | `0x4d620` | `0x4d62c` | `0x4d612` |
+| RV dynamic libc | `0x68ada` | `0x68ae6` | `0x68acc` |
+| LA static | `0x120051524` | `0x120051530` | `0x120051514` |
+| LA dynamic libc | `0x7fbf8` | `0x7fc04` | `0x7fbe8` |
+
+零TID分支未执行主动取消检查。准确边界是“跳过可取消等待”，并非整个join绝不调用内核；
+清理、释放线程对象可能使用其他普通系统调用。这些调用不是可由内核替代的用户态取消点检查。
+原四身份的Linux-user9.2.1参考复现仍保留，不计WHU通过，不修改clear-TID时序迫使用例走慢路。
+
+#### 13.3.2 私有因果对照（已完成，非官方成绩）
+
+新增独立诊断C源码只保存在本批证据目录，使用规定Docker的Linux GCC编译，运行时明确装载
+原盘glibc和已审阅的真实展开库。仅在私有构建副本增加诊断程序、安装规则及父进程库路径，不改产品内核、
+官方盘、原ELF、原脚本或原5秒预算。复用兼容空闲容器，四组独立snapshot覆盖RV/LA各1/4CPU。
+
+三个场景都先禁用目标线程的取消，登记取消请求后再开放，记录真实线程退出值及执行序号：
+
+- 非阻塞join：先通过真实get_robust_list的ESRCH确认辅助task已回收，不靠延迟或猜测强制零TID条件。
+- 显式取消检查：相同已回收辅助task，在join之前调用真实pthread_testcancel。
+- 阻塞join：辅助task保持等待，让目标线程进入正常的可取消futex等待，取消后再正常释放辅助task。
+
+诊断只验证机制与库行为的因果关系，normal结果不能算取消通过，任何API错误或未知结果都保留。
+原四个FAIL、868分母和完整P3原身份门槛保持。结果和输入/命令统一在
+`logs/run/p3-join-boundary-nhxwzesk/`，最终汇总为`verification.json`，有效客体记录为`results3/verification.json`。
+
+双架构各1/4CPU共四启动、12条观察均符合以下真实结果：
+
+| 场景 | 辅助task已回收 | 被取消线程退出值 | 执行序号 |
+| --- | --- | --- | --- |
+| 非阻塞join | 是，由100返回ESRCH确认 | normal | 2 |
+| join前显式pthread_testcancel | 是 | PTHREAD_CANCELED | 1 |
+| 辅助task保持阻塞的join路径 | 否 | PTHREAD_CANCELED | 1 |
+
+这支持取消状态、真实展开和正常可取消等待路径已经可用，差异位于原glibc的零TID分支；
+阻塞场景表示进入可取消等待代码路径，不声称pending取消一定已经发出内核futex等待。
+所有官方盘前后SHA一致，产品373文件/mode零漂移，未重跑完整平台或增加官方通过数。
+首次私有构建误用裸机CC、第二次探针入口误用直接exec装载器的失败分别保留于`results/`、`results2/`；
+有效第三次使用Linux GCC、真实PT_INTERP及原盘库，不扩大产品exec契约。
+
+上游[glibc BZ33717原报告](https://sourceware.org/pipermail/glibc-bugs/2025-December/060586.html)
+明确记录已退出线程的零TID分支跳过取消检查，[修复通知](https://sourceware.org/pipermail/glibc-bugs/2025-December/060605.html)
+注明在glibc2.43修复。当前原盘运行库分别为RV Ubuntu glibc2.35、LA glibc2.38，SHA与既有原ELF参考绑定。
+这与本批四份指令及因果对照相符；未安装新版glibc，外部修复不计WHU成绩。
+原static ELF已把旧join代码编入自身，替换共享展开库或单独升级DSO都不能修正其中的该分支。
+
 
 ## 14. P4规划：先诊断libcbench，再补真实缺口
 
