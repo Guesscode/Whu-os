@@ -212,3 +212,18 @@ WSL 如果默认 `docker` 不可用，要先按本机情况设置 `DOCKER_BIN`�
 `xv6-ro-build-switch-test.sh` 把原 `kernel/ext4_probe.o` 检查位置改为
 `build/riscv-qemu/kernel/ext4_probe.o`，继续检查故障注入开关切换是否残留。
 文件路径改对只说明脚本能指向新产物；当前验收未把这个专项单独列为通过项。
+
+## 11. 从上游脚本到客体里的一次测量
+
+以 lmbench 为例，`testsuits/current/source/scripts/lmbench/lmbench_testcode.sh` 给出的第一条命令是 `./lmbench_all lat_syscall -P 1 null`。选 RISC-V 盘时，`/musl/lmbench_all` 和 `/glibc/lmbench_all` 是盘里的两个可执行文件。宿主 Docker 提供编译器和 QEMU，QEMU 启动当前项目的内核，客体再从只读测试盘取程序。复现一次结果要同时记录内核提交、测试盘摘要、libc 和串口输出。
+
+可以先用一个用例检查这条路径：
+
+```sh
+bash scripts/boot/setup-test-environment.sh
+bash scripts/boot/docker-smoke.sh riscv-qemu --cpus 1 --memory 1G \
+  --disk testsuits/current/images/sdcard-rv.img \
+  --commands 'linux_run /musl/lmbench_all lat_syscall -P 1 null'
+```
+
+`linux_run` 报告子进程退出状态。要判断 lmbench 是否产出了评分输入，还要在同一轮的 `guest/guest.log` 里找到带数值和单位的 `Simple syscall` 行。LTP 则应核对原程序的结果行，例如 `getpid01` 的 `TPASS`。只看到可执行文件，或者只看到退出码 0，都不足以记录一次通过。版本选择与归档位置见[测试资源清单](../spec/test-inventory.md)。

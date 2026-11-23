@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
 # Reproduce the submission contract from a source-only, hidden-file-free snapshot.
 set -euo pipefail
-if [[ $# != 2 ]]; then
-  echo "用法: $0 <RV官方盘> <LA官方盘>" >&2; exit 2
-fi
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+if [[ $# == 0 ]]; then
+  images=${WHU_TESTSUITS_DIR:-$root/testsuits}/current/images
+  set -- "$images/sdcard-rv.img" "$images/sdcard-la.img"
+  if [[ ! -r $1 || ! -r $2 ]]; then
+    echo "请先运行 bash scripts/boot/setup-test-environment.sh 安装官方测试盘" >&2
+    exit 2
+  fi
+elif [[ $# != 2 ]]; then
+  echo "用法: $0 [<RV官方盘> <LA官方盘>]" >&2
+  exit 2
+fi
 if [[ -n ${DOCKER_REUSE_CONTAINER:-} ]]; then
   exec python3 "$root/scripts/boot/docker-validation-reuse.py" submission "$@"
 fi

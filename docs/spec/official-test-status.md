@@ -52,6 +52,8 @@ RV=RISC-V，LA=LoongArch。每个组合为一架构×一libc，各套件单位�
 | cyclictest / 4场景+hackbench | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | LTP / musl2820、glibc2840候选普通文件 | 未运行 | 未运行 | 未运行 | 未运行 | 候选含辅助程序，非有效用例分母 |
 
+**2026-11-23 环境切换抽查。** 内核 `2d69ea4` 在 QEMU 9.2.1 上用两张官方原盘启动（1 CPU、1 GiB）。RV、LA 各自的 musl、glibc 都执行了 lmbench 的第一条 `lat_syscall -P 1 null`，均退出 0，串口均缺少 `Simple syscall` 计时行。LTP 的 `getpid01` 在准备可写 `/tmp`、对应库路径及 musl 解释器后，四组合均在初始化时打印 `TBROK: chown(...) failed: ENOSYS (38)`，退出 2，用例主体尚未执行。待 A 接入公共 Linux `fchownat`（54）及其权限、属主语义后，B 用同一原盘复测。lmbench 缺计时的原因待定位。这次只抽查两个程序，表中整组记录及线上成绩沿用上一次完整回执。本机串口和命令在 `testsuits/current/evidence/2026-11-23-kernel-2d69ea4/`，环境版本见[测试资源清单](test-inventory.md)。
+
 本次文件整合固定快照QEMU9平台两架构均1CPU/1GiB，
 官方盘x0/原生辅助盘x1、无输入执行后关机。不同轮不拼成最好成绩。
 原shell/launcher0及harness通过不等于功能通过；本轮严格CLI保留1。

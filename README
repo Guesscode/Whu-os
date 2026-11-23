@@ -82,19 +82,19 @@ bash scripts/firmware-entry-test.sh
 bash scripts/boot/docker-smoke.sh riscv-qemu --cpus 4 --bootargs boot.selftest=services
 bash scripts/boot/docker-smoke.sh loongarch-qemu --cpus 4 --bootargs boot.selftest=services
 
+# 安装固定版本的官方初赛源码和双架构测试盘
+bash scripts/boot/setup-test-environment.sh
+
 # 官方 basic（磁盘只读，按项独立运行）
-bash scripts/boot/docker-basic.sh riscv-qemu images/oscomp-preliminary-riscv64.img
-bash scripts/boot/docker-basic.sh loongarch-qemu images/oscomp-preliminary-loongarch64.img
+bash scripts/boot/docker-basic.sh riscv-qemu testsuits/current/images/sdcard-rv.img
+bash scripts/boot/docker-basic.sh loongarch-qemu testsuits/current/images/sdcard-la.img
 
 # 平台提交链路：make all、官方磁盘顺序、无输入自动运行、自然关机
-bash scripts/boot/docker-submission.sh images/oscomp-preliminary-riscv64.img \
-  images/oscomp-preliminary-loongarch64.img
+bash scripts/boot/docker-submission.sh
 ```
 
-LoongArch 初赛资源使用 `images/oscomp-preliminary-loongarch64.img`，基线副本
-可放在 `images/bak/`。镜像被 Git 忽略，新克隆需单独从官方来源准备。下载地址、
-大小、SHA-256 与只读核验命令见 `docs/spec/test-inventory.md`；不得用其他年份
-的镜像静默替代。
+默认环境使用 oscomp/testsuits-for-oskernel 的 pre-2025 源码和 pre-20250615 发布盘。
+固定提交、校验值、旧环境归档及多工作树用法见 docs/spec/test-inventory.md。
 
 Docker 脚本从当前源码建立私有快照，在镜像内使用固定工具链和 QEMU。官方盘
 同时以只读卷和 QEMU snapshot 打开，并核对运行前后散列；原生盘也使用 snapshot。

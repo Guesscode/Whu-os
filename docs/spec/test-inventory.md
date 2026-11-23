@@ -8,6 +8,21 @@
 12 组官方测试的内容、原理、内核能力要求及开发优先级见
 [官方测试要求分析](official-test-requirements.md)，其中包含 basic 32 项逐项说明。
 
+## 安装当前测试环境
+
+日常初赛回归使用 [oscomp/testsuits-for-oskernel 的固定提交](https://github.com/oscomp/testsuits-for-oskernel/tree/8b58dd16d26d30f7c74d48d5832d870d3051b703)（`pre-2025`）。lmbench 和 LTP 的原入口分别在源码的 `scripts/lmbench/` 和 `scripts/ltp/`。双架构测试盘来自同仓库的 [pre-20250615 发布页](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615)。上游默认分支 [final-2026](https://github.com/oscomp/testsuits-for-oskernel/tree/b5ec6ef8497e1818cbdec3b54bb722f036e57972) 对应 CAgent 和 BuildStorm 决赛题。
+
+在 Linux 项目根目录执行以下命令。首次需要 git、curl、xz、flock、GNU coreutils 和至少两张 4 GiB 原盘的空间。
+
+```sh
+bash scripts/boot/setup-test-environment.sh
+bash scripts/boot/docker-submission.sh
+```
+
+安装器固定源码提交，下载时核对压缩包和原盘的 SHA-256，两张盘均通过校验后才更新 `testsuits/current`。重复运行会就地核验已有输入。源码在 `testsuits/current/source/`，原盘在 `testsuits/current/images/`。多个工作树可以将 `WHU_TESTSUITS_DIR` 设为同一个绝对路径，安装和运行共用该目录。传入两个镜像路径仍可复现指定的历史输入。
+
+2026-11-23 迁移前的本机环境收在 `testsuits/archive/2026-11-23-before-upstream/`。其中 `resources/` 保留旧盘、原压缩包和 QEMU 构建记录，两个 `reference-judge*` 目录保留旧评分器及其版本，归档内的 README 指向原始运行日志。新旧原盘摘要相同，活动目录使用独立文件。源码、镜像与运行日志保存在本机，Git 维护安装脚本和版本记录。
+
 ## 清单工具
 
 `scripts/inventory-image-cases.sh <镜像>` 使用 `debugfs` 只读提取 `/musl`、
@@ -21,15 +36,15 @@
 
 ```sh
 mkdir -p logs/run
-./scripts/basic-image-inventory.sh images/oscomp-preliminary-riscv64.img \
+./scripts/basic-image-inventory.sh testsuits/current/images/sdcard-rv.img \
   > logs/run/output_rv_basic_inventory.tsv
-./scripts/inventory-image-cases.sh images/oscomp-preliminary-riscv64.img \
+./scripts/inventory-image-cases.sh testsuits/current/images/sdcard-rv.img \
   > logs/run/output_rv_partial_inventory.tsv
 ```
 
 ## RISC-V 测试资源
 
-- 工作镜像：`images/oscomp-preliminary-riscv64.img`。
+- 工作镜像：`testsuits/current/images/sdcard-rv.img`。
 - 已核验 SHA-256：
   `95973543db6b84a9a5e70f30da466ce292867aff5b689fb14c88dc9406e378b8`。
 - `/musl`、`/glibc` 各含 32 项 basic；程序请求
@@ -43,8 +58,8 @@ mkdir -p logs/run
   已核验提交 `8b58dd16d26d30f7c74d48d5832d870d3051b703`。
 - 官方压缩包：
   <https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-la.img.xz>。
-- 工作副本：`images/oscomp-preliminary-loongarch64.img`。
-- 基线副本：`images/bak/oscomp-preliminary-loongarch64.img`。
+- 工作副本：`testsuits/current/images/sdcard-la.img`。
+- 迁移前的基线副本路径：`images/bak/oscomp-preliminary-loongarch64.img`。
 - 解压后大小：`4294967296` 字节（4 GiB）。
 
 ```text
@@ -60,12 +75,11 @@ oscomp-preliminary-loongarch64.img: 1aa79d03cf41e2a80ae4ed43771101c1e67ec8db41c3
 只读核验命令：
 
 ```sh
-sha256sum images/oscomp-preliminary-loongarch64.img \
-  images/bak/oscomp-preliminary-loongarch64.img
-e2fsck -fn images/oscomp-preliminary-loongarch64.img
-./scripts/basic-image-inventory.sh images/oscomp-preliminary-loongarch64.img \
+sha256sum testsuits/current/images/sdcard-la.img
+e2fsck -fn testsuits/current/images/sdcard-la.img
+./scripts/basic-image-inventory.sh testsuits/current/images/sdcard-la.img \
   > logs/run/output_la_basic_inventory.tsv
-./scripts/inventory-image-cases.sh images/oscomp-preliminary-loongarch64.img \
+./scripts/inventory-image-cases.sh testsuits/current/images/sdcard-la.img \
   > logs/run/output_la_partial_inventory.tsv
 ```
 
@@ -87,22 +101,22 @@ bash scripts/boot/docker-smoke.sh riscv-qemu --cpus 4 --bootargs boot.selftest=s
 bash scripts/boot/docker-smoke.sh loongarch-qemu --cpus 4 --bootargs boot.selftest=services
 
 # 官方 basic；追加 --shared 可检查同一单核客体中的连续执行
-bash scripts/boot/docker-basic.sh riscv-qemu images/oscomp-preliminary-riscv64.img
-bash scripts/boot/docker-basic.sh loongarch-qemu images/oscomp-preliminary-loongarch64.img
+bash scripts/boot/docker-basic.sh riscv-qemu testsuits/current/images/sdcard-rv.img
+bash scripts/boot/docker-basic.sh loongarch-qemu testsuits/current/images/sdcard-la.img
 
 # basic 的 mount/umount 四例专项；只看评分面证据，不要求挂载后访问挂点内文件
-bash scripts/xv6-mount-umount-test.sh images/oscomp-preliminary-riscv64.img
+bash scripts/xv6-mount-umount-test.sh testsuits/current/images/sdcard-rv.img
 
 # 原 BusyBox/Lua 脚本；另一架构使用对应 profile 和官方盘
-bash scripts/boot/docker-busybox.sh riscv-qemu images/oscomp-preliminary-riscv64.img
-bash scripts/boot/docker-lua.sh riscv-qemu images/oscomp-preliminary-riscv64.img
+bash scripts/boot/docker-busybox.sh riscv-qemu testsuits/current/images/sdcard-rv.img
+bash scripts/boot/docker-lua.sh riscv-qemu testsuits/current/images/sdcard-rv.img
 
 # 完整原 libctest：static107 + dynamic110，保留每项原 5 秒限制
-bash scripts/boot/docker-libctest.sh riscv-qemu images/oscomp-preliminary-riscv64.img --full
-bash scripts/boot/docker-libctest.sh loongarch-qemu images/oscomp-preliminary-loongarch64.img --full
+bash scripts/boot/docker-libctest.sh riscv-qemu testsuits/current/images/sdcard-rv.img --full
+bash scripts/boot/docker-libctest.sh loongarch-qemu testsuits/current/images/sdcard-la.img --full
 
 # 从源码构建导出，按提交磁盘顺序无输入串行执行并关机
-bash scripts/boot/docker-submission.sh images/oscomp-preliminary-riscv64.img images/oscomp-preliminary-loongarch64.img
+bash scripts/boot/docker-submission.sh
 ```
 
 `docker-libctest.sh` 不加 `--full` 仍只运行原清单中的 argv/clock_gettime/env/fdopen/string
