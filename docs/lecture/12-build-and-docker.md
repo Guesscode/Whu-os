@@ -227,3 +227,5 @@ bash scripts/boot/docker-smoke.sh riscv-qemu --cpus 1 --memory 1G \
 ```
 
 `linux_run` 报告子进程退出状态。要判断 lmbench 是否产出了评分输入，还要在同一轮的 `guest/guest.log` 里找到带数值和单位的 `Simple syscall` 行。LTP 则应核对原程序的结果行，例如 `getpid01` 的 `TPASS`。只看到可执行文件，或者只看到退出码 0，都不足以记录一次通过。版本选择与归档位置见[测试资源清单](../spec/test-inventory.md)。
+
+在 `58befd5` 的八次独立启动中，两种架构、两种 libc 都复现了相同现象。读 lmbench 源码可以看到，`lat_syscall.c` 的 `null` 分支在测量后调用 `micro()`；`lib_timing.c` 的 `micro()` 遇到零耗时会直接返回，否则向计时输出流（默认 stderr）写一行。要定位本轮的缺行，仍需核对实际计时值和 stderr 去向。LTP 的串口给出了更明确的执行位置：测试框架创建临时目录后调用 `chown`，系统调用 54 返回 `ENOSYS`，框架随即以 `TBROK` 退出。此时 `getpid01` 还没执行到检查进程号的断言。
