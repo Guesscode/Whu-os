@@ -24,11 +24,98 @@ static struct {
   } page[SHARED_PAGES];
 } shared;
 
+// The official lower volume is immutable for this boot. Each occupied entry
+// owns its allocation and an OFD identity pin; refs count staged/live PTEs.
+// Serialize cold reads with a sleep lock, never a PT/cache spinlock. Native
+// writable pages keep their existing inode lock and writeback protocol.
+static struct {
+  struct sleeplock lock;
+  uint pages; // atomic snapshot for non-sleeping /proc statistics
+  struct ro_shared_page {
+    struct file *file;
+    uint64 offset;
+    uint refs;
+    char *data;
+  } page[SHARED_PAGES];
+} ro_shared;
+
 void
 linux_mmap_init(void)
 {
   initlock(&shared.lock, "mmap index");
+  initsleeplock(&ro_shared.lock, "readonly shared pages");
   linux_shm_init();
+}
+
+static int
+same_ro_file(struct file *a, struct file *b)
+{
+  return a->ext4_volume.read == b->ext4_volume.read &&
+    a->ext4_volume.ctx == b->ext4_volume.ctx &&
+    a->ext4_volume.capacity == b->ext4_volume.capacity &&
+    !memcmp(a->ext4_volume.geometry.uuid, b->ext4_volume.geometry.uuid, 16) &&
+    a->ext4_inode.number == b->ext4_inode.number;
+}
+
+static char *
+ro_shared_get(struct file *f, uint64 off, char *scratch, int *error)
+{
+  struct ro_shared_page *free = 0;
+  acquiresleep(&ro_shared.lock);
+  for (uint i = 0; i < SHARED_PAGES; i++) {
+    struct ro_shared_page *s = &ro_shared.page[i];
+    if (!s->file) { if (!free) free = s; continue; }
+    if (s->offset == off && same_ro_file(s->file, f)) {
+      if (!s->data || !s->refs) panic("readonly shared reference");
+      s->refs++;
+      char *data = s->data;
+      releasesleep(&ro_shared.lock);
+      return data;
+    }
+  }
+  // Fork can only retain a source page already pinned by its parent PTE.
+  if (!scratch) panic("readonly fork missing source");
+  char *page = free ? kalloc() : 0;
+  if (!page) { *error = -12; goto done; }
+  memset(page, 0, PGSIZE);
+  uint64 left = f->ext4_inode.size - off;
+  uint n = left > PGSIZE ? PGSIZE : left, actual = 0;
+  int rc = ext4_ro_pread(&f->ext4_volume, &f->ext4_inode, off,
+                        page, n, scratch, &actual);
+  if (rc || actual != n) {
+    *error = rc == EXT4_RO_UNSUPPORTED ? -95 : -5;
+    kfree(page); page = 0;
+    goto done;
+  }
+  *free = (struct ro_shared_page){.file=filedup(f), .offset=off,
+                                 .refs=1, .data=page};
+  __atomic_fetch_add(&ro_shared.pages, 1, __ATOMIC_RELEASE);
+done:
+  releasesleep(&ro_shared.lock);
+  return page;
+}
+
+static void
+ro_shared_put(struct file *f, uint64 off)
+{
+  char *page = 0;
+  struct file *pin = 0;
+  acquiresleep(&ro_shared.lock);
+  struct ro_shared_page *found = 0;
+  for (uint i = 0; i < SHARED_PAGES; i++) {
+    struct ro_shared_page *s = &ro_shared.page[i];
+    if (s->file && s->offset == off && same_ro_file(s->file, f)) { found = s; break; }
+  }
+  if (!found || !found->refs) panic("readonly shared put");
+  if (!--found->refs) {
+    page = found->data; pin = found->file;
+    memset(found, 0, sizeof(*found));
+    __atomic_fetch_sub(&ro_shared.pages, 1, __ATOMIC_RELEASE);
+  }
+  releasesleep(&ro_shared.lock);
+  // The caller has detached the PTE and completed its TLB acknowledgement.
+  // Final file put stays outside the cache lock as well as outside PT.
+  if (page) { kfree(page); fileclose(pin); }
 }
 
 // All callers hold ip->lock. It stabilizes same-inode entries after the
@@ -119,6 +206,25 @@ shared_put(struct inode *ip, uint off)
   memset(s, 0, sizeof(*s));
   release(&shared.lock);
   kfree(data);
+}
+
+static char *
+file_shared_get(struct file *f, uint64 off, int writable, char *scratch, int *error)
+{
+  if (f->type == FD_EXT4) return ro_shared_get(f, off, scratch, error);
+  if (f->type != FD_INODE) panic("unsupported shared source");
+  ilock(f->ip);
+  char *page = shared_get(f->ip, off, writable);
+  iunlock(f->ip);
+  return page;
+}
+
+static void
+file_shared_put(struct file *f, uint64 off)
+{
+  if (f->type == FD_EXT4) { ro_shared_put(f, off); return; }
+  if (f->type != FD_INODE) panic("unsupported shared release");
+  ilock(f->ip); shared_put(f->ip, off); iunlock(f->ip);
 }
 
 // The caller retains an inode reference and holds no inode/VM/PT lock. An
@@ -268,18 +374,15 @@ flush_range(struct linux_vma *v, uint64 start, uint64 end)
   return 0;
 }
 
+static void release_shared(struct linux_vma *, uint64, uint64);
+
 static void
 remove_pages(pagetable_t root, struct linux_vma *v, uint64 lo, uint64 hi)
 {
   int shared_file = v->file && v->flags == LINUX_MAP_SHARED;
   uvmunmap(root, lo, (hi - lo) / PGSIZE, !shared_file && !v->shm);
   // uvmunmap has completed TLB invalidation; the last reference may now free.
-  if (shared_file) {
-    ilock(v->file->ip);
-    for (uint64 a = lo; a < hi; a += PGSIZE)
-      shared_put(v->file->ip, v->offset + a - v->start);
-    iunlock(v->file->ip);
-  }
+  if (shared_file) release_shared(v, lo, hi);
 }
 
 static struct linux_vma *
@@ -479,9 +582,7 @@ populate(pagetable_t root, struct linux_vma *v, uint64 *prepared)
     char *page;
     if(v->shm)page=linux_shm_page(v->shm,off);
     else if (f && v->flags == LINUX_MAP_SHARED) {
-      ilock(f->ip);
-      page = shared_get(f->ip, off, v->prot & 2);
-      iunlock(f->ip);
+      page = file_shared_get(f, off, v->prot & 2, scratch, &result);
     } else {
       page = kalloc();
       if (page) {
@@ -515,7 +616,7 @@ populate(pagetable_t root, struct linux_vma *v, uint64 *prepared)
     if (!page) goto done;
     if (mappages(root, a, PGSIZE, (uint64)page, perm)) {
       if (f && v->flags == LINUX_MAP_SHARED) {
-        ilock(f->ip); shared_put(f->ip, off); iunlock(f->ip);
+        file_shared_put(f, off);
       } else if(!v->shm)kfree(page);
       goto done;
     }
@@ -629,6 +730,11 @@ static void
 release_shared(struct linux_vma *v,uint64 lo,uint64 hi)
 {
   if(!v->file || v->flags!=LINUX_MAP_SHARED)return;
+  if(v->file->type==FD_EXT4) {
+    for(uint64 a=lo;a<hi;a+=PGSIZE)
+      if(!file_eof_page(v,a))ro_shared_put(v->file,v->offset+a-v->start);
+    return;
+  }
   ilock(v->file->ip);
   for(uint64 a=lo;a<hi;a+=PGSIZE)
     shared_put(v->file->ip,v->offset+a-v->start);
@@ -762,7 +868,7 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
       else error=ext4_rw_mapping_pin(f,off,size,&v.rw_mapping);
     } else if(f->type==FD_EXT4) {
       if((f->ext4_inode.mode&0170000)!=0100000)error=-19;
-      else if(type!=LINUX_MAP_PRIVATE)error=-95;
+      else if(type==LINUX_MAP_SHARED && (prot&2))error=-13;
     } else {
       ilock(f->ip);
       if(f->ip->type!=T_FILE)error=-19;
@@ -1040,7 +1146,8 @@ linux_mmap_fork(struct proc *src,struct proc *dst)
       char *page;
       if(v->shm)page=linux_shm_page(v->shm,v->offset+va-v->start);
       else if(share) {
-        ilock(v->file->ip);page=shared_get(v->file->ip,v->offset+va-v->start,v->prot&2);iunlock(v->file->ip);
+        int error=-12;
+        page=file_shared_get(v->file,v->offset+va-v->start,v->prot&2,0,&error);
       } else {
         page=kalloc();
         if(page) {
@@ -1051,7 +1158,7 @@ linux_mmap_fork(struct proc *src,struct proc *dst)
       }
       if(!page)goto fail;
       if(mappages(dst->mm->root,va,PGSIZE,(uint64)page,flags)) {
-        if(share && !v->shm) {ilock(v->file->ip);shared_put(v->file->ip,v->offset+va-v->start);iunlock(v->file->ip);}
+        if(share && !v->shm)file_shared_put(v->file,v->offset+va-v->start);
         else if(!share)kfree(page);
         goto fail;
       }
@@ -1070,6 +1177,7 @@ uint linux_cached_pages(void)
   acquire(&shared.lock);
   for (uint i = 0; i < SHARED_PAGES; i++) if (shared.page[i].data) pages++;
   release(&shared.lock);
+  pages += __atomic_load_n(&ro_shared.pages, __ATOMIC_ACQUIRE);
   return pages;
 }
 

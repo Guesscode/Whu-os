@@ -5,8 +5,8 @@
 
 - 每mm最多8192个VMA。普通单次映射最多32MiB；匿名PRIVATE/NONE允许最多128MiB的非驻留保留，
   初始有权限映射的驻留页立即分配。支持匿名PRIVATE、
-  原生普通文件的 PRIVATE/SHARED，以及只读ext4普通文件的PRIVATE。
-  全局最多 128 个不同原生文件共享页（512 KiB）。阶段10新增映射已完成双架构专项、
+  原生普通文件的 PRIVATE/SHARED，以及只读ext4普通文件的PRIVATE和只读SHARED。
+  全局原生与官方只读源各有独立128页共享表（各512KiB）。阶段10新增映射已完成双架构专项、
   故障回滚及完整清单验证；libctest仍有其他失败，成绩另见阶段计划。
 - 非固定mmap地址参数仍是可忽略提示；MAP_FIXED限mmap arena内真实替换。
   PROT_NONE和含R的1/3/5/7保护可用；不支持仅写/仅执行保护、
@@ -105,8 +105,9 @@ EACCES，非法 fd 返回 EBADF。目录、设备和管道返回ENODEV；FAT/pro
 源码展开库仍是普通native文件，不享有特殊EOF规则。资源构建器按真实LOAD跨度在ELF末尾
 必要补零，使原文件页数覆盖加载器的首次预留映射；PHT、LOAD/ALLOC和CFI原字节保持，
 不修改这里的native越EOF拒绝或ext4空洞合同，也不按库路径更改内核行为。
-ext4只支持PRIVATE，持有真实file引用，使用ext4_ro_pread按显式偏移读取，不改fd偏移、
-不写官方盘；ext4 SHARED返回EOPNOTSUPP。EOF末页剩余字节清零且不扩文件，
+官方只读ext4支持PRIVATE及NONE/R/RX的SHARED，持有真实file引用，
+使用ext4_ro_pread按显式偏移读取，不改fd偏移、不写官方盘。SHARED写权限及升W返回EACCES；
+可写ext4后端的SHARED仍返回EOPNOTSUPP。EOF末页剩余字节清零且不扩文件，
 其后整页仅保留VMA、不分配PTE，允许原loader作占位及固定重映射。
 访问先检查VMA保护，不许可为SIGSEGV/ACCERR；许可但位于EOF后整页为SIGBUS/ADRERR。
 copyin/out/instr对该洞返回EFAULT，不替用户态产生SIGBUS。
@@ -115,9 +116,17 @@ VMA 独立持有 file 引用。fd 关闭和 unlink 不使映射失效；最后 V
 才归还对应引用。存在 PRIVATE 或 SHARED 映射时，Linux O_TRUNC 返回 EBUSY，
 原生 O_TRUNC 返回 -1；这是明确边界，不支持映射中截断。ext4本身只读，不存在映射中截断。
 
-同 inode、同页偏移的 SHARED 映射共享一个物理页，包括 fork 后的映射。
+同文件身份、同页偏移的SHARED映射共享一个物理页，包括独立open、独立mm及fork后的映射。
+官方不可变只读卷以read回调、ctx、capacity、UUID及inode号标识文件；此身份只承诺当前boot的
+固定lower卷，不提供热换盘或可写卷缓存一致性。官方盘由`virtio_ro`持有，
+[辅助盘raw接口](../../kernel/disk.h)不开放官方盘写入。独立128项表用一把可睡眠锁串行冷读和引用操作，
+不持PT/cache spinlock进行读盘。每项另持一个file引用保护身份，每个准备中/已安装PTE持页引用；
+NONE仍持驻留帧，EOF整页洞不持缓存引用。最后PTE撤销并完成TLB确认后，锁内摘项，锁外释放页及file。
+Cached通过原子页计数读取该表，不在统计路径获取睡眠锁；计数是瞬时快照，不是可回收内存承诺。
+容量耗尽或分配失败返回ENOMEM，实际页读取失败返回EIO，未支持的盘格式返回EOPNOTSUPP；
+部分准备失败释放已取得引用，FIXED旧映射、权限与VMA保留。fork只取得父映射已持有的缓存页引用。
 PRIVATE 在 mmap 时复制当前可见内容，在 fork 时继续复制，修改不写回。
-readi 会读取共享页的最新数据，writei 会更新缓存，因此普通 read/write 和
+原生readi会读取共享页的最新数据，writei会更新原生缓存，因此普通read/write和
 exec 读取都能看到共享映射内容；不只在 syscall 外层补一个孤立缓存。
 writei 将源片段限制在单用户页内，用户复制由PT短锁保护；校验失败不回填磁盘旧数据到共享页。
 Linux write 返回已写前缀，
@@ -146,7 +155,7 @@ last时撤VMA/PTE在同一PT临界区完成。仅暂停用户态不能阻止已�
 其他独立组继续持映射；last先撤映射并完成TLB确认，再锁外释放缓存及文件引用。
 
 操作顺序：先写回→撤销 PTE→TLB gather 完成→减少共享引用→最后引用释放物理页。
-同一 inode 的 sleeplock 保护其缓存项，cache spinlock 仅短暂保护全局索引；
+原生同一inode的sleeplock保护其缓存项，cache spinlock仅短暂保护原生全局索引；
 锁序为事务→inode→cache，不允许反向等待事务。用户并发写入本身需要应用同步。
 
 测试程序：标准 Linux ELF `user/linux_vmtest.c`，原生包装器 `linux_vm` 检查
