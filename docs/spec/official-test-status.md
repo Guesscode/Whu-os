@@ -1,6 +1,6 @@
 # 官方测试集最新通过情况
 
-> 2026-11-23：LM1-A/LM2-R整合候选已完成规定验收。下表已更新为本轮393项源的完整平台结果；候选尚未提交或合入远程，见[lmbench计划第13节](../plans/lmbench-original-workload.md#lm-mainline-integration)。
+> 2026-11-23：LM1-A/LM2-R整合候选已完成规定验收。下表已更新为本轮393项源的完整平台结果；实现已分段交付，见[lmbench计划第13节](../plans/lmbench-original-workload.md#lm-mainline-integration)。
 
 维护日期：2026-11-23（Asia/Shanghai）；最新完整平台实跑为基于`ea5e8be`的LM1-A/LM2-R整合候选，原身份回归通过。源码、环境及证据见本文末节和阶段计划。libctest原FAIL和iozone原模式不支持继续保留，严格driver仍退出1。
 用户确认服务器与本地使用相同测试集；环境、源码绑定和原评分器仍需分别核对。
@@ -66,7 +66,7 @@ RV=RISC-V，LA=LoongArch。每个组合为一架构×一libc，各套件单位�
 | cyclictest / 4场景+hackbench | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | LTP / musl2820、glibc2840候选普通文件 | 未运行 | 未运行 | 未运行 | 未运行 | 候选含辅助程序，非有效用例分母 |
 
-**2026-11-23 环境切换抽查（整合前历史）。** 内核 `2d69ea4` 在 QEMU 9.2.1 上用两张官方原盘启动（1 CPU、1 GiB）。RV、LA 各自的 musl、glibc 都执行了 lmbench 的第一条 `lat_syscall -P 1 null`，均退出 0，串口均缺少 `Simple syscall` 计时行。LTP 的 `getpid01` 在准备可写 `/tmp`、对应库路径及 musl 解释器后，四组合均在初始化时打印 `TBROK: chown(...) failed: ENOSYS (38)`，退出 2，用例主体尚未执行。待 A 接入公共 Linux `fchownat`（54）及其权限、属主语义后，B 用同一原盘复测。该抽查当时未定位 lmbench 缺计时原因，只抽查两个程序，整组记录及线上成绩沿用当时完整回执。串口和命令在 `testsuits/current/evidence/2026-11-23-kernel-2d69ea4/`，环境版本见[测试资源清单](test-inventory.md)。
+**2026-11-23 环境切换抽查（整合前历史）。** 内核 `2d69ea4` 在 QEMU 9.2.1 上用两张官方原盘启动（1 CPU、1 GiB）。RV、LA 各自的 musl、glibc 都执行了 lmbench 的第一条 `lat_syscall -P 1 null`，均退出 0，串口均缺少 `Simple syscall` 计时行。LTP 的 `getpid01` 在准备可写 `/tmp`、对应库路径及 musl 解释器后，四组合均在初始化时打印 `TBROK: chown(...) failed: ENOSYS (38)`，退出 2，用例主体尚未执行。公共 Linux `fchownat`（54）及其权限、属主语义接入后，需要用同一原盘复测。该抽查当时未定位 lmbench 缺计时原因，只抽查两个程序，整组记录及线上成绩沿用当时完整回执。串口和命令在 `testsuits/current/evidence/2026-11-23-kernel-2d69ea4/`，环境版本见[测试资源清单](test-inventory.md)。
 
 **固定提交复测（`58befd5`）。** 对上述两个程序按架构和 libc 分别冷启动，共 8 次。四次 lmbench 均退出 0，均无 `Simple syscall` 计时行。四次 LTP 均在 `tst_tmpdir.c:287` 报告 `chown` 返回 `ENOSYS`，退出 2，均未到达 `getpid01` 的断言。八项结果与上次逐项一致，两张原盘的 SHA-256 在运行前后相同。命令、串口和退出码见本机 `testsuits/current/evidence/retest-58befd5/README.md`。
 
@@ -859,4 +859,4 @@ libcbench四组合各27条原输出完整，iozone各7项输出完成/1项原模
 本轮不改写历史失败或新增线上成绩，最新线上回执仍587分。
 证据根为`logs/run/lm-integration-20261123/`，含`verification.json`、`source-bindings.json`、
 `formal-results.json`、`platform-compare/`及保留失败收据的同轮审计修复。
-实现交付提交为43770d4、6a5162b，取证工具5c768bb；主目录393输入逐项内容/模式一致，不将迁入核对当作新一轮客体测试。
+实现交付提交为43770d4、6a5162b，取证工具5c768bb；393输入逐项内容/模式与已验收快照一致，该核对不计为新一轮客体测试。
