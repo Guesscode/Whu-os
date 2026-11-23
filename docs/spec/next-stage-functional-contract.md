@@ -311,31 +311,35 @@ TCP listen/connect/accept/收发/关闭、NONBLOCK、poll、信号和资源耗�
 真实工作。首批不承诺外部网络、路由或完整 socket API；具体调用按原
 functional/socket 程序取证后写入其独立规格。
 
-## B 的网络与文件后端待 A 接入项
+<a id="b-的网络与文件后端待-a-接入项"></a>
+<a id="loopback-network-contract"></a>
 
-2026-11-24补记：PR #15已重新打开，head仍为`7a15359`。本轮源码评审与后续候选见
-[网络接线计划](../plans/loopback-network-public-integration.md)，尚未在当前候选构建/运行或合并该PR。
-LM1-A整合候选已实现并验收正数fd的pselect6；待其依赖交付后，网络仅接真实filepoll后端，
-不重做该等待循环。下表的socket文件路由、随机设备、会话与定时器仍缺，旧参考成绩不计为当前通过。
+## IPv4回环公共接口（NET1/NET2验证中）
 
-**交接基线（2026-11-23）**　`xv6-test` 的 `1c01d1d` 已包含 lwext4 符号链接后端修复和构建工具修复。B 的回环网络、设备端和专项测试保存在 `7a15359`。这个提交在 RV、LA 上均因公共 fd 接口缺失而编译失败。比赛快照 `1cff28b` 可供 A 对照已运行过的接线；下表最后一项的 netperf 信号与定时器缺口在该快照上仍存在。[B 的后端源码](https://github.com/Guesscode/Whu-os/tree/7a15359ba7c7433c272ae2329f13b9d527a7f027) · [比赛快照](https://github.com/Guesscode/Whu-os/tree/1cff28baaecf77830c14f69d32942d06519cbd15)
+当前接线来源为[网络后端PR #15](https://github.com/sevailen/Whu-os/pull/15)的
+`7a15359ba7c7433c272ae2329f13b9d527a7f027`；仅取网络后端、设备和必要消费者，
+未整体覆盖参考集成快照的文件系统或pselect实现。完整范围与进度见[网络计划](../plans/loopback-network-public-integration.md)。
 
-| A 待接入的公共接口 | B 的消费者与当前缺口 | 接入后的验收 |
-| --- | --- | --- |
-| **文件描述符类型与安装** · `kernel/file.h`、`defs.h`、`sysfile.c` | B 的 `linux_socket.c` 需要 `FD_SOCKET`、`struct file.socket` 和可跨文件调用的 `int fdalloc_from(struct file *, int first, int cloexec)`。基线中该函数是 `static`。成功安装才移交文件引用，失败由调用方回收。 | RV、LA 均能编译 socket 对象。建连和 accept 后获得有效 fd，fd 用尽时正确报错并释放端点。 |
-| **文件操作与 syscall 分发** · `kernel/file.c`、`sysfile.c`、`syscall.[ch]` | 在文件层接入初始化、最后一次 close、标量及向量 I/O、poll 和 stat。保留零长度 UDP 报文。两架构分发 socket（198）、bind 至 shutdown（200–210）及 accept4（242）到 B 的处理函数。 | `linux_socktest` 验证 TCP/UDP 收发、关闭与重绑，重复建连 200 次后仍能释放端口。 |
-| **随机设备公共读取与设备号** · `kernel/linux_system.[ch]`、`file.c`、`sysfile.c` | B 已提供随机设备节点和设备表回调。A 提供 `int linux_random_read(int user, uint64 address, int count)`，复用已有随机源；允许该设备的多段 readv。在 Linux stat 中报告 null 的主次设备号 1:3、urandom 的 1:9。 | 两架构设备对象通过编译，`linux_devtest`、`linux_randomtest` 通过；原版 daemon 能打开并使用这些设备。 |
-| **描述符等待与会话** · `kernel/linux_poll.c`、`proc.[ch]`、`sysproc.c`、`linux_system.c` | 复用LM1-A已验收的pselect6位图、ppoll期限与信号掩码协议，补socket filepoll路由；不引入另一套等待循环。setsid（157）、fork继承PGID/SID及/proc字段5/6仍待实现。 | 同一 fd 同时可读可写时返回 2，选中已关闭 fd 返回 EBADF。glibc iperf3 能作为 daemon 启动，超时清理后端口可重绑。 |
-| **原版 netperf 的信号与计时** · `kernel/linux_signal.c`、定时与 syscall 分发 | glibc 安装带 `SA_INTERRUPT`（0x20000000）的 SIGALRM handler 时收到 EINVAL；musl 调用 `setitimer(ITIMER_REAL)`（103）时收到 ENOSYS。A 需核对标志位的安装与读回，以及定时、取消、fork/exec 生命周期和阻塞 I/O 期间的 SIGALRM 交付。 | 分别用原 glibc、musl 脚本复跑五个场景，核对真实吞吐或事务数、退出状态和回收结果。比赛快照首轮为 10 失败、2 超时、8 未运行。 |
+- `FD_SOCKET`的端点归OFD所有。成功安装fd才移交file引用，失败路径回收未发布端点；
+  dup、fork、共享fd表沿既有引用合同，阻塞IO临时pin，最后close在file表锁外进入后端回收。
+- 文件层接标量/向量IO、poll、stat与空路径元数据。零长度UDP写仍发布真实数据报；
+  socket inode在OFD存活时稳定，元数据句柄只保存inode值，不保存已释放端点指针。
+  seek返回ESPIPE，同步/定位IO沿非文件错误合同。CLOEXEC按槽管理、NONBLOCK按OFD共享。
+- 198、200—210、242分发13个asm-generic入口。UDP/TCP仅支持本机127/8和ANY绑定，
+  外部地址、AF_UNIX、外部网卡与完整socket API不在范围。单TCP方向最多64KiB，
+  UDP最多32包且256KiB；队满允许丢报，统计不冒充物理网络拥塞或重传。
+- 网络锁保护端点注册、队列和peer链接。睡眠释放该锁，syscall重入前释放临时OFD及向量页；
+  首次阻塞保存有限/无限等待策略，内部exec暂停保留原期限，失败exec不重置超时。
+  已完成IO前缀先返回实际字节，真实信号按EINTR/原SA_RESTART合同处理，不重复提交前缀。
+- `linux_random_read(int user,uint64 address,int count)`复用既有DTB种子的公共随机域，
+  每次后端读取至多256字节、逐页复制、错误保留已完成前缀并擦除临时输出；readv可逐段累计。278的flags与错误政策保持。
+  `/dev/urandom`只读，readv可由多个片段读取；Linux stat报告null 1:3、urandom 1:9，
+  不改变原生设备表槽号，不新增熵池或随机syscall。
+- `task_group`的PGID/SID受关系锁保护。普通fork继承、线程共享、exec保留；
+  setsid(157)拒绝现有组长，否则以真实TGID建立新身份，`/proc/PID/stat`字段5/6报告该值。
+  尚无setpgid、组等待/组kill、控制终端或完整job control，不以会话字段推定它们已具备。
 
-**构建与联调顺序。** A 在 Makefile 的 `TEST_PROGRAMS` 清单和 Linux 用户程序链接规则中接入 `linux_socktest`、`linux_netbench`。先运行双架构 socket、设备和随机源专项，再用两套原盘运行两个 libc 的网络脚本。以下为接线完成后的 RV 命令，LA 替换 profile、盘和日志目录。iperf3 的参考结果是比赛快照两轮各 24/24，集成后应在新提交上重新取证。
-
-```sh
-make -j4 build PROFILE=riscv-qemu TEST_PROGRAMS=linux_netbench
-python3 scripts/boot/netbench.py --profile riscv-qemu --disk /evaluation/sdcard-rv.img \
-  --suite iperf --repeat 2 --check-timeout-cleanup --logs logs/run/iperf-rv
-python3 scripts/boot/netbench.py --profile riscv-qemu --disk /evaluation/sdcard-rv.img \
-  --suite netperf --repeat 2 --guest-timeout 15 --logs logs/run/netperf-rv
-```
-
-**独立的文件系统接线已完成。** A 已在 `kernel/ext4_rw.[ch]`、`sysfile.c` 把可写 ext4 的 symlinkat 路由到 `whu_lwext4_symlink`，并接通不跟随最终链接的 stat、readlink、unlink 与 rename。双架构客体专项、重名/错误合同、跨启动持久化和完整平台回归，以及后续远程构建修复的产物绑定，见[文件整合计划第9节](../plans/iozone-public-integration.md)。表内网络接口仍待独立接入。[原公共接线来源](https://github.com/Guesscode/Whu-os/commit/2cc80cda112ef92af7dd102fd0eacb1c1a978aa4)
+`linux_socktest`、`linux_devtest`、`linux_randomtest`、`linux_systemtest`与私有exec矩阵验证上述边界。
+原iperf使用独立私有guest、原盘只读、明确1CPU/1GiB画像；运行器不接默认提交入口。
+NET3的SA_INTERRUPT/setitimer及netperf、NET4的默认入口仍待另审，参考成绩不计为本候选通过。
+正式原身份和断言成绩统一维护在[测试表](official-test-status.md)，源码接通不等于验收完成。

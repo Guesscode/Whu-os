@@ -253,3 +253,21 @@ EOF尾页/洞、128页耗尽与容量恢复、重复文件引用回收和双进�
 首地址/PC及变化次数；原argv、ELF、校准和次数不改。原prot最终在处理函数内退出，
 所以保护worker的故障总数比139次数多1；须同时核对原store反汇编、实际映射地址和正常退出。去探针结果与诊断证据分别保存，不作性能对比。
 具体已运行范围、失败及最终平台回归见[LM2-R阶段](../plans/lmbench-original-workload.md#lm2-r-proposal)。
+
+## 回环网络独立验证
+
+`linux_run /linux_socktest`覆盖UDP、TCP、半关闭/背压、非阻塞/超时、poll/select、
+OFD复制/关闭、fork/exec/CLOEXEC、socket stat、fd及文件表耗尽、accept坏地址和安装失败回滚，
+以及真实定向信号中断与部分IO。`linux_socktest oom`真实消耗客体内存，检查端点/UDP分配失败及恢复；
+保留一块brk清理空间，仅在已观察ENOMEM后缩回，因为既有事务式munmap仍可能需要临时内存。
+`linux_devtest`补urandom的读取边界、readv、短读/坏页及设备号；`linux_systemtest`检查继承PGID/SID。
+
+`python3 scripts/boot/network-exec-matrix.py --source <源码.tar> --output <全新父目录>/evidence`
+在已选空闲容器运行；双架构各1/4CPU，UDP/accept的ABORT就绪、原期限到期、COMMIT，
+TCP发送及WAITALL接收的部分完成/COMMIT，共40个私有切点。只在私有副本加已有exec错误/阶段钩子，
+不新增产品ABI；检查真实park、原始字节数与最终资源恢复。
+
+`netbench.py --suite iperf --repeat 2 --check-timeout-cleanup`使用原脚本及冻结输入清单，
+默认1CPU/1GiB，可显式指定`--cpus`/`--memory`。每轮核对双端正字节/速率、UDP报文与丢包，
+五路并行和反向流；额外强制超时后检查私有后代回收、TCP/UDP端口重绑及同guest再次运行。
+运行器的单调PID清理仅适用于没有其他负载的私有guest，尚未接默认提交入口。

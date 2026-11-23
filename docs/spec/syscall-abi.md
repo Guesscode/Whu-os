@@ -45,6 +45,8 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 81 | `sync` | 写回原生共享页、等待日志提交、同步活跃可写ext4缓存及辅助设备FLUSH；真实分配/I/O/能力错误继续返回，不影响原生sys_sync合同 |
 | 72 | `pselect6` | LP64 read/write/except集合、真实就绪位总数、期限/临时mask/EINTR和内部暂停；负nfds为EINVAL，按NOFILE已分配表容量裁剪，已选坏fd为EBADF。LM1-A已完成规定验收，详见下节 |
 | 82、83 | `fsync`、`fdatasync` | native先写回共享映射缓存、等待日志提交，再发送virtio FLUSH；FAT在挂载锁内FLUSH；可写ext4同步真实后端缓存和设备；未协商能力返回EOPNOTSUPP，管道返回EINVAL |
+| 157 | `setsid` | 以真实TGID创建PGID/SID，现有组长EPERM；fork继承、exec保留，尚无完整作业控制，见功能合同 |
+| 198、200—210、242 | `socket`、`bind`至`shutdown`、`accept4` | 有界IPv4本机UDP/TCP，fd/OFD、标量/向量IO、poll与stat接线；非外部网络，见[公共合同](next-stage-functional-contract.md#loopback-network-contract) |
 | 93、94 | `exit`、`exit_group` | raw exit只退当前task；exit_group固定一次组退出原因并终止全部成员，普通状态取低8位 |
 | 96、178 | `set_tid_address`、`gettid` | 登记4字节退出清零目标并返回task TID；旧mm有其他live使用者时真实清零并唤醒一个非PRIVATE futex等待者 |
 | 98 | `futex` | WAIT/WAKE与WAIT_BITSET/WAKE_BITSET、REQUEUE3/131、受限普通/原生SHARED key、原期限及clear-TID唤醒；非PI robust退出接入相同key，详见下节 |
@@ -166,7 +168,7 @@ THREAD共享；普通fork及非THREAD clone复制，包括CLONE_VM但不同组�
 
 原libctest的100KiB lowering现在真实生效，不修改runner或忽略setup诊断。
 固定只读查询属于P4之前的历史策略：默认栈扩大后继续拒绝设置会造成原runner初始化回退，
-因此以有实际消费者的最小进程组状态和exec接线替代。验收与原失败版本见P4计划和唯一测试表。
+因此以有实际消费者的最小线程组状态和exec接线替代。验收与原失败版本见P4计划和唯一测试表。
 
 ### 描述符数量限制（阶段10）
 
@@ -257,7 +259,7 @@ Linux wait4普通退出编码为exit低8位<<8，signal终止低7位为signo；�
 STOPPED与continued事件在copyout成功后消费，原生wait仍返回原xstate。
 显式SIGCHLD IGN/NOCLDWAIT使子进程退出时移交真实init reaper，原parent无可等待child；
 默认SIGCHLD忽略不会自动回收。wait_lock与proc.lock协调parent通知、状态发布和回收。
-正PID kill检查真实进程，signal0只探测；无进程返回ESRCH，PID1受保护，进程组尚不支持。
+正PID kill检查真实进程，signal0只探测；无进程返回ESRCH，PID1受保护，向进程组投递信号尚不支持。
 
 clone在子forkret首次回用户前写4字节child_tid，独立或共享mm均适用；忽略坏地址错误且保持Linux洞未映射。
 没有对应flag时忽略额外指针。parent/child TID各写4字节且地址相互独立，坏目标忽略，
@@ -464,7 +466,7 @@ PID/PPID/state来自组/任务表，VM/RSS由共享mm统一发布；观察者pin
 受PT锁保护的统计，不跨CPU扫描正在变更的PTE。exec/fork/brk/mmap/munmap等按实际
 PTLEVELS及VMA空洞重新计数；native成功非零sbrk也重新发布，VM为PGROUNDUP(sz)。
 lazy增长不增加驻留页，实际fault成功后在PT锁内增加RSS；失败及零增量sbrk不改统计。
-无POSIX作业控制进程组/session/controlling tty或fault accounting模型的字段为0，tpgid=-1；不是完整procfs。
+PGID/SID由真实线程组报告并沿fork/exec维护；controlling tty和fault accounting未支持，相关字段为0、tpgid=-1。尚无完整POSIX作业控制或procfs。
 
 `/proc/self`动态指向当前PID目录；self或本进程数字PID的exe为真实执行对象magic link。
 native inode/ext4 volume+inode由独立file引用pin住，fork继承、成功exec替换、失败保留、
@@ -501,3 +503,10 @@ P4资源续接：legacy clone的非零用户SP原样交给子任务，不在公�
 原RV musl trampoline使用低四位为8的SP，再自行恢复C调用对齐；flags/TID/TLS及用户访问检查保持原路径。
 Linux v6.6 RV/LA copy_thread的对应赋值与SHA保存在本批验证证据中；坏用户SP仍由实际用户访问触发故障，
 不伪造可访问栈。本批回归结果另见阶段计划，源码变化不代表验收已通过。
+
+### 随机设备读取
+
+`/dev/urandom`与278复用同一公共随机域；每次后端读取最多256字节。readv逐段读取，
+整次向量调用可累计超过256字节。用户复制按页保留已完成前缀，
+坏首地址EFAULT，零长度不消耗输出，临时缓冲擦除。只读打开与readv已接，Linux设备号1:9；
+null在Linux stat中为1:3，原生设备号不变。设备可读就绪不承诺新熵到达，真实种子不可用时沿原错误返回。
