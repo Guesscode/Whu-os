@@ -43,7 +43,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 48、79、88 | `faccessat`、`newfstatat`、`utimensat` | raw faccessat 旧三参 ABI；root 单用户检查、持久 mode/time、NOFOLLOW / EMPTY_PATH，见下节 |
 | 80、291 | `fstat`、`statx` | 转换原生 / ext4 元数据；`statx` 支持限定 path / fd / flags，不能外推完整身份、时间戳或文件系统能力 |
 | 81 | `sync` | 写回原生共享页、等待日志提交、同步活跃可写ext4缓存及辅助设备FLUSH；真实分配/I/O/能力错误继续返回，不影响原生sys_sync合同 |
-| 72 | `pselect6` | 当前仅nfds=0的真实定时/无限信号等待；LP64 mask描述符沿ppoll期限、临时mask、EINTR及内部暂停协议；负nfds为EINVAL，正nfds的fd集合EOPNOTSUPP |
+| 72 | `pselect6` | LP64 read/write/except集合、真实就绪位总数、期限/临时mask/EINTR和内部暂停；负nfds为EINVAL，按NOFILE已分配表容量裁剪，已选坏fd为EBADF。LM1-A已完成规定验收，详见下节 |
 | 82、83 | `fsync`、`fdatasync` | native先写回共享映射缓存、等待日志提交，再发送virtio FLUSH；FAT在挂载锁内FLUSH；可写ext4同步真实后端缓存和设备；未协商能力返回EOPNOTSUPP，管道返回EINVAL |
 | 93、94 | `exit`、`exit_group` | raw exit只退当前task；exit_group固定一次组退出原因并终止全部成员，普通状态取低8位 |
 | 96、178 | `set_tid_address`、`gettid` | 登记4字节退出清零目标并返回task TID；旧mm有其他live使用者时真实清零并唤醒一个非PRIVATE futex等待者 |
@@ -64,7 +64,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 215 | `munmap` | 解除 mmap 区域，支持部分解除及区间拆分；不解除 ELF / 堆 / 栈 |
 | 220 | `clone` | 接受CHILD_SETTID/CLEARTID、PARENT_SETTID、SETTLS、VM、FILES、FS、SIGHAND、THREAD及空sem-undo的SYSVSEM/旧DETACHED；THREAD要求SIGHAND，SIGHAND要求VM；非THREAD要求SIGCHLD，THREAD退出信号限0/10/17；非零SP原样交付，C ABI对齐由用户trampoline恢复；RV child_tid=a4/TLS=a3，LA child_tid=a3/TLS=a4 |
 | 221 | `execve` | 支持 path / argv / envp、ELF及最多4层有界shebang；保留路径/格式/权限/I/O/分配/参数错误，详见[ELF契约](linux-dynamic-elf.md#脚本与错误返回) |
-| 222 | `mmap` | 匿名PRIVATE、原生PRIVATE/SHARED、ext4 PRIVATE；支持受限MAP_FIXED、NONE及EOF洞，详见下节 |
+| 222 | `mmap` | 匿名PRIVATE、原生PRIVATE/SHARED、ext4 PRIVATE及官方只读源的只读SHARED；支持受限MAP_FIXED、NONE及EOF洞，详见下节 |
 | 226 | `mprotect` | 真实修改已有用户页的NONE/R/RW/RX/RWX，预检、共享写回、VMA拆分及架构同步；契约见[页保护](elf-and-page-protection.md) |
 | 233 | `madvise` | 仅匿名PRIVATE的DONTNEED(4)：真实回收数据页/RSS，保留VMA与权限，后续合法访问补零；其他advice及文件范围EINVAL，空洞ENOMEM；见[映射契约](linux-memory-mapping.md) |
 | 260 | `wait4` | 支持正pid/-1、WNOHANG/WUNTRACED/WCONTINUED、真实signal/stop/continue状态；不支持进程组或非空rusage |
@@ -292,7 +292,20 @@ ppoll保留重复和负fd槽，坏fd为POLLNVAL，ERR/HUP无须显式请求，�
 后端在自己的锁下检查真实状态。复用现有tick观察就绪，信号可以立即唤醒；超时比较
 硬件时钟已逝时间而非tick增量，不提前返回。临时mask在选择handler前保留，frame保存
 原mask，sigreturn恢复原mask。raw非零timeout写回剩余时间；与Linux一致，该特殊写回
-失败不覆盖原结果，pollfd输出失败仍为EFAULT。尚无select/epoll。
+失败不覆盖原结果，pollfd输出失败仍为EFAULT。尚无独立legacy select/epoll入口。
+
+pselect6(72)接受三组LP64 fd位图，负nfds为EINVAL，超过当前已分配NOFILE表容量的部分裁剪，
+不按已降低的soft rlimit裁剪。只读写`ceil(nfds/64)*8`字节；选中范围外的末字尾位清零。
+输入先完整复制到一页task私有缓冲，read/write/except按序回写，返回三集合就绪位之和，
+同fd在两组就绪时计2。有效的已选坏fd为EBADF；普通文件/管道真实filepoll决定就绪，
+EOF/HUP与ERR映射到普通读写集合，except仅PRI。输入坏页/输出坏页为EFAULT；
+输入集合可别名，全部输出基于原快照，写出顺序保持；错误/EINTR不写集合，但坏输出可有已写前缀。
+
+定时/临时mask/真实EINTR、STOP-CONT与内部EQ513仍沿上述等待协议。内部暂停不重读集合、
+timeout或mask，原期限不重置；零fd仍支持真实定时与无限信号等待。每次probe临时pin当前槽对象，
+不持spinlock跨后端调用/释放，也不跨sleep/exec暂停保存OFD引用；此时仅私有位图页由wait_reset回收。
+共享fd表并发close在下次probe可见为EBADF，原槽复用可观察新对象；不保证等待期间固定原OFD。
+LM1-A规定验收已完成，具体快照与原身份回归见[lmbench计划](../plans/lmbench-original-workload.md#lm1-a-validation)。
 
 
 ### 阶段8：普通信号同步等待
@@ -377,10 +390,16 @@ glibc线程栈的guard/mprotect仍按真实权限处理，未知flag仍拒绝。
 每mm最多8192个映射区间，普通映射立即分配；匿名PRIVATE/NONE可作有界非驻留保留，
 在堆预留区之后寻找可用空洞；`munmap` 支持
 部分解除、拆分和空洞复用，fork / exec / exit 维护其生命周期。阶段 2B 支持原生
-普通文件的私有/共享映射，全局最多128个共享页；阶段10新增只读ext4 PRIVATE、
+普通文件的私有/共享映射，全局最多128个原生共享页；阶段10新增只读ext4 PRIVATE、
 受限MAP_FIXED和兼容DENYWRITE，ext4 EOF后整页真实SIGBUS。原生文件仍拒绝超EOF映射，
 msync、映射中截断及匿名SHARED仍未支持。边界与错误码见
 [映射契约](linux-memory-mapping.md)。
+
+LM2-R支持官方不可变只读ext4的NONE/R/RX SHARED，独立128页表按固定卷身份、inode号及页偏移
+共享真实帧，覆盖独立open/mm及fork；每项file身份引用和每PTE页引用分别回收，Cached统计真实驻留页。
+写映射/升W为EACCES，容量/分配失败为ENOMEM，读失败为EIO；EOF洞与PRIVATE沿用相同信号和复制错误。
+保持eager，不含可写ext4 SHARED、msync或文件按需缺页。源码完成与当前验收范围见
+[阶段记录](../plans/lmbench-original-workload.md#lm2-r-proposal)，不以此宣称整套lmbench通过。
 
 Linux 文件短写返回实际已写字节数；原生 xv6 inode 写在 syscall 边界保持短写返回
 `-1` 的既有规则。错误用户源地址不能覆盖已有共享映射修改。

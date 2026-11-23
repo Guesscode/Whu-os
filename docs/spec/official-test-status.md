@@ -1,20 +1,34 @@
 # 官方测试集最新通过情况
 
-维护日期：2026-11-23（Asia/Shanghai）；最新完整平台实跑为PR13文件整合固定快照，原身份回归通过。随后远程更新已完成构建与装载/分区绑定，未新跑六组；两类证据见本文末节。libctest原FAIL和iozone原模式不支持继续保留，严格driver仍退出1。
+> 2026-11-23：LM1-A/LM2-R整合候选已完成规定验收。下表已更新为本轮393项源的完整平台结果；候选尚未提交或合入远程，见[lmbench计划第13节](../plans/lmbench-original-workload.md#lm-mainline-integration)。
+
+维护日期：2026-11-23（Asia/Shanghai）；最新完整平台实跑为基于`ea5e8be`的LM1-A/LM2-R整合候选，原身份回归通过。源码、环境及证据见本文末节和阶段计划。libctest原FAIL和iozone原模式不支持继续保留，严格driver仍退出1。
 用户确认服务器与本地使用相同测试集；环境、源码绑定和原评分器仍需分别核对。
 **当前完整libctest未全通过，线上最新回执仍为587分。**
 原PR #3已在P2基线上修复并合入`xv6-test`，交付提交`aa26609`。
-最新通过原身份回归门槛的完整平台实跑为PR13文件固定快照：libctest792/868、76个真实FAIL保留；iozone四组合各7项输出完成、1项原向量模式不支持；
-相对IO-ENTRY的1252个原身份及1544个原评分断言均零回退、零增益。每项原5秒预算保持，未拼接窄测成绩。
+本轮LM整合候选完整平台：libctest792/868、76个真实FAIL保留；iozone四组合各7项输出完成、1项原向量模式不支持；
+相对最新PR17固定平台，1252个原身份及1544个原评分断言均零回退、零增益。每项原5秒预算保持，未拼接窄测成绩。
+下文E71—E76及P4分轮说明保留对应历史快照的归属，不能替代本轮整合结果。
 #4/#7/#8已合入`xv6-test`；#9独立lwext4后端已合并，P4已接辅助p3，完整平台验收另记。P3增加robust、内部定向32/33及
 原线程入口前置；E75补64项VMA与只读盘等待，E76接入源码构建的用户态展开库。
-P3内核子阶段已批准收口，原身份门槛仍未满足；实现及规定回归的分段交付记录见Git历史。P4.0诊断单列，不改E76成绩。
+2026-11-19已批准分开交付：P3内核功能子阶段完成；原库符合性与P3原身份验收继续未完成。
+四个原取消点FAIL、792/868及全部原判定保持，分段交付记录见Git历史。
 按用户要求，本轮新增验证仅使用QEMU9；10.0.2仅保留历史，不代表新源码已验证。
 历史偶发超时及LA137首轮失败的首因仍未证实；本轮未将它们改写成已修复。
 
 C250（E72）曾得到728/868但有4个条件变量旧PASS回退，因此拒绝合并。
 本轮明确批准的最小REQUEUE3/131已补齐，D250原条件变量、生命周期及完整平台均验证通过；
 C的失败整轮和工具收据保留，未用D成绩回填。后续P3的不同快照分别见E74/E75。
+
+### P3交付状态（已批准分开维护）
+
+| 项目 | 当前状态 |
+| --- | --- |
+| 内核功能子阶段 | 已完成；E76规定回归、E77发布绑定、E78因果证据 |
+| 原glibc取消点符合性 | 未完成；四个原static/dynamic取消点FAIL保留 |
+| P3原线程身份验收 | 未完成；原断言、分母及最新完整792/868保持 |
+
+本次仅更新交付状态，未重跑完整平台，也未把私有观察或上游修复计为官方通过。
 
 P4四组合原入口（final3）及去探针/诊断共八轮均完成，各27项且创建量和5MB读写量已核验。
 95专项、32/56生命周期、ext4全专项/冷启动及私有错误检查分别通过；这些结果绑定各自快照。
@@ -31,7 +45,7 @@ RV=RISC-V，LA=LoongArch。每个组合为一架构×一libc，各套件单位�
 
 | 测试集 / 单位 | RV musl | RV glibc | LA musl | LA glibc | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| basic / 32程序、102原断言 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | PR13文件固定快照完整平台及原评分重放 |
+| basic / 32程序、102原断言 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | 32/32；102/102 | LM整合候选完整平台及原评分重放 |
 | BusyBox / 55条原记录 | 完整55条+语义通过 | 同左 | 同左 | 同左 | 本次固定快照；原评分各54/55，见下文 |
 | Lua / 9脚本 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | 9/9+语义通过 | 本次固定快照完整平台 |
 | libctest平台9.2.1 / static107+dynamic110 | 215/217 | 181/217 | 215/217 | 181/217 | 本次固定快照；792通过/76原失败/0未运行/0初始化阻塞；较IO-ENTRY零回退 |
@@ -45,18 +59,20 @@ RV=RISC-V，LA=LoongArch。每个组合为一架构×一libc，各套件单位�
 | 历史P4 libcbench / 27次原RUN，独立入口 | 27/27负载完成 | 27/27负载完成 | 27/27负载完成 | 27/27负载完成 | 本轮P4 final5八轮原/诊断；创建量、退出及stdio字节核对；未接默认提交，无smaps测量或新线上分数 |
 | libcbench / 默认提交27次原RUN | 27条原输出完整；清理通过 | 同左 | 同左 | 同左 | 本次固定快照正式链；创建量/stdio字节另见P4诊断，未冒记新诊断或smaps测量 |
 | iozone / 8次原调用 | 默认提交7项输出完成+1项原向量模式不支持 | 同左 | 同左 | 同左 | 本次固定快照四组合harness/清理通过；合计28项输出完成、4项unsupported，不计32/32 |
-| lmbench / 24次顶层调用 | 未运行 | 未运行 | 未运行 | 未运行 | — |
+| lmbench / 24次顶层调用 | 首条有效测量、第10条负载核验；整套未验收 | 同左 | 同左 | 同左 | 本轮独立原调用，不增加默认六组分母 |
 | UnixBench / 27次调用 | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | iperf / 6个网络场景 | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | netperf / 5个网络场景 | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | cyclictest / 4场景+hackbench | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | LTP / musl2820、glibc2840候选普通文件 | 未运行 | 未运行 | 未运行 | 未运行 | 候选含辅助程序，非有效用例分母 |
 
-**2026-11-23 环境切换抽查。** 内核 `2d69ea4` 在 QEMU 9.2.1 上用两张官方原盘启动（1 CPU、1 GiB）。RV、LA 各自的 musl、glibc 都执行了 lmbench 的第一条 `lat_syscall -P 1 null`，均退出 0，串口均缺少 `Simple syscall` 计时行。LTP 的 `getpid01` 在准备可写 `/tmp`、对应库路径及 musl 解释器后，四组合均在初始化时打印 `TBROK: chown(...) failed: ENOSYS (38)`，退出 2，用例主体尚未执行。待 A 接入公共 Linux `fchownat`（54）及其权限、属主语义后，B 用同一原盘复测。lmbench 缺计时的原因待定位。这次只抽查两个程序，表中整组记录及线上成绩沿用上一次完整回执。本机串口和命令在 `testsuits/current/evidence/2026-11-23-kernel-2d69ea4/`，环境版本见[测试资源清单](test-inventory.md)。
+**2026-11-23 环境切换抽查（整合前历史）。** 内核 `2d69ea4` 在 QEMU 9.2.1 上用两张官方原盘启动（1 CPU、1 GiB）。RV、LA 各自的 musl、glibc 都执行了 lmbench 的第一条 `lat_syscall -P 1 null`，均退出 0，串口均缺少 `Simple syscall` 计时行。LTP 的 `getpid01` 在准备可写 `/tmp`、对应库路径及 musl 解释器后，四组合均在初始化时打印 `TBROK: chown(...) failed: ENOSYS (38)`，退出 2，用例主体尚未执行。待 A 接入公共 Linux `fchownat`（54）及其权限、属主语义后，B 用同一原盘复测。该抽查当时未定位 lmbench 缺计时原因，只抽查两个程序，整组记录及线上成绩沿用当时完整回执。串口和命令在 `testsuits/current/evidence/2026-11-23-kernel-2d69ea4/`，环境版本见[测试资源清单](test-inventory.md)。
 
 **固定提交复测（`58befd5`）。** 对上述两个程序按架构和 libc 分别冷启动，共 8 次。四次 lmbench 均退出 0，均无 `Simple syscall` 计时行。四次 LTP 均在 `tst_tmpdir.c:287` 报告 `chown` 返回 `ENOSYS`，退出 2，均未到达 `getpid01` 的断言。八项结果与上次逐项一致，两张原盘的 SHA-256 在运行前后相同。命令、串口和退出码见本机 `testsuits/current/evidence/retest-58befd5/README.md`。
 
-本次文件整合固定快照QEMU9平台两架构均1CPU/1GiB，
+以上两轮属于整合前记录；本轮候选四组合原首条均已有有效计时，见最新整合验收。LTP本轮未运行，初始化缺口仍保留。
+
+本轮LM整合候选QEMU9平台两架构均1CPU/1GiB，
 官方盘x0/原生辅助盘x1、无输入执行后关机。不同轮不拼成最好成绩。
 原shell/launcher0及harness通过不等于功能通过；本轮严格CLI保留1。
 旧独立full（E55）为QEMU10.0.2、1CPU、RV128MiB/LA256MiB，四组合为192/154/192/153，
@@ -72,6 +88,9 @@ E76当时新增通过为RV/LA的dynamic `pthread_cancel`与`pthread_exit_cancel`
 这支持运行库行为分类，不能替代WHU原runner通过或豁免POSIX取消点要求。
 LA dynamic取消的Linux参考另有SIGSEGV/inconclusive，不外推；WHU完整平台该身份已真实PASS。
 不延迟clear-TID、修改官方ELF或删除断言来改变此结果，完整P3原身份门槛仍未满足。
+E78追加取证已将该零TID取消点行为与上游glibc BZ33717相互核对；上游注明2.43修复，
+当前原盘RV为2.35、LA为2.38。四组私有因果对照共12条观察为fast=normal、显式检查/阻塞路径=canceled；
+这是机制与库行为诊断，不计原身份通过，完整P3仍未满足原门槛。
 其余socket、locale、libc和会话失败保持原分类。本地原评分重放为1452/1544：
 basic408+BusyBox216+Lua36+libctest792，较E75零退化、4增益；线上最新回执仍587分。
 
@@ -604,6 +623,7 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E75 | logs/run/p3-completion-tl624pqm/verification.json：64VMA/页快照/无分配清理、RO等待修复；341项最终归档e537bb56…90869，54专项+4映射、32/56生命周期、入口19、64准备OOM/10 RO私有故障；788/868，1252身份与原评分零回退2增益；原取消8身份仍FAIL |
 | E76 | logs/run/p3-cancel-resource-hxa2abbt/verification.json：373项源码展开资源接线，C1离线构建/缓存/恢复、36私有资源检查、54专项/4映射、32/56生命周期及入口19/19；完整平台792/868，1252原身份和评分断言零回退4增益，原取消点4身份仍FAIL |
 | E77 | logs/run/whu-p3-publish-ek7_ucik/verification.json：分段暂存树双架构独立检查、展开库SHA及内核ALLOC等价、文档检查与发布提交绑定；非新一次完整平台实跑 |
+| E78 | logs/run/p3-join-boundary-nhxwzesk/verification.json：四份原ELF/DSO指令、上游BZ33717及双架构1/4CPU三场景12条私有因果观察；原盘和产品零漂移，未新增官方PASS；已批准内核子阶段收口，原库符合性与原身份验收继续未完成 |
 | P4-BASE | logs/run/p4-libcbench-20261119-03/verification.json：8次四组合原入口/私有诊断、四份原ELF各27次调用指令及108条子项账目；源码374项，373产品输入零漂移。真实故障、静默clone/stdio失败和120秒外层观察未完成均保留；源盘/原生输入不变，未改内核或新增官方PASS |
 | P4-FINAL | logs/run/p4-resources-20261120/verification.json：379项最终源码1c92ec…ab8e；真实栈限额32专项/40原身份、八轮原libcbench各27项工作量、入口19/19；同源平台792/868，1252身份与1544断言零回退；原76FAIL及原四库缺陷保留，默认libcbench提交接线未实施 |
 | P4-ENTRY | logs/run/p4-submission-20261121/verification.json：381项正式源码8b82cf…bfee；默认接入两组原libcbench，无输入双架构自然关机，4组合/18异常检查；原1252身份/1544断言零回退，792/868保留；另行私有诊断核验108项真实创建量/5MB读写，无smaps或新线上分数 |
@@ -689,3 +709,154 @@ p3仅格式化时间及未启用目录索引的hash seed不同，逐字段记录
 证据在`logs/run/pr13-filesystem-20261123/updated-base/`；总索引为同级上层`verification.json`。
 本批没有另跑Python3.8/GCC12、网络或LM新候选；B的其他版本回执不冒记为本批实测。
 原glibc取消点等FAIL及iozone模式限制保留，没有新增线上总分。
+
+
+> 以下LM记录对应整合前的独立候选；本次新基线验收见lmbench计划第13节。
+
+## LM0原入口观察（2026-11-22）
+
+只完成原输入核验、失败基线与最小建议，没有产品内核改动或新增官方PASS。
+LM0当时389个产品输入与IO-ENTRY完全一致，原六组未重跑，既有792/868等结果绑定原快照；下节LM1-A另记新源码验收。
+运行源码归档`bf508906…01ee97e`；同源私有reference/diagnostic双架构构建通过，
+使用既有服务容器、规定镜像ID`sha256:85dec949df7cef41fd03d30c6ad69f952204540e18d2c62bced9d2e262fef12d`、
+QEMU9.2.1、1CPU/1GiB、官方盘x0 readonly/辅助盘x1 snapshot，网络关闭。
+
+四组合各普通/诊断一轮执行原脚本，均在180秒外层观察窗结束时未到原END；
+外层观察窗不是原测试时限，不据此判定所有24项FAIL。下表只按诊断中的原主程序exec次序记账：
+
+| 组合 / 24次顶层调用 | 公共框架缺口 | 观察未完成 | 未到达 |
+| --- | ---: | ---: | ---: |
+| RV musl | 9 | 1 | 14 |
+| RV glibc | 8 | 1 | 15 |
+| LA musl | 8 | 1 | 15 |
+| LA glibc | 5 | 1 | 18 |
+
+30项观察到公共管道等待的pselect6(72)正数nfds返回EOPNOTSUPP，原主程序可退出0但不产生有效测量；
+getrusage(165)和清理用setitimer(103)还返回ENOSYS，不将最早出现的165直接当作致命首因。
+另有RV musl原第一条的60秒窄诊断，明确闭合相同72路径及原退出0，不能代替原整脚本或其他组合。
+普通4轮无逐项生命周期可见性，不用诊断账目倒填；到达数量、诊断时长均不作架构性能比较。
+
+原四份lmbench_all/脚本/BusyBox/hello/lat_sig及源盘身份已核验；原hello与辅助资源的静态缺口
+见[计划第7节](../plans/lmbench-original-workload.md#7-lm0取证结果2026-11-22取证完成)，不冒充已到达的子exec失败。
+最初交互诊断的逐次165日志及一次磁盘角色错配启动失败保留为准备阶段记录，不计进上述8轮。
+
+证据根`logs/run/lmbench-lm0-20261122/accepted/`：`verification.json`、`items.json`、`runs/`、
+`source.json`、`build.json`、`build-and-private-source.tgz`、`environment.json`与`final-artifacts.json`。
+两盘串行profile批次前后SHA、辅助盘逐轮SHA及最终产物散列均保持；host新重放/防误计5项检查通过，
+其代码、运行逻辑不变证明与后续391项交付归档另见`host-tools.json`及`../delivery/`。
+这是LM0取证完成，旧30/4/62账目仅属于LM0快照，不能作为LM1-A的新逐项结论；线上最新回执仍587分。
+
+## LM1-A fd集合等待（2026-11-22）
+
+本批补入pselect6正数fd的read/write/except集合；不新增timer/stat接口、文件SHARED、任务容量或网络。
+392项实际源码输入归档SHA256为`ff764d7db284073a39e5ac21e6ae6b141ad1900260cf45e02d3eec9754eac2d7`，
+含本批未提交的内核/用户回归修改；规定Docker镜像ID与上节一致，仅QEMU9.2.1。
+原lmbench沿1CPU/1GiB、x0 readonly官方盘/x1辅助snapshot独立冷启动，原ELF/argv/脚本/工作量不变。
+
+四组合原首条`lat_syscall -P 1 null`均生成正且有限的`Simple syscall`结果，真实等待子进程并退出0；
+这是原首条有效测量，不将数值视为性能收益。120秒为外层观察窗，未改原harness参数。
+随后原完整脚本各用180秒外层观察窗，结果如下：
+
+| 组合 | 有效测量输出的观察 | 原完整脚本 |
+| --- | --- | --- |
+| RV musl | 六种Simple + select100 + signal install/catch，共9条 | 观察未完成，未到END |
+| RV glibc | 六种Simple + select100，共7条 | 观察未完成，未到END |
+| LA musl | 六种Simple + select100 + signal install/catch，共9条 | 观察未完成，未到END |
+| LA glibc | 前五种Simple，截至fstat，共5条 | 观察未完成，未到END |
+
+普通模式无逐项生命周期证据，输出条数不当作完整原身份通过数；不将剩余调用统记FAIL或精确未到达。
+103/165仍未支持，但本次不再阻断首条有效结果；资源/文件映射/容量等后续缺口按计划另行取证。
+未接第七组默认入口，未重跑LM0四轮诊断，也未将其旧账目写成新结果。
+
+双架构1/4CPU的sigwait/fd集合、futex及线程signal共12项通过；新增select/exec切点12项、
+私有受控scratch分配失败4项、原exec/信号32项及futex/exec56项均通过。候选1的观察者采样失败保留，
+候选2仅在采样前yield，仍要求真实S状态；各批快照与私有overlay分别绑定，不能回填原失败候选。
+完整入口19项通过，证据为`logs/run/firmware-validation-bdwa7ryi/`。
+六组平台`logs/run/submission-docker-9zx3sm6t/`完成双架构构建、平台盘序、无输入串行执行与自然关机；
+入口/平台输入均与最终392项逐文件一致，官方源盘和辅助backing盘前后SHA保持。
+相对IO-ENTRY，1252个原身份和1544个原断言零回退、零增益，原评分1452/1544；
+libctest仍792/868、76原FAIL，iozone仍合计28项输出完成/4项不支持。
+严格driver退出1，报告只含原libctest未全通过及iozone原向量模式不支持，不记为六组全通过。
+
+证据根`logs/run/lmbench-lm1a-20261122/`，含候选失败、`candidate2/evidence.tgz`、
+`final/source.json`、`final/first-measurements.json`、`final/runs/`、`final/original-evidence.tgz`、
+`final/select-matrix-evidence.tgz`、`final/mechanisms-evidence.tgz`、`final/platform-compare/`和`final/verification.json`。
+具体合同和续接边界见[LM1-A计划](../plans/lmbench-original-workload.md#lm1-a-validation)。
+
+## LM1后续原调用取证（2026-11-22）
+
+本批只改诊断/host检查及文档，产品输入相对已验收LM1-A未变；六组未重跑，
+表内792/868、原评分1452/1544及iozone28项输出完成/4项不支持继续绑定原LM1-A快照。
+新增诊断仅QEMU9.2.1、1CPU/1GiB、规定镜像，复用空闲服务容器，官方盘readonly、辅助盘snapshot。
+
+| 原调用 | 本轮范围与真实结果 | 不能据此推断 |
+| --- | --- | --- |
+| 10 lat_sig prot | 四组合独立：open成功；R/SHARED 4KiB为EOPNOTSUPP，worker1、主程序0 | 主程序0不计通过，尚未测保护故障工作量 |
+| 11 lat_pipe、12 lat_proc fork | 四组合各独立去探针：真实退出0、正且有限的原指标 | 未据计时推断所有worker工作量或性能收益 |
+| 24 lat_ctx | 四组合独立保留2…96参数：最大96的overhead准备先ENFILE(-23)，worker1、主程序0 | 各档上下文尚未测量，未倒填为原整脚本已到达 |
+
+另做RV musl原整脚本900秒外层诊断观察：19条启动、18个主程序退出0，第19条观察未完成，20—24未到达。
+其中11条仅记完成待工作量复核；7条有真实缺口：10为上述共享映射，13/14的`/tmp/hello`子exec缺失且
+裸`cp`未找到，15原1MiB写出现`wanted=8192 got=4096`短写但仍打印带宽，16/17随后报文件太小，
+18出现inode不足与块空间不足但仍有指标。未将这7条的主程序0改为PASS，也未将未到达项填FAIL。
+103/165仍ENOSYS，不能凭首个错误或观察窗截断确定其他调用的首因；本批未新增timer/stat机制。
+
+初次独立ctx因包装层超过原生sh MAXARGS而未启动，作为工具失败保留；修正为冻结argv/序号传输后才得到上述ENFILE证据。
+pipe原清理SIGKILL、fork原子进程exit1按真实参考调用关系区分，未一概判作失败。最终9项host范围保护检查通过。
+本批不新增官方PASS，完整lmbench和第七组入口仍未验收，线上最新回执仍587分。
+
+证据根`logs/run/lmbench-followup-20261122/`：`verification.json`、`final/`的原调用/900秒观察/原失败、
+`context-final/`的修复后ctx、实际私有overlay/构建与源盘前后SHA，以及两批源码/产物记录。
+输入SHA分别为`31a60bb3…d352981`与`c04090a2…d150beb`，完整值及续接见
+[原计划第10节](../plans/lmbench-original-workload.md#lmbench-followup-diagnosis)；F7LY只读对照不作运行成绩。
+该批结束时LM2-R仍待审阅；随后已获批准，最新实现与独立验收见下节，不改写上述历史失败。
+
+## LM2-R只读共享页（2026-11-22，规定验收完成）
+
+产品已实现官方只读ext4的NONE/R/RX SHARED；稳定卷/文件/页身份、独立128页表、
+file身份pin及逐PTE页引用见[映射契约](linux-memory-mapping.md#文件映射)。
+双架构1/4CPU的32项新增私有检查通过：同帧/真实冷读竞争、第二冷页受控分配/读取失败回滚、
+携带只读共享映射的exec PREPARE/ABORT/COMMIT及MemFree/Cached恢复。
+受控错误不等同于真实物理I/O故障；初版注入工具自身失败另存，不计产品失败或通过。
+
+最终候选公开16项完成；四组合原第10条普通/诊断共8轮完成，原store、真实映射地址、
+重复保护故障及正常worker退出已核验。原exec/信号32项、futex生命周期56项、完整入口19项通过；
+六组平台首轮因Docker引擎退出中断；部分结果不计整轮完成，恢复同一容器后重跑平台链。
+最终重跑`logs/run/submission-docker-thc8r3bb/`完成双架构自然关机和盘前后SHA核对；
+入口与平台的392项源码内容/模式均与专项一致，入口证据为`logs/run/firmware-validation-59l73jn3/`。
+相对LM1-A，1252身份/1544原评分断言零回退、零增益，原评分1452/1544；
+libctest792/868、76原FAIL保留，iozone四组合仍各7项输出完成/1项原模式不支持。
+libcbench各27条原输出完整、清理通过；工作量与smaps限制沿原证据分开记录。
+严格driver真实退出1，不标整套全通过。线上最新回执仍587，lmbench整套及第七组仍未验收。
+证据根为`logs/run/lmbench-lm2r-20261122/`，最终运行输入在`final2/source.tar`，
+完整输入SHA为`5aaa9093a8969057df28fb649b1c92ff1a4cd1d5721416b1692f6a5777808ddf`；
+`final2/verification.json`及`platform-compare/`绑定实际命令、环境、私有补丁、客体输出和原断言重放。
+RV4项目VM首轮240秒观察超时保留，600秒观察下原负载/断言完成，未改变官方5秒预算或原程序。
+本批未提交、合并或推送；实现、范围、后续资源/容量候选见[阶段计划](../plans/lmbench-original-workload.md#lm2-r-proposal)。
+
+## LM1-A/LM2-R最新基线整合验收（2026-11-23）
+
+本节回到当前整合候选，前述LM0/LM1-A/LM2-R独立记录仍保留各自快照归属。
+基点为`ea5e8be`，393项实际输入的专项归档SHA256为
+`447bc286bf7ebf6221bc89d99cb6998f4a13eb4b19a9373f19725a8b55d5516b`，含未提交的公共等待、
+只读共享页及对应回归/工具。入口与平台归档SHA均为
+`4f796a2bf00b9f0a681fffa33560a0b635c3fa94fe8a5d6894a80d77ef3092d6`，393项内容及模式完全相同。
+
+规定Docker镜像ID仍为`sha256:85dec949df7cef41fd03d30c6ad69f952204540e18d2c62bced9d2e262fef12d`，
+仅QEMU9.2.1、平台1CPU/1GiB、官方x0只读及辅助x1 snapshot。复用容器并串行执行，
+两架构完整六组、清理、自然关机及源盘/backing盘前后SHA均核对，导出成功。
+完整入口为`logs/run/firmware-validation-pn_nvpre/`的19/19；本次完整平台为
+`logs/run/submission-docker-89qpkzq6/`，替换页首当前表的证据归属。
+
+相对PR17固定平台，basic/BusyBox/Lua/libctest的1252个原身份、1544个参考断言均零回退、零增益，
+本地原评分仍1452/1544。libctest792/868、76个原FAIL、0未运行及0初始化阻塞；
+libcbench四组合各27条原输出完整，iozone各7项输出完成/1项原模式不支持，原清单及清理通过。
+后两组另行核对，不增加原评分分母，未新增每worker字节量或smaps测量。
+严格driver仍退出1，仅报告两架构既有的libctest未全通过及iozone原模式不支持。
+
+公共/私有机制、exec等待生命周期及原首条/第10条专项结果见
+[整合计划](../plans/lmbench-original-workload.md#lm-mainline-integration)；完整lmbench仍未验收、未接第七组。
+本轮不改写历史失败或新增线上成绩，最新线上回执仍587分。
+证据根为`logs/run/lm-integration-20261123/`，含`verification.json`、`source-bindings.json`、
+`formal-results.json`、`platform-compare/`及保留失败收据的同轮审计修复。
+实现交付提交为43770d4、6a5162b，取证工具5c768bb；主目录393输入逐项内容/模式一致，不将迁入核对当作新一轮客体测试。

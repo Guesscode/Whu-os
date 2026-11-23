@@ -183,3 +183,73 @@ P4验证可通过现有入口复用已确认空闲的同镜像服务容器：设
 创建量及500万字节读写由私有诊断单列，内存统计尚不可用，不从计时推断性能收益或工作量。
 平台错序、缺项、重复、错误身份、残余生命周期、外层非零和未知输出均应失败；
 对应混合日志测试在`scripts/test-submission.py`，实际原盘及故障结果见统一测试表。
+
+## lmbench LM0原入口诊断
+
+`scripts/boot/lmbench.py`只用于原输入取证与私有诊断，不接contest或make all，也不输出官方PASS。
+`prepare --work <新证据目录>`冻结实际产品输入与工具；`inputs`同时接收`--rv-disk`和`--la-disk`，
+只读核对两盘SHA，提取四组合的原脚本、lmbench_all、BusyBox、hello、lat_sig及inode信息，登记原24次调用。
+它不重编原测试、不修补hello、不改变ENOUGH/LOOP_O/TIMING_O或原warmup、重复次数和进程数。
+
+在兼容空闲的既有容器，把快照解到`<私有证据根>/source`，从该目录执行
+`build --work <私有证据根>`，仅在私有副本中安装lm0_entry与reference/diagnostic双架构产物。
+内核使用PLATFORM_SUBMISSION的诊断与磁盘角色，用户init保持交互入口；官方盘为x0且readonly，
+辅助盘为x1并使用snapshot。此只读设备配置用于诊断，不替代正式平台的设备特性/无输入提交验收。
+诊断副本只增加有界syscall观察、退出与故障记录，不改变返回值、信号/等待协议或调度规则；
+观察会影响耗时与调度时序，不能用其时间评价性能。
+
+`run`接收上述磁盘与work参数，默认独立运行原第一条`lat_syscall -P 1 null`；
+`--ordinal 1..24`只从完整原清单选择相应argv，保留带空格的参数边界，不能传入替代命令；
+它与`--suite`互斥。独立运行不自动重放原脚本的前序准备，资源前提须另记，不能当成原整脚本成绩。
+私有启动器由四组合冻结清单生成原argv，host只传序号，避免包装层超过原生sh的MAXARGS；
+实际原argv/序号及生成启动器SHA随命令/overlay保存，不改原程序参数或扩大产品shell参数上限。
+`--suite`执行同libc原BusyBox ash与原脚本，保持原cwd、PATH=/本libc和LC_ALL=C。
+每组合/模式均冷启动私有VM，创建真实小目录与/bin/sh链接；不挂载新后端、增加容量或改写官方文件。
+`--profiles`、`--libcs`、`--variants`只选诊断范围，`--label`区分证据批次，已存在的目标目录拒绝覆盖。
+`--timeout`是外层观察窗，非原逐项时限；启动失败、观察超时、非零退出和退出0待语义核验分别记录。
+原脚本可能在缺少有效结果时仍退出0，不把组END、计时文字或原shell0当作全部工作量完成。
+
+每轮记录完整命令、源码/产物及原输入SHA；辅助盘逐轮核对，官方盘在串行profile批次前后核对，
+批次中断时不伪造最终SHA。观察超时即结束该私有VM，不在残留后代旁启动下一负载。
+脚本不创建/删除容器；容器选择、占用核验、镜像与QEMU版本记录及证据导出由调用者完成。
+导出后运行`analyze --work <证据目录>`，按诊断中的原主程序exec次序建立24项账目，
+将已执行但harness阻塞、观察未完成、非零退出、未到达和完成待语义核验分开。
+普通运行不具备逐项生命周期可见性，不能借诊断结果填作它的独立逐项实测；全部账目均不自动计PASS。
+`python3 scripts/test-lmbench.py`检查退出0、组结束、缺失证据、额外exec、截断清单与工作树构建拒绝，
+防止将不完整观察改写成成功。
+后续诊断按首次错误去重，避免同一syscall先成功后失败时漏报；open/shared mmap/clone/wait/103参数有界记录。
+新增host检查覆盖清单序号、带空格argv的边界、完整清单和suite互斥；私有overlay仅记录实际返回，原程序不变。
+当前诊断以QEMU9.2.1、1CPU/1GiB运行；性能、原身份验收与后续机制范围见
+[LM0—LM4计划](../plans/lmbench-original-workload.md)，实际状态只见[测试表](official-test-status.md)。
+
+## LM1-A pselect集合与exec续接
+
+`linux_sigwaittest`增加普通文件、管道数据/满/EOF/错误、三集合计数、fd70/127、nfds裁剪、
+EBADF/EFAULT、跨页/只读输出、别名、真实期限、临时mask、EINTR、STOP/CONT及共享fd表close/复用检查。
+由`make build ... TEST_PROGRAMS=linux_sigwaittest`安装，以`linux_run /linux_sigwaittest`执行；
+按双架构1/4CPU核对。观察者采样真实`/proc`睡眠状态前先yield，保留S状态和有界等待断言。
+
+容器内新增`python3 scripts/boot/select-exec-matrix.py --source <源码.tar> --output <全新父目录>/evidence`，
+默认双架构×1/4CPU×ABORT-ready/ABORT-expired/COMMIT共12个私有切点场景。
+复用既有exec矩阵的私有钩子，确认peer已park且保存72输入页后，改写用户集合/timeout，
+核对ABORT仍用旧输入和原期限、COMMIT不返回旧用户态及页回收。public树只证明构建身份，不计功能场景。
+脚本不创建容器，不改官方盘，QEMU9、独立源码/日志及原生盘snapshot；实际命令和overlay随证据保存。
+
+`linux_sigwaittest oom`仅供私有一次失败的scratch分配overlay，验证ENOMEM、mask恢复及重试；
+普通产品路径不注入失败，也不将该场景称为真实物理内存耗尽。原32项exec/信号和56项futex/exec矩阵仍分别回归。
+原lmbench首条及原脚本使用上述LM0工具的reference模式独立复验，原输入和参数不变；
+完整六组默认入口另验，专项、有效测量和完整套件通过分别记账。
+
+### LM2-R只读共享映射专项
+
+带官方盘时运行`linux_run /linux_protecttest /musl/lmbench_all roshare`及`roshare-oom`，
+前者覆盖独立open、fork、初始NONE/RX、升W拒绝、PRIVATE隔离、fd关闭、拆分/FIXED、
+EOF尾页/洞、128页耗尽与容量恢复、重复文件引用回收和双进程冷加载；后者制造真实客体内存压力。
+`roshare-alloc-fail`/`roshare-read-fail`仅配私有受控失败overlay，不能在公开内核上期待其通过。
+同帧私有观察借用getpid的忽略参数，不增加生产ABI；记录两个PTE帧及缓存身份，fork另核对父子帧。
+冷加载诊断等待真实sleep-lock waiter后继续，分别标注同帧、竞争和受控失败，不把受控读取错误当物理盘故障。
+带只读SHARED旧映射的exec矩阵另验证实际PREPARE/ABORT/COMMIT及MemFree/Cached恢复。
+原`lat_sig prot`按冻结清单序号10重放四组合，诊断仅打印每task最初四次故障，退出汇总故障与139次数、
+首地址/PC及变化次数；原argv、ELF、校准和次数不改。原prot最终在处理函数内退出，
+所以保护worker的故障总数比139次数多1；须同时核对原store反汇编、实际映射地址和正常退出。去探针结果与诊断证据分别保存，不作性能对比。
+具体已运行范围、失败及最终平台回归见[LM2-R阶段](../plans/lmbench-original-workload.md#lm2-r-proposal)。
