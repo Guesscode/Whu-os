@@ -1,14 +1,14 @@
 # IPv4回环网络公共接线与原负载验收
 
-状态：**NET0—NET2已批准；NET0源码已交付，NET1/NET2尚未实施**。核对日期：2026-11-24（Asia/Shanghai）。
+状态：**NET0—NET2已批准；NET0/NET1已交付并完成规定验收；NET2源码已交付，原iperf稳定验收未完成**。核对日期：2026-11-24（Asia/Shanghai）。
 
 本轮批准先做NET0—NET2：统一已验收基线，接通socket，再验证原iperf。
 NET3进程定时器/netperf与NET4默认入口作为后续范围，分别审阅，不因本计划存在而自动启动。
 
 ## 1. 为什么现在值得接入
 
-最新整合候选已完成共享fd、线程组、信号/futex与正数fd的pselect6规定回归，能够承接网络后端。
-当前完整libctest仍为792/868；四个架构/libc组合的static、dynamic共**8个socket身份**均失败。
+实施前NET0基线已完成共享fd、线程组、信号/futex与正数fd的pselect6规定回归，能够承接网络后端。
+当时完整libctest为792/868；四个架构/libc组合的static、dynamic共**8个socket身份**均失败。
 最新原始日志的首个错误为`socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)`返回ENOSYS，
 后续UDP收发、TCP监听/连接/accept、CLOEXEC与NONBLOCK也缺公共入口。
 
@@ -16,7 +16,7 @@ NET3进程定时器/netperf与NET4默认入口作为后续范围，分别审阅�
 [functional/socket.c](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/libc-test/src/functional/socket.c)
 与这些原诊断的调用和行号相符。PR提供的正是这类IPv4本机通信，而非外部网卡驱动。
 它既可能闭合上述8项，也为原iperf/netperf提供真实消费者，适合作为下一功能候选。
-这是源码与失败证据支持的目标，**尚无本候选的新增PASS**。
+这是实施前的失败基线；本轮8项增益及当前验收状态见第7节。
 
 网络不解决lmbench的hello执行格式、单p3资源布局、可写文件SHARED/文件缺页或lat_ctx容量。
 这些仍沿[lmbench计划](lmbench-original-workload.md)独立推进；两条路线不互为前置，当前也未进入全面性能优化。
@@ -30,7 +30,7 @@ NET3进程定时器/netperf与NET4默认入口作为后续范围，分别审阅�
 | [PR #15](https://github.com/sevailen/Whu-os/pull/15) | OPEN，目标`xv6-test`；2026-11-23重新打开，head仍为`7a15359ba7c7433c272ae2329f13b9d527a7f027`，11个文件、一个提交；未提供CI检查结果 |
 | PR的角色 | 网络后端交接，尚缺公共接口。GitHub的MERGEABLE只说明文本可合并，不证明能够构建或运行 |
 | [参考集成快照](https://github.com/sevailen/Whu-os/tree/1cff28baaecf77830c14f69d32942d06519cbd15) | 作者报告iperf两轮各24/24；netperf首轮10失败、2超时、8未运行。它还包含文件/构建和另一版pselect变化，只作接口对照，不能整体覆盖当前实现 |
-| 本轮证据 | `logs/run/worktree-pr-review-20261123/`保存PR/API状态、原8个socket身份、源码与参考差异；本轮未运行网络用例，不将作者成绩计入[唯一测试表](../spec/official-test-status.md) |
+| 本轮证据 | `logs/run/worktree-pr-review-20261123/`保存PR/API状态、原8个socket身份、源码与参考差异；该次评审未运行网络用例，不将作者成绩计入[唯一测试表](../spec/official-test-status.md) |
 
 ## 3. PR实际交付了什么
 
@@ -56,7 +56,7 @@ TCP监听队列、connect/accept、双向字节流、半关闭、错误及端点
 | 网络后端 | 维护socket端点/队列、UDP多流分发、TCP阻塞/唤醒/半关闭与回收；交付错误、内存不足、关闭和端口重绑复现，修正后端问题 |
 | 原负载 | B整理固定原盘/ELF/脚本/argv及失败收据；A负责统一运行器、公共接口和候选验收。公共头文件、syscall、Makefile由A统一接线 |
 
-既有交接入口为[功能合同](../spec/next-stage-functional-contract.md#b-的网络与文件后端待-a-接入项)。
+既有交接入口为[功能合同](../spec/next-stage-functional-contract.md#loopback-network-contract)。
 不为绕过尚缺的公共接口另外造一套fd安装器、随机源或等待模型。
 
 ## 5. 分阶段实施与门槛
@@ -100,5 +100,44 @@ NET1若8项均新增通过且旧项无回退，libctest目标可达800/868，其
 吞吐/字节量和清理断言均保留，原盘和程序不改，原5秒libctest预算不变。
 
 实现时维护本计划、现有功能合同/ABI/spec和既有ADR；唯一滚动成绩仍在官方测试表。
-NET0已完成分段源码交付，393输入内容及模式与已验收候选一致。NET1/NET2尚未构建/运行，亦未直接合并PR #15。
+NET0已完成分段源码交付，393输入内容及模式与已验收候选一致。NET1已完成双架构规定验收，NET2保留原iperf启动竞态；未直接合并PR #15。
 已批准发布已验收成果并继续NET1/NET2；NET3/NET4仍待另审。
+
+### NET1/NET2实施进度
+
+公共fd/文件/ABI与随机设备、setsid及会话元数据已接通；pselect保持NET0实现。
+已完成双架构1/4CPU的28项专项及40个socket/exec私有切点，结果分别绑定候选4源码和明确overlay。
+候选2新增设备检查漏接调用的编译失败、候选3的OOM清理分配失败均保留；未降低耗尽和回收断言。
+候选5补真实EINTR与/proc继承回归，双架构1/4CPU共32项通过；分段提交树另完成4/4/32项独立专项及构建、盘散列检查。两轮原iperf及最终完整入口/六组平台均已执行，原失败如实保留。
+NET1完整平台已确认为800/868，八项socket新增通过、旧身份/断言零回退；未直接接受PR合并，NET3/NET4未启动。
+证据目录为`logs/run/net-integration-20261124/`，包含每轮实际源码清单、构建、命令及原始输出。
+
+### 原iperf启动竞态与续接边界
+
+候选5普通运行保留完整两轮：第一轮四组合24/24，第二轮23/24，合47/48；
+RV第二轮musl BASIC_UDP报告Connection refused，其余47项均完成真实流量。
+每架构的强制外层超时、后代回收、两种端口重绑与后续同guest运行均完成。
+独立RV诊断轮两次各12项均通过，不能回填普通轮的失败。
+
+原脚本先执行`iperf3 -s -p 5001 -D`，随后立即运行客户端，没有daemon就绪等待。
+私有无返回值改写的syscall时间线观察到：daemon父进程退出、第一次setsid后，
+客户端203返回-111；之后daemon第二次fork、IPv4 bind与listen201才完成。
+这是已观察到的启动次序竞态，不把正确的ECONNREFUSED改为延迟成功，也不按程序名改变调度。
+观察补丁、原输入散列、原始日志与普通失败均保存在本阶段证据目录；诊断会影响调度，不能用于性能结论。
+
+NET1的内核接线与原socket身份验收独立收口。NET2保留真实setsid实现和原运行器，
+原脚本稳定验收尚未完成；不因为诊断轮通过而将NET2标为全完成。
+后续建议先固定Linux参考上的daemon启动顺序，再单列可审阅的用户态启动同步方案；
+任何修改原脚本/原ELF或引入额外服务端的方案，都只能另记新身份诊断，不能回填上述原失败。
+通用调度改动须有独立正确性/成本证据，不作为本轮追分手段。NET3/NET4继续待审。
+
+### 交付与续接
+
+NET1源码及规定验收完成，NET2的会话实现与原运行器完成，原iperf稳定验收未完成。
+实现提交6c3ba79、b50098a、f505b2c，切点工具2d09375；目标分支为xv6-test。
+最终发布输入400项，归档`f971ab255da40440a0c676566b50089e9bb854ce56ff6f52af66d8afc7e8aaa1`；
+入口19/19、完整六组及1252原身份/1544原断言零回退、8项socket增益，最新总表800/868。
+libcbench与iozone保持原边界；严格平台CLI仍退出1，具体结果及命令见`formal-results.json`和`platform-compare/`。
+每轮证据、独立提交树检查与源码绑定均在本阶段证据目录，不以文档提交当作新一次客体实跑。
+下一步先按上节闭合daemon就绪的原身份验收与可审阅同步方案，不自动转入定时器/netperf或默认入口。
+原glibc四个取消点、其余库差异、lmbench资源/映射/容量路线继续保留，不把NET1解释为全部libctest通过。

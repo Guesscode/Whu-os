@@ -480,3 +480,8 @@ P1/P4 的所有权合同。[合作方案](next-stage-linux-compatibility.md)提�
 已交付C0及P2不重复建设；冲突时以本计划的批次顺序和
 [目标规格](../spec/next-stage-functional-contract.md)为准。教学背景见
 [第21讲](../lecture/21-libctest-futex-and-lwext4.md)。
+
+
+2026-11-24网络接续：按[独立网络计划](loopback-network-public-integration.md)，NET1公共接线与规定验收已完成，
+完整平台800/868，八个socket原身份新增通过且零回退；NET2会话源码已交付，原iperf普通47/48，
+启动竞态及稳定原身份验收仍待收口。NET3定时器/netperf与NET4默认入口继续待审，原库取消点缺陷不变。
