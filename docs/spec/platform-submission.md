@@ -135,6 +135,14 @@ QEMU GED；只允许PID1。当前接入basic、BusyBox、Lua、libctest、libcbe
 当前完整结果和源码绑定见[阶段总结](../plans/README.md)及
 [状态表](official-test-status.md)，不是全套libctest已通过声明。
 
+### iperf 线上试测候选
+
+私有候选在原六套件之后顺序运行 `iperf-musl`、`iperf-glibc`，采用原盘脚本的组名和场景边界。
+原客户端程序、argv 和两秒场景时长保持一致。前台服务端每次真正监听后才放行对应客户端。
+场景的结束标记取自真实客户端退出，监听、argv、退出码和回收证据写在组外，供显式的本地七组验收读取。
+子进程、临时路径或端口的清理出错即中止后续组，由 init 关机。
+候选与当前默认六组入口的验收状态见[NET4](../plans/loopback-network-public-integration.md#net4-iperf-platform)。
+
 ### 提交模式的 syscall 诊断
 
 `PLATFORM_SUBMISSION` 构建不打印未实现 Linux syscall 的通用诊断，避免动态装载器
@@ -168,8 +176,8 @@ WSL 可设置 `DOCKER_BIN` 指向 Docker Desktop 客户端。无法直接 bind W
 
 ### 复用已有测试容器
 
-按[AI规范](../../agent.md#6-docker-环境与验证)，先核对容器镜像、工具、服务入口与占用；
-同容器构建/QEMU串行，不能在另一个任务活动时调用。当前脚本支持：
+按[AI规范](../../agent.md#6-docker-环境与验证)，先核对容器镜像、工具、服务入口与占用。
+同一服务容器一次运行一批验证，完整入口与平台提交复用入口共用容器内批次锁。当前脚本支持：
 
 ```sh
 export DOCKER_REUSE_CONTAINER=<已核对的空闲服务容器>
@@ -184,6 +192,27 @@ bash scripts/boot/docker-submission.sh /host/resources/riscv64.img /host/resourc
 复用模式只接受已运行、指定镜像ID且入口为`sleep infinity`的服务容器；
 每轮新建私有源码、构建、venv和日志，前后校验源盘，保留原严格退出状态；不创建/删除容器。
 本阶段只使用QEMU9.2.1。上述工具路径为已确认的安装布局，其他兼容布局可显式设置。
+
+### 双架构并行验证
+
+完成上述环境配置后，在同一快照上可并行验证两架构：
+
+```sh
+WHU_SUBMISSION_JOBS=auto bash scripts/boot/docker-submission.sh \
+  /host/resources/riscv64.img /host/resources/loongarch64.img
+```
+
+`auto`在容器内读取`MemAvailable`、可见cgroup v2内存上限/用量和CPU配额。
+至少有4 GiB可用内存和2个有效CPU时，最多运行两个QEMU，每架构仍为1核/1 GiB。
+资源不足或无法读取时串行。默认及显式`WHU_SUBMISSION_JOBS=1`均串行。
+两架构使用同一源码快照、各自的构建目录和QEMU写盘snapshot，日志分架构保存。
+客体内仍按原顺序运行六组，保留原超时、断言、退出码及源盘前后散列检查。
+`schedule.json`记录实际并发数、资源预算与各架构耗时。若并发轮出现疑似受宿主竞争影响的
+超时，用同一快照串行复验并保留两轮证据。性能数据使用独占环境采集。
+
+开发迭代先在私有快照构建受影响画像并通过[smoke入口](../../scripts/boot/docker-smoke.sh)运行相关专项，
+同一快照、同一画像的多个专项可复用本轮产物。公共机制改动覆盖双架构，阶段交付再对最终快照运行完整平台。
+修改日志解析器时，先用已有的原串口日志检查解析行为，保留日志所属的源码和工具版本。
 
 ### QEMU 9.2.1 工具来源
 
