@@ -16,7 +16,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 ## Linux 已分派接口
 
-分派表共 **84个入口**（iozone新增pselect6(72)、sync81与SysV194—197）（P3新增robust99/100；PR #8新增futex98，PR #4新增madvise233；P2新增普通信号tkill/tgkill，PR #3接入truncate/ftruncate、fsync/fdatasync及定位写68；阶段10为67、阶段8为62、A+B为61、
+分派表共 **99个入口**（NET3新增setitimer103，NET1/NET2新增13个socket入口和setsid157；iozone后为84）（iozone新增pselect6(72)、sync81与SysV194—197）（P3新增robust99/100；PR #8新增futex98，PR #4新增madvise233；P2新增普通信号tkill/tgkill，PR #3接入truncate/ftruncate、fsync/fdatasync及定位写68；阶段10为67、阶段8为62、A+B为61、
 137轮为60、阶段6G为59、阶段5B为32）。阶段10还在既有mmap/mprotect/prlimit等入口
 补真实语义，不因扩展能力重复计算syscall数量；
 历史小集合和最新全量结果分别见[当前状态](official-test-status.md)。P2线程组已完成约定验收（E69）；本节描述接口，不能代替当前快照的guest及官方测试证据。
@@ -52,6 +52,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 98 | `futex` | WAIT/WAKE与WAIT_BITSET/WAKE_BITSET、REQUEUE3/131、受限普通/原生SHARED key、原期限及clear-TID唤醒；非PI robust退出接入相同key，详见下节 |
 | 99、100 | `set_robust_list`、`get_robust_list` | 24字节LP64逐task登记/注销及真实TID查询；有界非PI owner-death清理，详见退出协议 |
 | 101、115 | `nanosleep`、`clock_nanosleep` | 真实硬件时钟已逝时间判定，tick调度等待；不提前到期，信号返回EINTR与剩余时间，不随SA_RESTART重启 |
+| 103 | `setitimer` | ITIMER_REAL、32字节LP64 itimerval、旧值与取消、线程组SIGALRM。CPU定时器返回EOPNOTSUPP，未知种类返回EINVAL |
 | 113、169 | `clock_gettime`、`gettimeofday` | 使用启动时钟服务；`clock_gettime` 支持 realtime(0)、monotonic(1)、realtime_coarse(5)；5读取同一真实realtime源，睡眠仍仅0/1 |
 | 116、179 | `syslog`、`sysinfo` | 真实printk ring、进程/内存/时钟/负载；syslog仅READ_ALL3与SIZE_BUFFER10 |
 | 124 | `sched_yield` | 交出当前 CPU |
@@ -246,6 +247,25 @@ rt_sigprocmask要求size=8，rt_sigpending允许0—8字节；KILL/STOP不能屏
 32/33支持处置、mask、sigreturn和tkill/tgkill，kill的进程定向32—64、34—64的新处置及定向发送
 仍返回EOPNOTSUPP，不提供实时排队；mask仍保留64位，137高位等待集合仍拒绝。
 备用栈未实现，ucontext诚实标为SS_DISABLE，SA_ONSTACK采用无备用栈时的普通栈回退。
+接受历史兼容位SA_INTERRUPT(0x20000000)，保存和读回前清除该位。
+SA_RESTART与其余已支持flags独立保留。
+
+### ITIMER_REAL
+
+103读取`it_interval`、`it_value`，各为有符号64位秒和微秒。负值或微秒达到一百万返回EINVAL，
+超大有效时长按有符号纳秒上限饱和。输入完整复制和验证后替换计时器，再输出旧值。
+new/old指针可别名，旧值坏地址返回EFAULT时新值已经生效。
+NULL输入和零it_value均取消并清零周期，已排队SIGALRM继续可领取。102（getitimer）、POSIX timer和timerfd仍未分派。
+
+每个task_group有一个定时器。THREAD共享，同一组跨成功或失败exec保留，fork和独立clone初始未启用。
+leader退出但组仍存活时保留。exit_group和最后成员退出会撤出活跃链表。
+时钟使用硬件单调期限，向共享pending队列发送SI_KERNEL(128)的SIGALRM。
+周期在组SIGALRM被实际领取时按原相位跳过已过周期并恢复计时，屏蔽期间最多保留一个普通信号。
+定向SIGALRM的领取不会恢复这个组定时器。超时状态和信号mask沿用原等待合同。
+
+活跃链表由wait_lock保护，时钟快路只读取链首期限。组信号交付沿wait_lock→task→group-signal→sighand，
+在ticks/futex锁外处理到期，重排硬件期限与远端kick在释放组关系锁后进行。
+同步SIGALRM领取的期限检查和chan登记共用task锁，时钟唤醒通过同一把锁关闭丢唤醒窗口。
 
 两架构信号帧均为siginfo128后接真实ucontext，整数/TP、RV GP及标量FP完整转换。
 RV帧1088字节；LA含FPU/FCC扩展和终止头为880字节。sigreturn只恢复用户字段，

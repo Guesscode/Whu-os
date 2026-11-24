@@ -341,5 +341,7 @@ functional/socket 程序取证后写入其独立规格。
 
 `linux_socktest`、`linux_devtest`、`linux_randomtest`、`linux_systemtest`与私有exec矩阵验证上述边界。
 原iperf使用独立私有guest、原盘只读、明确1CPU/1GiB画像；运行器不接默认提交入口。
-NET3的SA_INTERRUPT/setitimer及netperf、NET4的默认入口仍待另审，参考成绩不计为本候选通过。
+NET3已实现ITIMER_REAL及SA_INTERRUPT兼容，计时、周期、错误和线程组生命周期见
+[系统调用契约](syscall-abi.md#itimer_real)。netperf仍用独立运行器，原脚本结果见测试表。
+NET4的默认入口仍待审。
 正式原身份和断言成绩统一维护在[测试表](official-test-status.md)，源码接通不等于验收完成。

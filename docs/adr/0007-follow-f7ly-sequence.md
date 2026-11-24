@@ -316,6 +316,13 @@ LM1-A后的原消费者诊断证明：官方只读ext4文件的4KiB只读SHARED�
 不以此宣称性能收益，扩大并行度须另有测量。Cached读取原子计数，避免统计路径等待睡眠锁。
 当前源码与验收分别见[原计划](../plans/lmbench-original-workload.md#lm2-r-proposal)和[映射契约](../spec/linux-memory-mapping.md#文件映射)。
 
+## LM2 可写工作区的路径选择（私有诊断）
+
+原文件负载需要 `/var/tmp`，辅助程序路径使用 `/tmp`。p3 只允许一个活跃挂载，因此诊断将
+p3 挂在 `/var/tmp`，用普通符号链接提供 `/tmp`。路径冲突时退出，清理依创建及挂载归属，
+借用的目录在卸载后恢复原可见内容。该布局足以承载已核验的 1 MiB 文件读写及 eager PRIVATE；
+实际可写 p3 的 SHARED 仍返回 `EOPNOTSUPP`。产品运行器接线待审阅，详见[工作区验收](../plans/lmbench-original-workload.md#lm2-workspace-check)。
+
 ## 有界回环网络复用公共文件与等待模型
 
 NET1/NET2沿PR #15提供的C版UDP/TCP回环后端接入既有OFD、syscall、poll及线程组，
@@ -338,3 +345,41 @@ NET1/NET2沿PR #15提供的C版UDP/TCP回环后端接入既有OFD、syscall、po
 代价是私有脚本与服务端argv形成新的诊断身份，增加两个管道和有界输出保全，并需处理超时/退出回收。
 全部等待仍在原整组预算内，客户端参数与断言保持；原47/48、完整平台成绩和默认入口均独立保留。
 具体接口、失败语义及私有fixture入口见[负载专项](../spec/workload-probes.md#回环网络独立验证)。
+
+## ITIMER_REAL 由线程组持有
+
+netperf的alarm经103进入内核。使用线程组自带的一个真实间隔定时器，与fork、exec、组退出
+和SIGALRM共享pending的所有权一致。活跃组按期限排序，公共硬件时钟选择最早时间，
+无计时器时只读取原子期限。有到期工作时在ticks/futex锁外进入组关系锁。
+周期在共享信号实际领取后重排，避免被屏蔽期间反复中断。信号使用既有等待和用户帧，
+相关代价为计时器注册和到期时的有界遍历。SA_INTERRUPT接受后清除，沿用SA_RESTART控制重启。
+接口与锁序见[系统调用契约](../spec/syscall-abi.md#itimer_real)，验收见[NET3计划](../plans/loopback-network-public-integration.md#net3-design)。
+
+## netperf 由用户态等待控制监听就绪
+
+原脚本后台启动前台 `netserver -D`，首个客户端可能先进入 connect。
+独立诊断复用已有管道监督者，使用原服务端的监听就绪行放行客户端。netserver 在五场中保持同一个控制监听，
+因此一次放行即可。原客户端参数、定时器、连接语义和测试断言继续适用。
+监督者负责持有服务端并回收，私有启动副本使用独立测试身份。实现与复现见[负载专项](../spec/workload-probes.md#回环网络独立验证)。
+
+## netperf 单组启动器直接持有服务端和客户端
+
+单组提交候选等待原监听事件，再逐个启动原客户端。直接持有每场客户端可保留精确退出码，
+也允许超时时只终止仍归启动器所有的子进程。副作用是启动器需要重现原脚本的命令序列，
+本地验收从冻结脚本提取 argv 并逐条比对日志。服务端派生进程用已有私有客体 `/proc` 规则验证闭合。
+原 UDP 定时余量纳入有界收尾等待，仍活跃时拒绝继续并保留解释器路径。
+候选使用独立输出身份。运行与限制见[负载专项](../spec/workload-probes.md#netperf-单组提交候选)。
+
+## iperf 单组启动器逐场等待监听
+
+复用 netperf 单组启动器的进程与路径回收。iperf 在每场后重建监听，所以读取并保存跨次读的完整监听行，
+只在相应编号已出现时启动该场客户端。直接持有原前台 iperf3 服务端，使用它的 `--forceflush` 输出。
+原程序通过 `/tmp` 建流缓冲文件，按现有路径身份规则准备、借用和回收目录。
+运行与限制见[负载专项](../spec/workload-probes.md#iperf-单组提交候选)。
+
+## iperf 评分输出与监督记录
+
+正式入口候选沿用原盘组名、客户端结果及场景边界，将监听、argv、退出码和清理证据放在组外。
+原分组可直接供平台读取，本地仍能验证真实监听和资源闭合。若监督记录溢出或写入不完整，
+候选返回失败。前台服务端与原 daemon 启动方式的差异随评测证据保留，发布依赖同一候选的线上回执。
+[正式入口候选](../plans/loopback-network-public-integration.md#net4-iperf-platform)
