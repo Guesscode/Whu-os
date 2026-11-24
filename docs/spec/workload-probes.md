@@ -254,6 +254,13 @@ EOF尾页/洞、128页耗尽与容量恢复、重复文件引用回收和双进�
 所以保护worker的故障总数比139次数多1；须同时核对原store反汇编、实际映射地址和正常退出。去探针结果与诊断证据分别保存，不作性能对比。
 具体已运行范围、失败及最终平台回归见[LM2-R阶段](../plans/lmbench-original-workload.md#lm2-r-proposal)。
 
+### LM2 可写工作区探针
+
+私有探针将辅助盘 p3 挂在 `/var/tmp`，创建 `/tmp -> /var/tmp`，经两条路径访问同一文件。
+检查 1 MiB 写入与同步、逐字节回读、512 KiB PRIVATE 内容以及可写 ext4 的 SHARED 错误返回。
+额外检查已占用的文件、目录、悬空链接和 p3 挂载。卸载后核对借用目录和原内容，再清理自有资源。
+探针直接走 Linux ABI，所选 libc 目录用于核对原盘 ELF 可打开。运行方法和证据见[LM2 工作区验收](../plans/lmbench-original-workload.md#lm2-workspace-check)。
+
 ## 回环网络独立验证
 
 `linux_run /linux_socktest`覆盖UDP、TCP、半关闭/背压、非阻塞/超时、poll/select、
@@ -294,3 +301,51 @@ ptrace只控制服务端自身进程树的执行次序，未改返回值；暂�
 仅在私有展开副本加入用户态fixture，产品无故障参数，内核源码不变。
 双架构各1/4CPU覆盖提前退出、不就绪、半行EOF、超长行、就绪后退出、运行超时、拆分输出、
 管道背压、后续监听缺失、乱序和逐次1—6令牌；真实完整六场景另用产品运行器验证。
+
+`TEST_PROGRAMS=linux_itimertest`选装103裸ABI专项，执行`linux_run /linux_itimertest`。
+双架构各1/4CPU校验旧值与指针错误、单次/周期、SI_KERNEL、线程组生命周期及阻塞IO中断。
+关注原期限上的fork/exec、STOP/CONT、leader退出和退出后复用。信号等待、futex及socket专项作为邻接回归。
+
+`netbench.py --suite netperf --repeat 1`运行冻结原盘中的四组合，每组合保留五个场景和45秒整组期限。
+判定使用原场景退出及正吞吐、UDP双端消息数或往返事务数，结束后检查后代回收和TCP/UDP端口重绑。
+原脚本后台启动netserver后立即连接，首场控制连接错误随原日志保留。
+
+`netbench.py --suite netperf-ready --repeat 2 --check-timeout-cleanup`运行独立就绪诊断。
+原服务端以前台参数 `-D -L 127.0.0.1 -p 12865` 运行，监督者最多等 3 秒并占用 45 秒整组预算。
+成功监听后，服务端输出完整就绪行，监督者通过管道放行由同 libc BusyBox ash 执行的私有脚本。
+私有副本沿用原五场景的客户端 argv 与顺序。监督者排空服务端输出并核对存活，收尾检查后代、脚本删除
+及 TCP/UDP 端口重绑。结果标记为 `netperf-ready-{libc}` 和 `synchronized-diagnostic`。
+原入口与官方盘保持原状。测试判定还要求一条完整的服务端监听证据，缺失或重复时失败。
+
+`netbench-readiness-matrix.py --suite both`在私有源码快照验证两个监督路径，
+也可单选 `--suite netperf-ready`。包括就绪前退出、超时、半行 EOF、超长或端口不匹配的输出，
+以及就绪后服务端退出、运行超时、拆分输出和管道背压。故障参数只存在于专项快照。
+
+### netperf 单组提交候选
+
+在私有源码快照用 `TEST_PROGRAMS=linux_netbench` 构建，运行 `linux_run /linux_netbench musl netperf-submit`，
+glibc 使用相同入口替换 libc 参数。宿主可用 `netbench.py --suite netperf-submit --repeat 2 --check-timeout-cleanup`
+验证官方盘散列、从原脚本提取的服务端与客户端 argv、场景顺序、实际退出码及原业务量断言。
+测试身份为 `netperf-submit-{libc}`，与原组及 `netperf-ready` 独立。
+
+监督者在对应 libc 目录直接运行原 ELF。收到原服务端完整就绪行后，顺序启动五个原客户端。
+从准备起用单调时钟控制执行预算，默认 45 秒。启动就绪等待最多 3 秒，归入该预算。
+结束时只终止并收割仍由启动器拥有的直接子进程。服务端派生进程由有界 `/proc` 快照验证退出或已关闭资源。
+收尾观察最多 6 秒，覆盖 UDP 接收端原有的 1 秒测试加 4 秒定时余量。无法证明资源闭合时，
+返回失败并保留依赖资源，宿主中止同客体后续组。确认闭合后按身份回收自建解释器链接和父目录，检查 TCP/UDP 端口重绑。
+
+`netbench-readiness-matrix.py --suite netperf-submit` 在私有快照覆盖该路径的就绪故障、实际退出码、
+借用及冲突链接保留，以及派生进程未关闭时拒绝继续。默认六组不安装此候选。
+[实施与验收](../plans/loopback-network-public-integration.md#net4-entry)
+
+### iperf 单组提交候选
+
+在同一选装构建中运行 `linux_run /linux_netbench musl iperf-submit`，glibc 替换 libc 参数。
+宿主用 `netbench.py --suite iperf-submit --repeat 2 --check-timeout-cleanup` 验证脚本散列、原客户端参数、
+场景退出码及双端流量。服务端用原 `iperf3` ELF 的 `-s -p 5001 --forceflush` 前台方式，保留原端口。
+宿主分别核对服务端真实监听行及每场客户端启动前的编号。监听 #7 可在最后一场关闭后自然出现。
+
+启动器按原 ELF 的默认路径准备 `/tmp` 供 `mkstemp` 使用。已存在的目录及内容借用，自建目录在进程闭合后
+按身份移除。路径类型冲突、残留文件或派生进程未闭合时会报错。45 秒执行预算和 6 秒收尾观察沿用单组候选合同。
+`netbench-readiness-matrix.py --suite iperf-submit` 验证监听分段、缺失、乱序、提前出现以及 `/tmp` 归属。
+`iperf-submit-{libc}` 是独立身份。[实施与验收](../plans/loopback-network-public-integration.md#net4-iperf)
