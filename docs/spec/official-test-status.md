@@ -62,6 +62,7 @@ RV=RISC-V，LA=LoongArch。每个组合为一架构×一libc，各套件单位�
 | lmbench / 24次顶层调用 | 首条有效测量、第10条负载核验；整套未验收 | 同左 | 同左 | 同左 | 本轮独立原调用，不增加默认六组分母 |
 | UnixBench / 27次调用 | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | iperf / 原6场景×2轮，独立入口 | 11/12 | 12/12 | 12/12 | 12/12 | 普通轮47/48；一次daemon尚未listen时连接被拒绝，失败保留，不接默认入口或加入原评分分母 |
+| iperf-ready / 同步诊断，6场景×2轮 | 12/12 | 12/12 | 12/12 | 12/12 | NET2-R候选4新身份48/48；改变前台启动argv和私有脚本，不回填原iperf、不计官方成绩 |
 | netperf / 5个网络场景 | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | cyclictest / 4场景+hackbench | 未运行 | 未运行 | 未运行 | 未运行 | — |
 | LTP / musl2820、glibc2840候选普通文件 | 未运行 | 未运行 | 未运行 | 未运行 | 候选含辅助程序，非有效用例分母 |
@@ -891,3 +892,23 @@ RV第二轮musl BASIC_UDP连接被拒绝，其余真实流量、并行/反向、
 私有RV诊断两轮各12/12不计入普通成绩；时间线观察到连接返回-111后daemon才完成第二次fork和listen。
 不改变connect错误或调度迫使通过，NET2稳定原负载验收继续未完成，NET3/NET4未启动。
 原glibc取消点四项FAIL、其余库差异和最新线上587分回执均保持。
+
+**NET2 Linux参考补充（2026-11-24）。** 在同一规定Docker镜像中使用QEMU Linux-user9.2.1，
+四份原iperf静态ELF的普通daemon后首条UDP客户端均完成；另外四次受控检查先确认daemon父进程退出0，
+将服务端暂停在Linux真正执行listen之前，客户端均退出1并报告ECONNREFUSED。
+恢复真实listen后，相同客户端四组均完成；普通及恢复运行的双端正字节/速率、UDP报文均经原解析器核验。
+原musl有两次fork、glibc一次，均无监听就绪保证；源盘散列相同、后代清理及TCP/UDP重绑通过。
+前台`--forceflush`就绪行另完成四组管道预核验。证据为`logs/run/net2-startup-20261124/`的
+`reference/verification.json`、`independent-checks.json`与`ready-preflight/`，基点9feaa06，未改产品源码。
+这些属于Linux参考与新参数诊断，不增加WHU通过数，不测竞态概率或性能；原iperf仍47/48，
+libctest仍800/868，完整平台本轮未重跑。[NET2-R同步验证](../plans/loopback-network-public-integration.md#net2-r)已另行批准，验收状态独立维护，不回填原身份。
+
+**NET2-R独立同步诊断。** 最终候选4的401项输入归档为
+`d299bb7a3062be7b8e4f6a8fc87d44105db8047815bc7e752c4d41f4e25960ce`。
+同一规定镜像/QEMU9.2.1，双架构1CPU/1GiB，四组合各六场景两轮，共48/48，严格CLI均退出0；
+双端正字节/速率、UDP计数、五路并行和反向均核验。两架构强制1秒运行期限的清理/端口重绑及同guest重跑通过，
+另有双架构1/4CPU的44项私有用户态故障检查、8次旧exec模式及10份旧原日志解析一致性检查通过。
+新身份8份完整日志在原身份解析下均被拒绝；候选1重置失败、候选2超时验证缺口及候选3编译失败保留。
+证据统一见`logs/run/net2-startup-20261124/verification.json`及`candidate4-results/`、`candidate4-matrix/`。
+内核LOAD字节及布局与NET1正式候选相同，原测试盘未改。本次未重跑默认六组，
+因此800/868、原iperf47/48与线上587分保持；NET2-R完成不表示原NET2或默认网络入口验收完成。
