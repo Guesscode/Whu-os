@@ -158,7 +158,8 @@ def fields(lines, prefix):
     return values[0] if len(values) == 1 else None
 
 
-def parse_run(suite, libc, body, transport_error=None, *, expected_argv=None, launcher_prefix=COMPLETE):
+def parse_run(suite, libc, body, transport_error=None, *, expected_argv=None,
+              launcher_prefix=COMPLETE, platform_iperf=False):
     ready = suite in READY_SUITES
     candidate = suite in SUBMISSION_CANDIDATES
     benchmark = READY_SUITES.get(suite, suite)
@@ -167,7 +168,7 @@ def parse_run(suite, libc, body, transport_error=None, *, expected_argv=None, la
     cleanup = fields(lines, 'netbench: cleanup=')
     launcher = fields(lines, launcher_prefix.decode())
     timeout = child == 124 or (transport_error or '').startswith('timeout ')
-    group = f'{suite}-{libc}'
+    group = f'{"iperf" if platform_iperf else suite}-{libc}'
     start = f'#### OS COMP TEST GROUP START {group} ####'
     end = f'#### OS COMP TEST GROUP END {group} ####'
     markers = [line for line in lines if '#### OS COMP TEST GROUP' in line]
@@ -215,6 +216,7 @@ def parse_run(suite, libc, body, transport_error=None, *, expected_argv=None, la
     if (any(not match or not left <= index < right for index, match in records)
             or observed != (expected[:len(observed)] if timeout else expected)):
         errors.append('scenario markers malformed or out of order')
+    platform_codes = []
     if candidate:
         argv_lines = [line for line in lines if line.startswith('netbench: argv=')]
         argv_expected = ['netbench: argv=' + ' '.join(args) for args in (expected_argv or [])]
@@ -222,7 +224,21 @@ def parse_run(suite, libc, body, transport_error=None, *, expected_argv=None, la
             argv_expected[:len(argv_lines)] if timeout else argv_expected)
         if not argv_verified:
             errors.append(f'{benchmark} argv differs from frozen original script')
-        if benchmark == 'iperf':
+        if platform_iperf:
+            if (any(line.startswith('netbench: ') for line in lines[left:right]) or
+                    'netbench: audit incomplete' in lines):
+                errors.append('iperf scored group contains diagnostics or has incomplete audit')
+            audit_prefixes = ('netbench: argv=', 'netbench: listen_at_case=', 'netbench: scenario_exit=')
+            trace = [line for line in lines if line.startswith(audit_prefixes)]
+            platform_codes = [int(match[1]) for line in trace
+                              if (match := re.fullmatch(r'netbench: scenario_exit=(\d+)', line))]
+            expected_trace = argv_expected[:1]
+            for ordinal, (argv, code) in enumerate(zip(argv_expected[1:], platform_codes), 1):
+                expected_trace += [f'netbench: listen_at_case={ordinal}', argv,
+                                   f'netbench: scenario_exit={code}']
+            if len(platform_codes) != len(SCENARIOS[benchmark]) or trace != expected_trace:
+                errors.append('iperf listener, argv or actual exit audit is incomplete or out of order')
+        elif benchmark == 'iperf':
             case_starts = [index for index, match in records if match and match[2] == 'begin']
             prefix = 'netbench: listen_at_case='
             events = [line for line in lines if line.startswith(prefix)]
@@ -231,7 +247,7 @@ def parse_run(suite, libc, body, transport_error=None, *, expected_argv=None, la
                                                 for index, event in zip(case_starts, expected_events)):
                 errors.append('iperf scenario started without the expected listener')
     scenarios = []
-    for name in SCENARIOS[benchmark]:
+    for ordinal, name in enumerate(SCENARIOS[benchmark]):
         row = {'name': name, 'status': 'not-run', 'exit': None}
         begin = [(idx, match) for idx, match in records if match and match[1] == name
                  and match[2] == 'begin']
@@ -241,7 +257,10 @@ def parse_run(suite, libc, body, transport_error=None, *, expected_argv=None, la
             row['exit'] = finish[0][1][3]  # The original script reports only zero/nonzero.
             try:
                 if candidate:
-                    code = fields(lines[left_idx + 1:right_idx], 'netbench: scenario_exit=')
+                    if platform_iperf:
+                        code = platform_codes[ordinal] if ordinal < len(platform_codes) else None
+                    else:
+                        code = fields(lines[left_idx + 1:right_idx], 'netbench: scenario_exit=')
                     row['exit_code'] = code
                     if code is None or not 0 <= code <= 255 or (code == 0) != (row['exit'] == 'success'):
                         raise ValueError('missing or contradictory client exit code')

@@ -80,10 +80,29 @@ decimal(const char *s, unsigned len)
   return value;
 }
 
+static char audit[4096];
+static unsigned audit_used;
+static int defer_audit, audit_overflow;
+
 static void
 say(const char *text)
 {
   call(LINUX_SYS_write, 1, (word)text, length(text), 0);
+}
+
+static void
+say_audit(const char *text)
+{
+  if (!defer_audit) {
+    say(text);
+    return;
+  }
+  unsigned bytes = length(text);
+  if (bytes > sizeof(audit) - audit_used) {
+    audit_overflow = 1;
+    return;
+  }
+  for (unsigned i = 0; i < bytes; i++) audit[audit_used++] = text[i];
 }
 
 static char *
@@ -111,7 +130,7 @@ report(const char *label, int value)
 {
   char line[96];
   copy(number(copy(line, label), value), "\n");
-  say(line);
+  say_audit(line);
 }
 
 #define call call5
@@ -622,7 +641,7 @@ record_argv(char **args)
     end = copy(end, args[i]);
   }
   copy(end, "\n");
-  say(text);
+  say_audit(text);
 }
 
 static int
@@ -746,10 +765,11 @@ submission_group_boundary(const char *suite, int musl, const char *edge)
 }
 
 static void __attribute__((noreturn))
-run_submission_candidate(int musl, int budget, int iperf)
+run_submission_candidate(int musl, int budget, int iperf, int platform)
 {
   const char *suite = iperf ? "iperf-submit" : "netperf-submit";
   const char *benchmark = iperf ? "iperf" : "netperf";
+  const char *group = platform ? benchmark : suite;
   const char *directory = musl ? "/musl" : "/glibc";
   char *env[] = {
     musl ? "PATH=/musl/bin:/musl" : "PATH=/glibc/bin:/glibc",
@@ -757,7 +777,8 @@ run_submission_candidate(int musl, int budget, int iperf)
     "LC_ALL=C", 0
   };
   say(iperf ? "netbench: identity=iperf-submit\n" : "netbench: identity=netperf-submit\n");
-  submission_group_boundary(suite, musl, "START");
+  submission_group_boundary(group, musl, "START");
+  defer_audit = platform;
   long started = now_ns(), deadline = started + budget * 1000000000L;
   int before[PID_SNAPSHOT_CAPACITY], count = 0;
   int startup = started < 0 ? started : process_snapshot(before, &count);
@@ -832,10 +853,11 @@ run_submission_candidate(int musl, int budget, int iperf)
       if (code < 0) { rc = code; break; }
       report("netbench: scenario_exit=", code);
       submission_case_boundary(benchmark, name, code ? " end: fail" : " end: success");
+      if (platform) say("\n");
       failures += code != 0;
     }
     if (!rc) {
-      submission_group_boundary(suite, musl, "END");
+      submission_group_boundary(group, musl, "END");
       result = failures != 0;
     } else if (rc == -110) {
       report("netbench: timeout_phase=", 2);
@@ -844,6 +866,15 @@ run_submission_candidate(int musl, int budget, int iperf)
   } else if (startup == -110) {
     report("netbench: timeout_phase=", 1);
     result = 124;
+  }
+  defer_audit = 0;
+  if (platform) {
+    if (audit_used && call(LINUX_SYS_write, 1, (word)audit, audit_used, 0) != audit_used)
+      audit_overflow = 1;
+    if (audit_overflow) {
+      say("netbench: audit incomplete\n");
+      result = 125;
+    }
   }
   report("netbench: server_ready_count=", startup ? 0 : lines.next - 1);
 
@@ -885,12 +916,13 @@ netbench_entry(word *stack)
   char **argv = (char **)(stack + 1);
   int musl = argc >= 2 && equal(argv[1], "musl");
   if (argc < 3 || (!musl && !equal(argv[1], "glibc"))) finish(2);
-  int iperf_candidate = equal(argv[2], "iperf-submit");
+  int platform = equal(argv[2], "iperf-platform");
+  int iperf_candidate = platform || equal(argv[2], "iperf-submit");
   int candidate = iperf_candidate || equal(argv[2], "netperf-submit");
   if (argc < 4 && !candidate) finish(2);
   int budget = argc == 3 ? 45 : decimal(argv[3], length(argv[3]));
   if (budget <= 0 || budget > 600) finish(2);
-  if (candidate) run_submission_candidate(musl, budget, iperf_candidate);
+  if (candidate) run_submission_candidate(musl, budget, iperf_candidate, platform);
   char *directory = musl ? "/musl" : "/glibc";
   char *program = musl ? "/musl/busybox" : "/glibc/busybox";
   char *shell[] = {"busybox", "ash", 0, 0};

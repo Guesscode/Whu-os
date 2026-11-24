@@ -185,7 +185,19 @@ main(void)
     }
     iozone_groups++;
   }
-  printf("contest: complete basic=%d busybox-groups=%d lua-groups=%d libctest-groups=%d libcbench-groups=%d iozone-groups=%d nonzero=%d\n",
-         executed,busybox_groups,lua_groups,libctest_groups,libcbench_groups,iozone_groups,failed);
+  int iperf_groups=0;
+  for(uint libc=0;libc<sizeof(libcs)/sizeof(libcs[0]);libc++) {
+    char path[128];
+    strcpy(path,"/");strcpy(path+strlen(path),libcs[libc]);
+    strcpy(path+strlen(path),"/iperf_testcode.sh");
+    // Allow the 45 s workload deadline and 6 s owned-process cleanup.
+    int result=run_case(path,"linux_netbench",libcs[libc],"iperf-platform",550);
+    if(result) {
+      printf("submission: aborted; remaining tests not run\n");exit(2);
+    }
+    iperf_groups++;
+  }
+  printf("contest: complete basic=%d busybox-groups=%d lua-groups=%d libctest-groups=%d libcbench-groups=%d iozone-groups=%d iperf-groups=%d nonzero=%d\n",
+         executed,busybox_groups,lua_groups,libctest_groups,libcbench_groups,iozone_groups,iperf_groups,failed);
   exit(failed != 0);
 }

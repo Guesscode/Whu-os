@@ -182,12 +182,12 @@ def suite_scope_errors(data, spans):
     return errors
 
 
-def contest_contract_errors(data, basic_paths):
+def contest_contract_errors(data, basic_paths, *, expect_iperf=False):
     """Check the complete platform order and exact successful runner summary."""
     errors = []
     marker_forms = (
         (rb'#### OS COMP TEST GROUP',
-         rb'#### OS COMP TEST GROUP (?:START|END) (?:basic|busybox|lua|libctest|libcbench|iozone)-(?:musl|glibc) ####\n'),
+         rb'#### OS COMP TEST GROUP (?:START|END) (?:basic|busybox|lua|libctest|libcbench|iozone|iperf)-(?:musl|glibc) ####\n'),
         (rb'contest: start\b', rb'contest: start \S+\n'),
         (rb'contest: end\b', rb'contest: end \S+ exit=-?\d+\n'),
     )
@@ -200,14 +200,17 @@ def contest_contract_errors(data, basic_paths):
         for token, form in marker_forms:
             if re.search(token, line) and not re.fullmatch(form, line):
                 errors.append(f'line {number}: malformed or prefixed platform marker')
+    suites = ('busybox', 'lua', 'libctest', 'libcbench', 'iozone')
+    if expect_iperf:
+        suites += ('iperf',)
     expected_groups = [f'#### OS COMP TEST GROUP {edge} {suite}-{libc} ####'.encode()
-                       for suite in ('basic', 'busybox', 'lua', 'libctest', 'libcbench', 'iozone')
+                       for suite in ('basic', *suites)
                        for libc in ('musl', 'glibc') for edge in ('START', 'END')]
     groups = re.findall(rb'^#### OS COMP TEST GROUP .*? ####$', data, re.M)
     if groups != expected_groups:
-        errors.append('missing/out-of-order basic/BusyBox/Lua/libctest/libcbench/iozone group markers')
+        errors.append('missing/out-of-order platform group markers')
     expected = list(basic_paths) + [f'/{libc}/{suite}_testcode.sh'
-                                  for suite in ('busybox', 'lua', 'libctest', 'libcbench', 'iozone')
+                                  for suite in suites
                                   for libc in ('musl', 'glibc')]
     boundaries = list(re.finditer(rb'^contest: (start|end) (\S+)(?: exit=(-?\d+))?$',
                                  data, re.M))
@@ -216,7 +219,10 @@ def contest_contract_errors(data, basic_paths):
     if observed != ordered or any((match[1] == b'end') != (match[3] is not None)
                                   for match in boundaries):
         errors.append('runner order/coverage differs from official manifest')
-    complete = b'contest: complete basic=64 busybox-groups=2 lua-groups=2 libctest-groups=2 libcbench-groups=2 iozone-groups=2 nonzero=0'
+    complete = b'contest: complete basic=64 busybox-groups=2 lua-groups=2 libctest-groups=2 libcbench-groups=2 iozone-groups=2'
+    if expect_iperf:
+        complete += b' iperf-groups=2'
+    complete += b' nonzero=0'
     summaries = list(re.finditer(rb'contest: complete[^\n]*', data))
     if (len(summaries) != 1 or summaries[0][0] != complete or
             (summaries[0].start() and data[summaries[0].start() - 1] != 10) or
@@ -283,12 +289,19 @@ def run(profile, disk, out, timeout):
     from libcbench_validate import extract_inputs as extract_libcbench_inputs
     libcbench_inputs=extract_libcbench_inputs(profile,disk,out/'libcbench-inputs',('musl','glibc'))
     from iozone_validate import extract_inputs as extract_iozone_inputs
+    from netbench import digests as network_digests, parse_run as parse_netbench
     iozone_inputs=extract_iozone_inputs(profile,disk,out/'iozone-inputs',('musl','glibc'))
+    iperf_inputs = out / 'iperf-inputs'
+    iperf_inputs.mkdir()
+    network_sha = network_digests(profile, disk, iperf_inputs, submission_argv='iperf')
+    iperf_argv = json.loads((iperf_inputs / 'iperf-argv.json').read_text())
     before = {str(p): digest(p) for p in (disk, native)}
     (out / 'images.before.json').write_text(json.dumps(before, indent=2) + '\n')
     expected_sha = os.environ.get('RV_SHA' if rv else 'LA_SHA')
     if expected_sha and before[str(disk)] != expected_sha:
         raise RuntimeError('container disk differs from host input')
+    if before[str(disk)] != network_sha:
+        raise RuntimeError('official iperf disk differs from frozen input')
     manifest = subprocess.check_output(['bash', 'scripts/basic-image-inventory.sh', str(disk)])
     (out / 'manifest.tsv').write_bytes(manifest)
     rows = [line.split('\t') for line in manifest.decode().splitlines()[1:]]
@@ -330,7 +343,9 @@ def run(profile, disk, out, timeout):
     errors = [problem] if problem else []
     if b'panic:' in data or b'BOOT-FAIL:' in data:
         errors.append('kernel boot/panic failure')
-    errors.extend(contest_contract_errors(data, [row[3] for row in rows]))
+    errors.extend(contest_contract_errors(data, [row[3] for row in rows], expect_iperf=True))
+    if len(re.findall(rb'^submission: runner exit=0; powering off$', data, re.M)) != 1:
+        errors.append('submission did not reach successful guest poweroff')
     cases = []
     for libc, ordinal, name, path, sha, interpreter in rows:
         pattern = (rb'^contest: start ' + re.escape(path.encode()) + rb'\n(.*?)'
@@ -420,11 +435,34 @@ def run(profile, disk, out, timeout):
                                            shell_exit=result['shell_exit'], launcher_exit=result['launcher_exit'],
                                            workload_semantics=result['workload_semantics']))
     errors.extend(suite_scope_errors(data, suite_spans))
+    iperf_spans = []
+    suite_results['iperf'] = []
+    for libc in ('musl', 'glibc'):
+        path = f'/{libc}/iperf_testcode.sh'
+        prefix = f'contest: end {path} exit='.encode()
+        escaped = re.escape(path.encode())
+        pattern = rb'^contest: start ' + escaped + rb'\n(.*?)^' + re.escape(prefix) + rb'-?\d+\n'
+        matches = list(re.finditer(pattern, data, re.M | re.S))
+        body = matches[0][0] if len(matches) == 1 else b''
+        result = parse_netbench('iperf-submit', libc, body, expected_argv=iperf_argv[libc],
+                                launcher_prefix=prefix, platform_iperf=True)
+        if (len(matches) != 1 or result['errors'] or
+                any(row['status'] != 'passed' for row in result['scenarios'])):
+            errors.append(f'{libc}: iperf validation failed')
+        else:
+            iperf_spans.append(matches[0].span())
+        (out / f'iperf-{libc}.json').write_text(json.dumps(result, indent=2) + '\n')
+        (out / f'iperf-{libc}.log').write_bytes(body)
+        suite_results['iperf'].append(result)
+    for match in re.finditer(rb'^(?:====== iperf |netbench: )[^\n]*$', data, re.M):
+        if sum(start <= match.start() < end for start, end in iperf_spans) != 1:
+            errors.append('iperf record outside a validated launcher or has invalid ownership')
+            break
     summary = dict(profile=profile, status='failed' if errors else 'passed', errors=errors,
                    cases=dict(collections.Counter(case['status'] for case in cases)),
                    busybox=suite_results['busybox'], lua=suite_results['lua'],
                    libctest=suite_results['libctest'], libcbench=suite_results['libcbench'],
-                   iozone=suite_results['iozone'])
+                   iozone=suite_results['iozone'], iperf=suite_results['iperf'])
     (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     print(json.dumps(summary), flush=True)
     return bool(errors)
