@@ -112,6 +112,8 @@ def fields(lines, prefix):
 
 
 def parse_run(suite, libc, body, transport_error=None):
+    ready = suite == 'iperf-ready'
+    benchmark = 'iperf' if ready else suite
     lines = body.decode(errors='replace').splitlines()
     child = fields(lines, 'netbench: child_exit=')
     cleanup = fields(lines, 'netbench: cleanup=')
@@ -122,6 +124,11 @@ def parse_run(suite, libc, body, transport_error=None):
     end = f'#### OS COMP TEST GROUP END {group} ####'
     markers = [line for line in lines if '#### OS COMP TEST GROUP' in line]
     errors = []
+    startup = fields(lines, 'netbench: startup=') if ready else None
+    if ready and (lines.count('netbench: identity=iperf-ready') != 1 or startup != 0
+                  or fields(lines, 'netbench: private_script_removed=') != 0
+                  or fields(lines, 'netbench: server_ready_count=') not in (6, 7)):
+        errors.append('synchronized diagnostic startup or private-script cleanup failed')
     if (markers != [start, end] and not (timeout and markers == [start])):
         errors.append('missing, extra or misplaced group boundary')
     if transport_error:
@@ -135,17 +142,17 @@ def parse_run(suite, libc, body, transport_error=None):
         right = lines.index(end) if end in lines else len(lines)
     else:
         left = right = 0
-    pattern = re.compile(rf'^====== {suite} (\S+) (begin|end: (success|fail)) ======$')
+    pattern = re.compile(rf'^====== {benchmark} (\S+) (begin|end: (success|fail)) ======$')
     records = [(index, pattern.fullmatch(line)) for index, line in enumerate(lines)
-               if f'====== {suite} ' in line]
-    expected = [(name, edge) for name in SCENARIOS[suite] for edge in ('begin', 'end')]
+               if f'====== {benchmark} ' in line]
+    expected = [(name, edge) for name in SCENARIOS[benchmark] for edge in ('begin', 'end')]
     observed = [(match[1], 'begin' if match[2] == 'begin' else 'end')
                 for _, match in records if match]
     if (any(not match or not left <= index < right for index, match in records)
             or observed != (expected[:len(observed)] if timeout else expected)):
         errors.append('scenario markers malformed or out of order')
     scenarios = []
-    for name in SCENARIOS[suite]:
+    for name in SCENARIOS[benchmark]:
         row = {'name': name, 'status': 'not-run', 'exit': None}
         begin = [(idx, match) for idx, match in records if match and match[1] == name
                  and match[2] == 'begin']
@@ -154,7 +161,7 @@ def parse_run(suite, libc, body, transport_error=None):
             left_idx, right_idx = begin[0][0], finish[0][0]
             row['exit'] = finish[0][1][3]  # The original script reports only zero/nonzero.
             try:
-                evidence = iperf_evidence if suite == 'iperf' else netperf_evidence
+                evidence = iperf_evidence if benchmark == 'iperf' else netperf_evidence
                 if row['exit'] == 'fail':
                     raise ValueError('original command returned nonzero')
                 row.update(status='passed', **evidence(name, lines[left_idx + 1:right_idx]))
@@ -164,7 +171,10 @@ def parse_run(suite, libc, body, transport_error=None):
             row.update(status='timeout' if timeout else 'failed', reason='no complete scenario exit')
         scenarios.append(row)
     return dict(suite=suite, libc=libc, child_exit=child, launcher_exit=launcher,
-                cleanup=cleanup, errors=errors, scenarios=scenarios)
+                cleanup=cleanup, errors=errors, scenarios=scenarios, startup=startup,
+                timeout_phase=fields(lines, 'netbench: timeout_phase=') if ready else None,
+                private_script_removed=fields(lines, 'netbench: private_script_removed=') if ready else None,
+                input_identity='synchronized-diagnostic' if ready else 'original-script')
 
 
 def run_guest(args, disk, out):
@@ -175,7 +185,7 @@ def run_guest(args, disk, out):
     plan = [(round_no, suite, libc) for round_no in range(1, args.repeat + 1)
             for suite in selected for libc in LIBCS]
     if args.check_timeout_cleanup:
-        plan.insert(0, (0, 'iperf', 'musl'))
+        plan.insert(0, (0, 'iperf-ready' if selected == ('iperf-ready',) else 'iperf', 'musl'))
     guest = Guest(cmd, out / 'guest.log')
     results = []
     unready = None
@@ -204,7 +214,11 @@ def run_guest(args, disk, out):
                 result['timeout_cleanup_verified'] = (
                     result['child_exit'] == result['launcher_exit'] == 124
                     and result['cleanup'] == 0
-                    and any(row['status'] == 'timeout' for row in result['scenarios'])
+                    and ((suite != 'iperf-ready' and any(row['status'] == 'timeout'
+                                                        for row in result['scenarios']))
+                         or (suite == 'iperf-ready' and result['private_script_removed'] == 0
+                             and ((result['startup'] == -110 and result['timeout_phase'] == 1)
+                                  or (result['startup'] == 0 and result['timeout_phase'] == 2))))
                 )
             results.append(result)
             print(f'{args.profile} round {round_no} {suite}-{libc}: '
@@ -225,7 +239,7 @@ def main():
     parser.add_argument('--profile', choices=PROFILES, required=True)
     parser.add_argument('--disk', type=Path, required=True)
     parser.add_argument('--logs', type=Path, required=True)
-    parser.add_argument('--suite', choices=(*SCENARIOS, 'all'), default='all')
+    parser.add_argument('--suite', choices=(*SCENARIOS, 'iperf-ready', 'all'), default='all')
     parser.add_argument('--cpus', type=int, choices=range(1, 5), default=1)
     parser.add_argument('--memory', default='1G')
     parser.add_argument('--repeat', type=int, default=1)
