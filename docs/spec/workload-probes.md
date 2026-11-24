@@ -271,3 +271,26 @@ TCP发送及WAITALL接收的部分完成/COMMIT，共40个私有切点。只在�
 默认1CPU/1GiB，可显式指定`--cpus`/`--memory`。每轮核对双端正字节/速率、UDP报文与丢包，
 五路并行和反向流；额外强制超时后检查私有后代回收、TCP/UDP端口重绑及同guest再次运行。
 运行器的单调PID清理仅适用于没有其他负载的私有guest，尚未接默认提交入口。
+
+NET2的Linux原ELF参考记录在`logs/run/net2-startup-20261124/`：使用规定镜像和
+QEMU Linux-user9.2.1，四组合分别核对普通daemon/原首条客户端、监听前受控暂停及恢复后的相同客户端。
+ptrace只控制服务端自身进程树的执行次序，未改返回值；暂停于Linux真正执行listen之前，
+确认daemon父进程已退出0时，四组客户端均得到ECONNREFUSED，恢复真实listen后均完成正字节传输。
+两张官方盘前后散列相同；四份静态ELF及其中daemon实现、实际argv、原始输出、清理与重绑分别归档。
+这是宿主Linux参考，不是WHU原六场景验收或性能结果，普通首条4/4不能回填WHU原47/48。
+`--forceflush`前台监听行的四组合管道预核验服务于[已批准NET2-R方案](../plans/loopback-network-public-integration.md#net2-r)；
+现有`netbench.py --suite iperf`的原脚本身份与验收要求保持。
+
+`netbench.py --suite iperf-ready --repeat 2 --check-timeout-cleanup`为独立同步诊断。
+官方盘仍只读；运行器以O_EXCL创建私有脚本副本，替换后台启动及组标识，并在原客户端调用前
+读取有序令牌。监督者运行原前台ELF，初始监听至多等待3秒，每次看到对应真实监听行后才发送令牌，
+全部准备和六场客户端仍共享45秒预算；没有连接重试或固定就绪sleep。
+服务端输出持续排空，仅保留16KiB前缀与总字节/截断标志；就绪前错误、EOF、超长行、
+就绪乱序和运行中服务端退出均失败。所有自有后代、管道和临时脚本须回收，再验证端口重绑。
+每架构的强制1秒整组期限通过实际`timeout_phase`区别就绪前和运行阶段，不能要求必已进入首个客户端。
+新组标识为`iperf-ready-{libc}`，结果身份为`synchronized-diagnostic`，不能回填原iperf或接入默认评分。
+
+`netbench-readiness-matrix.py --source <源码.tar> --output <全新证据目录> --resources <已核验原盘目录>`
+仅在私有展开副本加入用户态fixture，产品无故障参数，内核源码不变。
+双架构各1/4CPU覆盖提前退出、不就绪、半行EOF、超长行、就绪后退出、运行超时、拆分输出、
+管道背压、后续监听缺失、乱序和逐次1—6令牌；真实完整六场景另用产品运行器验证。
