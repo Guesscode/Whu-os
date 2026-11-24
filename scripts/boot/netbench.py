@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Run the original iperf3 and netperf image scripts in a private guest."""
+"""Run the original network workloads and optional readiness diagnostics in a private guest."""
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 
 from busybox import image_cat, write_json
@@ -16,6 +17,10 @@ SCENARIOS = {
               'REVERSE_UDP', 'REVERSE_TCP'),
     'netperf': ('UDP_STREAM', 'TCP_STREAM', 'UDP_RR', 'TCP_RR', 'TCP_CRR'),
 }
+SUBMISSION_CANDIDATES = {'netperf-submit': 'netperf', 'iperf-submit': 'iperf'}
+READY_SUITES = {'iperf-ready': 'iperf', 'netperf-ready': 'netperf', **SUBMISSION_CANDIDATES}
+NETPERF_READY_LINE = "Starting netserver with host '127.0.0.1' port '12865' and family AF_UNSPEC"
+IPERF_LISTEN_LINE = re.compile(r'^Server listening on 5001 \(test #(\d+)\)$')
 LIBCS = ('musl', 'glibc')
 PROFILES = ('riscv-qemu', 'loongarch-qemu')
 NUMBER = r'\d+(?:\.\d+)?'
@@ -27,16 +32,58 @@ IPERF_ROW = re.compile(
 COMPLETE = b'linux-run: /linux_netbench exit='
 
 
-def digests(profile, disk, out):
+def netperf_commands(data):
+    """Extract the foreground server and expanded client argv from the frozen script."""
+    text = data.decode('ascii')
+    ip = re.findall(r'^ip="([^"\n]+)"$', text, re.M)
+    port = re.findall(r'^port=(\d+)$', text, re.M)
+    server = re.findall(r'^(\./netserver .+) &$', text, re.M)
+    client = re.findall(r'^\s+(\./netperf [^\n]+) \$2$', text, re.M)
+    cases = re.findall(r'^run_netperf\s+(\S+)\s+"([^"]+)"$', text, re.M)
+    if (any(len(value) != 1 for value in (ip, port, server, client)) or
+            tuple(name for name, _ in cases) != SCENARIOS['netperf']):
+        raise ValueError('unexpected frozen netperf invocation layout')
+    values = {'$ip': ip[0], '$port': port[0]}
+    return [[values.get(arg, arg) for arg in shlex.split(server[0])]] + [
+        [name if arg == '$1' else values.get(arg, arg) for arg in shlex.split(client[0])] + shlex.split(options)
+        for name, options in cases]
+
+
+def iperf_commands(data):
+    text = data.decode('ascii')
+    host = re.findall(r'^host="([^"\n]+)"$', text, re.M)
+    port = re.findall(r'^port="(\d+)"$', text, re.M)
+    program = re.findall(r'^iperf="([^"\n]+)"$', text, re.M)
+    server = re.findall(r'^(\$iperf -s .+) -D$', text, re.M)
+    client = re.findall(r'^\s+(\$iperf -c [^\n]+) \$args$', text, re.M)
+    cases = re.findall(r'^run_iperf\s+"(\S+)"\s+"([^"]*)"[ \t]*$', text, re.M)
+    if (any(len(value) != 1 for value in (host, port, program, server, client)) or
+            tuple(name for name, _ in cases) != SCENARIOS['iperf']):
+        raise ValueError('unexpected frozen iperf invocation layout')
+    values = {'$host': host[0], '$port': port[0], '$iperf': program[0]}
+    server_argv = [values.get(arg, arg) for arg in shlex.split(server[0])]
+    client_argv = [values.get(arg, arg) for arg in shlex.split(client[0])]
+    # Retain every client argument. The supervisor owns the foreground server.
+    return [server_argv + ['--forceflush']] + [client_argv + shlex.split(options) for _, options in cases]
+
+
+def digests(profile, disk, out, *, submission_argv=None):
     manifest = json.loads(Path(__file__).with_name('netbench-inputs.json').read_text())[profile]
-    files = {}
+    files, commands = {}, {}
     for path, expected in manifest['files'].items():
         data = image_cat(disk, path, out / (path[1:].replace('/', '-') + '.debugfs.log'))
         observed = hashlib.sha256(data).hexdigest()
         if observed != expected:
             raise ValueError(f'{path}: expected {expected}, observed {observed}')
         files[path] = {'sha256': observed, 'bytes': len(data)}
+        if submission_argv and path.endswith(f'/{submission_argv}_testcode.sh'):
+            extract = iperf_commands if submission_argv == 'iperf' else netperf_commands
+            commands[path.split('/')[1]] = extract(data)
     write_json(out / 'inputs.json', dict(image_sha256=manifest['image_sha256'], files=files))
+    if submission_argv:
+        if set(commands) != set(LIBCS):
+            raise ValueError(f'missing {submission_argv} scripts')
+        write_json(out / f'{submission_argv}-argv.json', commands)
     return manifest['image_sha256']
 
 
@@ -111,13 +158,14 @@ def fields(lines, prefix):
     return values[0] if len(values) == 1 else None
 
 
-def parse_run(suite, libc, body, transport_error=None):
-    ready = suite == 'iperf-ready'
-    benchmark = 'iperf' if ready else suite
+def parse_run(suite, libc, body, transport_error=None, *, expected_argv=None, launcher_prefix=COMPLETE):
+    ready = suite in READY_SUITES
+    candidate = suite in SUBMISSION_CANDIDATES
+    benchmark = READY_SUITES.get(suite, suite)
     lines = body.decode(errors='replace').splitlines()
     child = fields(lines, 'netbench: child_exit=')
     cleanup = fields(lines, 'netbench: cleanup=')
-    launcher = fields(lines, COMPLETE.decode())
+    launcher = fields(lines, launcher_prefix.decode())
     timeout = child == 124 or (transport_error or '').startswith('timeout ')
     group = f'{suite}-{libc}'
     start = f'#### OS COMP TEST GROUP START {group} ####'
@@ -125,10 +173,26 @@ def parse_run(suite, libc, body, transport_error=None):
     markers = [line for line in lines if '#### OS COMP TEST GROUP' in line]
     errors = []
     startup = fields(lines, 'netbench: startup=') if ready else None
-    if ready and (lines.count('netbench: identity=iperf-ready') != 1 or startup != 0
-                  or fields(lines, 'netbench: private_script_removed=') != 0
-                  or fields(lines, 'netbench: server_ready_count=') not in (6, 7)):
-        errors.append('synchronized diagnostic startup or private-script cleanup failed')
+    ready_counts = (6, 7) if benchmark == 'iperf' else (1,)
+    ready_count = fields(lines, 'netbench: server_ready_count=') if ready else None
+    script_removed = fields(lines, 'netbench: private_script_removed=') if ready else None
+    resource_cleanup = candidate and all(fields(lines, f'netbench: {stage}=') == 0
+                                         for stage in ('children_closed', 'paths_released', 'ports_rebound'))
+    if ready and (lines.count(f'netbench: identity={suite}') != 1 or startup != 0
+                  or not (resource_cleanup if candidate else script_removed == 0)
+                  or ready_count not in ready_counts):
+        errors.append('submission candidate startup or cleanup failed' if candidate else
+                      'synchronized diagnostic startup or private-script cleanup failed')
+    if ready and startup == 0 and (benchmark == 'netperf' or candidate):
+        log_start, log_end = 'netbench: server-log-begin', 'netbench: server-log-end'
+        server_log = (lines[lines.index(log_start) + 1:lines.index(log_end)]
+                      if lines.count(log_start) == lines.count(log_end) == 1 else [])
+        if benchmark == 'netperf' and server_log.count(NETPERF_READY_LINE) != 1:
+            errors.append('missing or ambiguous netserver listen evidence')
+        if benchmark == 'iperf':
+            server_listeners = [int(match[1]) for line in server_log if (match := IPERF_LISTEN_LINE.fullmatch(line))]
+            if not ready_count or server_listeners != list(range(1, ready_count + 1)):
+                errors.append('missing or out-of-order iperf server listen evidence')
     if (markers != [start, end] and not (timeout and markers == [start])):
         errors.append('missing, extra or misplaced group boundary')
     if transport_error:
@@ -151,6 +215,21 @@ def parse_run(suite, libc, body, transport_error=None):
     if (any(not match or not left <= index < right for index, match in records)
             or observed != (expected[:len(observed)] if timeout else expected)):
         errors.append('scenario markers malformed or out of order')
+    if candidate:
+        argv_lines = [line for line in lines if line.startswith('netbench: argv=')]
+        argv_expected = ['netbench: argv=' + ' '.join(args) for args in (expected_argv or [])]
+        argv_verified = bool(argv_expected) and argv_lines == (
+            argv_expected[:len(argv_lines)] if timeout else argv_expected)
+        if not argv_verified:
+            errors.append(f'{benchmark} argv differs from frozen original script')
+        if benchmark == 'iperf':
+            case_starts = [index for index, match in records if match and match[2] == 'begin']
+            prefix = 'netbench: listen_at_case='
+            events = [line for line in lines if line.startswith(prefix)]
+            expected_events = [prefix + str(i) for i in range(1, len(case_starts) + 1)]
+            if events != expected_events or any(index == 0 or lines[index - 1] != event
+                                                for index, event in zip(case_starts, expected_events)):
+                errors.append('iperf scenario started without the expected listener')
     scenarios = []
     for name in SCENARIOS[benchmark]:
         row = {'name': name, 'status': 'not-run', 'exit': None}
@@ -161,6 +240,11 @@ def parse_run(suite, libc, body, transport_error=None):
             left_idx, right_idx = begin[0][0], finish[0][0]
             row['exit'] = finish[0][1][3]  # The original script reports only zero/nonzero.
             try:
+                if candidate:
+                    code = fields(lines[left_idx + 1:right_idx], 'netbench: scenario_exit=')
+                    row['exit_code'] = code
+                    if code is None or not 0 <= code <= 255 or (code == 0) != (row['exit'] == 'success'):
+                        raise ValueError('missing or contradictory client exit code')
                 evidence = iperf_evidence if benchmark == 'iperf' else netperf_evidence
                 if row['exit'] == 'fail':
                     raise ValueError('original command returned nonzero')
@@ -173,8 +257,11 @@ def parse_run(suite, libc, body, transport_error=None):
     return dict(suite=suite, libc=libc, child_exit=child, launcher_exit=launcher,
                 cleanup=cleanup, errors=errors, scenarios=scenarios, startup=startup,
                 timeout_phase=fields(lines, 'netbench: timeout_phase=') if ready else None,
-                private_script_removed=fields(lines, 'netbench: private_script_removed=') if ready else None,
-                input_identity='synchronized-diagnostic' if ready else 'original-script')
+                private_script_removed=script_removed,
+                input_identity='direct-launch-candidate' if candidate else
+                'synchronized-diagnostic' if ready else 'original-script',
+                **({'resource_cleanup_verified': resource_cleanup, 'argv_verified': argv_verified}
+                   if candidate else {}))
 
 
 def run_guest(args, disk, out):
@@ -185,7 +272,9 @@ def run_guest(args, disk, out):
     plan = [(round_no, suite, libc) for round_no in range(1, args.repeat + 1)
             for suite in selected for libc in LIBCS]
     if args.check_timeout_cleanup:
-        plan.insert(0, (0, 'iperf-ready' if selected == ('iperf-ready',) else 'iperf', 'musl'))
+        plan.insert(0, (0, 'iperf' if args.suite == 'all' else args.suite, 'musl'))
+    candidate = SUBMISSION_CANDIDATES.get(args.suite)
+    expected_argv = json.loads((out / f'{candidate}-argv.json').read_text()) if candidate else {}
     guest = Guest(cmd, out / 'guest.log')
     results = []
     unready = None
@@ -208,15 +297,19 @@ def run_guest(args, disk, out):
                     transport = unready = str(error)
             body = bytes(guest.data[start:])
             (out / f'round-{round_no}-{suite}-{libc}.log').write_bytes(body)
-            result = parse_run(suite, libc, body, transport)
+            result = parse_run(suite, libc, body, transport, expected_argv=expected_argv.get(libc))
             result['round'] = round_no
+            if candidate and not result['resource_cleanup_verified']:
+                unready = unready or f'previous {candidate} candidate did not close resources'
             if round_no == 0:
                 result['timeout_cleanup_verified'] = (
                     result['child_exit'] == result['launcher_exit'] == 124
                     and result['cleanup'] == 0
-                    and ((suite != 'iperf-ready' and any(row['status'] == 'timeout'
-                                                        for row in result['scenarios']))
-                         or (suite == 'iperf-ready' and result['private_script_removed'] == 0
+                    and ((suite not in READY_SUITES and any(row['status'] == 'timeout'
+                                                           for row in result['scenarios']))
+                         or (suite in READY_SUITES and ((result.get('resource_cleanup_verified')
+                                                         and result.get('argv_verified'))
+                                                        or result['private_script_removed'] == 0)
                              and ((result['startup'] == -110 and result['timeout_phase'] == 1)
                                   or (result['startup'] == 0 and result['timeout_phase'] == 2))))
                 )
@@ -239,7 +332,7 @@ def main():
     parser.add_argument('--profile', choices=PROFILES, required=True)
     parser.add_argument('--disk', type=Path, required=True)
     parser.add_argument('--logs', type=Path, required=True)
-    parser.add_argument('--suite', choices=(*SCENARIOS, 'iperf-ready', 'all'), default='all')
+    parser.add_argument('--suite', choices=(*SCENARIOS, *READY_SUITES, 'all'), default='all')
     parser.add_argument('--cpus', type=int, choices=range(1, 5), default=1)
     parser.add_argument('--memory', default='1G')
     parser.add_argument('--repeat', type=int, default=1)
@@ -249,7 +342,7 @@ def main():
     if not (1 <= args.guest_timeout <= 600 and args.repeat >= 1):
         parser.error('guest-timeout must be 1–600 seconds and repeat must be positive')
     if args.check_timeout_cleanup and args.suite == 'netperf':
-        parser.error('timeout cleanup probe requires iperf')
+        parser.error('timeout cleanup probe requires iperf or a readiness diagnostic')
     disk, out = args.disk.resolve(strict=True), args.logs.resolve()
     if not disk.is_file() or ',' in str(disk):
         parser.error('disk must be a regular file with a comma-free path')
@@ -257,7 +350,7 @@ def main():
     os.chdir(ROOT)
     before = disk_sha(disk)
     try:
-        expected = digests(args.profile, disk, out)
+        expected = digests(args.profile, disk, out, submission_argv=SUBMISSION_CANDIDATES.get(args.suite))
         if before != expected:
             raise ValueError(f'official disk sha256 differs: expected {expected}, observed {before}')
         status = run_guest(args, disk, out)
