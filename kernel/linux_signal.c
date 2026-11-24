@@ -6,6 +6,7 @@
 #include "proc.h"
 #include "defs.h"
 #include "linux_signal.h"
+#include "linux_itimer.h"
 #include "syscall.h"
 #include "boot/boot.h"
 
@@ -182,7 +183,7 @@ pending_locked(struct proc *p)
 // Moving that one instance into private pending lets stop/delivery keep their
 // existing p.lock recheck, without assigning blocked process signals to a task.
 static uint64
-claim_pending_locked(struct proc *p, uint64 wanted)
+claim_pending_locked(struct proc *p, uint64 wanted, int *rearm, int peek_alarm)
 {
   acquire(&p->group->sig_lock);
   uint64 ready = (p->signals.pending | p->group->pending) & wanted;
@@ -193,13 +194,23 @@ claim_pending_locked(struct proc *p, uint64 wanted)
   for (int sig = 1; sig <= LAST_SUPPORTED_SIGNAL; sig++) {
     uint64 bit = SIGNAL_BIT(sig);
     if (!(ready & bit)) continue;
+    // The futex stop check only predicts interruption for a live SIGALRM.
+    // Let actual delivery claim the group signal and restart its timer.
+    if (sig == LINUX_SIGALRM && peek_alarm && !ignored(&p->signals, sig)) {
+      release(&p->group->sig_lock);
+      return bit;
+    }
+    int group_alarm = 0;
     if (!(p->signals.pending & bit)) {
       p->signals.pending |= bit;
       p->signals.info[sig - 1] = p->group->info[sig - 1];
       p->group->pending &= ~bit;
       memset(&p->group->info[sig - 1], 0, sizeof(p->group->info[0]));
+      group_alarm = sig == LINUX_SIGALRM;
     }
     release(&p->group->sig_lock);
+    // Callers that can claim a group SIGALRM hold wait_lock.
+    if (group_alarm) *rearm = linux_itimer_alarm_dequeued_locked(p->group);
     return bit;
   }
   release(&p->group->sig_lock);
@@ -709,13 +720,17 @@ sys_linux_rt_sigtimedwait(void)
     wait->sec=requested.sec;wait->nsec=requested.nsec;
   }
   int timed=wait->timed;
+  int alarm = !!(wanted & SIGNAL_BIT(LINUX_SIGALRM));
   uint64 start = wait->start;
   for (;;) {
-    // The clock wakes &ticks under tickslock, then p.lock. Signal enqueue
-    // already clears chan under p.lock even for blocked wanted signals.
-    if (timed) acquire(&tickslock);
+    // SIGALRM dequeue can rearm the group's timer. Serialize with setitimer
+    // without taking tickslock: the clock wake itself takes p.lock, which
+    // already covers the deadline check and chan registration below.
+    if (alarm) proc_signal_lock();
+    else if (timed) acquire(&tickslock);
     acquire(&p->lock);
-    uint64 ready = claim_pending_locked(p, wanted);
+    int rearm = 0;
+    uint64 ready = claim_pending_locked(p, wanted, &rearm, 0);
     // Linux next_signal prioritizes its synchronous ordinary-signal set.
     uint64 synchronous = ready & (SIGNAL_BIT(4) | SIGNAL_BIT(5) | SIGNAL_BIT(7) |
                                   SIGNAL_BIT(8) | SIGNAL_BIT(11) | SIGNAL_BIT(31));
@@ -729,7 +744,9 @@ sys_linux_rt_sigtimedwait(void)
       memset(&p->signals.info[sig - 1], 0, sizeof(pending));
       p->chan = 0;
       release(&p->lock);
-      if (timed) release(&tickslock);
+      if (alarm) proc_signal_unlock();
+      else if (timed) release(&tickslock);
+      if (rearm) boot_clock_rearm();
       // Like Linux, output EFAULT occurs after consumption. Do not discard
       // wait4's independent child-state event when consuming SIGCHLD here.
       if (infoaddr) {
@@ -750,7 +767,8 @@ sys_linux_rt_sigtimedwait(void)
     if (error) {
       p->chan = 0;
       release(&p->lock);
-      if (timed) release(&tickslock);
+      if (alarm) proc_signal_unlock();
+      else if (timed) release(&tickslock);
       return error;
     }
     // Check wanted pending and register the wait in one p.lock interval.
@@ -758,7 +776,8 @@ sys_linux_rt_sigtimedwait(void)
     // the gap and could overwrite a wakeup. sleep checks the registered chan.
     p->chan = timed ? (void *)&ticks : (void *)&p->signals;
     release(&p->lock);
-    if (timed) release(&tickslock);
+    if (alarm) proc_signal_unlock();
+    else if (timed) release(&tickslock);
     sleep();
   }
 }
@@ -804,7 +823,8 @@ linux_signal_futex_stop(struct proc *p)
       return 1;
     }
     struct linux_signals *s = &p->signals;
-    uint64 ready = claim_pending_locked(p, ~s->blocked);
+    int rearm = 0;
+    uint64 ready = claim_pending_locked(p, ~s->blocked, &rearm, 1);
     int sig = 0;
     for (int n = 1; n <= LAST_SUPPORTED_SIGNAL; n++)
       if (ready & SIGNAL_BIT(n)) { sig = n; break; }
@@ -818,6 +838,7 @@ linux_signal_futex_stop(struct proc *p)
       s->pending &= ~SIGNAL_BIT(sig);
       release(&p->lock);
       proc_signal_unlock();
+      if (rearm) boot_clock_rearm();
       continue;
     }
     int stop = action.handler == LINUX_SIG_DFL &&
@@ -853,7 +874,8 @@ linux_signal_deliver(struct proc *p)
       continue;
     }
     struct linux_signals *s = &p->signals;
-    uint64 ready = claim_pending_locked(p, ~s->blocked);
+    int rearm = 0;
+    uint64 ready = claim_pending_locked(p, ~s->blocked, &rearm, 0);
     int sig = 0;
     if (ready & SIGNAL_BIT(LINUX_SIGKILL))
       sig = LINUX_SIGKILL;
@@ -884,6 +906,7 @@ linux_signal_deliver(struct proc *p)
       s->pending &= ~SIGNAL_BIT(sig);
       release(&p->lock);
       proc_signal_unlock();
+      if (rearm) boot_clock_rearm();
       continue;
     }
     if (action.handler == LINUX_SIG_DFL && (STOP_SIGNALS & SIGNAL_BIT(sig))) {
@@ -909,6 +932,7 @@ linux_signal_deliver(struct proc *p)
     }
     release(&p->lock);
     proc_signal_unlock();
+    if (rearm) boot_clock_rearm();
 
     uint64 restorer = (action.flags & LINUX_SA_RESTORER) ? action.restorer : SIGNAL_USER_TOP;
     if (!user_pc(p, action.handler) || !user_pc(p, restorer) ||
@@ -996,6 +1020,8 @@ sys_linux_rt_sigaction(void)
     if (prefix[1] >> 32 && prefix[1] != (uint64)(long)(int)(uint32)prefix[1])
       return -22;
     action.flags = (uint32)prefix[1];
+    // Linux accepts this obsolete flag and masks it out on readback.
+    action.flags &= ~LINUX_SA_INTERRUPT;
     uint64 allowed = LINUX_SA_NOCLDSTOP | LINUX_SA_NOCLDWAIT | LINUX_SA_SIGINFO |
                      LINUX_SA_ONSTACK | LINUX_SA_RESTART | LINUX_SA_NODEFER | LINUX_SA_RESETHAND;
 #if defined(__riscv)

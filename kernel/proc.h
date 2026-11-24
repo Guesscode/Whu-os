@@ -49,6 +49,11 @@ struct task_group {
   int stop_signum, stop_pending, continued_pending, stop_requested, stop_notified;
   uint64 start_clock, user_ticks, system_ticks, child_user_ticks, child_system_ticks;
   uint64 stack_cur, stack_max; // RLIMIT_STACK, protected by wait_lock.
+  // ITIMER_REAL uses wait_lock. An expired periodic timer keeps its phase
+  // until the process dequeues SIGALRM and the timer can be queued again.
+  struct task_group *alarm_next;
+  uint64 alarm_deadline, alarm_interval;
+  int alarm_armed;
   struct spinlock sig_lock;
   uint64 pending;
   struct linux_signal_info info[LINUX_NSIG];
@@ -143,6 +148,8 @@ uint64 proc_trapframe_va(const struct proc *);
 void proc_user_checkpoint(void);
 struct proc *proc_parent_anchor_locked(struct proc *);
 void proc_group_wake_locked(struct task_group *);
+int proc_group_alarm_locked(struct task_group *);
+void proc_group_kick(void);
 void proc_signal_lock(void);
 void proc_signal_unlock(void);
 // Relationship lock held; no task/sighand/group-signal lock held by caller.

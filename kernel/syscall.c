@@ -9,6 +9,7 @@
 #include "defs.h"
 #include "futex.h"
 #include "linux_socket.h"
+#include "linux_itimer.h"
 
 extern uint64 sys_linux_set_robust_list(void);
 extern uint64 sys_linux_get_robust_list(void);
@@ -275,6 +276,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_setsid] = sys_linux_setsid,
   [LINUX_SYS_gettid] = sys_linux_gettid,
   [LINUX_SYS_nanosleep] = sys_linux_nanosleep,
+  [LINUX_SYS_setitimer] = sys_linux_setitimer,
   [LINUX_SYS_clock_gettime] = sys_linux_clock_gettime,
   [LINUX_SYS_sched_yield] = sys_linux_sched_yield,
   [LINUX_SYS_kill] = sys_linux_kill,

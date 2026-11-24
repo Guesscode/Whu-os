@@ -1,5 +1,6 @@
 #include "types.h"
 #include "futex.h"
+#include "linux_itimer.h"
 #include "syscall.h"
 #include "param.h"
 #include "memlayout.h"
@@ -140,7 +141,11 @@ static void group_put(struct task_group *g)
 {
   int remaining=__atomic_sub_fetch(&g->ref,1,__ATOMIC_ACQ_REL);
   if(remaining<0)panic("group reference");
-  if(!remaining)kfree(g);
+  if(!remaining) {
+    if(g->alarm_armed || g->alarm_next || g->alarm_interval)
+      panic("freeing group with interval timer");
+    kfree(g);
+  }
 }
 static struct task_group *
 group_alloc_single(int tgid)
@@ -216,7 +221,7 @@ proc_signal_discard_locked(struct task_group *g,uint64 mask)
     release(&p->lock);
   }
 }
-static void group_kick(void)
+void proc_group_kick(void)
 {
   uint here=cpuid();
   for(uint i=0;i<boot_info.cpu_count;i++)if(i!=here)arch_cpu_kick(i);
@@ -224,6 +229,7 @@ static void group_kick(void)
 static void
 group_exit_request_locked(struct task_group *g,int status,int fatal)
 {
+  linux_itimer_cancel_locked(g);
   if(!g->exit_kind) {g->exit_kind=1;g->exit_status=status;g->fatal_signum=fatal;}
   if(g->phase!=GROUP_EXEC_COMMIT)g->phase=GROUP_EXITING;
   g->epoch++;
@@ -242,7 +248,7 @@ proc_exit_group(int status,int fatal)
 {
   struct proc *p=myproc();
   acquire(&wait_lock);group_exit_request_locked(p->group,status,fatal);release(&wait_lock);
-  group_kick();kexit(status);__builtin_unreachable();
+  proc_group_kick();kexit(status);__builtin_unreachable();
 }
 // Called only after a syscall/trap has released its resource locks. Merely
 // being SLEEPING inside filesystem I/O is not a safe exec parking point.
@@ -292,7 +298,7 @@ proc_group_exec_prepare(struct proc *p)
     }
     release(&q->lock);
   }
-  group_kick();
+  proc_group_kick();
   for(;;) {
     if(g->phase!=GROUP_EXEC_PREPARE || p->killed) {release(&wait_lock);return -4;}
     int ready=!g->preparing && !g->draining;
@@ -346,7 +352,7 @@ proc_group_exec_commit(struct proc *p)
     }
     release(&q->lock);
   }
-  group_kick();
+  proc_group_kick();
   while(g->live!=1 || g->preparing || g->draining) {
     sleep_prepare(g);release(&wait_lock);sleep();acquire(&wait_lock);
   }
@@ -1057,6 +1063,7 @@ kexit(int status)
   if(p->exiting || !g->live)panic("duplicate task exit");
   p->exiting=1;p->exec_parked=0;g->live--;g->draining++;
   int last_group=!g->live;
+  if(last_group)linux_itimer_cancel_locked(g);
   if(p->group_stopped) {p->group_stopped=0;if(g->stopped)g->stopped--;}
   if(!g->exit_kind && !g->live) {g->exit_status=status;g->phase=GROUP_EXITING;g->epoch++;}
   release(&p->lock);wakeup(g);release(&wait_lock);
@@ -1206,7 +1213,7 @@ linux_proc_stop(struct proc *p,int sig)
       q->exec_interrupt=1;
     release(&q->lock);
   }
-  proc_group_wake_locked(g);group_kick();
+  proc_group_wake_locked(g);proc_group_kick();
   group_stop_current_locked(p,sig);
 }
 static struct proc *
@@ -1216,6 +1223,22 @@ group_live_task_locked(struct task_group *g)
     if(p->group==g && p->state!=UNUSED && p->state!=USED && p->state!=ZOMBIE && !p->exiting)
       return p;
   return 0;
+}
+
+int
+proc_group_alarm_locked(struct task_group *g)
+{
+  struct proc *target = group_live_task_locked(g);
+  if (!target) return 0;
+  acquire(&target->lock);
+  int error = linux_signal_group_queue_locked(target, LINUX_SIGALRM, 0, LINUX_SI_KERNEL, 0);
+  acquire(&g->sig_lock);
+  int pending = !!(g->pending & (1UL << (LINUX_SIGALRM - 1)));
+  release(&g->sig_lock);
+  release(&target->lock);
+  if (error || !pending) return 0;
+  proc_group_wake_locked(g);
+  return 1;
 }
 static int
 group_continue_locked(struct task_group *g)
@@ -1257,7 +1280,7 @@ linux_kill(int pid,int sig)
   if(!sig || !target) {release(&wait_lock);return 0;}
   if(sig==LINUX_SIGKILL) {
     if(g==initproc->group) {release(&wait_lock);return -1;}
-    group_exit_request_locked(g,-1,sig);release(&wait_lock);group_kick();return 0;
+    group_exit_request_locked(g,-1,sig);release(&wait_lock);proc_group_kick();return 0;
   }
   if(sig>=19 && sig<=22) {
     acquire(&target->lock);int error=linux_signal_can_queue_locked(target,sig);release(&target->lock);
@@ -1270,7 +1293,7 @@ linux_kill(int pid,int sig)
   release(&target->lock);
   proc_group_wake_locked(g);
   if(resumed)linux_signal_notify_parent(target,LINUX_CLD_CONTINUED,LINUX_SIGCONT);
-  release(&wait_lock);group_kick();return result;
+  release(&wait_lock);proc_group_kick();return result;
 }
 int
 linux_tkill(int tgid,int tid,int sig)
@@ -1289,7 +1312,7 @@ linux_tkill(int tgid,int tid,int sig)
   struct task_group *g=target->group;
   if(sig==LINUX_SIGKILL) {
     if(g==initproc->group) {release(&wait_lock);return -1;}
-    group_exit_request_locked(g,-1,sig);release(&wait_lock);group_kick();return 0;
+    group_exit_request_locked(g,-1,sig);release(&wait_lock);proc_group_kick();return 0;
   }
   if(sig>=19 && sig<=22) {
     acquire(&target->lock);int error=linux_signal_can_queue_locked(target,sig);release(&target->lock);
@@ -1301,7 +1324,7 @@ linux_tkill(int tgid,int tid,int sig)
   int result=sig?linux_signal_queue_locked(target,sig,proc_tgid(myproc()),-6,0):0;
   release(&target->lock);
   if(resumed)linux_signal_notify_parent(target,LINUX_CLD_CONTINUED,LINUX_SIGCONT);
-  release(&wait_lock);group_kick();return result;
+  release(&wait_lock);proc_group_kick();return result;
 }
 
 // Per-CPU process scheduler.
@@ -1533,7 +1556,7 @@ kkill(int pid)
   if(g==initproc->group) {release(&wait_lock);return -1;}
   if(g && g->live)group_exit_request_locked(g,-1,0);
   release(&wait_lock);
-  if(g)group_kick();
+  if(g)proc_group_kick();
   return g?0:-1;
 }
 
