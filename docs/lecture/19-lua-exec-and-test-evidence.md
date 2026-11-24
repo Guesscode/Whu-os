@@ -226,4 +226,4 @@ libctest 不只是一堆独立程序。原 `runtest.exe` 会创建子进程、�
 这些是阶段7当时的证据与问题。随后阶段8—10补137、资源/随机、glibc映射和执行文件身份，
 已经完整执行四组合原清单，但仍有线程/socket等真实失败。后续说明见
 [第20讲](20-libctest-and-online-feedback.md)及[统一阶段总结](../plans/README.md)，
-下一功能阶段见[计划](../plans/next-stage-linux-compatibility.md)，不追写成阶段7已有能力。
+下一功能阶段见[计划](https://github.com/sevailen/Whu-os/blob/5bd0604392247698a649c4f132ba6460e9f3b70d/docs/plans/next-stage-linux-compatibility.md)，不追写成阶段7已有能力。

@@ -62,7 +62,7 @@
 例如第17讲最初拒绝NONE、第19讲阶段7缺proc exe都属于历史，当前实现及后果在第20讲说明。
 
 完成内容看[统一阶段总结](../plans/README.md)，
-当前成绩看[唯一状态表](../spec/official-test-status.md)，新功能范围看[下一步计划](../plans/next-stage-linux-compatibility.md)。
+当前成绩看[唯一状态表](../spec/official-test-status.md)，新功能范围看[下一步计划](../plans/team-validation-roadmap.md)。
 讲义中的历史数字不随着新一轮测评自动变成当前成绩，也不把源代码说明当作实测。
 
 查公共接口具体执行哪种机器操作，可直接看 [双架构接口与指令映射表](../spec/architecture-instruction-map.md)。

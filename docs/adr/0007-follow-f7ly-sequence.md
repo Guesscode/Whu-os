@@ -1,6 +1,6 @@
 # ADR 0007：模仿 F7LY 的后续开发顺序
 
-状态：开发方向已采纳并分批实施；批次进度见[实施计划](../plans/f7ly-followup-implementation.md)。日期：2026-11-17。
+状态：开发方向已采纳并分批实施；批次进度见[实施计划](https://github.com/sevailen/Whu-os/blob/5bd0604392247698a649c4f132ba6460e9f3b70d/docs/plans/f7ly-followup-implementation.md)。日期：2026-11-17。
 
 ## 背景
 
@@ -29,8 +29,8 @@ F7LY 的 C++/EASTL、内存分配、VFS、网络模型和可疑的早期 futex �
 仅核对其调用关系与缺口，所有算法和锁顺序以 WHU-OS 当前 C 内核、双架构现场及
 实际测例为准。磁盘格式由上游 lwext4 负责，WHU-OS 实现块设备和 Linux ABI 接线。
 
-原有[两线合作草案](../plans/next-stage-linux-compatibility.md)保留为接口和资源细节，
-实施优先级由[后续代码计划](../plans/f7ly-followup-implementation.md)确定；
+原有[两线合作草案](https://github.com/sevailen/Whu-os/blob/5bd0604392247698a649c4f132ba6460e9f3b70d/docs/plans/next-stage-linux-compatibility.md)保留为接口和资源细节，
+实施优先级由[后续代码计划](https://github.com/sevailen/Whu-os/blob/5bd0604392247698a649c4f132ba6460e9f3b70d/docs/plans/f7ly-followup-implementation.md)确定；
 功能目标见[下一阶段规格](../spec/next-stage-functional-contract.md)。
 
 ## 后果
@@ -225,7 +225,7 @@ P4首批按合作计划只交付原libcbench失败基线，复用已有文件接
 后果是新增8次诊断证据及108条逐项账目，不增加官方PASS；初始栈、RV clone ABI、VMA容量和文件资源
 按真实调用分别提出后续修复，不能用扩大所有资源、缩减原负载或拼接诊断结果替代验收。
 契约见[负载运行器](../spec/workload-probes.md#libcbench私有诊断)，状态与后续范围见
-[合作计划第14.6—14.7节](../plans/next-stage-linux-compatibility.md#146-p40首轮诊断与续接2026-11-19)及[测试表](../spec/official-test-status.md)。
+[合作计划第14.6—14.7节](https://github.com/sevailen/Whu-os/blob/5bd0604392247698a649c4f132ba6460e9f3b70d/docs/plans/next-stage-linux-compatibility.md#146-p40首轮诊断与续接2026-11-19)及[测试表](../spec/official-test-status.md)。
 
 
 P4续接以原负载证据修正资源前提：Linux初始栈512KiB、legacy clone原SP，

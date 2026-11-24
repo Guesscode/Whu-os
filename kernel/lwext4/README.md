@@ -3,9 +3,9 @@
 状态：B0 独立后端、B1 private volume/fileops/namespace、B2 对象与块适配、B3 定位 I/O/namespace/元数据/同步、B4 对象 pin/页源/SHARED 写回原语与 `object_key` 已实现；
 成功挂载时清理崩溃留下的 `.whu-orphan-*`。以下B独立证据与接口限制保持；
 P4公共层已在`kernel/ext4_rw.c`、Makefile和p3接线，并完成本批guest及平台回归，见
-[挂载契约](../../docs/spec/mount-resources.md)与[计划§14](../../docs/plans/next-stage-linux-compatibility.md#14-p4规划先诊断libcbench再补真实缺口)。
+[挂载契约](../../docs/spec/mount-resources.md)与[P4 文件负载验收](../../docs/plans/iozone-public-integration.md)。
 不能把下文历史host通过数当作新guest通过数，后端API不等于所有Linux对象语义均已开放。
-后续安排见[仅 B 的计划](../../docs/plans/filesystem-syscall-development.md)。
+后续安排见[A/B 验收计划](../../docs/plans/team-validation-roadmap.md)。
 
 ## 来源与本地修改范围
 
@@ -206,7 +206,7 @@ B2 slice adapter 还不是 guest slice：后端纯内存专项验证它能把相
 B5 原始输入盘只读审计已经完成：两架构盘分别 SHA-256 为
 `95973543db6b84a9a5e70f30da466ce292867aff5b689fb14c88dc9406e378b8` 与
 `1aa79d03cf41e2a80ae4ed43771101c1e67ec8db41c3c20b77792fe6b1b85b50`。三套官方脚本 RV/LA 内容相同，文件
-身份与每条调用、容量推算记录在[实施计划 §7.8](../../docs/plans/filesystem-syscall-development.md#78-b5真实负载输入链)。
+身份与每条调用、容量推算记录在[实施计划 §7.8](https://github.com/sevailen/Whu-os/blob/5bd0604392247698a649c4f132ba6460e9f3b70d/docs/plans/filesystem-syscall-development.md#78-b5真实负载输入链)。
 审计确认两个镜像中的 `/musl/sort.src` 均不存在。原始 BYTE Unix Benchmarks `multi.sh` 把
 `./sort.src` 传给 `tst.sh`，后者只读该输入。该文件后来按官方 `kdlucas/byte-unixbench` 仓库的
 Git blob `6a72fa84c746950dc2e55379286c035dbcdbb7af` 恢复进 staging 镜像，没有改官方盘。

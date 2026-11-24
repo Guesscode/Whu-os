@@ -161,7 +161,7 @@ flowchart LR
 
 F7LY 的历史中先出现 futex 初稿，随后调整文件表、共享 VMA 和 clone；
 其早期 clone 提交明确写着 untest。我们参考其发现的问题与推进方向，
-不把提交顺序当成可直接照抄的正确实现。批次见[代码计划](../plans/f7ly-followup-implementation.md)。
+不把提交顺序当成可直接照抄的正确实现。批次见[代码计划](https://github.com/sevailen/Whu-os/blob/5bd0604392247698a649c4f132ba6460e9f3b70d/docs/plans/f7ly-followup-implementation.md)。
 
 ## 5. lwext4 是什么，为什么还需要“接线”
 
@@ -199,7 +199,7 @@ F7LY 的 fs2 曾先加入大量 lwext4 源码，下一提交才加入 VFS 适配
 哪些操作已经存在；再看[进程](../../kernel/proc.c)与[映射](../../kernel/linux_mmap.c)，
 核对每条路径如何持有共享mm、OFD及后端对象引用，找出仍依赖单task独占的假设。
 每一批实现后，按[目标规格](../spec/next-stage-functional-contract.md)
-和[代码计划](../plans/f7ly-followup-implementation.md)核对真实代码与测试；
+和[代码计划](https://github.com/sevailen/Whu-os/blob/5bd0604392247698a649c4f132ba6460e9f3b70d/docs/plans/f7ly-followup-implementation.md)核对真实代码与测试；
 本讲里的目标不能提前读成当前能力。
 
 ## 7. P2线程组怎样工作
@@ -226,7 +226,7 @@ exec先做新镜像，再让旧成员在没有文件/管道等锁的安全返回
 不等可睡眠VM锁，避免持pipe/inode锁的复制与文件写回互相等待。撤映射须等远端TLB确认
 以后才释放页。验证同时检查纯用户互相依赖的多轮握手和旧串行版本负对照，不能只看四核启动。
 
-本节描述已完成的P2实现，具体验收覆盖见[计划](../plans/f7ly-followup-implementation.md)和
+本节描述已完成的P2实现，具体验收覆盖见[计划](https://github.com/sevailen/Whu-os/blob/5bd0604392247698a649c4f132ba6460e9f3b70d/docs/plans/f7ly-followup-implementation.md)和
 [测试表](../spec/official-test-status.md)。P2先接通clear-TID真实清零，PR #8进一步接通
 futex唤醒和初始等待；最小REQUEUE已在D实现并完成约定验收。本批已接入robust、内部取消信号，
 E74当时的动态TLS资源与glibc取消/库差异在第11节分别记录；本轮TLS容量修复和后续验收亦在该节续写。
@@ -279,7 +279,7 @@ robust清理会写用户锁字，clear-TID也会写用户内存；它们要纳�
 
 ## 10. 两条开发线怎样走到下一项测试
 
-[已审阅的合作方案](../plans/next-stage-linux-compatibility.md)把工作分成两条线：
+[已审阅的合作方案](https://github.com/sevailen/Whu-os/blob/5bd0604392247698a649c4f132ba6460e9f3b70d/docs/plans/next-stage-linux-compatibility.md)把工作分成两条线：
 
 | 负责线 | 下一批实际工作 | 接线边界 |
 | --- | --- | --- |
@@ -378,7 +378,7 @@ static取消点的非阻塞join断言还需区分运行库行为。已有G0历�
 公开入口19/19。专项、OOM与读盘错误证据见[测试表](../spec/official-test-status.md)；
 E75时每架构四个glibc取消身份仍FAIL，三个dynamic明确缺库、static保留非阻塞join断言。
 所以E75的代码与回归完成还不等于完整P3原身份验收完成；
-[合作计划第11节](../plans/next-stage-linux-compatibility.md)当时保留资源与断言闭合的下一步，
+[合作计划第11节](https://github.com/sevailen/Whu-os/blob/5bd0604392247698a649c4f132ba6460e9f3b70d/docs/plans/next-stage-linux-compatibility.md)当时保留资源与断言闭合的下一步，
 本批资源接线见第12节，不自动进入性能优化。
 
 ## 12. 为什么补一个用户态展开库，取消才能继续
@@ -501,7 +501,7 @@ P4交付时新后端的exec/mmap未开放；后续iozone接线见下一节，这
 
 P4最终完成四组合原27项工作量核验及完整平台对照；旧成绩保持，原FAIL没有被抹去。
 这说明本轮修复了真实资源与文件缺口，不能由此推断全部官方套件已通过。
-默认接线及双架构完整平台验收已完成，使用`linux_libcbench`启动器，证据见[接线计划](../plans/next-stage-linux-compatibility.md#1414-默认libcbench提交接线2026-11-21已批准实施)。
+默认接线及双架构完整平台验收已完成，使用`linux_libcbench`启动器，证据见[接线计划](https://github.com/sevailen/Whu-os/blob/5bd0604392247698a649c4f132ba6460e9f3b70d/docs/plans/next-stage-linux-compatibility.md#1414-默认libcbench提交接线2026-11-21已批准实施)。
 可以把它想成实验室管理员：先确认`/tmp`没人占用，把p3挂到这里，交给原BusyBox ash运行测试。
 脚本结束后，管理员还要确认新增后代都已关掉资源，再卸载，最后核对门牌dev/ino/type，
 只拆除自己创建的空目录。有人还在里面或门牌变了，就保留现场并关机，不能接着启动下一组。

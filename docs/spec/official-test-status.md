@@ -191,7 +191,7 @@ LA glibc原入口结束、20计时/7次故障输出，诊断版本在同观察�
 LA的50线程负载在64项VMA处失败，任务槽观测仅38。glibc线程分配反复请求被拒的64MiB映射，
 但大块malloc能经较小mmap超过32MiB brk上限，不能仅靠上限推定分配失败。
 smaps缺失的0统计不可用；clone3的ENOSYS已有220成功回退，不单列为致命点。
-具体失败、未到达身份、采样限制及后续修复见[合作计划第14.6节](../plans/next-stage-linux-compatibility.md#146-p40首轮诊断与续接2026-11-19)。
+具体失败、未到达身份、采样限制及后续修复见[合作计划第14.6节](https://github.com/sevailen/Whu-os/blob/5bd0604392247698a649c4f132ba6460e9f3b70d/docs/plans/next-stage-linux-compatibility.md#146-p40首轮诊断与续接2026-11-19)。
 证据`logs/run/p4-libcbench-20261119-03/verification.json`及`items.json/items.csv`，归档输入SHA与环境命令见同目录；
 本批诊断完成不等于完整P4或libcbench通过，尚未接入自动提交入口。
 
@@ -215,7 +215,7 @@ smaps缺失的0统计不可用；clone3的ENOSYS已有220成功回退，不单�
 旧入口19/19保留为原快照证据，未说成本轮新执行。测试仅用规定镜像ID与QEMU9.2.1、1CPU/1GiB及snapshot。
 正式QEMU墙钟约RV462秒、LA518秒（1秒退出观察精度），只作预算；服务器总时限数值仍未知。
 初次编译告警和诊断工具导入/后处理错误保留且不计通过；未改官方盘、原脚本/ELF、循环、线程数或5秒原runner。
-线上回执仍587；未提交、合并或推送本批成果。下一步规划与边界见[合作计划14.14](../plans/next-stage-linux-compatibility.md#1414-默认libcbench提交接线2026-11-21已批准实施)。
+线上回执仍587；未提交、合并或推送本批成果。下一步规划与边界见[合作计划14.14](https://github.com/sevailen/Whu-os/blob/5bd0604392247698a649c4f132ba6460e9f3b70d/docs/plans/next-stage-linux-compatibility.md#1414-默认libcbench提交接线2026-11-21已批准实施)。
 
 ## P4文件负载与资源收口
 
@@ -637,7 +637,7 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 
 后续每次正式验收更新对应身份、日期、源码、环境及真实退出，未运行没有通过率；
 纯文档整理不使产品实测失效。线上回执单列，不用本地重放覆盖；各套件与项目回归不混分母。
-下一步范围见[计划](../plans/f7ly-followup-implementation.md)，阶段总结见[入口](../plans/README.md)。
+下一步范围见[计划](https://github.com/sevailen/Whu-os/blob/5bd0604392247698a649c4f132ba6460e9f3b70d/docs/plans/f7ly-followup-implementation.md)，阶段总结见[入口](../plans/README.md)。
 
 
 ## IO-CORE与IO-ENTRY（2026-11-21）

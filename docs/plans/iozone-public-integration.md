@@ -4,7 +4,7 @@
 > 本批仅整合可写ext4符号链接，目标、依赖及验收见第9节；网络部分保持独立。
 
 状态：2026-11-21 批准范围内源码、独立原入口和六组默认提交回归已收口；原11/12向量模式不支持保留，未满足原8请求全部通过。网络与性能优化不加入。
-依赖[合作分工](next-stage-linux-compatibility.md#2-两线角色与文件归属)、
+依赖[历史合作分工](https://github.com/sevailen/Whu-os/blob/5bd0604392247698a649c4f132ba6460e9f3b70d/docs/plans/next-stage-linux-compatibility.md#2-两线角色与文件归属)、
 [B后端合同](../spec/next-stage-functional-contract.md#4-上游-lwext4-可写后端)及P4-ENTRY已验收输入。
 基线HEAD为`1fdd842`，包含未提交P4成果的381项实际输入归档SHA256为
 `8b82cfb521d69733500b510476578ed1e857d68b4245968483d642dc40bcbfee`；不能仅用HEAD代表当前实现。

@@ -132,7 +132,7 @@ REQUEUE再WAKE/原期到达、COMMIT回收、STOP期间迁移后WAKE/到期，�
 musl static/dynamic的pthread_cond和pthread_cond_smasher共8身份，全部通过；
 原ELF/runtest/5秒及只读官方盘字节保持，前后SHA一致。窄测不是完整清单；
 D随后已完成完整平台逐身份对照，正式结果与剩余失败统一见[测试表E73](official-test-status.md)。
-原5秒预算和有效断言保持，详细状态见[代码计划](../plans/f7ly-followup-implementation.md)。
+原5秒预算和有效断言保持，详细状态见[代码计划](https://github.com/sevailen/Whu-os/blob/5bd0604392247698a649c4f132ba6460e9f3b70d/docs/plans/f7ly-followup-implementation.md)。
 
 
 ## libcbench私有诊断
@@ -159,7 +159,7 @@ D随后已完成完整平台逐身份对照，正式结果与剩余失败统一�
 成功exec后旧用户路径地址的诊断文本不可靠，不用于输入身份。观察窗结束即关闭私有VM，
 不假设残余后代已闭合，也不继续串行其他套件。官方盘前后散列、原生输入SHA、内核和源码身份随证据保存。
 脚本不创建/删除容器；复用、工具环境及实际命令遵守agent.md和[验收说明](firmware-dual-entry-validation.md)。
-最新结果只维护在[状态表](official-test-status.md)，后续修复与B线接线范围见[合作计划](../plans/next-stage-linux-compatibility.md#14-p4规划先诊断libcbench再补真实缺口)。
+最新结果只维护在[状态表](official-test-status.md)，后续修复与B线接线范围见[合作计划](https://github.com/sevailen/Whu-os/blob/5bd0604392247698a649c4f132ba6460e9f3b70d/docs/plans/next-stage-linux-compatibility.md#14-p4规划先诊断libcbench再补真实缺口)。
 
 
 P4验证可通过现有入口复用已确认空闲的同镜像服务容器：设置`DOCKER_REUSE_CONTAINER`，

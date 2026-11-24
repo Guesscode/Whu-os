@@ -50,5 +50,5 @@ WHU沿现有GNU11和eager填页，为固定官方只读源使用独立128页表�
 
 先核对实际定义、调用者、锁和失败/退出路径，再对照两架构参数槽、PTE/TLB及用户拷贝。
 类名、syscall分派或README不是可用依赖接口。实际批次进度与剩余项见
-[合作计划](../plans/next-stage-linux-compatibility.md)；channel/Pipe、伙伴分配器及调度
+[合作计划](../plans/team-validation-roadmap.md)；channel/Pipe、伙伴分配器及调度
 性能的具体取舍保留在[讨论簿](../plans/discussion-issues.md)，先完成所需功能与同条件测量。
