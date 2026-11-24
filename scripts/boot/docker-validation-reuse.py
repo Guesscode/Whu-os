@@ -58,6 +58,7 @@ def main():
         raise SystemExit("official inputs must be regular files with comma-free paths")
     before = {str(p): sha(p) for p in host_disks}
     if kind == 'submission':
+        env['WHU_SUBMISSION_JOBS'] = os.environ.get('WHU_SUBMISSION_JOBS', '1')
         # Existing container resources are explicit; compare them to the host
         # inputs in submission.py. Reuse does not invent missing bind mounts.
         for name, disk, host in zip(('RV', 'LA'),
@@ -92,7 +93,6 @@ def main():
         subprocess.run([docker, 'exec', '-i', '-w', work, container, 'tar', '-xf', '-'],
                        stdin=source, check=True)
     entry = '''
-mkdir -p logs/run
 test ! -e .git
 find kernel user mk mkfs scripts -type f -print0 | sort -z | xargs -0 sha256sum > logs/run/source.sha256
 sha256sum Makefile README >> logs/run/source.sha256
@@ -101,7 +101,6 @@ python3 -m venv --without-pip validation-venv
 python scripts/firmware-entry-test.py
 '''
     submission = '''
-mkdir -p logs/run/submission
 test ! -e .git
 find kernel user mk mkfs scripts -type f -print0 | sort -z | xargs -0 sha256sum > logs/run/submission/source.sha256
 sha256sum Makefile README >> logs/run/submission/source.sha256
@@ -117,10 +116,13 @@ python scripts/boot/submission.py --rv-disk "$RV_DISK" --la-disk "$LA_DISK" --lo
 '''
     command = [docker, 'exec', '-w', work]
     for key, value in env.items(): command += ['-e', key+'='+value]
-    command += [container, 'sh', '-eu', '-c', submission if kind == 'submission' else entry]
+    log_dir = 'logs/run/submission' if kind == 'submission' else 'logs/run'
+    command += [container, 'sh', '-eu', '-c',
+                'mkdir -p "$1"; exec flock -n -E 75 /tmp/whu-validation.lock sh -eu -c "$2"',
+                'validation', log_dir, submission if kind == 'submission' else entry]
     with (out/'runner.log').open('wb') as log:
         result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
-    location = work+'/logs/run/'+('submission/.' if kind == 'submission' else '.')
+    location = work+'/'+log_dir+'/.'
     export = subprocess.Popen([docker, 'cp', container+':'+location, '-'], stdout=subprocess.PIPE)
     with tarfile.open(fileobj=export.stdout, mode='r|') as tar:
         tar.extractall(out, filter='data')
@@ -129,6 +131,8 @@ python scripts/boot/submission.py --rv-disk "$RV_DISK" --la-disk "$LA_DISK" --lo
     receipt.update(returncode=result.returncode, export_returncode=export_code,
                    host_images_after={str(p): sha(p) for p in host_disks})
     (out/'reuse.json').write_text(json.dumps(receipt, indent=2)+'\n')
+    if result.returncode == 75:
+        print('复用容器正在执行另一批验证', file=sys.stderr)
     print((out/'runner.log').read_text(errors='replace')[-2500:])
     print('复用容器验证记录:', out)
     return result.returncode or export_code or int(before != receipt['host_images_after'])

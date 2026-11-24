@@ -2,6 +2,7 @@
 """Exercise exported submission artifacts without injecting guest commands."""
 import argparse
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -9,11 +10,53 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(0, str(ROOT / 'scripts/boot'))
 from basic_validate import validate
+
+
+def submission_schedule(mode, proc=Path('/proc'), cgroups=Path('/sys/fs/cgroup')):
+    """Budget for two 1 GiB guests plus QEMU, input checks and host headroom."""
+    schedule = dict(requested=mode, jobs=1)
+    if mode == '1':
+        return schedule
+    try:
+        memory = re.search(r'^MemAvailable:\s+(\d+) kB$',
+                           (proc / 'meminfo').read_text(), re.M)
+        group = next(line[3:] for line in (proc / 'self/cgroup').read_text().splitlines()
+                     if line.startswith('0::/'))
+        current = cgroups / group.lstrip('/')
+        if not memory or not current.is_dir():
+            raise ValueError('memory or cgroup data unavailable')
+        available = int(memory[1]) * 1024
+        cpus = len(os.sched_getaffinity(0))
+        for path in (current, *current.parents):
+            if (path / 'memory.current').exists():
+                usage = int((path / 'memory.current').read_text())
+                for name in ('memory.max', 'memory.high'):
+                    limit = (path / name).read_text().strip()
+                    if limit != 'max':
+                        available = min(available, max(0, int(limit) - usage))
+            if (path / 'cpu.max').exists():
+                quota, period = (path / 'cpu.max').read_text().split()
+                if quota != 'max':
+                    cpus = min(cpus, int(quota) // int(period))
+            if path == cgroups:
+                break
+    except (OSError, ValueError, StopIteration):
+        schedule['reason'] = 'resource information unavailable'
+        return schedule
+    schedule.update(available_bytes=available, effective_cpus=cpus,
+                    minimum_available_bytes=4 * 1024**3)
+    if available < schedule['minimum_available_bytes'] or cpus < 2:
+        schedule['reason'] = 'insufficient memory or CPU headroom'
+    else:
+        schedule['jobs'] = 2
+    return schedule
 
 
 def digest(path):
@@ -231,7 +274,6 @@ def run(profile, disk, out, timeout):
     from mkaux import inspect as inspect_aux
     layout=inspect_aux(native)
     (out/'aux-layout.json').write_text(json.dumps(layout,indent=2)+'\n')
-    sys.path.insert(0,str(ROOT/'scripts/boot'))
     from busybox import extract_inputs as extract_busybox_inputs
     from lua import extract_inputs as extract_lua_inputs
     from libctest import extract_inputs as extract_libctest_inputs
@@ -270,10 +312,12 @@ def run(profile, disk, out, timeout):
     (out / 'command.json').write_text(json.dumps(cmd, indent=2) + '\n')
     (out / 'qemu-version.txt').write_bytes(subprocess.check_output([qemu, '--version']))
     problem = ''
-    with (out / 'guest.log').open('wb') as log:
+    with (out / 'guest.log').open('wb') as log, tempfile.TemporaryDirectory(
+            prefix='qemu-snapshot-', dir=out.resolve()) as snapshots:
         try:
             result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=log,
-                                    stderr=subprocess.STDOUT, timeout=timeout)
+                                    stderr=subprocess.STDOUT, timeout=timeout,
+                                    env={**os.environ, 'TMPDIR': snapshots})
             if result.returncode:
                 problem = f'QEMU exited {result.returncode}'
         except subprocess.TimeoutExpired:
@@ -392,16 +436,38 @@ def main():
     parser.add_argument('--la-disk', type=Path, required=True)
     parser.add_argument('--logs', type=Path, required=True)
     parser.add_argument('--timeout', type=int, default=4200)
+    parser.add_argument('--jobs', choices=('1', 'auto'),
+                        default=os.environ.get('WHU_SUBMISSION_JOBS', '1'),
+                        help='run serially (1), or run both profiles when resources allow (auto)')
     args = parser.parse_args()
+    if args.jobs not in ('1', 'auto'):
+        parser.error('WHU_SUBMISSION_JOBS must be 1 or auto')
     os.chdir(ROOT)
-    failed = False
-    for profile, disk in (('riscv-qemu', args.rv_disk), ('loongarch-qemu', args.la_disk)):
+    args.logs.mkdir(parents=True, exist_ok=True)
+    schedule = submission_schedule(args.jobs)
+    (args.logs / 'schedule.json').write_text(json.dumps(schedule, indent=2) + '\n')
+    print(f'submission schedule: {json.dumps(schedule)}', flush=True)
+    profiles = (('riscv-qemu', args.rv_disk), ('loongarch-qemu', args.la_disk))
+
+    def check_profile(task):
+        profile, disk = task
+        started = time.monotonic()
         try:
-            failed |= run(profile, disk.resolve(), args.logs / profile, args.timeout)
+            failed = run(profile, disk.resolve(), args.logs / profile, args.timeout)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             print(f'{profile}: {error}', flush=True)
             failed = True
-    return int(failed)
+        return dict(profile=profile, failed=failed, seconds=round(time.monotonic() - started, 3))
+
+    started = time.monotonic()
+    if schedule['jobs'] == 2:
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(check_profile, profiles))
+    else:
+        results = list(map(check_profile, profiles))
+    schedule.update(profiles=results, seconds=round(time.monotonic() - started, 3))
+    (args.logs / 'schedule.json').write_text(json.dumps(schedule, indent=2) + '\n')
+    return int(any(result['failed'] for result in results))
 
 
 if __name__ == '__main__':

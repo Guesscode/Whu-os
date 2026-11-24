@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Reject incomplete or misplaced libctest evidence in a mixed platform log."""
 import importlib.util
+import json
 from pathlib import Path
 import sys
+import tempfile
+from threading import Barrier
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts' / 'boot'))
@@ -17,6 +21,59 @@ spec.loader.exec_module(fixtures)
 io_spec = importlib.util.spec_from_file_location('iozone_fixtures', ROOT / 'scripts' / 'test-iozone.py')
 io_fixtures = importlib.util.module_from_spec(io_spec)
 io_spec.loader.exec_module(io_fixtures)
+
+
+class SubmissionScheduling(unittest.TestCase):
+    def test_auto_checks_available_memory_and_parent_cgroup_limits(self):
+        with tempfile.TemporaryDirectory() as work, patch.object(
+                submission.os, 'sched_getaffinity', return_value={0, 1}):
+            proc = Path(work) / 'proc'
+            cgroups = Path(work) / 'cgroup'
+            (proc / 'self').mkdir(parents=True)
+            (cgroups / 'validation').mkdir(parents=True)
+            (proc / 'self/cgroup').write_text('0::/validation\n')
+            (proc / 'meminfo').write_text('MemAvailable: 8388608 kB\n')
+            (cgroups / 'memory.current').write_text(str(1024**3))
+            (cgroups / 'memory.max').write_text(str(6 * 1024**3))
+            (cgroups / 'memory.high').write_text('max')
+            (cgroups / 'cpu.max').write_text('max 100000')
+            schedule = lambda: submission.submission_schedule('auto', proc, cgroups)['jobs']
+            self.assertEqual(schedule(), 2)
+            (cgroups / 'memory.high').write_text(str(4 * 1024**3))
+            self.assertEqual(schedule(), 1)
+            (cgroups / 'memory.high').write_text('max')
+            (cgroups / 'cpu.max').write_text('100000 100000')
+            self.assertEqual(schedule(), 1)
+            (cgroups / 'cpu.max').write_text('max 100000')
+            (proc / 'meminfo').write_text('MemAvailable: 2097152 kB\n')
+            self.assertEqual(schedule(), 1)
+            (proc / 'meminfo').unlink()
+            self.assertEqual(schedule(), 1)
+
+    def test_parallel_runs_both_profiles_and_preserves_failure(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            barrier = Barrier(2, timeout=5)
+
+            def run(profile, disk, out, timeout):
+                self.assertEqual(out, root / profile)
+                self.assertEqual(disk, root / ('rv.img' if profile == 'riscv-qemu' else 'la.img'))
+                self.assertEqual(timeout, 17)
+                barrier.wait()
+                if profile == 'riscv-qemu':
+                    raise OSError('fixture failure')
+                return False
+
+            argv = ['submission.py', '--rv-disk', str(root / 'rv.img'),
+                    '--la-disk', str(root / 'la.img'), '--logs', work,
+                    '--timeout', '17', '--jobs', 'auto']
+            with patch.object(submission.sys, 'argv', argv), patch.object(submission.os, 'chdir'), \
+                    patch.object(submission, 'submission_schedule', return_value={'jobs': 2}), \
+                    patch.object(submission, 'run', side_effect=run):
+                self.assertEqual(submission.main(), 1)
+            report = json.loads((root / 'schedule.json').read_text())
+            self.assertEqual([(r['profile'], r['failed']) for r in report['profiles']],
+                             [('riscv-qemu', True), ('loongarch-qemu', False)])
 
 
 class FullSubmission(unittest.TestCase):
