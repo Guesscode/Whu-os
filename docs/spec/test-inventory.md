@@ -23,6 +23,25 @@ bash scripts/boot/docker-submission.sh
 
 2026-11-23 迁移前的本机环境收在 `testsuits/archive/2026-11-23-before-upstream/`。其中 `resources/` 保留旧盘、原压缩包和 QEMU 构建记录，两个 `reference-judge*` 目录保留旧评分器及其版本，归档内的 README 指向原始运行日志。新旧原盘摘要相同，活动目录使用独立文件。源码、镜像与运行日志保存在本机，Git 维护安装脚本和版本记录。
 
+## 一次运行线上回执中的 11 组
+
+在项目根目录运行 `scripts/docker-run-plus.sh`，默认依次启动 RISC-V 和 LoongArch，各测 glibc 与 musl。原有提交入口负责 basic、BusyBox、Lua、libctest、libcbench 和 iozone。扩展入口另外运行 iPerf、Netperf 的独立提交候选，以及原盘的 cyclictest 和 lmbench 脚本。LTP 分组抽查 getpid01、getppid01、getuid01 和 getgid01，结果按用例记录，整套 LTP 得分留空。
+
+```sh
+scripts/docker-run-plus.sh --help
+SUBMISSION_QEMU_VOLUME=whu-qemu-9-2-1 PLUS_JUDGES="$PWD/testsuits/current/judges" scripts/docker-run-plus.sh
+scripts/docker-run-plus.sh riscv-qemu netperf
+```
+
+`SUBMISSION_QEMU_VOLUME` 可指向已安装的 QEMU 卷，省略时使用 Docker 镜像内的 QEMU。`PLUS_JUDGES` 可指向可信的本地 `judge_*.py` 目录。本机核分使用 oscomp/autotest-for-oskernel 的 `a8583923` 版本；另一台机器可省略该变量，保留串口与场景判定。每次输出独立放在 `logs/run/docker-plus-*/`，内有源码快照摘要、各架构的 `summary.json` 和原始日志。指定评分器时同时生成 `scores.json`。缺组、缺评分器、非有限测量和 LTP 抽样分别标记。独立脚本的每次运行默认限时 600 秒，可用 `PLUS_TIMEOUT` 调整。出现失败、超时或未核分的 lmbench 会返回非零；查看报告可区分原因。
+
+保留串口后，切换评分器版本无需再启动 QEMU。例如在项目根目录执行
+`python3 scripts/boot/plus_scores.py logs/run/<本轮目录>/riscv-qemu testsuits/current/judges`。
+输出包含每组的分数、各测试点的名称和得分，以及所用评分脚本的 SHA-256。
+同一入口也能读取 `docker-submission.sh` 生成的架构目录。
+
+`all` 和 `ltp` 会把完整的盘内 LTP 文件名清单写入各架构的 `image-cases.tsv`，该表也收录 basic、libctest 和 BusyBox。当前两张盘各有 2,840 个 glibc LTP 文件和 2,820 个 musl LTP 文件，实际执行的身份查询用例见 `summary.json`。
+
 ## 清单工具
 
 `scripts/inventory-image-cases.sh <镜像>` 使用 `debugfs` 只读提取 `/musl`、
