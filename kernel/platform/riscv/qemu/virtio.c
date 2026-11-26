@@ -5,8 +5,11 @@
 #include "kernel/boot/boot.h"
 #include "kernel/platform/virtio_transport.h"
 #define REG(t,n) (*(volatile uint32 *)((t)->base+(n)))
-void vt_reset(struct virtio_transport *t)
-{ if(t->base){REG(t,VIRTIO_MMIO_STATUS)=0;io_fence();} }
+void vt_reset(struct virtio_transport *t){
+  if(t->base){
+    REG(t,VIRTIO_MMIO_STATUS)=0;io_fence();
+  }
+}
 int vt_open(struct virtio_transport *t,uint index,int readonly)
 {
   memset(t,0,sizeof(*t));
