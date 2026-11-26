@@ -1,7 +1,7 @@
 # 团队计划与验收入口
 
-当前协作安排、A/B 文件边界和转段条件见[A/B 后续功能验收计划](team-validation-roadmap.md)。
-默认入口仍为六套件，iperf 七套件候选等待同版本线上回执。测试结果统一维护在[状态表](../spec/official-test-status.md)。
+发布基线、功能扩展、实时与压力验证、性能优化的阶段顺序及 A/B 分工见[后续开发路线图](team-validation-roadmap.md)。
+默认入口已接入 iperf 和 netperf，lmbench 继续显式启用。联合入口的运行状态和分版本成绩见[状态表](../spec/official-test-status.md)。
 
 | 主题 | 当前入口 |
 | --- | --- |
