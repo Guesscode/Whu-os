@@ -106,9 +106,9 @@ virtio_ro_capacity(void)
   return virtio_ro_available() ? ro.capacity : 0;
 }
 
-// 锁已持有；单次只读一个扇区，错误或超时后永久停用设备。
+// Caller holds ro.lock; the transfer is sector-aligned and fits the bounce page.
 static int
-read_sector(uint64 sector)
+read_sectors(uint64 sector, uint length)
 {
   ro.request.type = VIRTIO_BLK_T_IN;
   ro.request.reserved = 0;
@@ -119,7 +119,7 @@ read_sector(uint64 sector)
   ro.desc[0].flags = VRING_DESC_F_NEXT;
   ro.desc[0].next = 1;
   ro.desc[1].addr = kva_to_pa((uint64)ro.bounce);
-  ro.desc[1].len = RO_SECTOR_SIZE;
+  ro.desc[1].len = length;
   ro.desc[1].flags = VRING_DESC_F_NEXT | VRING_DESC_F_WRITE;
   ro.desc[1].next = 2;
   ro.desc[2].addr = kva_to_pa((uint64)&ro.status);
@@ -133,7 +133,7 @@ read_sector(uint64 sector)
   vt_notify(&ro.transport);
   uint64 start = r_time();
   // Most QEMU completions arrive well before a scheduling tick. Yielding on
-  // the first poll lets a CPU-bound sibling delay every 512-byte read by a
+  // the first poll lets a CPU-bound sibling delay every read by a
   // whole tick (100ms), even though the device has already completed it.
   // Poll for at most 1ms, then retain cooperative waits and the real timeout.
   uint64 poll = clock_frequency() / 1000;
@@ -150,13 +150,13 @@ read_sector(uint64 sector)
   unsigned char status = ro.status;
 #ifdef XV6_RO_FAULT
   // 仅用于隔离构建的测试，模拟设备返回损坏的完成项。
-  if (XV6_RO_FAULT == 1) len = RO_SECTOR_SIZE;
+  if (XV6_RO_FAULT == 1) len = length;
   if (XV6_RO_FAULT == 2) id = 1;
   if (XV6_RO_FAULT == 3) status = 1;
 #endif
-  // read 请求的可写描述符为 512 字节数据和 1 字节状态。
+  // A successful read reports all requested data plus the status byte.
   if ((uint16)(ro.used->idx - ro.used_idx) != 1 || id != 0 ||
-      len != RO_SECTOR_SIZE + 1 || status != 0)
+      len != length + 1 || status != 0)
     goto fail;
   ro.used_idx++;
   return 0;
@@ -195,10 +195,8 @@ ro_cache_block(uint64 block, char **data)
   uint64 base = block * PGSIZE;
   uint64 length = ro.capacity - base;
   if (length > PGSIZE) length = PGSIZE;
-  for (uint inside = 0; inside < length; inside += RO_SECTOR_SIZE) {
-    if (read_sector((base + inside) / RO_SECTOR_SIZE) < 0) return -1;
-    memmove(victim->data + inside, ro.bounce, RO_SECTOR_SIZE);
-  }
+  if (read_sectors(base / RO_SECTOR_SIZE, length) < 0) return -1;
+  memmove(victim->data, ro.bounce, length);
   victim->block = block;
   victim->touched = ++ro_cache_clock;
   victim->valid = 1;
@@ -238,7 +236,7 @@ virtio_ro_read(void *ctx, unsigned long long offset, void *data, unsigned int le
     unsigned int count = RO_SECTOR_SIZE - in_sector;
     if (count > length)
       count = length;
-    if (read_sector(offset / RO_SECTOR_SIZE) < 0) {
+    if (read_sectors(offset / RO_SECTOR_SIZE, RO_SECTOR_SIZE) < 0) {
       releasesleep(&ro.lock);
       return -1;
     }
