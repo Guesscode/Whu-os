@@ -126,8 +126,8 @@ host固定四组合原输入SHA、架构/PT_INTERP，逐行核对8个argv、阶�
 本地每架构4200秒外层窗口保持，原程序与libctest预算不变；服务器总时限仍无数值来源。
 
 init 在 runner 结束后 `sync()` 并调用原生 poweroff：RV 使用 SBI SRST，LA 使用
-QEMU GED；只允许PID1。当前接入basic、BusyBox、Lua、libctest、libcbench和iozone，其他套件未运行。
-正常完成的汇总为`contest: complete basic=64 busybox-groups=2 lua-groups=2 libctest-groups=2 libcbench-groups=2 iozone-groups=2 nonzero=0`。
+QEMU GED，只允许 PID 1。默认依次运行 basic、BusyBox、Lua、libctest、libcbench、iozone、iperf 和 netperf。
+正常完成的汇总为`contest: complete basic=64 busybox-groups=2 lua-groups=2 libctest-groups=2 libcbench-groups=2 iozone-groups=2 iperf-groups=2 netperf-groups=2 nonzero=0`。
 其中nonzero统计launcher/原生子程序退出，不表示全部libctest断言通过：原runtest在Pass
 时也exit1，原top脚本最后echo仍可返回0。host对全部217身份的START/END/Pass/FAIL、
 正文与控制记录严格判断，分别报告harness_status和functional_status；任一真实FAIL
@@ -135,13 +135,38 @@ QEMU GED；只允许PID1。当前接入basic、BusyBox、Lua、libctest、libcbe
 当前完整结果和源码绑定见[阶段总结](../plans/README.md)及
 [状态表](official-test-status.md)，不是全套libctest已通过声明。
 
-### iperf 线上试测候选
+### 网络测试
 
-私有候选在原六套件之后顺序运行 `iperf-musl`、`iperf-glibc`，采用原盘脚本的组名和场景边界。
-原客户端程序、argv 和两秒场景时长保持一致。前台服务端每次真正监听后才放行对应客户端。
-场景的结束标记取自真实客户端退出，监听、argv、退出码和回收证据写在组外，供显式的本地七组验收读取。
-子进程、临时路径或端口的清理出错即中止后续组，由 init 关机。
-候选与当前默认六组入口的验收状态见[NET4](../plans/loopback-network-public-integration.md#net4-iperf-platform)。
+辅助盘安装 `linux_netbench`。iozone 清理后，runner 依次执行
+`iperf-musl`、`iperf-glibc`、`netperf-musl`、`netperf-glibc`。
+两套同步启动器使用原盘的组名、场景边界、程序和客户端参数。iperf 每场 2 秒，
+前台服务端每次监听就绪后放行对应客户端。netperf 等待前台 netserver 首次监听，
+再串行执行五个原 1 秒场景。两者只使用客体回环地址。
+
+每组有 45 秒执行预算、6 秒有界回收观察及 55 秒外层看门狗。
+监听、argv、真实退出及清理记录写在计分组外。host 核对原输入散列、逐场流量、
+退出码和资源闭合。若启动、运行、清理或记录写入失败，runner 中止后续组，由 init 关机。
+旧候选与新整机状态见[NET4 默认网络入口](../plans/loopback-network-public-integration.md#net4-default-network)。
+
+### lmbench 独立提交候选
+
+`make all WHU_SUBMISSION_LMBENCH=1` 生成相同四个导出文件。在辅助盘安装
+`linux_lmbench` 和源码构建的 `lmbench_hello`，在两组 netperf 后串行运行 musl、
+glibc 盘内原脚本。构建在各架构的 `run.conf`
+写入生效的 `SUBMISSION_LMBENCH`，Docker 验收入口将同一开关传给构建和验收器。
+
+每个 launcher 有 3600 秒客体看门狗，超时或退出非零时停止后续组，由 init 同步并关机。
+每组重新取得 p3 和辅助路径，检查独占卷及清理回执，沿用
+[LM4 运行契约](workload-probes.md#lm4-optional-runner)。
+成功的 runner 汇总在 `netperf-groups=2` 后带有 `lmbench-groups=2`。
+
+使用相同 Docker/QEMU 配置运行 `WHU_SUBMISSION_LMBENCH=1 bash scripts/boot/docker-submission.sh`。
+验收记录原盘脚本、ELF 和 24 个 argv，逐组核对 24 条负载输出、36 个计分字段、
+外层运行顺序、看门狗 tick、后代闭合和清理。原串口及预期保护故障诊断完整保存。
+输出覆盖、独立诊断验证的工作量和平台实际得分分别记录。
+`qemu-runtime.json` 记录 QEMU 墙钟时间和退出状态。每架构本地验收仍为 4200 秒，
+候选最多另观察 7200 秒以保存完整证据。超出验收窗口，即使自然关机也返回失败。
+正式启用的条件和实测状态见[阶段计划](../plans/lmbench-original-workload.md#lm4-entry-candidate)。
 
 ### 提交模式的 syscall 诊断
 
@@ -206,7 +231,7 @@ WHU_SUBMISSION_JOBS=auto bash scripts/boot/docker-submission.sh \
 至少有4 GiB可用内存和2个有效CPU时，最多运行两个QEMU，每架构仍为1核/1 GiB。
 资源不足或无法读取时串行。默认及显式`WHU_SUBMISSION_JOBS=1`均串行。
 两架构使用同一源码快照、各自的构建目录和QEMU写盘snapshot，日志分架构保存。
-客体内仍按原顺序运行六组，保留原超时、断言、退出码及源盘前后散列检查。
+客体内按配置串行运行所有套件，保留原超时、断言、退出码及源盘前后散列检查。
 `schedule.json`记录实际并发数、资源预算与各架构耗时。若并发轮出现疑似受宿主竞争影响的
 超时，用同一快照串行复验并保留两轮证据。性能数据使用独占环境采集。
 

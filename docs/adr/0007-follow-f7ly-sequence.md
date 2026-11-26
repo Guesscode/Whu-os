@@ -321,7 +321,33 @@ LM1-A后的原消费者诊断证明：官方只读ext4文件的4KiB只读SHARED�
 原文件负载需要 `/var/tmp`，辅助程序路径使用 `/tmp`。p3 只允许一个活跃挂载，因此诊断将
 p3 挂在 `/var/tmp`，用普通符号链接提供 `/tmp`。路径冲突时退出，清理依创建及挂载归属，
 借用的目录在卸载后恢复原可见内容。该布局足以承载已核验的 1 MiB 文件读写及 eager PRIVATE；
-实际可写 p3 的 SHARED 仍返回 `EOPNOTSUPP`。产品运行器接线待审阅，详见[工作区验收](../plans/lmbench-original-workload.md#lm2-workspace-check)。
+当时实际可写 p3 的 SHARED 返回 `EOPNOTSUPP`。工作区证据见[工作区验收](../plans/lmbench-original-workload.md#lm2-workspace-check)。
+
+## p3 共享文件映射实施顺序
+
+按用户批准先建立只读 SHARED 和普通写的同页可见性，再引入可睡眠缺页、`msync` 及可写共享。
+后端已有稳定挂载代际、inode、范围 pin 和页读写接口，可沿用其文件生命周期。
+不可变官方盘缓存依赖数据不变，p3 则需把普通写与页装入按对象排序。
+页内存由实际映射生命周期持有，复用现有 PT 短锁和 TLB 确认。可睡眠 I/O 移到 PT 及调用者持锁的复制之外。
+可能脏的页留存范围 pin 以承接 exec 提交后的最后修改，并在同步或回收失败时保留待写数据。
+该决定占用有界缓存和后端范围槽位，也使失败可在后续 fsync 或卸载重试。MS_SYNC 写回相交文件页，
+后端以卷为单位确认同步。第 16 条验证文件缺页及同步，第 17 条验证共享写，专项以重挂载核对持久化内容。
+[方案与证据](../plans/lmbench-original-workload.md#lm2-mapping-implementation)
+
+## LM3 扩展 task 和文件表容量
+
+原第 24 条 `lat_ctx` 最多建立 96 个环成员和 100 根数据及控制管道。将 task 槽扩至 128，
+单进程描述符及全局打开文件对象各扩至 256，给启动器、标准描述符和控制端点留出余量。
+延续固定表和原耗尽错误契约。预分配内核栈增加 64 个，每个两页；
+文件表和每 task trapframe 的位置继续由现有常量推导。
+exec 的 CLOEXEC 延迟关闭列表放在提交前取得的独立页中。扩容后留在栈上会压缩 ext4
+装载和中断的可用栈空间。该做法让 exec 短暂多用一页，分配失败可在提交前回滚，
+原镜像、描述符及 FD_CLOEXEC 状态在失败时仍保留。
+
+`/proc` 根目录打开时保留单页 PID 列表，getdents 时还原变长目录项和原字节偏移。
+这样十位 PID 集合即使序列化超过 4 KiB，也可用既有单页快照所有权完成枚举。
+容量扩大带来的表扫描成本、真实峰值和旧入口回归随阶段验证记录。
+[LM3 容量与验收](../plans/lmbench-original-workload.md#lm3-resource-budget)
 
 ## 有界回环网络复用公共文件与等待模型
 
@@ -383,3 +409,40 @@ netperf的alarm经103进入内核。使用线程组自带的一个真实间隔�
 原分组可直接供平台读取，本地仍能验证真实监听和资源闭合。若监督记录溢出或写入不完整，
 候选返回失败。前台服务端与原 daemon 启动方式的差异随评测证据保留，发布依赖同一候选的线上回执。
 [正式入口候选](../plans/loopback-network-public-integration.md#net4-iperf-platform)
+
+## LM4 用独立 Linux ELF 补齐 hello 资源
+
+原盘的 `hello` 是一份无 shebang 的 51 字节包装脚本，调用的绝对路径缺失。
+原 lmbench 先直接 exec `/tmp/hello`，之后才执行 `cp hello /tmp`，
+再从 `/bin/sh` 运行 `/tmp/hello`。存在不做 ENOEXEC 回退的 BusyBox 组合，
+所以单独提供包装脚本的目标路径也无法闭合原 exec 路径。
+
+采用双架构离线构建的 freestanding Linux ELF，按上游 `hello_main` 的可观察行为
+写入 `Hello world\n` 并退出，以两个独立普通文件满足初次 exec 和原脚本复制。
+可选启动器从独占 p3 提供 cwd 与写入路径，复用原盘脚本及主程序字节，保留原 shell 和 cp 的调用。
+宿主侧按辅助资源补全后的候选身份记录本地结果，原官方盘和默认组入口各自保留测试身份。
+[运行契约](../spec/workload-probes.md#lm4-optional-runner) · [输入取证与验收](../plans/lmbench-original-workload.md#lm4-hello-and-suite)
+
+## LM4 将 lmbench 接入可显式启用的提交候选
+
+通过 `WHU_SUBMISSION_LMBENCH=1` 在现有提交监督器中追加两组 lmbench，复用 iozone
+回收后的 p3 和原失败关机路径。这样可以观察整机耗时和真实的跨套件交接，同时保留普通构建的六套件。
+宿主记录 4200 秒预算和额外有界观察时段，超预算作为独立失败保留。指标覆盖以原输出验证，
+实际得分由同一候选的线上回执确认。默认启用需整机预算与评分证据。
+[提交契约](../spec/platform-submission.md#lmbench-独立提交候选) · [实施计划](../plans/lmbench-original-workload.md#lm4-entry-candidate)
+
+## 合并辅助盘 p3 的对齐块请求
+
+固定原 iozone 首项及 lmdd 的 LoongArch 对照表明，p3 对相同底层读写量发出的 512 字节请求
+中，有一部分可在单个完成周期传输。驱动用一页对齐缓冲合并 p3 连续完整扇区，最长 4 KiB。
+沿用现有 I/O 锁、部分扇区读改写、完成长度检查和设备 FLUSH。额外常驻空间不足一页，
+后端仍按原契约处理同步和失败。该路径服务 p3 文件负载及其辅助资源准备。
+[挂载契约](../spec/mount-resources.md#p4可写ext4初批公共合同) · [预算复核](../plans/lmbench-original-workload.md#lm4-budget-closure)
+
+## NET4 在默认入口串行运行两套网络测试
+
+以现有 `linux_netbench` 运行原 iperf 和 netperf 程序。先等真实监听，再按原参数执行客户端，
+计分区间保留原场景边界和负载输出。实际 argv、退出和资源回收记录由启动器在组外输出。
+两套网络组排在原六套件之后，以保留曾线上试测的 iperf 前序。可选 lmbench 排在网络之后，
+各组沿用失败中止和关机路径。历史独立证据绑定各自快照，新组合尚无实测结果。
+[提交契约](../spec/platform-submission.md#网络测试) · [网络接线计划](../plans/loopback-network-public-integration.md#net4-default-network)

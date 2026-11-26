@@ -305,7 +305,7 @@ pread/pwrite 和 preadv/pwritev。通过传输字节数与耗时计算吞吐率�
 | 管道 / 进程 | `lat_pipe`、`lat_proc fork/exec/shell` | pipe、调度、fork/exec/wait、可执行 shell 和 PATH |
 | 文件 / VM | `lmdd move=1m fsync=1`、pagefault、`lat_mmap 512k`、`lat_fs` | 可写 `/var/tmp`、至少 MiB 级文件、fsync、文件映射及异常路径 |
 | 带宽 | `bw_pipe`、512 KiB 的 `bw_file_rd/bw_mmap_rd` | 实际数据传输、正确映射、页与文件缓存语义 |
-| 上下文切换 | `lat_ctx -s 32 2 4 8 16 24 32 64 96` | 多进程、同步与调度；96 进程档已超出当前 `NPROC=64`，还需计入父进程 / shell |
+| 上下文切换 | `lat_ctx -s 32 2 4 8 16 24 32 64 96` | 多进程、同步与调度。96 档还需要父进程、启动器和控制管道，容量与原负载结果见 [LM3](../plans/lmbench-original-workload.md#lm3-resource-budget) |
 
 不能认为最简单的 syscall 项只有一次 syscall 依赖；benchmark 公共框架还会使用
 fork、pipe、signal/alarm 和 wait。建议先让框架正确运行，再逐类增加指标。

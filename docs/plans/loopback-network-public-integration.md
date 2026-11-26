@@ -5,10 +5,9 @@
 2026-11-24已另行批准并完成下文NET2-R独立同步验证；新身份48/48，原iperf成绩和门槛保持。
 2026-11-24已批准NET3。定时器、信号兼容及规定回归已完成，原netperf的首场启动稳定性仍待闭合。
 [NET3-R](#net3-r) 已通过新身份 40/40，验证监听就绪后原客户端可完成首场。
-NET4 的两项单组候选均已通过独立验证，默认入口与线上计分待审阅。[netperf](#net4-netperf)、[iperf](#net4-iperf)
+NET4 两项单组候选已有独立证据。默认入口的源码接线已完成，联合快照待验。[默认网络入口](#net4-default-network)
 
-本轮批准先做NET0—NET2：统一已验收基线，接通socket，再验证原iperf。
-NET3进程定时器/netperf已单独审阅。NET4默认入口作为后续范围。
+最初批准 NET0—NET2 统一基线、接通 socket 并验证原 iperf。NET3 的定时器和 netperf 随后单独审阅。
 
 ## 1. 为什么现在值得接入
 
@@ -438,7 +437,7 @@ musl 解释器别名和父目录区分自建与借用对象，关闭进程资源
 
 <a id="net4-iperf-platform"></a>
 
-#### NET4 iperf 正式入口候选（2026-11-25，本地验收完成，待线上回执）
+#### NET4 iperf 正式入口候选（2026-11-25，本地及线上结果已核对）
 
 公开指南允许直接执行原测试程序并按原脚本输出组边界。两张原盘和已有线上回执均使用
 `iperf-musl`、`iperf-glibc`。回执列出每组六项吞吐量，当前可取得的材料没有线上计算公式和前台启动候选的实际计分。
@@ -464,8 +463,28 @@ musl 解释器别名和父目录区分自建与借用对象，关闭进程资源
 
 候选补丁、冻结源码、命令与证据见 `logs/run/iperf-platform-A39iWrZz/` 的 `iperf-platform.patch`、
 `command.txt` 和 `verification.json`。团队默认入口为六组，七套件候选使用独立试测分支
-`fix/iperf-platform-acceptance`。尚无本候选的线上评分，原脚本成绩保留 47/48。
-线上验收需能对应候选提交、两架构日志及计分详情。
+`fix/iperf-platform-acceptance`。原脚本成绩保留 47/48。
+
+2026-11-25 已收到 GitLab `whu-os` 试测结果。两架构串口复核 24/24 功能通过，能对应线上四组合的场景记录。
+平台每组合计 4 分，总计 16 分，零分均为 `BASIC_TCP` 与 `REVERSE_TCP`。两类场景有真实 TCP 传输，
+接收端速率以 Kbits/sec 报告，计分细则待核对。同一参考评分器重放旧四套件后，记录一项 RV glibc
+的动态 `setvbuf_unget` 超时。回执未列 glibc libctest 分数，详细对照见[测试表](../spec/official-test-status.md#最新线上回执)。
+默认入口调整按协作计划另审。
+
+<a id="net4-default-network"></a>
+
+#### NET4 默认网络入口
+
+本轮按用户要求把 iperf 和 netperf 接入普通 `make all`，沿用六套件原顺序，
+随后依次运行 iperf musl、glibc 和 netperf musl、glibc。可选 lmbench 在网络组之后。
+iperf 复用 `ddf8622` 的正式输出方式，netperf 复用已验的监听同步启动器并输出原组名。
+两者保留原客户端、参数和场景时长。每组沿用 45 秒执行预算、6 秒进程回收观察和
+55 秒外层看门狗。启动、客户端或资源清理失败时中止后续组，由 init 关机。
+宿主侧同时接入两套原输入清单及各自的流量、退出和清理判定。
+
+本轮授权范围为默认入口接线和进度整理。依用户要求沿用分版本的既有证据，不重跑验证。
+新组合的同客体回归、预算和线上计分待取证。
+默认网络接线随 `xv6-test` 交付，lmbench 继续显式启用。后续按[路线图](team-validation-roadmap.md)收口联合验收。
 
 ### 交付与续接
 
