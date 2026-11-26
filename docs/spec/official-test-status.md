@@ -720,6 +720,7 @@ logs/run/publish-main-20261116/。旧历史细节可查备份/Git，不在此重
 | E76 | logs/run/p3-cancel-resource-hxa2abbt/verification.json：373项源码展开资源接线，C1离线构建/缓存/恢复、36私有资源检查、54专项/4映射、32/56生命周期及入口19/19；完整平台792/868，1252原身份和评分断言零回退4增益，原取消点4身份仍FAIL |
 | E77 | logs/run/whu-p3-publish-ek7_ucik/verification.json：分段暂存树双架构独立检查、展开库SHA及内核ALLOC等价、文档检查与发布提交绑定；非新一次完整平台实跑 |
 | E78 | logs/run/p3-join-boundary-nhxwzesk/verification.json：四份原ELF/DSO指令、上游BZ33717及双架构1/4CPU三场景12条私有因果观察；原盘和产品零漂移，未新增官方PASS；已批准内核子阶段收口，原库符合性与原身份验收继续未完成 |
+| E79 | logs/run/llvm-mo-u8jdfxbb/verification.json：GCC/Clang MO关/开三组RV构建、6组单/四核回归、两组原basic各64/64、QEMU9七轮微基准与组合负载；LOAD少4KiB，组合负载中位+3.44%，候选未采纳，默认工具链及完整平台成绩不变 |
 | P4-BASE | logs/run/p4-libcbench-20261119-03/verification.json：8次四组合原入口/私有诊断、四份原ELF各27次调用指令及108条子项账目；源码374项，373产品输入零漂移。真实故障、静默clone/stdio失败和120秒外层观察未完成均保留；源盘/原生输入不变，未改内核或新增官方PASS |
 | P4-FINAL | logs/run/p4-resources-20261120/verification.json：379项最终源码1c92ec…ab8e；真实栈限额32专项/40原身份、八轮原libcbench各27项工作量、入口19/19；同源平台792/868，1252身份与1544断言零回退；原76FAIL及原四库缺陷保留，默认libcbench提交接线未实施 |
 | P4-ENTRY | logs/run/p4-submission-20261121/verification.json：381项正式源码8b82cf…bfee；默认接入两组原libcbench，无输入双架构自然关机，4组合/18异常检查；原1252身份/1544断言零回退，792/868保留；另行私有诊断核验108项真实创建量/5MB读写，无smaps或新线上分数 |
@@ -1043,3 +1044,9 @@ musl真实调用103尚未实现，glibc安装alarm handler返回EINVAL；LA musl
 两架构均完成强制超时清理、TCP/UDP 端口重绑和同客体续跑。私有无人值守副本另验 24/24 并自然关机，
 官方盘和辅助盘散列前后一致。共享启动器的 netperf-submit 回归 20/20，故障矩阵 68/68，解析反例 56 项均被拒绝。
 证据见 `logs/run/iperf-submit-xl5hpesc/verification.json`。原 iperf 47/48 与默认六组成绩继续独立记录。
+
+## LLVM MO 独立实验（E79）
+
+2026-11-19 的 RISC-V 快照在 GCC、Clang MO 关闭和 Clang MO 开启三种配置下通过单核与四核回归。
+Clang 的两种配置各通过 64/64 项 basic。开启 MO 后 LOAD 减少 4 KiB，文件组合负载与 Sstc 计时出现回退信号。
+默认构建仍使用 GCC。E79 按独立实验记录，最新官方成绩以对应平台快照为准。[实验输入与结果](../plans/llvm-mo-feasibility.md)

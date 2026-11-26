@@ -13,3 +13,6 @@
 
 阶段 0–10、P1–P4 和旧的 B 线细化方案可在[历史目录](https://github.com/sevailen/Whu-os/blob/5bd0604392247698a649c4f132ba6460e9f3b70d/docs/plans/README.md)中追溯。
 技术决策保存在[兼容性 ADR](../adr/0006-linux-compatibility.md)和[后续接线 ADR](../adr/0007-follow-f7ly-sequence.md)。
+
+2026-11-19 的 LLVM MO 独立实验比较了 GCC 与 Clang，以及相同 Clang 版本下 MO 开关的影响。
+实验记录加载体积、RISC-V 功能回归与重复测量，默认构建继续使用 GCC。[实验计划与结果](llvm-mo-feasibility.md)

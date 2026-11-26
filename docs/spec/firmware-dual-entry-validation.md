@@ -128,3 +128,32 @@ WSL 可通过 `DOCKER_BIN` 指向 Docker Desktop 客户端。无法 bind WSL 路
 验收必须同时满足：汇总脚本退出 0、测例断言通过、当前基线的 60 个 basic 项按架构/
 libc/名称不回退、磁盘散列不变。54 项为入口阶段的旧基线。只看到 shell、退出 0 或 `PASS` 字符串不足以
 替代对应断言。
+
+## LLVM MO可选实验
+
+[实验脚本](../../scripts/boot/llvm-mo-experiment.py)仅用于私有源码快照，不接入默认Makefile。
+运行前复用规定镜像的空闲容器，核对镜像ID、工具及QEMU9.2.1；源码、命令和实际产物须独立归档。
+脚本拒绝在带`.git`的活动工作区运行构建/客体阶段。实验契约与结果见[计划](../plans/llvm-mo-feasibility.md)。
+
+在快照根目录运行以下命令，`RV_OFFICIAL_DISK` 指向已核验的原 RISC-V 官方盘。
+
+```sh
+python3 scripts/boot/llvm-mo-experiment.py --stage build --output results/mo
+python3 scripts/boot/llvm-mo-experiment.py --stage functional --output results/mo
+python3 scripts/boot/llvm-mo-experiment.py --stage basic --output results/mo --disk "$RV_OFFICIAL_DISK"
+python3 scripts/boot/llvm-mo-experiment.py --stage perf --output results/mo --runs 7
+python3 scripts/boot/llvm-mo-experiment.py --stage workload --output results/mo --runs 7
+python3 scripts/boot/llvm-mo-experiment.py --stage analyze --output results/mo
+```
+
+三组均保持`-O2`和原RV ISA/ABI/代码模型，GNU汇编及链接不变；LLVM对照仅切换
+`-mllvm -enable-machine-outliner=never/always`，不降低默认收益阈值。用户程序与测试盘完全相同，
+各进程使用新的snapshot。单/四核smoke覆盖services、ABI/ELF/FP、futex/robust、同步、九类线程及原生测试；
+basic另用原验证器按两libc、每例独立客体串行运行，源盘前后SHA必须一致。
+
+体积区分链接前对象、最终`.text`（含对齐）、LOAD、BSS与非加载调试信息。性能按auto/SBI分别
+预热一次、交错顺序测七轮，保留原始硬件时间计数和getpid负载；batch p95是1000次调用批次的
+95分位时长，不是单次syscall的p95。另以四核、相同128MiB和相同盘运行原`linux_synctest`，
+预热一次后交错七轮；宿主monotonic计时排除boot，保留原断言、退出和输出开销，不称为纯I/O吞吐。
+CSV和JSON给出中位数、范围及配对变化；七轮bootstrap仅作探索，
+不能证明等价或外推实机。无完整平台重跑就不更新完整平台成绩；本实验也没有测试用户态CFI展开兼容性。

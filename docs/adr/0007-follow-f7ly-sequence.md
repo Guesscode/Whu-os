@@ -410,6 +410,17 @@ netperf的alarm经103进入内核。使用线程组自带的一个真实间隔�
 候选返回失败。前台服务端与原 daemon 启动方式的差异随评测证据保留，发布依赖同一候选的线上回执。
 [正式入口候选](../plans/loopback-network-public-integration.md#net4-iperf-platform)
 
+## LLVM MO实验边界（2026-11-19）
+
+2026-11-19 对 LLVM 的机器指令提取进行了 RISC-V 独立实验。[实验设计与结果](../plans/llvm-mo-feasibility.md)
+采用容器现有Clang18与GCC对照，只在私有快照替换32个RISC-V C编译单元；保持产品默认GCC、
+两架构ABI、汇编、入口和用户态展开库不变。先确认最终LOAD体积，再以同Clang的MO开关隔离其成本。
+原因是机器码变短不自动带来速度收益，切换编译器的变化也不能归因于MO。
+代价是维护独立实验脚本和测量证据；局部实验不等于双架构提交配置验收，不承接原glibc取消点缺陷。
+实验结果和接入建议维护在该计划，复现边界见[验收说明](../spec/firmware-dual-entry-validation.md#llvm-mo可选实验)。
+实测虽少一页LOAD，但组合文件负载中位耗时增加3.44%、Sstc出现回退信号，未满足性能准入，
+因此只保留复现工具与负结果，不将该候选接入默认构建；getpid局部下降不替代其他负载的验收。
+
 ## LM4 用独立 Linux ELF 补齐 hello 资源
 
 原盘的 `hello` 是一份无 shebang 的 51 字节包装脚本，调用的绝对路径缺失。
