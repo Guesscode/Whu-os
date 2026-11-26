@@ -18,6 +18,12 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(0, str(ROOT / 'scripts/boot'))
 from basic_validate import validate
 
+SCRIPT_SUITES = ('busybox', 'lua', 'libctest', 'libcbench', 'iozone')
+NETWORK_SUITES = ('iperf', 'netperf')
+LIBCS = ('musl', 'glibc')
+LMBENCH_WATCHDOG_TICKS = 36000
+TICKS_PER_SECOND = 10
+
 
 def submission_schedule(mode, proc=Path('/proc'), cgroups=Path('/sys/fs/cgroup')):
     """Budget for two 1 GiB guests plus QEMU, input checks and host headroom."""
@@ -125,7 +131,7 @@ def suite_scope_errors(data, spans):
     """
     errors, valid = [], []
     for number, (suite, libc, start, end) in enumerate(spans, 1):
-        if suite not in ('busybox', 'lua', 'libctest', 'libcbench', 'iozone') or libc not in ('musl', 'glibc'):
+        if suite not in (*SCRIPT_SUITES, *NETWORK_SUITES, 'lmbench') or libc not in LIBCS:
             errors.append(f'suite scope: unknown body type {number}: {suite}/{libc}')
             continue
         if not 0 <= start <= end <= len(data):
@@ -137,6 +143,7 @@ def suite_scope_errors(data, spans):
         valid.append((number, suite, libc, start, end))
     for token in re.finditer(rb'testcase |linux-suite: |linux-lua: |linux-libctest: |'
                              rb'linux-libcbench: |b_[a-z0-9_]+ \([^\n]*|  time: [^\n]*|'
+                             rb'linux-lmbench: |netbench: |====== (?:iperf|netperf) |'
                              rb'linux-iozone: |iozone (?:automatic|throughput|throughtput|test complete\.)|'
                              rb'Command line used: |Children see throughput for|Parent sees throughput for|'
                              rb'Selected test not available on the version\.|'
@@ -158,6 +165,17 @@ def suite_scope_errors(data, spans):
             if token[0] == b'linux-libcbench: ':
                 identity = re.match(rb'[a-z-]+ (musl|glibc) ', tail)
                 libc = identity[1].decode() if identity else None
+        elif token[0] == b'linux-lmbench: ':
+            suite = 'lmbench'
+            identity = re.match(rb'(musl|glibc) ', tail)
+            libc = identity[1].decode() if identity else None
+        elif token[0] == b'netbench: ':
+            identity = True
+            match = re.match(rb'identity=(iperf|netperf)-submit\b', tail)
+            suite = match[1].decode() if match else 'netbench'
+        elif token[0].startswith(b'====== '):
+            identity = True
+            suite = token[0].split()[1].decode()
         elif (token[0] == b'linux-iozone: ' or token[0].startswith((b'iozone ', b'Command line used:',
               b'Children see throughput for', b'Parent sees throughput for', b'Selected test not available'))):
             suite = 'iozone'
@@ -177,19 +195,28 @@ def suite_scope_errors(data, spans):
                   if owner[3] <= token.start() and token.end() <= owner[4]]
         if len(owners) != 1:
             errors.append(f'suite scope: line {line} token belongs to {len(owners)} bodies')
-        elif owners[0][1] != suite or (libc is not None and owners[0][2] != libc):
-            errors.append(f'suite scope: line {line} token belongs to the wrong suite/libc')
+        else:
+            suites = NETWORK_SUITES if suite == 'netbench' else (suite,)
+            if owners[0][1] not in suites or (libc is not None and owners[0][2] != libc):
+                errors.append(f'suite scope: line {line} token belongs to the wrong suite/libc')
     return errors
 
 
-def contest_contract_errors(data, basic_paths):
+def contest_contract_errors(data, basic_paths, *, lmbench=False, network=False):
     """Check the complete platform order and exact successful runner summary."""
     errors = []
+    suites = SCRIPT_SUITES
+    if network:
+        suites += NETWORK_SUITES
+    if lmbench:
+        suites += ('lmbench',)
+    group_names = b'|'.join(suite.encode() for suite in ('basic', *suites))
     marker_forms = (
         (rb'#### OS COMP TEST GROUP',
-         rb'#### OS COMP TEST GROUP (?:START|END) (?:basic|busybox|lua|libctest|libcbench|iozone)-(?:musl|glibc) ####\n'),
+         rb'#### OS COMP TEST GROUP (?:START|END) (?:' + group_names + rb')-(?:musl|glibc) ####\n'),
         (rb'contest: start\b', rb'contest: start \S+\n'),
         (rb'contest: end\b', rb'contest: end \S+ exit=-?\d+\n'),
+        (rb'contest: lmbench\b', rb'contest: lmbench (?:musl|glibc) ticks=[0-9]+\n' if lmbench else rb'(?!)'),
     )
     # Inspect every candidate before extracting valid lines. Otherwise an
     # extra prefixed marker or malformed exit could disappear from the order
@@ -201,14 +228,13 @@ def contest_contract_errors(data, basic_paths):
             if re.search(token, line) and not re.fullmatch(form, line):
                 errors.append(f'line {number}: malformed or prefixed platform marker')
     expected_groups = [f'#### OS COMP TEST GROUP {edge} {suite}-{libc} ####'.encode()
-                       for suite in ('basic', 'busybox', 'lua', 'libctest', 'libcbench', 'iozone')
-                       for libc in ('musl', 'glibc') for edge in ('START', 'END')]
+                       for suite in ('basic', *suites)
+                       for libc in LIBCS for edge in ('START', 'END')]
     groups = re.findall(rb'^#### OS COMP TEST GROUP .*? ####$', data, re.M)
     if groups != expected_groups:
-        errors.append('missing/out-of-order basic/BusyBox/Lua/libctest/libcbench/iozone group markers')
+        errors.append('missing/out-of-order platform group markers')
     expected = list(basic_paths) + [f'/{libc}/{suite}_testcode.sh'
-                                  for suite in ('busybox', 'lua', 'libctest', 'libcbench', 'iozone')
-                                  for libc in ('musl', 'glibc')]
+                                  for suite in suites for libc in LIBCS]
     boundaries = list(re.finditer(rb'^contest: (start|end) (\S+)(?: exit=(-?\d+))?$',
                                  data, re.M))
     observed = [(match[1].decode(), match[2].decode()) for match in boundaries]
@@ -216,32 +242,62 @@ def contest_contract_errors(data, basic_paths):
     if observed != ordered or any((match[1] == b'end') != (match[3] is not None)
                                   for match in boundaries):
         errors.append('runner order/coverage differs from official manifest')
-    complete = b'contest: complete basic=64 busybox-groups=2 lua-groups=2 libctest-groups=2 libcbench-groups=2 iozone-groups=2 nonzero=0'
+    complete = (b'contest: complete basic=64 busybox-groups=2 lua-groups=2 libctest-groups=2 '
+                b'libcbench-groups=2 iozone-groups=2')
+    if network:
+        complete += b' iperf-groups=2 netperf-groups=2'
+    if lmbench:
+        complete += b' lmbench-groups=2'
+        timings = list(re.finditer(rb'^contest: lmbench (musl|glibc) ticks=([0-9]+)\n', data, re.M))
+        exits = list(re.finditer(rb'^contest: end /(?:musl|glibc)/lmbench_testcode\.sh exit=0\n',
+                                 data, re.M))
+        if ([match[1].decode() for match in timings] != list(LIBCS) or len(exits) != len(LIBCS) or
+                any(timing.start() != end.end() or not 0 < int(timing[2]) <= LMBENCH_WATCHDOG_TICKS
+                    for timing, end in zip(timings, exits))):
+            errors.append('missing, misplaced or invalid lmbench watchdog timing')
+    complete += b' nonzero=0'
     summaries = list(re.finditer(rb'contest: complete[^\n]*', data))
     if (len(summaries) != 1 or summaries[0][0] != complete or
             (summaries[0].start() and data[summaries[0].start() - 1] != 10) or
             summaries[0].end() == len(data) or not boundaries or
             summaries[0].start() <= boundaries[-1].end()):
         errors.append('runner did not complete with the exact successful summary')
+    if lmbench or network:
+        shutdowns = list(re.finditer(rb'submission: runner exit=[^\n]*', data))
+        if (len(shutdowns) != 1 or shutdowns[0][0] != b'submission: runner exit=0; powering off' or
+                shutdowns[0].start() == 0 or data[shutdowns[0].start() - 1] != 10 or
+                data[shutdowns[0].end():shutdowns[0].end() + 1] != b'\n' or
+                len(summaries) != 1 or shutdowns[0].start() <= summaries[0].end()):
+            errors.append('missing successful init shutdown after runner summary')
     return errors
 
 
 def parse_suite_body(data, profile, suite, libc, manifest):
-    """Retain the original shell result and check the enclosing launcher exit."""
+    """Parse the workload transcript and check the enclosing launcher exit."""
     from busybox import parse_transcript as parse_busybox
     from lua import parse_transcript as parse_lua
     from libctest import parse_suite_transcript as parse_libctest
     from libcbench_validate import parse_transcript as parse_libcbench
     from iozone_validate import parse_transcript as parse_iozone
-    parser = {'busybox': parse_busybox, 'lua': parse_lua, 'libctest': parse_libctest,
-              'libcbench': parse_libcbench, 'iozone': parse_iozone}[suite]
+    from lmbench_validate import parse_transcript as parse_lmbench
     path = f'/{libc}/{suite}_testcode.sh'
     pattern = (rb'^contest: start ' + re.escape(path.encode()) + rb'\n(.*?)'
                rb'^contest: end ' + re.escape(path.encode()) + rb' exit=(-?\d+)\n')
     matches = list(re.finditer(pattern, data, re.M | re.S))
     body = matches[0][1] if matches else b''
-    result = (parser(body, profile, libc, manifest) if suite in ('libctest', 'libcbench', 'iozone') else
-              parser(body, profile, libc, manifest, require_semantics=True))
+    if suite in NETWORK_SUITES:
+        from netbench import parse_run
+        body = matches[0][0] if len(matches) == 1 else b''
+        result = parse_run(f'{suite}-submit', libc, body, expected_argv=manifest['commands'],
+                           launcher_prefix=f'contest: end {path} exit='.encode(), platform=True)
+        result['status'] = 'passed'
+        if any(row['status'] != 'passed' for row in result['scenarios']):
+            result['errors'].append('one or more network scenarios did not pass')
+    else:
+        parser = {'busybox': parse_busybox, 'lua': parse_lua, 'libctest': parse_libctest,
+                  'libcbench': parse_libcbench, 'iozone': parse_iozone, 'lmbench': parse_lmbench}[suite]
+        result = (parser(body, profile, libc, manifest, require_semantics=True)
+                  if suite in ('busybox', 'lua') else parser(body, profile, libc, manifest))
     result['launcher_exit'] = int(matches[0][2]) if len(matches) == 1 else None
     if len(matches) != 1:
         result['errors'].append(f'expected one complete launcher body, got {len(matches)}')
@@ -255,6 +311,35 @@ def parse_suite_body(data, profile, suite, libc, manifest):
     return result, body, spans
 
 
+def run_guest(cmd, out, budget, lmbench):
+    # Observe candidate output after the acceptance window, bounded by both
+    # extra launcher watchdogs. The acceptance budget remains independent.
+    limit = budget
+    if lmbench:
+        limit += len(LIBCS) * LMBENCH_WATCHDOG_TICKS // TICKS_PER_SECOND
+    report = dict(budget_seconds=budget, observation_limit_seconds=limit)
+    errors = []
+    with (out / 'guest.log').open('wb') as log, tempfile.TemporaryDirectory(
+            prefix='qemu-snapshot-', dir=out.resolve()) as snapshots:
+        started = time.monotonic()
+        try:
+            result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=log,
+                                    stderr=subprocess.STDOUT, timeout=limit,
+                                    env={**os.environ, 'TMPDIR': snapshots})
+            report['qemu_exit'] = result.returncode
+            if result.returncode:
+                errors.append(f'QEMU exited {result.returncode}')
+        except subprocess.TimeoutExpired:
+            report['qemu_exit'] = None
+            errors.append('QEMU did not shut down before timeout')
+        elapsed = time.monotonic() - started
+    report.update(wall_seconds=round(elapsed, 3), within_budget=elapsed <= budget)
+    if lmbench and not report['within_budget']:
+        errors.append(f'QEMU exceeded the {budget}s acceptance budget')
+    (out / 'qemu-runtime.json').write_text(json.dumps(report, indent=2) + '\n')
+    return errors
+
+
 def run(profile, disk, out, timeout):
     out.mkdir(parents=True, exist_ok=True)
     rv = profile == 'riscv-qemu'
@@ -264,6 +349,10 @@ def run(profile, disk, out, timeout):
     native = Path('disk.img' if rv else 'disk-la.img')
     config = dict(line.split('=', 1) for line in
                   Path(f'build/submission/{profile}/run.conf').read_text().splitlines())
+    mode = config.get('SUBMISSION_LMBENCH', '0')
+    if mode not in ('0', '1') or os.environ.get('WHU_SUBMISSION_LMBENCH', mode) != mode:
+        raise ValueError('lmbench mode differs from the exported build configuration')
+    lmbench = mode == '1'
     header = kernel.read_bytes()[:64]
     if (header[:6] != b'\x7fELF\x02\x01' or
             int.from_bytes(header[18:20], 'little') != (243 if rv else 258)):
@@ -289,6 +378,18 @@ def run(profile, disk, out, timeout):
     expected_sha = os.environ.get('RV_SHA' if rv else 'LA_SHA')
     if expected_sha and before[str(disk)] != expected_sha:
         raise RuntimeError('container disk differs from host input')
+    from netbench import digests as network_digests
+    network_inputs = out / 'network-inputs'
+    network_inputs.mkdir()
+    if network_digests(profile, disk, network_inputs, submission_argv=NETWORK_SUITES) != before[str(disk)]:
+        raise RuntimeError('official network disk differs from frozen input')
+    network_argv = {suite: json.loads((network_inputs / f'{suite}-argv.json').read_text())
+                    for suite in NETWORK_SUITES}
+    if lmbench:
+        from lmbench import extract_inputs as extract_lmbench_inputs
+        lmbench_inputs = extract_lmbench_inputs(profile, disk, out / 'lmbench-inputs',
+                                                LIBCS, before[str(disk)])
+        (out / 'lmbench-inputs.json').write_text(json.dumps(lmbench_inputs, indent=2) + '\n')
     manifest = subprocess.check_output(['bash', 'scripts/basic-image-inventory.sh', str(disk)])
     (out / 'manifest.tsv').write_bytes(manifest)
     rows = [line.split('\t') for line in manifest.decode().splitlines()[1:]]
@@ -311,26 +412,15 @@ def run(profile, disk, out, timeout):
             '-netdev', 'user,id=net' if rv else 'user,id=net0', '-rtc', 'base=utc', '-snapshot']
     (out / 'command.json').write_text(json.dumps(cmd, indent=2) + '\n')
     (out / 'qemu-version.txt').write_bytes(subprocess.check_output([qemu, '--version']))
-    problem = ''
-    with (out / 'guest.log').open('wb') as log, tempfile.TemporaryDirectory(
-            prefix='qemu-snapshot-', dir=out.resolve()) as snapshots:
-        try:
-            result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=log,
-                                    stderr=subprocess.STDOUT, timeout=timeout,
-                                    env={**os.environ, 'TMPDIR': snapshots})
-            if result.returncode:
-                problem = f'QEMU exited {result.returncode}'
-        except subprocess.TimeoutExpired:
-            problem = 'QEMU did not shut down before timeout'
+    errors = run_guest(cmd, out, timeout, lmbench)
     after = {str(p): digest(p) for p in (disk, native)}
     (out / 'images.after.json').write_text(json.dumps(after, indent=2) + '\n')
     if before != after:
         raise RuntimeError('source disk changed')
     data = (out / 'guest.log').read_bytes().replace(b'\r\n', b'\n')
-    errors = [problem] if problem else []
     if b'panic:' in data or b'BOOT-FAIL:' in data:
         errors.append('kernel boot/panic failure')
-    errors.extend(contest_contract_errors(data, [row[3] for row in rows]))
+    errors.extend(contest_contract_errors(data, [row[3] for row in rows], lmbench=lmbench, network=True))
     cases = []
     for libc, ordinal, name, path, sha, interpreter in rows:
         pattern = (rb'^contest: start ' + re.escape(path.encode()) + rb'\n(.*?)'
@@ -419,12 +509,38 @@ def run(profile, disk, out, timeout):
                                            unsupported=result['unsupported'],
                                            shell_exit=result['shell_exit'], launcher_exit=result['launcher_exit'],
                                            workload_semantics=result['workload_semantics']))
+    for suite in NETWORK_SUITES:
+        suite_results[suite] = []
+        for libc in LIBCS:
+            result, body, spans = parse_suite_body(data, profile, suite, libc,
+                                                   dict(commands=network_argv[suite][libc]))
+            suite_spans.extend(spans)
+            if result['errors']:
+                errors.append(f'{libc}: {suite} validation failed')
+            (out / f'{suite}-{libc}.json').write_text(json.dumps(result, indent=2) + '\n')
+            (out / f'{suite}-{libc}.log').write_bytes(body)
+            suite_results[suite].append(result)
+    if lmbench:
+        suite_results['lmbench'] = []
+        for libc in LIBCS:
+            result, body, spans = parse_suite_body(data, profile, 'lmbench', libc, lmbench_inputs[libc])
+            suite_spans.extend(spans)
+            timings = re.findall(rb'^contest: lmbench ' + libc.encode() + rb' ticks=([0-9]+)$',
+                                 data, re.M)
+            result['runner_ticks'] = int(timings[0]) if len(timings) == 1 else None
+            if result['errors']:
+                errors.append(f'{libc}: lmbench output/lifecycle validation failed')
+            (out / f'lmbench-{libc}.json').write_text(json.dumps(result, indent=2) + '\n')
+            (out / f'lmbench-{libc}.log').write_bytes(body)
+            suite_results['lmbench'].append(dict(libc=libc, status=result['status'],
+                                                 outputs=len(result['rows']),
+                                                 score_fields=len(result['score_fields']),
+                                                 runner_ticks=result['runner_ticks'],
+                                                 launcher_exit=result['launcher_exit']))
     errors.extend(suite_scope_errors(data, suite_spans))
     summary = dict(profile=profile, status='failed' if errors else 'passed', errors=errors,
                    cases=dict(collections.Counter(case['status'] for case in cases)),
-                   busybox=suite_results['busybox'], lua=suite_results['lua'],
-                   libctest=suite_results['libctest'], libcbench=suite_results['libcbench'],
-                   iozone=suite_results['iozone'])
+                   **suite_results)
     (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     print(json.dumps(summary), flush=True)
     return bool(errors)
@@ -442,6 +558,8 @@ def main():
     args = parser.parse_args()
     if args.jobs not in ('1', 'auto'):
         parser.error('WHU_SUBMISSION_JOBS must be 1 or auto')
+    if args.timeout < 1:
+        parser.error('--timeout must be positive')
     os.chdir(ROOT)
     args.logs.mkdir(parents=True, exist_ok=True)
     schedule = submission_schedule(args.jobs)

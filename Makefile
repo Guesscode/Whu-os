@@ -15,6 +15,13 @@ ifneq ($(SUBMISSION),1)
 $(error SUBMISSION 必须为 0 或 1)
 endif
 endif
+WHU_SUBMISSION_LMBENCH ?= 0
+ifneq ($(WHU_SUBMISSION_LMBENCH),0)
+ifneq ($(WHU_SUBMISSION_LMBENCH),1)
+$(error WHU_SUBMISSION_LMBENCH 必须为 0 或 1)
+endif
+endif
+SUBMISSION_LMBENCH := $(if $(filter 1,$(SUBMISSION)),$(WHU_SUBMISSION_LMBENCH),0)
 B := build/$(if $(filter 1,$(SUBMISSION)),submission/)$(PROFILE)
 KERNEL := $(B)/kernel.elf
 LINKER := kernel/arch/$(ARCH)/kernel.ld
@@ -35,6 +42,9 @@ UFLAGS := $(BASE_FLAGS) $(USER_ARCH_FLAGS)
 ifeq ($(SUBMISSION),1)
 CFLAGS += -DPLATFORM_SUBMISSION
 UFLAGS += -DPLATFORM_SUBMISSION
+endif
+ifeq ($(SUBMISSION_LMBENCH),1)
+UFLAGS += -DSUBMISSION_LMBENCH
 endif
 LDFLAGS := -z max-page-size=4096
 ifeq ($(PERF_DIAG),1)
@@ -108,7 +118,10 @@ $(KERNEL): $(OBJECTS) $(LINKER)
 
 NAMES := cat echo forktest grep init kill ln ls mkdir rm sh stressfs usertests grind wc zombie logstress basic_run basic_prep linux_p0 linux_elf linux_static linux_dyn dynmain dyninterp linux_probe abi_test forphan dorphan sync fp_test bench
 ifeq ($(SUBMISSION),1)
-NAMES += contest linux_lua linux_libctest linux_libcbench linux_iozone
+NAMES += contest linux_lua linux_libctest linux_libcbench linux_iozone linux_netbench
+endif
+ifeq ($(SUBMISSION_LMBENCH),1)
+NAMES += linux_lmbench
 endif
 NAMES += linux_names
 NAMES += linux_vmtest linux_vm
@@ -123,10 +136,13 @@ NAMES += linux_signaltest linux_filetest linux_clocktest
 # New device/mount/system diagnostics use separate private test disks. The
 # default native image retains all existing regressions and writebig capacity.
 TEST_PROGRAMS ?=
-ifneq ($(filter-out linux_devtest linux_mounttest linux_systemtest linux_sigwaittest linux_itimertest linux_timedwaittest linux_rlimittest linux_randomtest linux_libctest linux_libcbench linux_lua linux_execerrtest linux_exe linux_exetest linux_pread linux_preadtest linux_threadtest linux_synctest linux_execmat linux_futextest linux_futexex linux_ext4test linux_shmtest linux_iozone linux_iozonecheck linux_socktest linux_netbench,$(TEST_PROGRAMS)),)
-$(error TEST_PROGRAMS 仅接受 linux_devtest linux_mounttest linux_systemtest linux_sigwaittest linux_itimertest linux_timedwaittest linux_rlimittest linux_randomtest linux_libctest linux_libcbench linux_lua linux_execerrtest linux_exe linux_exetest linux_pread linux_preadtest linux_threadtest linux_synctest linux_execmat linux_futextest linux_futexex linux_ext4test linux_shmtest linux_iozone linux_iozonecheck linux_socktest linux_netbench)
+ifneq ($(filter-out linux_devtest linux_mounttest linux_systemtest linux_sigwaittest linux_itimertest linux_timedwaittest linux_rlimittest linux_randomtest linux_libctest linux_libcbench linux_lua linux_execerrtest linux_exe linux_exetest linux_pread linux_preadtest linux_threadtest linux_synctest linux_execmat linux_futextest linux_futexex linux_ext4test linux_shmtest linux_iozone linux_iozonecheck linux_socktest linux_netbench linux_lmbench,$(TEST_PROGRAMS)),)
+$(error TEST_PROGRAMS 仅接受 linux_devtest linux_mounttest linux_systemtest linux_sigwaittest linux_itimertest linux_timedwaittest linux_rlimittest linux_randomtest linux_libctest linux_libcbench linux_lua linux_execerrtest linux_exe linux_exetest linux_pread linux_preadtest linux_threadtest linux_synctest linux_execmat linux_futextest linux_futexex linux_ext4test linux_shmtest linux_iozone linux_iozonecheck linux_socktest linux_netbench linux_lmbench)
 endif
 NAMES += $(filter-out $(NAMES),$(TEST_PROGRAMS))
+ifneq ($(filter linux_lmbench,$(NAMES)),)
+NAMES += lmbench_hello
+endif
 UPROGS := $(addprefix $(B)/user/_,$(NAMES))
 ULIB := $(addprefix $(B)/user/,ulib.o usys.o printf.o umalloc.o)
 KERNEL_HEADERS := $(shell find kernel -type f -name '*.h' | sort)
@@ -160,7 +176,7 @@ NATIVE_FS_IMAGE := $(B)/native-fs-$(FS_KEY).img
 FS_IMAGE ?= $(B)/fs-$(FS_KEY).img
 # FS_IMAGE 在目标声明前展开；build 依赖在此补入。
 build: $(FS_IMAGE)
-	@printf 'PROFILE=%s\nARCH=%s\nKERNEL=%s\nFS_IMAGE=%s\nNATIVE_FS_IMAGE=%s\nNATIVE_START_LBA=2048\nFAT_START_LBA=6144\n' '$(PROFILE)' '$(ARCH)' '$(KERNEL)' '$(FS_IMAGE)' '$(NATIVE_FS_IMAGE)' > $(B)/run.conf.tmp
+	@printf 'PROFILE=%s\nARCH=%s\nKERNEL=%s\nFS_IMAGE=%s\nNATIVE_FS_IMAGE=%s\nNATIVE_START_LBA=2048\nFAT_START_LBA=6144\nSUBMISSION_LMBENCH=%s\n' '$(PROFILE)' '$(ARCH)' '$(KERNEL)' '$(FS_IMAGE)' '$(NATIVE_FS_IMAGE)' '$(SUBMISSION_LMBENCH)' > $(B)/run.conf.tmp
 	@cmp -s $(B)/run.conf $(B)/run.conf.tmp || mv $(B)/run.conf.tmp $(B)/run.conf
 	@rm -f $(B)/run.conf.tmp
 $(B)/user/%.o: user/%.c $(B)/user-config.stamp
@@ -220,7 +236,7 @@ $(B)/user/_linux_filetest: user/linux_filetest.c $(B)/user-config.stamp
 $(B)/user/_linux_clocktest: user/linux_clocktest.c $(B)/user-config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
-$(B)/user/_linux_devtest $(B)/user/_linux_mounttest $(B)/user/_linux_systemtest $(B)/user/_linux_sigwaittest $(B)/user/_linux_itimertest $(B)/user/_linux_timedwaittest $(B)/user/_linux_rlimittest $(B)/user/_linux_randomtest $(B)/user/_linux_libctest $(B)/user/_linux_libcbench $(B)/user/_linux_lua $(B)/user/_linux_execerrtest $(B)/user/_linux_exetest $(B)/user/_linux_preadtest $(B)/user/_linux_threadtest $(B)/user/_linux_synctest $(B)/user/_linux_execmat $(B)/user/_linux_futextest $(B)/user/_linux_futexex $(B)/user/_linux_ext4test $(B)/user/_linux_shmtest $(B)/user/_linux_iozone $(B)/user/_linux_iozonecheck $(B)/user/_linux_socktest $(B)/user/_linux_netbench: $(B)/user/_%: user/%.c $(B)/user-config.stamp
+$(B)/user/_linux_devtest $(B)/user/_linux_mounttest $(B)/user/_linux_systemtest $(B)/user/_linux_sigwaittest $(B)/user/_linux_itimertest $(B)/user/_linux_timedwaittest $(B)/user/_linux_rlimittest $(B)/user/_linux_randomtest $(B)/user/_linux_libctest $(B)/user/_linux_libcbench $(B)/user/_linux_lua $(B)/user/_linux_execerrtest $(B)/user/_linux_exetest $(B)/user/_linux_preadtest $(B)/user/_linux_threadtest $(B)/user/_linux_synctest $(B)/user/_linux_execmat $(B)/user/_linux_futextest $(B)/user/_linux_futexex $(B)/user/_linux_ext4test $(B)/user/_linux_shmtest $(B)/user/_linux_iozone $(B)/user/_linux_iozonecheck $(B)/user/_linux_socktest $(B)/user/_linux_netbench $(B)/user/_linux_lmbench $(B)/user/_lmbench_hello: $(B)/user/_%: user/%.c $(B)/user-config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
 # Preserve native ABI and LOAD bytes; omit unneeded symbol/debug sections in this

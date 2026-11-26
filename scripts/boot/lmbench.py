@@ -122,38 +122,44 @@ void lm0_fault(struct proc *p,int sig,int code,uint64 address){
 '''
 
 
+def extract_inputs(profile, disk, output, libcs, disk_sha256):
+    if disk_sha256 != common.DISK_SHA[profile]:
+        raise ValueError('unexpected official disk SHA: ' + profile)
+    rows = {}
+    for libc in libcs:
+        out = output/libc
+        out.mkdir(parents=True, exist_ok=False)
+        files = {}
+        for name in ('lmbench_testcode.sh', 'lmbench_all', 'busybox', 'hello', 'lat_sig'):
+            data = image_cat(disk, f'/{libc}/{name}', out/(name+'.debugfs.log'))
+            (out/name).write_bytes(data)
+            stat = subprocess.run(['debugfs', '-R', f'stat /{libc}/{name}', str(disk)],
+                                  capture_output=True, timeout=30, check=True)
+            (out/(name+'.stat')).write_bytes(stat.stdout+stat.stderr)
+            item = dict(path=f'/{libc}/{name}', bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+            if data.startswith(b'\x7fELF'):
+                h = struct.unpack_from('<16sHHIQQQIHHHHHH', data)
+                if data[:6] != b'\x7fELF\x02\x01' or h[2] != (243 if profile == 'riscv-qemu' else 258):
+                    raise ValueError('wrong ELF ABI')
+                ph = [struct.unpack_from('<IIQQQQQQ', data, h[5]+i*h[9]) for i in range(h[10])]
+                item.update(machine=h[2], elf_type=h[1], interpreter=[
+                    data[p[2]:p[2]+p[5]].rstrip(b'\0').decode() for p in ph if p[0]==3])
+            files[name] = item
+        commands = [shlex.split(line) for line in (out/'lmbench_testcode.sh').read_text().splitlines()
+                    if line.startswith('./lmbench_all ')]
+        if len(commands) != 24:
+            raise ValueError('expected 24 original invocations')
+        rows[libc] = dict(profile=profile, libc=libc, files=files, commands=commands,
+                          disk_sha256=disk_sha256, runtime_status='not-run')
+    return rows
+
+
 def inputs(work, disks):
     work.mkdir(parents=True, exist_ok=True)
     rows = []
     for profile, disk in disks.items():
         before = common.sha(disk)
-        if before != common.DISK_SHA[profile]:
-            raise ValueError('unexpected official disk SHA: ' + profile)
-        for libc in LIBCS:
-            out = work/'inputs'/profile/libc
-            out.mkdir(parents=True, exist_ok=False)
-            files = {}
-            for name in ('lmbench_testcode.sh', 'lmbench_all', 'busybox', 'hello', 'lat_sig'):
-                data = image_cat(disk, f'/{libc}/{name}', out/(name+'.debugfs.log'))
-                (out/name).write_bytes(data)
-                stat = subprocess.run(['debugfs', '-R', f'stat /{libc}/{name}', str(disk)],
-                                      capture_output=True, timeout=30, check=True)
-                (out/(name+'.stat')).write_bytes(stat.stdout+stat.stderr)
-                item = dict(path=f'/{libc}/{name}', bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
-                if data.startswith(b'\x7fELF'):
-                    h = struct.unpack_from('<16sHHIQQQIHHHHHH', data)
-                    if data[:6] != b'\x7fELF\x02\x01' or h[2] != (243 if profile == 'riscv-qemu' else 258):
-                        raise ValueError('wrong ELF ABI')
-                    ph = [struct.unpack_from('<IIQQQQQQ', data, h[5]+i*h[9]) for i in range(h[10])]
-                    item.update(machine=h[2], elf_type=h[1], interpreter=[
-                        data[p[2]:p[2]+p[5]].rstrip(b'\0').decode() for p in ph if p[0]==3])
-                files[name] = item
-            commands = [shlex.split(line) for line in (out/'lmbench_testcode.sh').read_text().splitlines()
-                        if line.startswith('./lmbench_all ')]
-            if len(commands) != 24:
-                raise ValueError('expected 24 original invocations')
-            rows.append(dict(profile=profile, libc=libc, files=files, commands=commands,
-                             disk_sha256=before, runtime_status='not-run'))
+        rows.extend(extract_inputs(profile, disk, work/'inputs'/profile, LIBCS, before).values())
         if common.sha(disk) != before:
             raise ValueError('official input changed')
     common.save(work/'inputs.json', rows)

@@ -59,6 +59,7 @@ def main():
     before = {str(p): sha(p) for p in host_disks}
     if kind == 'submission':
         env['WHU_SUBMISSION_JOBS'] = os.environ.get('WHU_SUBMISSION_JOBS', '1')
+        env['WHU_SUBMISSION_LMBENCH'] = os.environ.get('WHU_SUBMISSION_LMBENCH', '0')
         # Existing container resources are explicit; compare them to the host
         # inputs in submission.py. Reuse does not invent missing bind mounts.
         for name, disk, host in zip(('RV', 'LA'),

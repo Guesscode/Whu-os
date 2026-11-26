@@ -3,6 +3,7 @@
 import importlib.util
 import json
 from pathlib import Path
+from subprocess import CompletedProcess, TimeoutExpired
 import sys
 import tempfile
 from threading import Barrier
@@ -14,6 +15,7 @@ sys.path.insert(0, str(ROOT / 'scripts' / 'boot'))
 import submission
 import libcbench_validate as bench
 import iozone_validate as iozone
+import lmbench_validate as lmbench
 
 spec = importlib.util.spec_from_file_location('libctest_fixtures', ROOT / 'scripts' / 'test-libctest.py')
 fixtures = importlib.util.module_from_spec(spec)
@@ -264,6 +266,100 @@ class IozoneSubmission(unittest.TestCase):
             self.assertEqual(result['status'], 'unsupported')
             self.assertEqual(result['supported_output_completed'], 7)
             self.assertEqual(submission.suite_scope_errors(data, spans), [])
+
+
+class LmbenchSubmission(unittest.TestCase):
+    @staticmethod
+    def body(libc):
+        path = f'/{libc}/lmbench_testcode.sh'
+        lines = [f'contest: start {path}', f'linux-lmbench: {libc} begin=0',
+                 f'linux-lmbench: {libc} prepare=0',
+                 f'#### OS COMP TEST GROUP START lmbench-{libc} ####', 'latency measurements']
+        for label in lmbench.LATENCIES:
+            if label == 'Protection fault':
+                lines.extend(('usertrap(): unexpected scause 0xf pid=68',
+                              '            sepc=0x10018 stval=0x800000'))
+            lines.append(f'{label}: 18.0 microseconds')
+        lines.extend(('File /var/tmp/XXX write bandwidth: 999 KB/sec',
+                      'Pagefaults on /var/tmp/XXX: 16.0 microseconds',
+                      '0.524288 23.0', 'file system latency'))
+        lines.extend(f'{size}k\t1\t2\t3' for size in lmbench.FS_SIZES)
+        lines.extend(('Bandwidth measurements', 'Pipe bandwidth: 8.0 MB/sec'))
+        lines.extend(['0.524288 24.0'] * 4)
+        lines.extend(('context switch overhead', '"size=32k ovr=8.0'))
+        lines.extend(f'{n} 9.0' for n in lmbench.CONTEXTS)
+        lines.extend((f'#### OS COMP TEST GROUP END lmbench-{libc} ####',
+                      f'linux-lmbench: {libc} shell-raw=0',
+                      f'linux-lmbench: {libc} descendants-closed=1',
+                      f'linux-lmbench: {libc} cleanup=0',
+                      f'contest: end {path} exit=0', f'contest: lmbench {libc} ticks=24999', ''))
+        return '\n'.join(lines).encode()
+
+    def test_opt_in_requires_two_groups_and_shutdown_in_order(self):
+        fixture = FullSubmission()
+        fixture.setUp()
+        default, paths = fixture.contract_transcript()
+        first, second = self.body('musl'), self.body('glibc')
+        before, summary = default.split(b'contest: complete')
+        summary = b'contest: complete' + summary.replace(b' nonzero', b' lmbench-groups=2 nonzero')
+        data = before + first + second + summary + b'submission: runner exit=0; powering off\n'
+        self.assertEqual(submission.contest_contract_errors(default, paths), [])
+        self.assertTrue(submission.contest_contract_errors(data, paths))
+        self.assertEqual(submission.contest_contract_errors(data, paths, lmbench=True), [])
+        for changed in (default, data.replace(first, b''), data.replace(first, first+first),
+                        data.replace(first+second, second+first),
+                        data.replace(b'contest: lmbench musl ticks=24999\n', b''),
+                        data.replace(b'contest: lmbench musl', b'prefix contest: lmbench musl'),
+                        data.replace(b'ticks=24999', b'ticks=36001', 1),
+                        data.replace(b'lmbench-groups=2 ', b''),
+                        data.replace(b'submission: runner exit=0', b'submission: runner exit=2')):
+            with self.subTest(changed=changed[-150:]):
+                self.assertTrue(submission.contest_contract_errors(changed, paths, lmbench=True))
+
+    def test_lifecycle_scope_and_coverage(self):
+        data = self.body('musl')
+        manifest = dict(commands=[['./lmbench_all', str(i)] for i in range(1, 25)])
+
+        def parse(raw):
+            return submission.parse_suite_body(raw, 'riscv-qemu', 'lmbench', 'musl', manifest)
+
+        result, _, spans = parse(data)
+        self.assertEqual(result['errors'], [])
+        self.assertEqual(len(result['rows']), 24)
+        self.assertEqual(len(result['score_fields']), 36)
+        self.assertEqual(result['rows'][-1]['argv'], manifest['commands'][-1])
+        self.assertEqual(result['protection_fault_lines'], 2)
+        self.assertEqual(result['online_score'], 'not-measured')
+        self.assertEqual(submission.suite_scope_errors(data, spans), [])
+        self.assertTrue(submission.suite_scope_errors(data+b'linux-lmbench: glibc cleanup=0\n', spans))
+        self.assertTrue(submission.suite_scope_errors(data, [('iozone', 'musl', *spans[0][2:])]))
+        self.assertTrue(submission.suite_scope_errors(data, [('lmbench', 'glibc', *spans[0][2:])]))
+        for changed in (data.replace(b'cleanup=0', b'cleanup=1'),
+                        data.replace(b'linux-lmbench: musl cleanup=0\n', b''),
+                        data.replace(b'descendants-closed=1', b'descendants-closed=0'),
+                        data.replace(b'exit=0\n', b'exit=1\n'),
+                        data.replace(b'96 9.0\n', b''), data.replace(b'96 9.0\n', b'96 0.0\n'),
+                        data.replace(b'96 9.0\n', b'96 9.0\nextra\n')):
+            with self.subTest(changed=changed[-150:]):
+                self.assertTrue(parse(changed)[0]['errors'])
+
+    def test_observation_limit_does_not_extend_acceptance_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for mode, limit, elapsed in ((False, 4200, 10), (True, 11400, 4200),
+                                         (True, 11400, 4201)):
+                with patch.object(submission.time, 'monotonic', side_effect=(0, elapsed)), \
+                        patch.object(submission.subprocess, 'run',
+                                     return_value=CompletedProcess(['qemu'], 0)) as run:
+                    errors = submission.run_guest(['qemu'], out, 4200, mode)
+                self.assertEqual(run.call_args.kwargs['timeout'], limit)
+                self.assertEqual(bool(errors), elapsed > 4200)
+                report = json.loads((out/'qemu-runtime.json').read_text())
+                self.assertEqual(report['qemu_exit'], 0)
+                self.assertEqual(report['within_budget'], elapsed <= 4200)
+            with patch.object(submission.subprocess, 'run', side_effect=TimeoutExpired(['qemu'], 11400)):
+                errors = submission.run_guest(['qemu'], out, 4200, True)
+            self.assertIn('QEMU did not shut down before timeout', errors)
 
 
 if __name__ == '__main__':
