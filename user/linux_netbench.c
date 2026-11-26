@@ -916,9 +916,11 @@ netbench_entry(word *stack)
   char **argv = (char **)(stack + 1);
   int musl = argc >= 2 && equal(argv[1], "musl");
   if (argc < 3 || (!musl && !equal(argv[1], "glibc"))) finish(2);
-  int platform = equal(argv[2], "iperf-platform");
-  int iperf_candidate = platform || equal(argv[2], "iperf-submit");
-  int candidate = iperf_candidate || equal(argv[2], "netperf-submit");
+  int iperf_platform = equal(argv[2], "iperf-platform");
+  int netperf_platform = equal(argv[2], "netperf-platform");
+  int platform = iperf_platform || netperf_platform;
+  int iperf_candidate = iperf_platform || equal(argv[2], "iperf-submit");
+  int candidate = iperf_candidate || netperf_platform || equal(argv[2], "netperf-submit");
   if (argc < 4 && !candidate) finish(2);
   int budget = argc == 3 ? 45 : decimal(argv[3], length(argv[3]));
   if (budget <= 0 || budget > 600) finish(2);
