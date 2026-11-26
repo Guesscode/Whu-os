@@ -68,6 +68,8 @@ mount只接真实p3和已存在的native目录、type=ext4、flags=0、data=NULL
 
 普通文件提供内核缓冲定位读写、append、截断、sync和真实元数据；公共层逐页copyin/out，
 短IO返回已完成前缀。O_WRONLY在公共层拒绝read；私有B handle保留刷新fsize所需的内部读取能力。
+辅助盘 p3 的块驱动在 I/O 锁内将对齐的连续完整扇区合并为最长 4 KiB 的请求，
+使用页对齐缓冲。首尾部分扇区沿用读改写，设备完成状态、分区边界、租约和 FLUSH 语义照常检查。
 open-unlink沿用B对象引用，名字消失后旧fd仍有效，最后关闭才释放对象。
 目录支持真实创建/遍历/改名，cwd和打开引用阻止卸载。P4初批未开放exec/mmap；IO-ENTRY已接exec pin与PRIVATE/真实EOF洞并完成规定回归，SHARED仍拒绝，见[映射合同](linux-memory-mapping.md)。
 若底层写失败被库转换为零进度/ENOSPC，公共适配读取后端保留的写错误并返回EIO；

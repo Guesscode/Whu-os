@@ -30,6 +30,18 @@ struct ext4_rw_mapping {
   uint64 offset,length,size;
   struct ext4_rw_mapping *next;
   uint refs;
+  int shared_writable;
+};
+#define EXT4_RW_SHARED_PAGES 1024
+struct ext4_rw_shared_page {
+  struct whu_lwext4_object *object;
+  uint64 offset;
+  char *data;
+  uint refs;
+  // Retain the original range pin even after the last leaf is detached.
+  // A post-commit exec or failed exit can leave writeback for the next sync.
+  struct ext4_rw_mapping *writer;
+  int synced_orphan;
 };
 static struct {
   struct sleeplock lock;
@@ -39,6 +51,9 @@ static struct {
   char path[MAXPATH],source[MAXPATH];
   struct whu_lwext4_volume volume;
   struct ext4_rw_mapping *mappings;
+  struct spinlock shared_lock;
+  struct ext4_rw_shared_page shared[EXT4_RW_SHARED_PAGES];
+  uint shared_pages;
 } rw;
 
 // lwext4 reenters the mount callbacks from backend operations. Ownership uses
@@ -49,7 +64,11 @@ static void unlock(void *unused)
 { (void)unused;if(!holdingsleep(&rw.lock)||!rw.depth)panic("ext4 lock owner");if(!--rw.depth)releasesleep(&rw.lock); }
 static const struct whu_lwext4_sleep_lock_ops locks={lock,unlock};
 void ext4_rw_init(void)
-{ initsleeplock(&rw.lock,"ext4 mount");if(whu_lwext4_allocator_init())panic("ext4 allocator init"); }
+{
+  initsleeplock(&rw.lock,"ext4 mount");
+  initlock(&rw.shared_lock,"ext4 shared pages");
+  if(whu_lwext4_allocator_init())panic("ext4 allocator init");
+}
 static int prefix(const char *p,const char *root)
 { uint n=strlen(root);return !strncmp(p,root,n)&&(!p[n]||p[n]=='/'); }
 // The library's internal mount prefix is independent of the user mountpoint.
@@ -179,17 +198,18 @@ int ext4_rw_exec_pin(struct file *f)
   }
   unlock(0);return rc;
 }
-int ext4_rw_mapping_pin(struct file *f,uint64 offset,uint64 length,struct ext4_rw_mapping **out)
+int ext4_rw_mapping_pin(struct file *f,uint64 offset,uint64 length,int writable,
+                        struct ext4_rw_mapping **out)
 {
   *out=0;
   struct ext4_rw_mapping *m=(void *)kalloc();if(!m)return -12;
   lock(0);struct ext4_rw_handle *h=f->rw_handle;struct whu_lwext4_stat st;
   int rc=!h || !h->file?-19:whu_lwext4_stat_open(h->file,&st);
   if(!rc && (!length || offset>~0UL-length))rc=-22;
-  if(!rc)rc=whu_lwext4_mapping_pin(h->file,offset,length,0);
+  if(!rc)rc=whu_lwext4_mapping_pin(h->file,offset,length,writable);
   if(!rc){
     *m=(struct ext4_rw_mapping){.object=whu_lwext4_open_object(h->file),.offset=offset,
-      .length=length,.size=st.size,.next=rw.mappings,.refs=1};
+      .length=length,.size=st.size,.next=rw.mappings,.refs=1,.shared_writable=writable};
     rw.mappings=m;*out=m;
   }
   unlock(0);if(rc)kfree(m);return rc;
@@ -205,29 +225,241 @@ void ext4_rw_mapping_put(struct ext4_rw_mapping *m)
     while(*link && *link!=m)link=&(*link)->next;
     if(!*link)panic("ext4 mapping list");
     *link=m->next;
-    int rc=whu_lwext4_object_mapping_unpin(m->object,m->offset,m->length,0);
+    int rc=whu_lwext4_object_mapping_unpin(m->object,m->offset,m->length,m->shared_writable);
     if(rc)panic("ext4 mapping unpin");
     unlock(0);kfree(m);
   }
 }
+static void shared_bytes(struct whu_lwext4_object *,uint64,const char *,char *,uint);
+static int sync_shared(struct whu_lwext4_object *,uint64,uint64,int);
 int ext4_rw_mapping_read(struct ext4_rw_mapping *m,uint64 offset,void *page)
-{size_t valid;return whu_lwext4_mapping_page_read(m->object,offset,page,PGSIZE,&valid);}
+{
+  lock(0);
+  size_t valid;
+  int rc=whu_lwext4_mapping_page_read(m->object,offset,page,PGSIZE,&valid);
+  if(!rc)shared_bytes(m->object,offset,0,page,valid);
+  unlock(0);
+  return rc;
+}
 uint64 ext4_rw_mapping_size(struct ext4_rw_mapping *m){return m->size;}
-// Pins already prevent truncation through backed ranges. EOF holes additionally
-// freeze the size: this eager slice has no sleeping file-fault/page-cache path
-// that could turn a later append into newly backed user pages. Check all open
+
+static void
+retain_writer(struct ext4_rw_shared_page *page, struct ext4_rw_mapping *m)
+{
+  if(!m->shared_writable)panic("ext4 missing writable mapping pin");
+  if(!page->writer) {
+    ext4_rw_mapping_get(m);
+    page->writer=m;
+  }
+}
+
+void
+ext4_rw_shared_mark_writable(struct ext4_rw_mapping *m,uint64 offset)
+{
+  acquire(&rw.shared_lock);
+  for(uint i=0;i<EXT4_RW_SHARED_PAGES;i++) {
+    struct ext4_rw_shared_page *page=&rw.shared[i];
+    if(page->object==m->object && page->offset==offset) {
+      retain_writer(page,m);
+      break;
+    }
+  }
+  release(&rw.shared_lock);
+}
+
+// The range pin keeps the object key live. Each prepared or installed PTE
+// takes one page reference. The recursive volume lock orders source reads,
+// ordinary file writes, and publication of the shared frame.
+char *
+ext4_rw_shared_get(struct ext4_rw_mapping *m, uint64 offset, int *error)
+{
+  struct ext4_rw_shared_page *empty = 0;
+  char *data = 0;
+  int reclaimed = 0;
+  lock(0);
+find:
+  acquire(&rw.shared_lock);
+  for (uint i = 0; i < EXT4_RW_SHARED_PAGES; i++) {
+    struct ext4_rw_shared_page *page = &rw.shared[i];
+    if (page->object == m->object && page->offset == offset) {
+      if ((!page->refs && !page->writer) || !page->data) panic("ext4 shared reference");
+      page->refs++;
+      data = page->data;
+      release(&rw.shared_lock);
+      goto done;
+    }
+    if (!page->object && !empty) empty = page;
+  }
+  release(&rw.shared_lock);
+  if(!empty && !reclaimed) {
+    reclaimed=1;
+    *error=sync_shared(0,0,~0UL,1);
+    if(*error)goto done;
+    goto find;
+  }
+  if (!empty || !(data = kalloc())) {
+    *error = -12;
+    goto done;
+  }
+  *error = ext4_rw_mapping_read(m, offset, data);
+  if (*error) {
+    kfree(data);
+    data = 0;
+    goto done;
+  }
+  // The volume lock excludes a competing fill. Concurrent puts may empty
+  // another slot but cannot claim the slot chosen above.
+  acquire(&rw.shared_lock);
+  *empty = (struct ext4_rw_shared_page){.object=m->object,.offset=offset,.data=data,.refs=1};
+  __atomic_add_fetch(&rw.shared_pages, 1, __ATOMIC_RELEASE);
+  release(&rw.shared_lock);
+done:
+  unlock(0);
+  return data;
+}
+
+void
+ext4_rw_shared_put(struct ext4_rw_mapping *m, uint64 offset)
+{
+  char *data = 0;
+  acquire(&rw.shared_lock);
+  for (uint i = 0; i < EXT4_RW_SHARED_PAGES; i++) {
+    struct ext4_rw_shared_page *page = &rw.shared[i];
+    if (page->object != m->object || page->offset != offset) continue;
+    if (!page->refs || !page->data) panic("ext4 shared reference");
+    if (!--page->refs && !page->writer) {
+      data = page->data;
+      memset(page, 0, sizeof(*page));
+      __atomic_sub_fetch(&rw.shared_pages, 1, __ATOMIC_RELEASE);
+    }
+    release(&rw.shared_lock);
+    if (data) kfree(data);
+    return;
+  }
+  panic("ext4 shared put");
+}
+
+uint
+ext4_rw_shared_pages(void)
+{
+  return __atomic_load_n(&rw.shared_pages, __ATOMIC_ACQUIRE);
+}
+
+static void
+shared_bytes(struct whu_lwext4_object *object, uint64 offset,
+             const char *input, char *output, uint count)
+{
+  if (!count || !ext4_rw_shared_pages()) return;
+  uint64 end = offset + count;
+  acquire(&rw.shared_lock);
+  for (uint i = 0; i < EXT4_RW_SHARED_PAGES; i++) {
+    struct ext4_rw_shared_page *page = &rw.shared[i];
+    if (page->object != object || page->offset >= end ||
+        offset >= page->offset + PGSIZE) continue;
+    uint64 lo = offset > page->offset ? offset : page->offset;
+    uint64 hi = end < page->offset + PGSIZE ? end : page->offset + PGSIZE;
+    char *cached=page->data+lo-page->offset;
+    if(input)memmove(cached,input+lo-offset,hi-lo);
+    else if(page->writer)memmove(output+lo-offset,cached,hi-lo);
+  }
+  release(&rw.shared_lock);
+}
+
+// A writer pin prevents puts from removing a frame while the volume lock is
+// held across I/O. Only untouched orphans can be reclaimed after durability.
+static int
+write_shared(struct whu_lwext4_object *object,uint64 start,uint64 end,int orphans,int reap)
+{
+  for(uint i=0;i<EXT4_RW_SHARED_PAGES;i++) {
+    struct ext4_rw_shared_page *page=&rw.shared[i];
+    acquire(&rw.shared_lock);
+    struct ext4_rw_mapping *writer=page->writer;
+    if(!writer || (object && page->object!=object) || page->offset<start ||
+       page->offset>=end || (orphans && page->refs)) {
+      release(&rw.shared_lock);
+      continue;
+    }
+    uint64 offset=page->offset;
+    char *data=page->data;
+    if(reap && !page->refs)page->synced_orphan=1;
+    release(&rw.shared_lock);
+    uint64 n=writer->size-offset;
+    if(n>PGSIZE)n=PGSIZE;
+    long rc=whu_lwext4_mapping_page_writeback(writer->object,offset,data,PGSIZE);
+    if(rc!=(long)n)return rc<0?rc:-5;
+  }
+  return 0;
+}
+
+int
+ext4_rw_shared_flush(struct ext4_rw_mapping *m,uint64 start,uint64 end)
+{
+  lock(0);
+  int rc=write_shared(m->object,start,end,0,0);
+  unlock(0);
+  return rc;
+}
+
+static int
+sync_shared(struct whu_lwext4_object *object,uint64 start,uint64 end,int orphans)
+{
+  int rc=write_shared(object,start,end,orphans,1);
+  if(!rc)rc=whu_lwext4_volume_sync(&rw.volume);
+  for(uint i=0;i<EXT4_RW_SHARED_PAGES;i++) {
+    struct ext4_rw_shared_page *page=&rw.shared[i];
+    struct ext4_rw_mapping *writer=0;
+    char *data=0;
+    acquire(&rw.shared_lock);
+    if(page->synced_orphan) {
+      page->synced_orphan=0;
+      if(!rc && !page->refs) {
+        writer=page->writer;
+        data=page->data;
+        memset(page,0,sizeof(*page));
+        __atomic_sub_fetch(&rw.shared_pages,1,__ATOMIC_RELEASE);
+      }
+    }
+    release(&rw.shared_lock);
+    if(writer) {
+      kfree(data);
+      ext4_rw_mapping_put(writer);
+    }
+  }
+  return rc;
+}
+int
+ext4_rw_shared_sync(struct ext4_rw_mapping *m,uint64 start,uint64 end)
+{
+  lock(0);
+  int rc=sync_shared(m->object,start,end,0);
+  unlock(0);
+  return rc;
+}
+
+// Pins prevent truncation through backed ranges. Freeze the size if a mapping
+// reserves whole pages beyond EOF or has a writable partial tail. Growing
+// the latter could expose bytes stored beyond EOF. Check all open
 // aliases under the same volume lock used to publish/remove mapping pins.
 static int size_frozen(struct whu_lwext4_open *f,uint64 *size)
 {
   struct whu_lwext4_object *object=whu_lwext4_open_object(f);
   for(struct ext4_rw_mapping *m=rw.mappings;m;m=m->next)
-    if(m->object==object && m->offset+m->length>PGROUNDUP(m->size)){
+    if(m->object==object && m->offset+m->length>
+       (m->shared_writable?m->size:PGROUNDUP(m->size))){
       *size=m->size;return 1;
     }
   return 0;
 }
 long ext4_rw_read_at(struct file *f,uint64 pos,void *buffer,uint n)
-{ if(!f->rw_handle||!f->rw_handle->file)return -21;return whu_lwext4_read_at(f->rw_handle->file,pos,buffer,n); }
+{
+  if(!f->rw_handle||!f->rw_handle->file)return -21;
+  struct whu_lwext4_open *open=f->rw_handle->file;
+  lock(0);
+  long rc=whu_lwext4_read_at(open,pos,buffer,n);
+  if(rc>0)shared_bytes(whu_lwext4_open_object(open),pos,0,buffer,(uint)rc);
+  unlock(0);
+  return rc;
+}
 long ext4_rw_write_at(struct file *f,uint64 pos,const void *buffer,uint n,int append,uint64 *start)
 {
   if(!f->rw_handle||!f->rw_handle->file)return -21;
@@ -237,6 +469,8 @@ long ext4_rw_write_at(struct file *f,uint64 pos,const void *buffer,uint n,int ap
      (append || pos>size || n>size-pos)){unlock(0);return -16;}
   long rc=append?whu_lwext4_append(f->rw_handle->file,buffer,n,start):
     whu_lwext4_write_at(f->rw_handle->file,pos,buffer,n);
+  if(rc>0)shared_bytes(whu_lwext4_open_object(f->rw_handle->file),
+                       append?*start:pos,buffer,0,(uint)rc);
   // lwext4 may report zero progress as ENOSPC after a cache write failed.
   // Preserve positive prefixes and their deferred fsync error; a failed call
   // must report the real device error, even if its idempotent retry succeeded.
@@ -258,11 +492,18 @@ int ext4_rw_truncate(struct file *f,uint64 size)
   unlock(0);return rc;
 }
 int ext4_rw_sync(struct file *f)
-{return f->rw_handle&&f->rw_handle->file?whu_lwext4_sync_open(f->rw_handle->file,0):whu_lwext4_volume_sync(&rw.volume);}
+{
+  lock(0);
+  struct whu_lwext4_object *object=f->rw_handle&&f->rw_handle->file?
+    whu_lwext4_open_object(f->rw_handle->file):0;
+  int rc=sync_shared(object,0,~0UL,0);
+  unlock(0);
+  return rc;
+}
 int ext4_rw_sync_all(void)
 {
   lock(0);
-  int rc=rw.active?whu_lwext4_volume_sync(&rw.volume):rw.leased?-5:0;
+  int rc=rw.active?sync_shared(0,0,~0UL,0):rw.leased?-5:0;
   unlock(0);return rc;
 }
 int ext4_rw_space(struct ext4_rw_space *out)
@@ -358,7 +599,9 @@ int ext4_rw_umount(const char *path)
 {
   lock(0);int rc=1;
   if(rw.leased && !strncmp(path,rw.path,MAXPATH)) {
-    rc=rw.refs || linux_cwd_under(path)?-16:whu_lwext4_volume_unmount(&rw.volume);
+    rc=rw.refs || linux_cwd_under(path)?-16:0;
+    if(!rc && rw.active && ext4_rw_shared_pages())rc=sync_shared(0,0,~0UL,1);
+    if(!rc)rc=whu_lwext4_volume_unmount(&rw.volume);
     rw.active=rw.volume.state==WHU_LWEXT4_VOLUME_MOUNTED;
     if(!rc){rw.active=0;rw.leased=0;disk_release(DISK_EXT4);begin_op();iput(rw.covered);rw.covered=0;end_op();}
   }

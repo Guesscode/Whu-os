@@ -67,8 +67,9 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 215 | `munmap` | 解除 mmap 区域，支持部分解除及区间拆分；不解除 ELF / 堆 / 栈 |
 | 220 | `clone` | 接受CHILD_SETTID/CLEARTID、PARENT_SETTID、SETTLS、VM、FILES、FS、SIGHAND、THREAD及空sem-undo的SYSVSEM/旧DETACHED；THREAD要求SIGHAND，SIGHAND要求VM；非THREAD要求SIGCHLD，THREAD退出信号限0/10/17；非零SP原样交付，C ABI对齐由用户trampoline恢复；RV child_tid=a4/TLS=a3，LA child_tid=a3/TLS=a4 |
 | 221 | `execve` | 支持 path / argv / envp、ELF及最多4层有界shebang；保留路径/格式/权限/I/O/分配/参数错误，详见[ELF契约](linux-dynamic-elf.md#脚本与错误返回) |
-| 222 | `mmap` | 匿名PRIVATE、原生PRIVATE/SHARED、ext4 PRIVATE及官方只读源的只读SHARED；支持受限MAP_FIXED、NONE及EOF洞，详见下节 |
+| 222 | `mmap` | 匿名 PRIVATE、原生 PRIVATE/SHARED、ext4 PRIVATE、官方盘只读 SHARED 及 p3 可写 SHARED；支持受限 MAP_FIXED、NONE 及 EOF 洞 |
 | 226 | `mprotect` | 真实修改已有用户页的NONE/R/RW/RX/RWX，预检、共享写回、VMA拆分及架构同步；契约见[页保护](elf-and-page-protection.md) |
+| 227 | `msync` | 校验地址、范围和 flags，支持同页一致性的 MS_INVALIDATE / 异步提示及 p3 SHARED 的 MS_SYNC 范围写回；见[p3 映射契约](linux-memory-mapping.md#p3-shared-mapping) |
 | 233 | `madvise` | 仅匿名PRIVATE的DONTNEED(4)：真实回收数据页/RSS，保留VMA与权限，后续合法访问补零；其他advice及文件范围EINVAL，空洞ENOMEM；见[映射契约](linux-memory-mapping.md) |
 | 260 | `wait4` | 支持正pid/-1、WNOHANG/WUNTRACED/WCONTINUED、真实signal/stop/continue状态；不支持进程组或非空rusage |
 | 261 | `prlimit64` | 当前组STACK soft/hard查询/设置（默认512KiB，后续exec生效）及真实NOFILE查询/设置；他PID及其他资源仍不支持 |
@@ -171,22 +172,24 @@ THREAD共享；普通fork及非THREAD clone复制，包括CLONE_VM但不同组�
 固定只读查询属于P4之前的历史策略：默认栈扩大后继续拒绝设置会造成原runner初始化回退，
 因此以有实际消费者的最小线程组状态和exec接线替代。验收与原失败版本见P4计划和唯一测试表。
 
-### 描述符数量限制（阶段10）
+### 描述符与任务数量限制
 
-resource=7（RLIMIT_NOFILE）支持查询和设置本进程的soft/hard limit，初值均为NOFILE=128。
+resource=7（RLIMIT_NOFILE）支持查询和设置本进程的 soft/hard limit，初值均为 `NOFILE=256`。
 两值当前归files上下文：fork复制，CLONE_FILES连同fd表共享，尚非完整Linux进程级rlimit模型。
 成功/失败exec保留数值；成功exec解除files共享后独立持有副本。
 降低上限不关闭已有高编号fd，现有fd仍可读写/关闭。
 open/pipe/dup通过共同分配入口只选择小于soft的fd，耗尽返回EMFILE；dup3目标达到soft
 返回EBADF，F_DUPFD/F_DUPFD_CLOEXEC的起点达到soft返回EINVAL。正常原生分配也遵守该进程限制。
 
-输入输出均为16字节LP64结构。先copyin新值再验证，cur>max返回EINVAL，max>128或
+输入输出均为16字节LP64结构。先copyin新值再验证，cur>max返回EINVAL，max>256或
 提高本进程已降低的hard返回EPERM；当前没有CAP_SYS_RESOURCE提权或跨进程设置模型。
 new/old可以指向同一结构，返回变更前的值。输出失败时不提交新限制，copyout仍可留下
 输出前缀；任一失败不修改限制。new=NULL为纯查询，old=NULL不输出，不支持的资源仍明确拒绝。
-这不是完整Linux资源管理，未实现CPU/AS/NPROC等其他limit或可增长栈。
+全局打开文件对象池容量为 `NFILE=256`，用尽时 pipe 和 open 等返回 ENFILE。dup 和继承可以引用同一对象。
+系统最多使用 `NPROC=128` 个 task 槽，线程和进程均占一槽。clone 缺 task 槽返回 EAGAIN，
+分配内存失败返回 ENOMEM。CPU、AS、NPROC 等其他 Linux rlimit 及自动栈增长暂不支持。
 对应测试为`linux_rlimittest`的nofile部分和原libctest `rlimit_open_files`；
-本节只描述当前源码，实测状态与版本见[阶段10](../plans/README.md)。
+容量调整和实测状态见[LM3 验收](../plans/lmbench-original-workload.md#lm3-resource-budget)。
 
 ### 有界boot-seeded随机字节
 
@@ -414,14 +417,15 @@ glibc线程栈的guard/mprotect仍按真实权限处理，未知flag仍拒绝。
 部分解除、拆分和空洞复用，fork / exec / exit 维护其生命周期。阶段 2B 支持原生
 普通文件的私有/共享映射，全局最多128个原生共享页；阶段10新增只读ext4 PRIVATE、
 受限MAP_FIXED和兼容DENYWRITE，ext4 EOF后整页真实SIGBUS。原生文件仍拒绝超EOF映射，
-msync、映射中截断及匿名SHARED仍未支持。边界与错误码见
+与范围 pin 冲突的截断以及普通匿名 SHARED 仍未支持。边界与错误码见
 [映射契约](linux-memory-mapping.md)。
 
 LM2-R支持官方不可变只读ext4的NONE/R/RX SHARED，独立128页表按固定卷身份、inode号及页偏移
 共享真实帧，覆盖独立open/mm及fork；每项file身份引用和每PTE页引用分别回收，Cached统计真实驻留页。
 写映射/升W为EACCES，容量/分配失败为ENOMEM，读失败为EIO；EOF洞与PRIVATE沿用相同信号和复制错误。
-保持eager，不含可写ext4 SHARED、msync或文件按需缺页。源码完成与当前验收范围见
-[阶段记录](../plans/lmbench-original-workload.md#lm2-r-proposal)，不以此宣称整套lmbench通过。
+官方只读卷保持 eager，阶段验证见[LM2-R 记录](../plans/lmbench-original-workload.md#lm2-r-proposal)。
+p3 可写 ext4 的 SHARED 提供按需缺页和同对象共享页。系统调用 227（msync）校验范围与 flags，
+对 p3 共享映射的 MS_SYNC 执行范围写回及卷同步。权限、EOF、错误及资源边界见[p3 映射契约](linux-memory-mapping.md#p3-shared-mapping)。
 
 Linux 文件短写返回实际已写字节数；原生 xv6 inode 写在 syscall 边界保持短写返回
 `-1` 的既有规则。错误用户源地址不能覆盖已有共享映射修改。
@@ -488,6 +492,8 @@ PTLEVELS及VMA空洞重新计数；native成功非零sbrk也重新发布，VM为
 lazy增长不增加驻留页，实际fault成功后在PT锁内增加RSS；失败及零增量sbrk不改统计。
 PGID/SID由真实线程组报告并沿fork/exec维护；controlling tty和fault accounting未支持，相关字段为0、tpgid=-1。尚无完整POSIX作业控制或procfs。
 
+`/proc` 根目录每次打开保存最多 128 个按升序观察到的进程组 ID。记录按读取时生成，
+保留变长 dirent、字节偏移及共享打开文件对象的读取位置。
 `/proc/self`动态指向当前PID目录；self或本进程数字PID的exe为真实执行对象magic link。
 native inode/ext4 volume+inode由独立file引用pin住，fork继承、成功exec替换、失败保留、
 退出在proc锁外释放；新exec候选受NFILE限制，耗尽ENFILE并保留旧镜像/对象。

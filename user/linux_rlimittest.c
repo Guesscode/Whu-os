@@ -1,5 +1,6 @@
 // Raw Linux prlimit64 stack/descriptor limits and their real exec boundaries.
 #include "syscall_arch.h"
+#include "kernel/param.h"
 
 typedef unsigned long word;
 #define PAGE 4096UL
@@ -308,21 +309,21 @@ static void nofile_tests(void)
   phase = "descriptor-limits";
   // All mutations stay in a child; the parent's resources and hard limit
   // survive both successful exec and failed setter/copyout paths.
-  nofile_query(128, 128);
+  nofile_query(NOFILE, NOFILE);
   long child = fork_child();
   if (!child) {
     struct limit64 value = {43, 42};
     CHECK(limit(0, 7, (word)&value, 0) == -22);
-    value = (struct limit64){1, 129};
+    value = (struct limit64){1, NOFILE + 1};
     CHECK(limit(0, 7, (word)&value, 0) == -1);
     value = (struct limit64){42, 42};
     CHECK(limit(0, 7, 1, 0) == -14);
     CHECK(limit(0, 7, (word)&value, 1) == -14);
-    nofile_query(128, 128);
+    nofile_query(NOFILE, NOFILE);
     // Lowering a limit must preserve already open descriptors above it.
     CHECK(call(24, 1, 70, 0, 0, 0, 0) == 70);
     CHECK(limit(0, 7, (word)&value, (word)&value) == 0);
-    CHECK(value.cur == 128 && value.max == 128);
+    CHECK(value.cur == NOFILE && value.max == NOFILE);
     nofile_query(42, 42);
     CHECK(call(25, 70, 1, 0, 0, 0, 0) == 0); // F_GETFD
     CHECK(call(24, 1, 42, 0, 0, 0, 0) == -9);
@@ -350,7 +351,7 @@ static void nofile_tests(void)
     quit(0);
   }
   CHECK(wait_status(child) == 0);
-  nofile_query(128, 128);
+  nofile_query(NOFILE, NOFILE);
 }
 
 void __attribute__((noreturn)) rlimit_entry(word *initial)

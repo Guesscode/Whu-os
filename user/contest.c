@@ -185,7 +185,54 @@ main(void)
     }
     iozone_groups++;
   }
-  printf("contest: complete basic=%d busybox-groups=%d lua-groups=%d libctest-groups=%d libcbench-groups=%d iozone-groups=%d nonzero=%d\n",
-         executed,busybox_groups,lua_groups,libctest_groups,libcbench_groups,iozone_groups,failed);
+  static const struct {
+    const char *script;
+    char *mode;
+  } network[] = {
+    {"/iperf_testcode.sh", "iperf-platform"},
+    {"/netperf_testcode.sh", "netperf-platform"},
+  };
+  int network_groups[sizeof(network) / sizeof(network[0])] = {0};
+  for (uint suite = 0; suite < sizeof(network) / sizeof(network[0]); suite++) {
+    for (uint libc = 0; libc < sizeof(libcs) / sizeof(libcs[0]); libc++) {
+      char path[128];
+      strcpy(path, "/");
+      strcpy(path + strlen(path), libcs[libc]);
+      strcpy(path + strlen(path), network[suite].script);
+      // Cover the 45 s workload deadline and 6 s process cleanup.
+      if (run_case(path, "linux_netbench", libcs[libc], network[suite].mode, 550)) {
+        printf("submission: aborted; remaining tests not run\n");
+        exit(2);
+      }
+      network_groups[suite]++;
+    }
+  }
+#ifdef SUBMISSION_LMBENCH
+  int lmbench_groups=0;
+  for(uint libc=0;libc<sizeof(libcs)/sizeof(libcs[0]);libc++) {
+    char path[128];
+    strcpy(path,"/");strcpy(path+strlen(path),libcs[libc]);
+    strcpy(path+strlen(path),"/lmbench_testcode.sh");
+    // The watchdog bounds the complete launcher, including p3 cleanup.
+    int started=uptime();
+    int result=run_case(path,"linux_lmbench",libcs[libc],0,36000);
+    printf("contest: lmbench %s ticks=%d\n",libcs[libc],uptime()-started);
+    if(result) {
+      printf("submission: aborted; remaining tests not run\n");exit(2);
+    }
+    lmbench_groups++;
+  }
+#endif
+  printf("contest: complete basic=%d busybox-groups=%d lua-groups=%d libctest-groups=%d libcbench-groups=%d iozone-groups=%d"
+         " iperf-groups=%d netperf-groups=%d"
+#ifdef SUBMISSION_LMBENCH
+         " lmbench-groups=%d"
+#endif
+         " nonzero=%d\n", executed,busybox_groups,lua_groups,libctest_groups,libcbench_groups,iozone_groups,
+         network_groups[0],network_groups[1],
+#ifdef SUBMISSION_LMBENCH
+         lmbench_groups,
+#endif
+         failed);
   exit(failed != 0);
 }

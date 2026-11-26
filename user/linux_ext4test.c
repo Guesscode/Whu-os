@@ -104,7 +104,7 @@ static void temporary_file(void)
   word map=call(222,0,PAGE,3,2,fd,0);CHECK(map<(word)-4095);
   CHECK(*(volatile unsigned char*)map==pattern(0));*(volatile char*)map=99;
   verify(fd,0,1);CHECK(call(46,fd,0,0,0,0,0)==-16);
-  CHECK(call(222,0,PAGE,3,1,fd,0)==(word)-95);
+  CHECK(call(222,0,PAGE,5,1,fd,0)==(word)-95);
   CHECK(call(215,map,PAGE,0,0,0,0)==0);
   CHECK(call(46,fd,2*PAGE+37,0,0,0,0)==0 && seek(fd,0,1)==5000000);
   CHECK(call(46,fd,3*PAGE,0,0,0,0)==0);
@@ -256,7 +256,7 @@ static void mapping_tests(void)
   CHECK(call(64,append,(word)"x",1,0,0,0)==-16);closefile(append);
   CHECK(call(215,tail,3*PAGE,0,0,0,0)==0 && call(46,fd,3*PAGE,0,0,0,0)==0);
   CHECK(call(46,fd,2*PAGE,0,0,0,0)==0);
-  CHECK(call(46,fd,0,0,0,0,0)==-16 && call(222,0,PAGE,3,1,fd,0)==(word)-95);
+  CHECK(call(46,fd,0,0,0,0,0)==-16 && call(222,0,PAGE,5,1,fd,0)==(word)-95);
   CHECK(*(volatile unsigned char*)p==pattern(0));*(volatile char*)p=31;verify(fd,0,1);
   CHECK(call(226,p+PAGE,PAGE,1,0,0,0)==0);
   closefile(fd);CHECK(removefile(path,0)==0 && unmount()==-16);
@@ -267,6 +267,126 @@ static void mapping_tests(void)
   CHECK(call(215,p+PAGE,PAGE,0,0,0,0)==0);
   fd=openfile(path,0xc2);CHECK(fd>=0 && call(46,fd,0,0,0,0,0)==0);closefile(fd);CHECK(removefile(path,0)==0);
   print("linux_ext4test: PRIVATE EOF/SIGBUS/size pin/source/close/unlink/fork/split/release PASS\n");
+}
+static void shared_read_tests(void)
+{
+  const char *path=POINT "/shared";
+  const char *alias=POINT "/shared-link";
+  const word extent=256*PAGE;
+  long writer=openfile(path,0xc2);CHECK(writer>=0);
+  EXPECT(call(46,writer,extent,0,0,0,0),0);
+  EXPECT(makelink("shared",alias),0);
+  long reader=openfile(alias,0);CHECK(reader>=0);
+  word first=call(222,0,extent+PAGE,1,1,reader,0);
+  word second=call(222,0,PAGE,0,1,writer,PAGE);
+  CHECK(first<(word)-4095 && second<(word)-4095);
+  EXPECT(call(227,first,extent+PAGE,2,0,0,0),0);
+  EXPECT(call(227,first,0,2,0,0,0),0);
+  EXPECT(call(227,first+1,PAGE,2,0,0,0),-22);
+  EXPECT(call(227,first,PAGE,5,0,0,0),-22);
+  EXPECT(call(227,first,PAGE,8,0,0,0),-22);
+  EXPECT(call(226,second,PAGE,1,0,0,0),0);
+  EXPECT(call(226,second,PAGE,5,0,0,0),-95);
+  EXPECT(call(226,first,PAGE,3,0,0,0),-13);
+  EXPECT(call(222,second,PAGE,1,0x11,-1,0),-9);
+  EXPECT(call(68,writer,second,1,8,0,0),1); // Kernel copy from a cold mapping.
+  EXPECT(call(68,writer,(word)path,length(path)+1,2*PAGE,0,0),length(path)+1);
+  long via_map=call(56,-100,first+2*PAGE,0,0,0,0);CHECK(via_map>=0);
+  closefile(via_map);
+  volatile unsigned char *a=(void *)(word)first, *b=(void *)(word)second;
+  CHECK(a[PAGE]==0 && a[extent-1]==0 && b[0]==0);
+  EXPECT(call(68,writer,(word)"abc",3,PAGE,0,0),3);
+  CHECK(a[PAGE]=='a' && b[0]=='a' && b[2]=='c');
+
+  word source=call(222,0,2*PAGE,3,0x22,-1,0);CHECK(source<(word)-4095);
+  *(volatile char *)(source+PAGE-1)='q';
+  EXPECT(call(226,source+PAGE,PAGE,0,0,0,0),0);
+  EXPECT(call(68,writer,source+PAGE-1,2,PAGE,0,0),1);
+  CHECK(a[PAGE]=='q' && b[0]=='q' && b[1]=='b');
+  EXPECT(call(215,source,2*PAGE,0,0,0,0),0);
+  EXPECT(call(46,writer,0,0,0,0,0),-16);
+
+  long child=call(220,17,0,0,0,0,0);CHECK(child>=0);
+  if(!child) {
+    CHECK(a[PAGE]=='q' && b[0]=='q');
+    EXPECT(call(68,writer,(word)"z",1,PAGE,0,0),1);
+    quit(0);
+  }
+  int status=-1;
+  EXPECT(call(260,child,(word)&status,0,0,0,0),child);
+  CHECK(!status && a[PAGE]=='z' && b[0]=='z');
+  child=call(220,17,0,0,0,0,0);CHECK(child>=0);
+  if(!child)quit(a[extent]);
+  EXPECT(call(260,child,(word)&status,0,0,0,0),child);
+  CHECK(status==7);
+
+  closefile(reader);closefile(writer);
+  EXPECT(removefile(alias,0),0);EXPECT(removefile(path,0),0);
+  EXPECT(unmount(),-16);
+  EXPECT(call(215,first,extent+PAGE,0,0,0,0),0);
+  EXPECT(call(227,first,extent+PAGE,2,0,0,0),-12);
+  CHECK(b[0]=='z');
+  EXPECT(call(215,second,PAGE,0,0,0,0),0);
+  print("linux_ext4test: shared read aliases/fork/write-prefix/EOF/release PASS\n");
+}
+static void shared_write_tests(void)
+{
+  const char *path=POINT "/shared-writable";
+  long writer=openfile(path,0xc2);CHECK(writer>=0);
+  EXPECT(call(46,writer,PAGE+3,0,0,0,0),0);
+  long reader=openfile(path,0);CHECK(reader>=0);
+  EXPECT(call(222,0,PAGE,3,1,reader,0),-13);
+  word first=call(222,0,2*PAGE,3,1,writer,0);
+  word second=call(222,0,2*PAGE,1,1,reader,0);
+  CHECK(first<(word)-4095 && second<(word)-4095);
+  volatile unsigned char *a=(void *)(word)first, *b=(void *)(word)second;
+  EXPECT(call(68,writer,(word)"v",1,0,0,0),1);
+  EXPECT(call(67,reader,first+4,1,0,0,0),1); // Cold writable user buffer.
+  CHECK(b[4]=='v');
+  a[5]='w';a[PAGE+1]='t';a[PAGE+4]='!';
+  CHECK(b[5]=='w' && b[PAGE+1]=='t');
+  EXPECT(call(67,reader,(word)buffer,1,5,0,0),1);CHECK(buffer[0]=='w');
+  long child=call(220,17,0,0,0,0,0);CHECK(child>=0);
+  if(!child) {
+    CHECK(b[5]=='w' && b[PAGE+1]=='t');
+    a[7]='f';
+    quit(0);
+  }
+  int status=-1;
+  EXPECT(call(260,child,(word)&status,0,0,0,0),child);
+  CHECK(!status && b[7]=='f');
+  EXPECT(call(46,writer,PAGE+5,0,0,0,0),-16);
+  EXPECT(call(227,first+PAGE,PAGE,6,0,0,0),0);
+  EXPECT(call(226,first,PAGE,1,0,0,0),0);
+  EXPECT(call(226,first,PAGE,3,0,0,0),0);
+  EXPECT(call(215,first,2*PAGE,0,0,0,0),0);
+  EXPECT(call(215,second,2*PAGE,0,0,0,0),0);
+
+  child=call(220,17,0,0,0,0,0);CHECK(child>=0);
+  if(!child) {
+    word map=call(222,0,PAGE,3,1,writer,0);CHECK(map<(word)-4095);
+    *(volatile unsigned char *)(map+6)='e';
+    char *args[]={"ext4-exec","after-proc",0};
+    call(221,(word)"/linux_ext4test",(word)args,0,0,0,0);
+    quit(127);
+  }
+  status=-1;
+  EXPECT(call(260,child,(word)&status,0,0,0,0),child);
+  EXPECT(status,0);
+  EXPECT(call(67,reader,(word)buffer,4,4,0,0),4);
+  CHECK(buffer[0]=='v' && buffer[1]=='w' && buffer[2]=='e' && buffer[3]=='f');
+  EXPECT(call(82,writer,0,0,0,0,0),0);
+  closefile(reader);closefile(writer);
+  EXPECT(unmount(),0);
+  EXPECT(mount(),0);
+  reader=openfile(path,0);CHECK(reader>=0);
+  EXPECT(call(67,reader,(word)buffer,4,4,0,0),4);
+  CHECK(buffer[0]=='v' && buffer[1]=='w' && buffer[2]=='e' && buffer[3]=='f');
+  EXPECT(call(67,reader,(word)buffer,8,PAGE,0,0),3);
+  CHECK(buffer[0]==0 && buffer[1]=='t' && buffer[2]==0);
+  closefile(reader);
+  EXPECT(removefile(path,0),0);
+  print("linux_ext4test: shared write coherence/msync/exec/remount PASS\n");
 }
 void entry(word *stack)
 {
@@ -285,7 +405,7 @@ void entry(word *stack)
   long raw=openfile("/dev/vda3",2);CHECK(raw>=0);
   CHECK(call(40,(word)"/dev/vda2",(word)POINT,(word)"ext4",0,0,0)==-22);
   long marker=openfile(POINT "/covered-native-file",0x42);CHECK(marker>=0);closefile(marker);
-  CHECK(mount()==0);exec_tests();mapping_tests();
+  CHECK(mount()==0);exec_tests();mapping_tests();shared_read_tests();shared_write_tests();
   writable_links();
   if(stack[0]==2 && same((char*)stack[2],"interfaces")){
     CHECK(call(81,0,0,0,0,0,0)==0 && unmount()==0);closefile(raw);

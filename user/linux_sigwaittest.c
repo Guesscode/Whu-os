@@ -1,6 +1,7 @@
 // Standard Linux rt_sigsuspend ABI regression, independent of libc and shell.
 #include "syscall_arch.h"
 #include "kernel/linux_signal.h"
+#include "kernel/param.h"
 
 typedef unsigned long word;
 #define BIT(n) (1UL << ((n) - 1))
@@ -306,7 +307,8 @@ static void pselect_tests(void)
   print("linux_sigwaittest: pselect6 zero-fd timeout/errors/EINTR/mask/stop-cont PASS\n");
 }
 
-static void set_fd(word bits[2],int fd)
+enum { SELECT_WORDS = (NOFILE + 63) / 64 };
+static void set_fd(word *bits,int fd)
 {bits[fd/64]|=1UL<<(fd%64);}
 static long select_now(int n,word *r,word *w,word *e)
 {struct timespec64 t={0,0};return call(72,n,(word)r,(word)w,(word)e,(word)&t,0);}
@@ -316,14 +318,19 @@ static long regular_file(void)
 static void select_sets(void)
 {
   print("linux_sigwaittest: pselect6 fd sets begin\n");
-  long f=regular_file();word r[2]={0,0},w[2]={0,0},e[2]={0,0};
+  long f=regular_file();word r[SELECT_WORDS]={0},w[SELECT_WORDS]={0},e[SELECT_WORDS]={0};
   set_fd(r,f);set_fd(w,f);set_fd(e,f);
   CHECK(select_now(f+1,r,w,e)==2 && r[0]==(1UL<<f) && w[0]==r[0] && !e[0]);
   CHECK(call(24,f,70,0,0,0,0)==70 && call(24,f,127,0,0,0,0)==127);
   r[0]=0;r[1]=~0UL;CHECK(select_now(71,r,0,0)==-9); // Includes closed 64..69.
   r[0]=0;r[1]=1UL<<6;CHECK(select_now(71,r,0,0)==1 && r[1]==(1UL<<6));
   r[1]=1UL<<63;CHECK(select_now(0x7fffffff,r,0,0)==1 && r[1]==(1UL<<63));
-  close_fd(70);close_fd(127);
+  CHECK(call(24,f,NOFILE-1,0,0,0,0)==NOFILE-1);
+  set_fd(r,NOFILE-1);
+  CHECK(select_now(0x7fffffff,r,0,0)==2 && r[1]==(1UL<<63) &&
+        r[(NOFILE-1)/64]==(1UL<<((NOFILE-1)%64)));
+  r[(NOFILE-1)/64]=0;
+  close_fd(70);close_fd(127);close_fd(NOFILE-1);
   // Only low nfds bits are selected. Ignored trailing bits are cleared.
   r[0]=0;r[1]=~0UL;CHECK(select_now(1,r,0,0)==0 && !r[0] && r[1]==~0UL);
   r[0]=1UL<<63;CHECK(select_now(1,r,0,0)==0 && !r[0]);

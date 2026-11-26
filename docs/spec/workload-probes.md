@@ -224,7 +224,7 @@ P4验证可通过现有入口复用已确认空闲的同镜像服务容器：设
 
 ## LM1-A pselect集合与exec续接
 
-`linux_sigwaittest`增加普通文件、管道数据/满/EOF/错误、三集合计数、fd70/127、nfds裁剪、
+`linux_sigwaittest`覆盖普通文件、管道数据/满/EOF/错误、三集合计数、fd70/127/255、nfds裁剪、
 EBADF/EFAULT、跨页/只读输出、别名、真实期限、临时mask、EINTR、STOP/CONT及共享fd表close/复用检查。
 由`make build ... TEST_PROGRAMS=linux_sigwaittest`安装，以`linux_run /linux_sigwaittest`执行；
 按双架构1/4CPU核对。观察者采样真实`/proc`睡眠状态前先yield，保留S状态和有界等待断言。
@@ -257,9 +257,32 @@ EOF尾页/洞、128页耗尽与容量恢复、重复文件引用回收和双进�
 ### LM2 可写工作区探针
 
 私有探针将辅助盘 p3 挂在 `/var/tmp`，创建 `/tmp -> /var/tmp`，经两条路径访问同一文件。
-检查 1 MiB 写入与同步、逐字节回读、512 KiB PRIVATE 内容以及可写 ext4 的 SHARED 错误返回。
+检查 1 MiB 写入与同步、逐字节回读、512 KiB PRIVATE 内容以及当时可写 ext4 的 SHARED 错误返回。
 额外检查已占用的文件、目录、悬空链接和 p3 挂载。卸载后核对借用目录和原内容，再清理自有资源。
 探针直接走 Linux ABI，所选 libc 目录用于核对原盘 ELF 可打开。运行方法和证据见[LM2 工作区验收](../plans/lmbench-original-workload.md#lm2-workspace-check)。
+
+原第 15–17 条在同客体上使用第 15 条的实际输出文件，第 18 条单独冷启动。
+按顺序核对原 argv、fsync 和读回、实际映射返回值及 worker 退出、创建删除计数和卸载前空间恢复。
+原第 16、17 条顶层可能在 worker 失败后返回 0，判定须覆盖 worker 和映射。
+当时的阻塞证据见[原文件负载取证](../plans/lmbench-original-workload.md#lm2-original-file-workloads)。
+
+接入 p3 共享映射后，用 `linux_run /linux_ext4test interfaces` 验证同页、映射与普通 I/O、
+部分范围同步及重挂载，构建使用 `TEST_PROGRAMS=linux_ext4test`，以 1/4 CPU 分别执行。
+通过隔离观测记录原第 16 条的逐页缺页和 MS_INVALIDATE、第 17 条的实际共享写及写回，
+保留原 ELF 和 argv。局部运行的方法与回执见[LM2 实施验收](../plans/lmbench-original-workload.md#lm2-mapping-implementation)。
+
+### LM3 task、fd 和文件对象容量
+
+从原 lmbench 的冻结清单选择第 24 条，在独立客体执行
+`linux_run /lm0_entry <libc> item 24`。普通轮核对原八档均有正且有限的计时。
+诊断轮另核对实际 fork、管道消息、wait 回收、系统 task/OFD 及单进程 fd 峰值。
+原 ELF、参数、校准和两张官方盘保持一致，诊断计时用于确认负载输出。
+
+双架构 1/4 CPU 分别运行 `linux_fd`、`linux_task lifecycle-pipe`、`linux_rlimittest`、
+`linux_sigwaittest`、`linux_futextest`、`linux_threadtest pressure`、`linux_systemtest`
+及 `linux_exetest` 的 ENFILE/exec 回归。私有长 PID 场景将 PID 序列推进到十位，
+填满 task 槽后验证 `/proc` 目录超过 4 KiB 时的完整枚举、seek cookie、EAGAIN 和资源恢复。
+实际命令、镜像、日志与原六套件对照见[LM3](../plans/lmbench-original-workload.md#lm3-resource-budget)。
 
 ## 回环网络独立验证
 
@@ -349,3 +372,33 @@ glibc 使用相同入口替换 libc 参数。宿主可用 `netbench.py --suite n
 按身份移除。路径类型冲突、残留文件或派生进程未闭合时会报错。45 秒执行预算和 6 秒收尾观察沿用单组候选合同。
 `netbench-readiness-matrix.py --suite iperf-submit` 验证监听分段、缺失、乱序、提前出现以及 `/tmp` 归属。
 `iperf-submit-{libc}` 是独立身份。[实施与验收](../plans/loopback-network-public-integration.md#net4-iperf)
+
+<a id="lm4-optional-runner"></a>
+
+### LM4 可选 lmbench 启动器
+
+`make build PROFILE=<profile> TEST_PROGRAMS=linux_lmbench` 将
+`/linux_lmbench` 与从源码编译的 `/lmbench_hello` 安装到辅助盘。
+在规定的 QEMU 9.2.1 环境按交互画像运行
+`make run PROFILE=<profile> CPUS=1 QEMU_MEM=1G TEST_PROGRAMS=linux_lmbench XV6_TEST_EXT4=<对应官方盘>`，
+然后在独占客体执行 `linux_run /linux_lmbench musl` 或 `linux_run /linux_lmbench glibc`。
+验收使用私有 shell 入口配合提交磁盘顺序，以便对照默认提交的磁盘布局。
+[hello 源码](../../user/lmbench_hello.c) · [平台提交契约](platform-submission.md)
+
+启动器在新建的 `/var/tmp` 挂载辅助盘 `/dev/vda3`，仅接受空卷
+（允许格式化器留下的 `lost+found`）。`/tmp` 指向该卷，同 libc 的 BusyBox 提供
+`/bin/sh` 与 `/bin/cp`。相应 libc 目录的原 `lmbench_all`、`busybox`、`lat_sig`
+以普通链接加入 p3 的 `/var/tmp/lmbench-run`。进程使用此目录作为 cwd，保留
+`PATH=/<libc>:/bin`、`LC_ALL=C`，由同 libc 的原 BusyBox ash 打开官方盘的绝对脚本路径。
+
+运行前以独立 inode 在 cwd 和 `/tmp` 各创建一份 `hello`，核对类型、执行权限和字节。
+该 ELF 执行 Linux `write` 写入 12 字节，随后退出 0。原负载在 exec 前会关闭 stdout，
+与测试仓库参考程序一致，写入该描述符失败也会正常退出。原脚本先测 exec，
+再运行裸 `cp hello /tmp`，然后测经 `/bin/sh` 运行的路径。
+
+已有非空卷或资源名冲突时拒绝启动。共享的 `/var`、`/bin` 仅在它们是实际目录时借用。
+等待原脚本退出后，沿 [现有运行器](../../user/linux_runner_lifecycle.h) 的私有客体规则
+检查新增进程已关闭资源。核对两份 ELF、按文件身份删除自建资源和已知输出文件，然后卸载 p3。
+身份不符、卷出现未知残留或存在未关闭的后代时返回失败并保留相关现场。
+外层运行器负责等待期限、关机及结果判定。脚本退出 0 或打印组结束标记只证明启动器观察到的
+生命周期，逐条工作量、实际子进程退出和验收限制见 [LM4 计划](../plans/lmbench-original-workload.md#lm4-hello-and-suite)。

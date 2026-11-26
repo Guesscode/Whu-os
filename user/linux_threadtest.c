@@ -447,12 +447,12 @@ static void exec_tests(void)
 struct pressure_job;
 struct pressure_argument {struct pressure_job *job;int index;};
 struct pressure_job {
-  word area;long group;unsigned count;
+  word stacks;long group;unsigned count;
   int command[2],gate[2];
   struct guard parent_tid[NPROC],child_tid[NPROC];
   struct pressure_argument args[NPROC];
 };
-_Static_assert(sizeof(struct pressure_job)<PAGE,"pressure metadata fits one page");
+enum { PRESSURE_METADATA_PAGES = (sizeof(struct pressure_job) + PAGE - 1) / PAGE };
 static void pressure_worker(word pointer)
 {
   struct pressure_argument *arg=(void *)pointer;struct pressure_job *job=arg->job;
@@ -465,7 +465,7 @@ static void pressure_driver(word pointer)
   struct pressure_job *job=(void *)pointer;CHECK(receive(job->command[0])==70);
   for(int i=0;i<NPROC;i++) {
     job->args[i]=(struct pressure_argument){job,i};
-    long member=start(pthread_flags(0,1),job->area+(5+2*i)*PAGE,pressure_worker,
+    long member=start(pthread_flags(0,1),job->stacks+(4+2*i)*PAGE,pressure_worker,
                        (word)&job->args[i],(word)&job->parent_tid[i].value,
                        (word)&job->child_tid[i].value,(word)&job->args[i]);
     if(member<0) {
@@ -480,11 +480,13 @@ static void pressure_tests(void)
 {
   phase="pressure";unsigned first=0;
   for(int round=0;round<3;round++) {
-    word pages=3+2*NPROC,area=map(pages);struct pressure_job *job=(void *)area;job->area=area;
+    word pages=PRESSURE_METADATA_PAGES+2+2*NPROC,area=map(pages);
+    struct pressure_job *job=(void *)area;
+    job->stacks=area+PRESSURE_METADATA_PAGES*PAGE;
     CHECK(call(59,(word)job->command,0,0,0,0,0)==0);
     CHECK(call(59,(word)job->gate,0,0,0,0,0)==0);
     for(int i=0;i<NPROC;i++){initialize(&job->parent_tid[i]);initialize(&job->child_tid[i]);}
-    long group=start(17|VM,area+3*PAGE,pressure_driver,(word)job,0,0,0);CHECK(group>0);
+    long group=start(17|VM,job->stacks+2*PAGE,pressure_driver,(word)job,0,0,0);CHECK(group>0);
     job->group=group;sendword(job->command[1],70);CHECK(wait_status(group)==0);
     CHECK(job->count>0 && job->count<NPROC && (!round || job->count>=first));
     if(!round)first=job->count;

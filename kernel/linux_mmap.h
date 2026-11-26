@@ -46,6 +46,9 @@ uint64 linux_mmap(struct proc *, uint64, uint64, uint64, uint64, uint64, uint64)
 int linux_munmap(struct proc *, uint64, uint64);
 int linux_mprotect(struct proc *, uint64, uint64, uint64);
 int linux_madvise(struct proc *, uint64, uint64, int);
+int linux_msync(struct proc *, uint64, uint64, uint64);
+int linux_mmap_file_fault(struct proc *, uint64, uint);
+void linux_mmap_prepare_user(struct proc *, uint64, uint64, uint);
 // Flush only; retains every mapping/reference on both success and failure.
 int linux_mmap_flush(struct proc *);
 // Write back possibly modified native SHARED cache pages for this inode across

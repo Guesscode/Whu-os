@@ -199,57 +199,96 @@ struct proc_dirent {
 _Static_assert(__builtin_offsetof(struct proc_dirent, name) == 19,
                "Linux dirent64 name offset");
 
+static void
+dirent_make(struct proc_dirent *entry, uint offset, uint64 ino, uchar type, const char *name)
+{
+  uint n = strlen(name);
+  if (n >= sizeof(entry->name)) panic("proc dirent name");
+  memset(entry, 0, sizeof(*entry));
+  entry->ino = ino;
+  entry->reclen = (19 + n + 1 + 7) & ~7U;
+  entry->off = offset + entry->reclen;
+  entry->type = type;
+  memmove(entry->name, name, n);
+}
+
 static int
 dirent_add(char *data, uint *used, uint64 ino, uchar type, const char *name)
 {
   struct proc_dirent entry;
-  uint n = strlen(name);
-  if (n >= sizeof(entry.name)) return -36;
-  memset(&entry, 0, sizeof(entry));
-  entry.ino = ino;
-  entry.reclen = (19 + n + 1 + 7) & ~7U;
+  dirent_make(&entry, *used, ino, type, name);
   if (entry.reclen > PGSIZE - *used) return -75;
-  entry.off = *used + entry.reclen;
-  entry.type = type;
-  memmove(entry.name, name, n);
   memmove(data + *used, &entry, entry.reclen);
   *used += entry.reclen;
   return 0;
 }
 
 static int
-proc_directory(char *data, int kind, int pid)
+proc_pid_directory(char *data, int pid)
 {
   uint used = 0;
-  int rc = dirent_add(data, &used, proc_ino(kind, pid), 4, ".");
+  int rc = dirent_add(data, &used, proc_ino(PROC_PID, pid), 4, ".");
   if (!rc) rc = dirent_add(data, &used, 1, 4, "..");
-  if (rc) return rc;
-  if (kind == PROC_PID) {
-    rc = dirent_add(data, &used, proc_ino(PROC_STAT, pid), 8, "stat");
-    if (!rc && pid == proc_tgid(myproc()) && myproc()->exe_file)
-      rc = dirent_add(data, &used, proc_ino(PROC_EXE, pid), 10, "exe");
-  } else {
-    rc = dirent_add(data, &used, proc_ino(PROC_MEMINFO, 0), 8, "meminfo");
-    if (!rc) rc = dirent_add(data, &used, proc_ino(PROC_MOUNTS, 0), 8, "mounts");
-    if (!rc) rc = dirent_add(data, &used, proc_ino(PROC_SELF, 0), 10, "self");
-    // Each observation is stable; a process may exit after enumeration. Bound
-    // the snapshot even if processes are continuously created during a scan.
-    int after = 0;
-    for (int i = 0; !rc && i < NPROC; i++) {
-      int next = linux_process_next(after);
-      if (!next) break;
-      if (next <= after) return -5;
-      char name[12], reverse[10];
-      uint number = next;
-      int digits = 0;
-      do { reverse[digits++] = '0' + number % 10; number /= 10; } while (number);
-      for (int j = 0; j < digits; j++) name[j] = reverse[digits-j-1];
-      name[digits] = 0;
-      rc = dirent_add(data, &used, proc_ino(PROC_PID, next), 4, name);
-      after = next;
-    }
-  }
+  if (!rc) rc = dirent_add(data, &used, proc_ino(PROC_STAT, pid), 8, "stat");
+  if (!rc && pid == proc_tgid(myproc()) && myproc()->exe_file)
+    rc = dirent_add(data, &used, proc_ino(PROC_EXE, pid), 10, "exe");
   return rc ? rc : (int)used;
+}
+
+static const struct {
+  int kind;
+  uchar type;
+  const char *name;
+} proc_root_entries[] = {
+  {PROC_ROOT, 4, "."}, {PROC_ROOT, 4, ".."}, {PROC_MEMINFO, 8, "meminfo"},
+  {PROC_MOUNTS, 8, "mounts"}, {PROC_SELF, 10, "self"},
+};
+
+struct proc_root_snapshot {
+  uint count;
+  int pids[NPROC];
+};
+_Static_assert(sizeof(struct proc_root_snapshot) <= PGSIZE, "proc snapshot fits one page");
+
+static void
+proc_root_dirent(const struct proc_root_snapshot *snapshot, uint index,
+                 uint offset, struct proc_dirent *entry)
+{
+  if (index < NELEM(proc_root_entries)) {
+    dirent_make(entry, offset, proc_ino(proc_root_entries[index].kind, 0),
+                proc_root_entries[index].type, proc_root_entries[index].name);
+    return;
+  }
+  int pid = snapshot->pids[index - NELEM(proc_root_entries)];
+  char name[11], reverse[10];
+  uint number = pid;
+  int digits = 0;
+  do { reverse[digits++] = '0' + number % 10; number /= 10; } while (number);
+  for (int i = 0; i < digits; i++) name[i] = reverse[digits - i - 1];
+  name[digits] = 0;
+  dirent_make(entry, offset, proc_ino(PROC_PID, pid), 4, name);
+}
+
+// Retain the observed PIDs per open. Serialized dirents can exceed one page
+// at the task limit, so build them on demand with the original byte cookies.
+static int
+proc_root_directory(struct proc_root_snapshot *snapshot)
+{
+  int after = 0;
+  while (snapshot->count < NPROC) {
+    int next = linux_process_next(after);
+    if (!next) break;
+    if (next <= after) return -5;
+    snapshot->pids[snapshot->count++] = next;
+    after = next;
+  }
+  struct proc_dirent entry;
+  uint size = 0;
+  for (uint i = 0; i < NELEM(proc_root_entries) + snapshot->count; i++) {
+    proc_root_dirent(snapshot, i, size, &entry);
+    size = entry.off;
+  }
+  return size;
 }
 
 static int
@@ -332,11 +371,15 @@ linux_proc_open(struct file *f, int kind, int pid)
   if (!data) return -12;
   memset(data, 0, PGSIZE);
   int n;
-  if (kind == PROC_ROOT || kind == PROC_PID) n = proc_directory(data, kind, pid);
+  if (kind == PROC_ROOT) n = proc_root_directory((void *)data);
+  else if (kind == PROC_PID) n = proc_pid_directory(data, pid);
   else if (kind == PROC_STAT) n = proc_stat_text(data, &info);
   else if (kind == PROC_MEMINFO) n = proc_meminfo(data);
   else n = linux_mounts_text(data, PGSIZE);
-  if (n < 0 || n > PGSIZE) { kfree(data); return n < 0 ? n : -75; }
+  if (n < 0 || (kind != PROC_ROOT && n > PGSIZE)) {
+    kfree(data);
+    return n < 0 ? n : -75;
+  }
   f->type = FD_PROC;
   f->readable = 1;
   f->writable = 0;
@@ -370,6 +413,29 @@ linux_proc_read(struct file *f, uint64 address, int count)
   return done;
 }
 
+static int
+proc_root_getdents(struct file *f, uint64 address, uint64 count)
+{
+  const struct proc_root_snapshot *snapshot = (const void *)f->special_data;
+  struct proc *p = myproc();
+  uint offset = 0, done = 0;
+  for (uint i = 0; i < NELEM(proc_root_entries) + snapshot->count; i++) {
+    struct proc_dirent entry;
+    proc_root_dirent(snapshot, i, offset, &entry);
+    if (offset < f->off) {
+      if (entry.off > f->off) return -22;
+    } else {
+      if (entry.reclen > count - done) return done ? done : -22;
+      if (copyout(p->mm->root, p->mm->sz, address + done,
+                  (char *)&entry, entry.reclen) < 0) return done ? done : -14;
+      f->off = entry.off;
+      done += entry.reclen;
+    }
+    offset = entry.off;
+  }
+  return done;
+}
+
 int
 linux_proc_getdents(struct file *f, uint64 address, uint64 count)
 {
@@ -377,6 +443,7 @@ linux_proc_getdents(struct file *f, uint64 address, uint64 count)
   if (count > 0x7ffff000UL) count = 0x7ffff000UL;
   if (address > ~(uint64)0 - count) return -14;
   if (f->off >= f->special_size) return 0;
+  if (f->special_kind == PROC_ROOT) return proc_root_getdents(f, address, count);
   uint scan = 0;
   while (scan < f->off) {
     ushort size;

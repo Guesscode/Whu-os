@@ -79,6 +79,16 @@ done:
 }
 
 uint64
+sys_linux_msync(void)
+{
+  uint64 address, length, flags;
+  argaddr(0, &address);
+  argaddr(1, &length);
+  argaddr(2, &flags);
+  return linux_msync(myproc(), address, length, flags);
+}
+
+uint64
 sys_linux_madvise(void)
 {
   uint64 address, length;
@@ -371,6 +381,7 @@ sys_linux_wait4(void)
   uint64 addr, usage;
   argint(0, &pid); argaddr(1, &addr); argint(2, &options); argaddr(3, &usage);
   if (usage) return -38;
+  if (addr) linux_mmap_prepare_user(myproc(), addr, sizeof(int), 2);
   return linux_wait4(pid, addr, options);
 }
 

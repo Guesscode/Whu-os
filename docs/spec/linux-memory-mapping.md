@@ -67,8 +67,9 @@ RX页公开前同步指令缓存；fork继承非驻留洞，mprotect及部分FIX
 期间临时暂停该mm的用户执行；事务结束后多个CPU可同时运行同一mm。用户trap入口在任何
 PT锁等待前清除本CPU用户位，远端TLB/IPI应答不等待PT锁或调度锁。
 
-copyin/out/instr只在逐页检查PTE、权限与复制期间持PT锁，绝不等待VM事务或用户gate。
-它们的调用者可能持wait、pipe、OFD或inode锁；在这里睡眠会与VM文件写回形成锁环。
+copyin/out/instr在逐页检查PTE、权限与复制期间持PT锁。持有自旋锁、睡眠锁或VM事务的
+调用者只使用驻留页或非睡眠匿名补页。若可能接触未驻留 p3 共享页，文件缓冲、路径及
+wait 状态参数在取得相应锁之前准备。无这些锁的用户复制可释放PT锁，从公共文件慢路径补页后重试。
 内核copyout增加PT锁保护的copy_seq。写回在锁外I/O，返回PT锁后复核序号；变化则重写回，
 稳定后同临界区提交PTE/VMA。PT锁内不取task、wait、inode、OFD或VM锁，也不做可睡眠I/O。
 解除映射先撤PTE、等待相关CPU真实TLB确认，再在锁外减少缓存与文件引用。
@@ -100,14 +101,15 @@ ELF、初始栈/guard、brk保留区和内核特殊页保持受保护；不提�
 ## 文件映射
 
 文件映射要求有效且可读 fd；可写 SHARED 还要求 fd 可写，权限不匹配返回
-EACCES，非法 fd 返回 EBADF。目录、设备和管道返回ENODEV；FAT/proc仍返回EOPNOTSUPP；可写ext4仅支持下节约束的PRIVATE，SHARED仍拒绝。
+EACCES，非法 fd 返回 EBADF。目录、设备和管道返回ENODEV；FAT/proc仍返回EOPNOTSUPP。
+可写 ext4 的 PRIVATE 和 SHARED 各自采用下文的页源和所有权规则。
 偏移必须页对齐。原生文件仍要求映射不超过EOF末页，越界/空文件返回EINVAL。
 源码展开库仍是普通native文件，不享有特殊EOF规则。资源构建器按真实LOAD跨度在ELF末尾
 必要补零，使原文件页数覆盖加载器的首次预留映射；PHT、LOAD/ALLOC和CFI原字节保持，
 不修改这里的native越EOF拒绝或ext4空洞合同，也不按库路径更改内核行为。
 官方只读ext4支持PRIVATE及NONE/R/RX的SHARED，持有真实file引用，
 使用ext4_ro_pread按显式偏移读取，不改fd偏移、不写官方盘。SHARED写权限及升W返回EACCES；
-可写ext4后端的SHARED仍返回EOPNOTSUPP。EOF末页剩余字节清零且不扩文件，
+EOF末页剩余字节清零且不扩文件，
 其后整页仅保留VMA、不分配PTE，允许原loader作占位及固定重映射。
 访问先检查VMA保护，不许可为SIGSEGV/ACCERR；许可但位于EOF后整页为SIGBUS/ADRERR。
 copyin/out/instr对该洞返回EFAULT，不替用户态产生SIGBUS。
@@ -132,11 +134,10 @@ writei 将源片段限制在单用户页内，用户复制由PT短锁保护；�
 Linux write 返回已写前缀，
 原生 xv6 对 inode 短写仍返回 -1，管道与设备的既有返回契约不变。
 
-可写 SHARED 在 munmap、成功 exec 或退出时写回，逐个原生文件系统块进入
+原生可写 SHARED 在 munmap、成功 exec 或退出时写回，逐个文件系统块进入
 日志事务，写回长度截断到当前 EOF。只读 SHARED 不触发额外写回。munmap/exec
 写回失败返回错误并保留旧映射；exec 的旧 a1 也仅在提交后改变。exit 写回
-失败输出诊断并以失败状态退出，再释放资源。没有实现 msync 或后台回写，
-不能宣称完整 Linux 持久化语义。
+失败输出诊断并以失败状态退出，再释放资源。原生可写 SHARED 暂无 MS_SYNC 或后台回写。
 
 组exec在可恢复安全点静止peer后，持整个旧mm的VM事务完成可失败flush与native现有块预检。
 提交后peer及执行者按真实旧mm.live规则清TID，再用lookup-only块查找及内核缓冲覆盖写回，
@@ -220,8 +221,8 @@ RMID只标记，仍有附接时可继续凭ID附接；标记后最后引用归�
 准备新VMA表失败时shmat/shmdt返回ENOMEM并保留原映射；最终mm清理仍不依赖分配。
 跨mm共享段上的非PRIVATE futex暂不支持，明确EOPNOTSUPP；不错误退化成mm地址key。
 
-可写ext4首批开放eager PRIVATE、真实尾页补零和整页EOF洞（访问SIGBUS）；
-SHARED仍EOPNOTSUPP。使用B的`whu_lwext4_mapping_pin`和独立页源，不用fd号或路径作身份。
+可写ext4的 PRIVATE保持eager、真实尾页补零和整页EOF洞（访问SIGBUS）。
+使用B的`whu_lwext4_mapping_pin`和独立页源，不用fd号或路径作身份。
 每个原映射的范围pin由分片/fork引用共享，所有片段消失才unpin；fd关闭/路径删除不撤映射，
 fork复制私有数据。尾页由B读取真实字节后补零；映射准备错误不提交半张页表。
 B保守阻止截断越过任何仍pin的原范围（页边界），不是完整Linux可截断页缓存模型。
@@ -230,3 +231,30 @@ B保守阻止截断越过任何仍pin的原范围（页边界），不是完整L
 专项为`linux_shmtest`、`linux_shmtest oom`与`linux_ext4test interfaces`；后者只做新exec/PRIVATE
 公共边界，原`linux_ext4test`的完整大文件/ENOSPC/冷启动验证仍单独保留。
 公共专项、原入口与六组平台的实际快照及保留边界见[iozone计划](../plans/iozone-public-integration.md)。
+
+<a id="p3-shared-mapping"></a>
+
+## p3 共享文件映射
+
+p3 普通文件的 SHARED 支持 NONE/R/RW。有效 fd 须可读，偏移按页对齐，
+授予写权限要求 fd 可写。此类映射及 mprotect 的 X 请求返回 EOPNOTSUPP。
+同挂载代际、inode、页偏移的映射共享最多 1024 个物理页槽位。VMA 及可能待写回的页由范围
+pin 保证生命周期，覆盖独立打开、fork、关闭 fd、别名及 unlink。非 PRIVATE futex 的 p3 共享键尚未接通。
+
+mmap 建立范围和权限。首次缺页用 VM 事务稳定 VMA 及范围 pin，PT 锁外从现有 lwext4 页源读取，
+然后在 PT 锁内安装页及更新 RSS。页内尾部补零，EOF 后整页或页源故障以 SIGBUS 报告。
+fork 只复制已驻留叶引用，继承未驻留区间。替换、拆分和最终退出释放实际安装的叶，
+失效确认后才释放页引用。VMA 非驻留页包含在虚存统计中。
+
+普通读和 PRIVATE 的页读取可以看到已驻留的共享写入。普通 write 和 append 仅更新实际接受的前缀。
+页填充、普通 I/O 与写回通过卷锁排序，短锁只保护页项与引用。写回裁切到有效 EOF，
+持可写映射且包含尾页未用部分时固定原文件长度，避免旧尾部存储在文件增长后变成有效数据。
+munmap、换映射及 exec 前置阶段可报告写回失败并保留原映射。最后叶拆除后，可能脏的页仍持后端写 pin，
+能在已提交 exec 或异常退出后由同步路径继续处理。容量回收与卸载也会处理这些待写回页，
+确认完成后释放页及 pin，失败时保留重试所需数据。
+
+`msync` (227) 校验地址和 flag，非法参数返回 EINVAL，未映射洞返回 ENOMEM。
+在同页一致的映射上支持 MS_INVALIDATE 与异步提示，调用本身不触发页调入。
+p3 SHARED 的 MS_SYNC 只写回请求相交的文件页，再执行后端卷同步。
+原生可写文件 SHARED 的 MS_SYNC 仍返回 EOPNOTSUPP。
+两架构原负载、错误注入、整链和专项证据见[实施计划](../plans/lmbench-original-workload.md#lm2-mapping-implementation)。

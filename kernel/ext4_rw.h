@@ -35,11 +35,17 @@ int ext4_rw_sync(struct file *);
 int ext4_rw_sync_all(void);
 // Exec pins live with this open identity until its final file/handle put.
 int ext4_rw_exec_pin(struct file *);
-int ext4_rw_mapping_pin(struct file *,uint64,uint64,struct ext4_rw_mapping **);
+int ext4_rw_mapping_pin(struct file *,uint64,uint64,int,struct ext4_rw_mapping **);
 void ext4_rw_mapping_get(struct ext4_rw_mapping *);
 void ext4_rw_mapping_put(struct ext4_rw_mapping *);
 int ext4_rw_mapping_read(struct ext4_rw_mapping *,uint64,void *);
 uint64 ext4_rw_mapping_size(struct ext4_rw_mapping *);
+char *ext4_rw_shared_get(struct ext4_rw_mapping *,uint64,int *);
+void ext4_rw_shared_put(struct ext4_rw_mapping *,uint64);
+void ext4_rw_shared_mark_writable(struct ext4_rw_mapping *,uint64);
+int ext4_rw_shared_flush(struct ext4_rw_mapping *,uint64,uint64);
+int ext4_rw_shared_sync(struct ext4_rw_mapping *,uint64,uint64);
+uint ext4_rw_shared_pages(void);
 int ext4_rw_space(struct ext4_rw_space *);
 int ext4_rw_readdir(struct file *,uint64,struct ext4_rw_dirent *);
 int linux_cwd_under(const char *);

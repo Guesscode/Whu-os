@@ -1,9 +1,9 @@
-#define NPROC       64                // maximum number of processes
+#define NPROC       128               // maximum number of tasks
 #ifndef NCPU
 #define NCPU        8                 // profile may override the CPU capacity
 #endif
-#define NOFILE      128               // open file descriptors per process
-#define NFILE       100               // open files per system
+#define NOFILE      256               // open file descriptors per process
+#define NFILE       256               // open file descriptions per system
 #define NINODE      50                // maximum number of active i-nodes
 #define NDEV        10                // maximum major device number
 #define ROOTDEV     1                 // device number of file system root disk

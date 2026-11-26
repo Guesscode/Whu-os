@@ -108,13 +108,31 @@ static void failed_exec_keeps(const char *expected)
 }
 static void full_file_table(void)
 {
+  int ready[2],release[2];
+  CHECK(call(59,(word)ready,0,0,0,0,0)==0);
+  CHECK(call(59,(word)release,0,0,0,0,0)==0);
+  char token='R';
+  long holder=forkchild();CHECK(holder>=0);
+  if(!holder) {
+    closefile(ready[0]);closefile(release[1]);
+    // Hold distinct OFDs outside the parent's descriptor table.
+    for(int i=0;i<8;i++)CHECK(openfile("/dev/null",0)>=0);
+    CHECK(call(64,ready[1],(word)&token,1,0,0,0)==1);
+    CHECK(call(63,release[0],(word)&token,1,0,0,0)==1);
+    quit(0);
+  }
+  closefile(ready[1]);closefile(release[0]);
+  CHECK(call(63,ready[0],(word)&token,1,0,0,0)==1);
+  closefile(ready[0]);
   int fds[NOFILE],count=0;long fd;
   while((fd=openfile("/dev/null",0))>=0){CHECK(count<NOFILE);fds[count++]=fd;}
-  CHECK(fd==-23); // NFILE is smaller than NOFILE; pins use its real budget.
+  CHECK(fd==-23);
   char *args[]={"/proc/self/exe",(char *)directory,"unexpected",0};
   CHECK(call(221,(word)args[0],(word)args,0,0,0,0)==-23);
   expect_link("/proc/self/exe","/linux_exetest");
   while(count)closefile(fds[--count]);
+  CHECK(call(64,release[1],(word)&token,1,0,0,0)==1);
+  closefile(release[1]);waitfor(holder);
   elf_open("/proc/self/exe");
 }
 static void lower_fallback(const char *busybox)

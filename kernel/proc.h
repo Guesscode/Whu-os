@@ -103,6 +103,7 @@ struct linux_wait_restart {
 
 // Per-process state
 struct proc {
+  uint sleep_locks; // Owned only by this task. A locked user copy cannot read a file page.
   struct spinlock lock;
 
   // p->lock must be held when using these:
