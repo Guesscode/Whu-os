@@ -82,7 +82,7 @@ static void disk_irq(void *context) {(void)context;virtio_disk_intr();}
 // Legacy MMIO derives avail/used from desc: descriptors and avail share the
 // first page, used begins on the second. Modern MMIO/PCI accept this layout too.
 static char disk_queue[2*PGSIZE] __attribute__((aligned(PGSIZE)));
-static uchar disk_bounce[DISK_SECTOR_SIZE] __attribute__((aligned(PGSIZE)));
+static uchar disk_bounce[PGSIZE] __attribute__((aligned(PGSIZE)));
 _Static_assert(NUM && !(NUM&(NUM-1)), "virtqueue size must be a power of two");
 _Static_assert(NUM*sizeof(struct virtq_desc)+sizeof(struct virtq_avail)<=PGSIZE &&
                sizeof(struct virtq_used)<=PGSIZE, "virtqueue exceeds two pages");
@@ -361,14 +361,22 @@ disk_bytes(uint minor, uint64 offset, void *data, uint length, int write)
     uint inside = offset % DISK_SECTOR_SIZE;
     uint n = DISK_SECTOR_SIZE - inside;
     if (n > length) n = length;
+    uint transfer = DISK_SECTOR_SIZE;
+    // A p3 block is typically 4 KiB. Transfer whole sectors together, while
+    // preserving the single-sector read-modify-write for partial sectors.
+    if (minor == DISK_EXT4 && !inside && length >= DISK_SECTOR_SIZE) {
+      transfer = length - length % DISK_SECTOR_SIZE;
+      if (transfer > sizeof(disk_bounce)) transfer = sizeof(disk_bounce);
+      n = transfer;
+    }
     uint64 sector = offset / DISK_SECTOR_SIZE;
-    if (!write || inside || n != DISK_SECTOR_SIZE) {
-      rc = disk_request(sector, disk_bounce, DISK_SECTOR_SIZE, 0);
+    if (!write || inside || n != transfer) {
+      rc = disk_request(sector, disk_bounce, transfer, 0);
       if (rc) return rc;
     }
     if (write) {
       memmove(disk_bounce + inside, bytes, n);
-      rc = disk_request(sector, disk_bounce, DISK_SECTOR_SIZE, 1);
+      rc = disk_request(sector, disk_bounce, transfer, 1);
       if (rc) return rc;
     } else memmove(bytes, disk_bounce + inside, n);
     bytes += n;
