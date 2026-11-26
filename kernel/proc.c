@@ -1,5 +1,6 @@
 #include "types.h"
 #include "futex.h"
+#include "linux_itimer.h"
 #include "syscall.h"
 #include "param.h"
 #include "memlayout.h"
@@ -24,6 +25,10 @@ struct spinlock pid_lock;
 
 extern void forkret(void);
 static void freeproc(struct proc *p);
+static uint occupied_slots;
+// Keep room for a publisher and a task still finishing its off-CPU retirement.
+int proc_slots_pressure(void)
+{ return __atomic_load_n(&occupied_slots,__ATOMIC_ACQUIRE)>=NPROC-2; }
 static void group_finalize_locked(struct task_group *);
 static void task_release_context(struct proc *);
 static void group_stop_current_locked(struct proc *,int);
@@ -136,7 +141,11 @@ static void group_put(struct task_group *g)
 {
   int remaining=__atomic_sub_fetch(&g->ref,1,__ATOMIC_ACQ_REL);
   if(remaining<0)panic("group reference");
-  if(!remaining)kfree(g);
+  if(!remaining) {
+    if(g->alarm_armed || g->alarm_next || g->alarm_interval)
+      panic("freeing group with interval timer");
+    kfree(g);
+  }
 }
 static struct task_group *
 group_alloc_single(int tgid)
@@ -144,6 +153,8 @@ group_alloc_single(int tgid)
   struct task_group *g=(struct task_group *)kalloc();
   if(g) {
     memset(g,0,sizeof(*g));g->ref=1;g->tgid=tgid;g->epoch=1;
+    g->pgid=g->sid=tgid;
+    g->stack_cur=g->stack_max=(uint64)LINUX_USERSTACK*PGSIZE;
     initlock(&g->sig_lock,"group signals");
   }
   return g;
@@ -154,6 +165,22 @@ int proc_parent_tgid(struct proc *p)
 {
   acquire(&wait_lock);int id=parent_tgid_locked(p);release(&wait_lock);return id;
 }
+int
+proc_new_session(void)
+{
+  struct task_group *g = myproc()->group;
+  acquire(&wait_lock);
+  // No setpgid or PID reuse: every created PGID equals its leader TGID.
+  // Thus another live process group cannot have this task group's TGID.
+  int result = -1; // EPERM for an existing process-group leader.
+  if (g->pgid != g->tgid) {
+    result = g->tgid;
+    g->pgid = g->sid = result;
+  }
+  release(&wait_lock);
+  return result;
+}
+
 struct proc *
 proc_parent_anchor_locked(struct proc *p)
 {
@@ -194,7 +221,7 @@ proc_signal_discard_locked(struct task_group *g,uint64 mask)
     release(&p->lock);
   }
 }
-static void group_kick(void)
+void proc_group_kick(void)
 {
   uint here=cpuid();
   for(uint i=0;i<boot_info.cpu_count;i++)if(i!=here)arch_cpu_kick(i);
@@ -202,6 +229,7 @@ static void group_kick(void)
 static void
 group_exit_request_locked(struct task_group *g,int status,int fatal)
 {
+  linux_itimer_cancel_locked(g);
   if(!g->exit_kind) {g->exit_kind=1;g->exit_status=status;g->fatal_signum=fatal;}
   if(g->phase!=GROUP_EXEC_COMMIT)g->phase=GROUP_EXITING;
   g->epoch++;
@@ -220,7 +248,7 @@ proc_exit_group(int status,int fatal)
 {
   struct proc *p=myproc();
   acquire(&wait_lock);group_exit_request_locked(p->group,status,fatal);release(&wait_lock);
-  group_kick();kexit(status);__builtin_unreachable();
+  proc_group_kick();kexit(status);__builtin_unreachable();
 }
 // Called only after a syscall/trap has released its resource locks. Merely
 // being SLEEPING inside filesystem I/O is not a safe exec parking point.
@@ -270,7 +298,7 @@ proc_group_exec_prepare(struct proc *p)
     }
     release(&q->lock);
   }
-  group_kick();
+  proc_group_kick();
   for(;;) {
     if(g->phase!=GROUP_EXEC_PREPARE || p->killed) {release(&wait_lock);return -4;}
     int ready=!g->preparing && !g->draining;
@@ -324,7 +352,7 @@ proc_group_exec_commit(struct proc *p)
     }
     release(&q->lock);
   }
-  group_kick();
+  proc_group_kick();
   while(g->live!=1 || g->preparing || g->draining) {
     sleep_prepare(g);release(&wait_lock);sleep();acquire(&wait_lock);
   }
@@ -555,6 +583,7 @@ found:
     release(&p->lock);
     return 0;
   }
+  __atomic_add_fetch(&occupied_slots,1,__ATOMIC_RELEASE);
   *error = -12; // All remaining failures allocate task-owned resources.
   p->group = group_alloc_single(proc_tid(p));
   if (!p->group) {
@@ -570,6 +599,7 @@ found:
   memset(&p->wait_restart,0,sizeof(p->wait_restart));
   p->syscall_abi = ABI_XV6;
   p->set_child_tid = p->clear_child_tid = 0;
+  p->robust_head = 0;
   if (linux_signal_proc_init(p) < 0) {
     freeproc(p);
     release(&p->lock);
@@ -606,7 +636,7 @@ found:
   }
   memset(p->trapframe,0,sizeof(*p->trapframe));
 
-  p->mm = (struct mm_context *)kalloc();
+  p->mm = mm_alloc();
   if (p->mm == 0) {
     freeproc(p);
     release(&p->lock);
@@ -674,6 +704,7 @@ task_release_context(struct proc *p)
 static void
 freeproc(struct proc *p)
 {
+  int occupied=p->task_cookie!=0;
   task_release_context(p);
   if (p->group) group_put(p->group);
   p->group = 0;
@@ -684,6 +715,8 @@ freeproc(struct proc *p)
   p->killed = 0;
   p->xstate = 0;
   p->state = UNUSED;
+  if(occupied && !__atomic_fetch_sub(&occupied_slots,1,__ATOMIC_RELEASE))
+    panic("task slot underflow");
 }
 
 // Create a user page table for a given process, with no user memory,
@@ -819,7 +852,11 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
   }
   if(flags&LINUX_CLONE_THREAD) {
     group_put(np->group);np->group=src;group_get(src);
-  } else np->group->preparing++;
+  } else {
+    np->group->pgid=src->pgid;np->group->sid=src->sid;
+    np->group->stack_cur=src->stack_cur;np->group->stack_max=src->stack_max;
+    np->group->preparing++;
+  }
   src->preparing++;group_get(src);
   np->clone_source=src;np->clone_epoch=src->epoch;np->constructing=1;
   release(&np->lock);release(&wait_lock);
@@ -889,6 +926,9 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
     copyout(p->mm->root,p->mm->sz,parent_tid,(char *)&id,sizeof(id));
   np->state=RUNNABLE;
   release(&np->lock);wakeup(src);group_put(src);release(&wait_lock);
+  // New pthreads get a scheduling turn once construction/publication and all
+  // kernel locks are complete. No user lock is assumed to have been released.
+  if(flags&LINUX_CLONE_THREAD)yield();
   return id;
 vm_fail:
   mm_user_resume(p->mm);mm_vm_unlock(p->mm);
@@ -970,6 +1010,49 @@ linux_clear_child_tid(struct proc *p)
   }
 }
 
+uint64
+sys_linux_set_robust_list(void)
+{
+  uint64 head, length;
+  argaddr(0, &head); argaddr(1, &length);
+  if (length != 24) return -22;
+  struct proc *p = myproc();
+  // Linux registers the pointer without dereferencing it; NULL unregisters.
+  acquire(&p->lock);
+  p->robust_head = head;
+  release(&p->lock);
+  return 0;
+}
+
+uint64
+sys_linux_get_robust_list(void)
+{
+  int tid;
+  uint64 headaddr, lenaddr, head = 0, length = 24;
+  argint(0, &tid); argaddr(1, &headaddr); argaddr(2, &lenaddr);
+  struct proc *p = myproc();
+  int found = 0;
+  // All tasks currently run with the same real/effective uid 0. There is no
+  // credential transition; the ptrace uid/root access check therefore permits
+  // every existing task, including a different group. Only copy scalar state.
+  for (struct proc *q = proc; q < proc + NPROC; q++) {
+    acquire(&q->lock);
+    if (q->state != UNUSED && q->state != USED &&
+        (tid ? q->pid == tid : q == p)) {
+      head = q->robust_head;
+      found = 1;
+    }
+    release(&q->lock);
+    if (found) break;
+  }
+  if (!found) return -3;
+  // Match Linux's output order; an EFAULT can leave the length copied out.
+  if (copyout(p->mm->root, p->mm->sz, lenaddr, (char *)&length, sizeof(length)) ||
+      copyout(p->mm->root, p->mm->sz, headaddr, (char *)&head, sizeof(head)))
+    return -14;
+  return 0;
+}
+
 void
 kexit(int status)
 {
@@ -980,11 +1063,13 @@ kexit(int status)
   if(p->exiting || !g->live)panic("duplicate task exit");
   p->exiting=1;p->exec_parked=0;g->live--;g->draining++;
   int last_group=!g->live;
+  if(last_group)linux_itimer_cancel_locked(g);
   if(p->group_stopped) {p->group_stopped=0;if(g->stopped)g->stopped--;}
   if(!g->exit_kind && !g->live) {g->exit_status=status;g->phase=GROUP_EXITING;g->epoch++;}
   release(&p->lock);wakeup(g);release(&wait_lock);
 
   p->set_child_tid=0;
+  linux_robust_exit(p, proc_tid(p));
   linux_clear_child_tid(p);
   if(mm_live_put(p->mm)) {
     if(linux_mmap_clear(p,1)<0) {
@@ -1128,7 +1213,7 @@ linux_proc_stop(struct proc *p,int sig)
       q->exec_interrupt=1;
     release(&q->lock);
   }
-  proc_group_wake_locked(g);group_kick();
+  proc_group_wake_locked(g);proc_group_kick();
   group_stop_current_locked(p,sig);
 }
 static struct proc *
@@ -1138,6 +1223,22 @@ group_live_task_locked(struct task_group *g)
     if(p->group==g && p->state!=UNUSED && p->state!=USED && p->state!=ZOMBIE && !p->exiting)
       return p;
   return 0;
+}
+
+int
+proc_group_alarm_locked(struct task_group *g)
+{
+  struct proc *target = group_live_task_locked(g);
+  if (!target) return 0;
+  acquire(&target->lock);
+  int error = linux_signal_group_queue_locked(target, LINUX_SIGALRM, 0, LINUX_SI_KERNEL, 0);
+  acquire(&g->sig_lock);
+  int pending = !!(g->pending & (1UL << (LINUX_SIGALRM - 1)));
+  release(&g->sig_lock);
+  release(&target->lock);
+  if (error || !pending) return 0;
+  proc_group_wake_locked(g);
+  return 1;
 }
 static int
 group_continue_locked(struct task_group *g)
@@ -1179,7 +1280,7 @@ linux_kill(int pid,int sig)
   if(!sig || !target) {release(&wait_lock);return 0;}
   if(sig==LINUX_SIGKILL) {
     if(g==initproc->group) {release(&wait_lock);return -1;}
-    group_exit_request_locked(g,-1,sig);release(&wait_lock);group_kick();return 0;
+    group_exit_request_locked(g,-1,sig);release(&wait_lock);proc_group_kick();return 0;
   }
   if(sig>=19 && sig<=22) {
     acquire(&target->lock);int error=linux_signal_can_queue_locked(target,sig);release(&target->lock);
@@ -1192,13 +1293,13 @@ linux_kill(int pid,int sig)
   release(&target->lock);
   proc_group_wake_locked(g);
   if(resumed)linux_signal_notify_parent(target,LINUX_CLD_CONTINUED,LINUX_SIGCONT);
-  release(&wait_lock);group_kick();return result;
+  release(&wait_lock);proc_group_kick();return result;
 }
 int
 linux_tkill(int tgid,int tid,int sig)
 {
   if(tgid<0 || tid<=0 || sig<0 || sig>LINUX_NSIG)return -22;
-  if(sig>=32)return -95;
+  if(sig>LINUX_INTERNAL_SIGNAL_MAX)return -95;
   acquire(&wait_lock);
   struct proc *target=0;
   for(struct proc *p=proc;p<proc+NPROC;p++) {
@@ -1211,7 +1312,7 @@ linux_tkill(int tgid,int tid,int sig)
   struct task_group *g=target->group;
   if(sig==LINUX_SIGKILL) {
     if(g==initproc->group) {release(&wait_lock);return -1;}
-    group_exit_request_locked(g,-1,sig);release(&wait_lock);group_kick();return 0;
+    group_exit_request_locked(g,-1,sig);release(&wait_lock);proc_group_kick();return 0;
   }
   if(sig>=19 && sig<=22) {
     acquire(&target->lock);int error=linux_signal_can_queue_locked(target,sig);release(&target->lock);
@@ -1223,7 +1324,7 @@ linux_tkill(int tgid,int tid,int sig)
   int result=sig?linux_signal_queue_locked(target,sig,proc_tgid(myproc()),-6,0):0;
   release(&target->lock);
   if(resumed)linux_signal_notify_parent(target,LINUX_CLD_CONTINUED,LINUX_SIGCONT);
-  release(&wait_lock);group_kick();return result;
+  release(&wait_lock);proc_group_kick();return result;
 }
 
 // Per-CPU process scheduler.
@@ -1455,7 +1556,7 @@ kkill(int pid)
   if(g==initproc->group) {release(&wait_lock);return -1;}
   if(g && g->live)group_exit_request_locked(g,-1,0);
   release(&wait_lock);
-  if(g)group_kick();
+  if(g)proc_group_kick();
   return g?0:-1;
 }
 
@@ -1558,6 +1659,7 @@ linux_process_info(int pid,struct linux_process_info *out)
     if(!p)p=g->anchor;
     acquire(&p->lock);memset(out,0,sizeof(*out));
     out->pid=g->tgid;out->ppid=parent_tgid_locked(p);
+    out->pgid=g->pgid;out->sid=g->sid;
     out->num_threads=g->zombie?1:g->live;
     out->state=g->zombie?'Z':g->live && g->stopped==g->live?'T':p->state==SLEEPING?'S':'R';
     safestrcpy(out->name,p->name,sizeof(out->name));
@@ -1658,6 +1760,21 @@ int linux_mount_cwd_busy(struct linux_mount *m,const struct fat16_node *node)
     release(&p->lock);if(found)break;
   }
   return found;
+}
+int linux_cwd_under(const char *path)
+{
+  uint n=strlen(path);int busy=0;
+  for(struct proc *p=proc;p<proc+NPROC;p++) {
+    acquire(&p->lock);
+    if(p->state!=UNUSED && p->state!=USED && p->fs) {
+      acquire(&p->fs->lock);
+      busy=!p->fs->linux_cwd_valid || (!strncmp(p->fs->linux_cwd,path,n) &&
+            (!p->fs->linux_cwd[n] || p->fs->linux_cwd[n]=='/'));
+      release(&p->fs->lock);
+    }
+    release(&p->lock);if(busy)break;
+  }
+  return busy;
 }
 int linux_native_cwd_busy(const char *path)
 {

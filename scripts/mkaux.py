@@ -17,17 +17,23 @@ import tempfile
 SECTOR = 512
 NATIVE_START, NATIVE_SECTORS = 2048, 4000
 FAT_START, FAT_SECTORS = 6144, 65536
-DISK_SECTORS = FAT_START + FAT_SECTORS
+EXT4_START, EXT4_SECTORS = FAT_START + FAT_SECTORS, 262144
+DISK_SECTORS = EXT4_START + EXT4_SECTORS
+EXT4_ARGS = ['-q', '-F', '-b', '4096', '-I', '256', '-m', '0',
+             '-U', '57485533-0000-4000-8000-000000000003',
+             '-O', '^has_journal,^ext_attr,^resize_inode,^dir_index,^64bit,^flex_bg,^huge_file,^dir_nlink,^metadata_csum',
+             '-E', 'lazy_itable_init=0']
 FAT_ARGS = ['-F', '16', '-S', '512', '-s', '4', '-R', '1', '-r', '512',
             '-f', '2', '-a', '-h', str(FAT_START), '--invariant',
             '-i', '57485532', '-n', 'WHU_FAT16']
 
 
 def tool_id():
-    program = shutil.which('mkfs.fat')
-    if not program:
-        raise RuntimeError('mkfs.fat is required in the fixed Docker build image')
-    return hashlib.sha256(Path(program).read_bytes()).hexdigest()
+    tools = [shutil.which(name) for name in ('mkfs.fat', 'mkfs.ext4')]
+    if not all(tools):
+        raise RuntimeError('mkfs.fat and mkfs.ext4 are required in the fixed Docker build image')
+    return hashlib.sha256(''.join(hashlib.sha256(Path(p).read_bytes()).hexdigest()
+                                  for p in tools).encode()).hexdigest()
 
 
 def native_header(stream, offset):
@@ -58,12 +64,13 @@ def inspect(path):
         parts = []
         for index, (kind, start, sectors) in enumerate(
                 ((0x7f, NATIVE_START, NATIVE_SECTORS),
-                 (0x0e, FAT_START, FAT_SECTORS))):
+                 (0x0e, FAT_START, FAT_SECTORS),
+                 (0x83, EXT4_START, EXT4_SECTORS))):
             entry = struct.unpack_from('<B3sB3sII', mbr, 446 + index*16)
             if entry[0] or entry[2:] != (kind, b'\xfe\xff\xff', start, sectors):
                 raise ValueError('unexpected auxiliary partition layout')
             parts.append(dict(minor=index+1, type=kind, start_lba=start, sectors=sectors))
-        if any(mbr[478:510]) or Path(path).stat().st_size != DISK_SECTORS*SECTOR:
+        if any(mbr[494:510]) or Path(path).stat().st_size != DISK_SECTORS*SECTOR:
             raise ValueError('unexpected auxiliary size or extra partition')
         native = native_header(stream, NATIVE_START*SECTOR)
         stream.seek(FAT_START*SECTOR)
@@ -80,6 +87,14 @@ def inspect(path):
             raise ValueError('not a FAT16 filesystem')
         if (clusters+2)*2 > fat_sectors*bps:
             raise ValueError('FAT cannot address data clusters')
+        stream.seek(EXT4_START*SECTOR+1024)
+        sb=stream.read(1024)
+        compat,incompat,ro=struct.unpack_from('<III',sb,92)
+        blocks,log_block=struct.unpack_from('<I',sb,4)[0],struct.unpack_from('<I',sb,24)[0]
+        if (struct.unpack_from('<H',sb,56)[0]!=0xef53 or log_block!=2 or
+                blocks*4096!=EXT4_SECTORS*SECTOR or compat or incompat&~0x42 or ro&~0x43 or
+                struct.unpack_from('<H',sb,58)[0]!=1 or struct.unpack_from('<I',sb,232)[0]):
+            raise ValueError('ext4 geometry/features/state outside writable admission')
     return dict(bytes=DISK_SECTORS*SECTOR, sector_size=SECTOR, partitions=parts,
                 native_magic=hex(native[0]), native_blocks=native[1],
                 fat=dict(variant=16, sectors_per_cluster=spc, clusters=clusters,
@@ -96,21 +111,26 @@ def build(native, output):
         raise FileExistsError(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='aux-build-', dir=output.parent) as temporary:
-        fat, combined = Path(temporary)/'fat.img', Path(temporary)/'combined.img'
+        fat, ext4, combined = (Path(temporary)/name for name in ('fat.img','ext4.img','combined.img'))
         with fat.open('xb') as stream:
             stream.truncate(FAT_SECTORS*SECTOR)
         subprocess.run(['mkfs.fat', *FAT_ARGS, str(fat)], check=True)
         subprocess.run(['fsck.fat', '-n', str(fat)], check=True)
+        with ext4.open('xb') as stream:
+            stream.truncate(EXT4_SECTORS*SECTOR)
+        subprocess.run(['mkfs.ext4', *EXT4_ARGS, str(ext4)], check=True)
+        subprocess.run(['e2fsck', '-fn', str(ext4)], check=True)
         mbr = bytearray(SECTOR)
         for index, (kind, start, sectors) in enumerate(
-                ((0x7f,NATIVE_START,NATIVE_SECTORS),(0x0e,FAT_START,FAT_SECTORS))):
+                ((0x7f,NATIVE_START,NATIVE_SECTORS),(0x0e,FAT_START,FAT_SECTORS),
+                 (0x83,EXT4_START,EXT4_SECTORS))):
             struct.pack_into('<B3sB3sII',mbr,446+index*16,
                              0,b'\xfe\xff\xff',kind,b'\xfe\xff\xff',start,sectors)
         mbr[510:] = b'\x55\xaa'
         with combined.open('xb') as stream:
             stream.truncate(DISK_SECTORS*SECTOR)
             stream.seek(0); stream.write(mbr)
-            for source, start in ((native,NATIVE_START),(fat,FAT_START)):
+            for source, start in ((native,NATIVE_START),(fat,FAT_START),(ext4,EXT4_START)):
                 stream.seek(start*SECTOR)
                 with source.open('rb') as partition:
                     shutil.copyfileobj(partition, stream)

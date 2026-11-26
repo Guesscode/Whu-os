@@ -11,6 +11,20 @@
 #include "boot/boot.h"
 #include "linux_system.h"
 #include "virtio_ro.h"
+#include "disk.h"
+#include "linux_mount.h"
+
+uint64 sys_linux_sync(void)
+{
+  int result=linux_mmap_sync_all();
+  log_sync();
+  int rc=ext4_rw_sync_all();if(!result)result=rc;
+  // FAT has no delayed metadata cache. The common device flush also covers
+  // its completed writes and the native journal's completed transactions.
+  rc=linux_block_sync(DISK_FAT);if(rc==-19)rc=disk_flush(DISK_NATIVE);
+  if(!result)result=rc;
+  return result;
+}
 
 struct text_buffer {
   char *data;
@@ -125,6 +139,9 @@ linux_proc_exe_copy(struct file *out, int pid)
   else if (source->type == FD_EXT4) {
     out->ext4_volume = source->ext4_volume;
     out->ext4_inode = source->ext4_inode;
+  } else if(source->type==FD_EXT4_RW) {
+    out->rw_handle=source->rw_handle;out->rw_stat=source->rw_stat;
+    ext4_rw_get(out);
   } else { fileclose(source); return -95; }
   out->readable = 1; out->writable = 0; out->off = 0;
   if (filegetpath(source, out->linux_path)) out->linux_path[0] = 0;
@@ -160,6 +177,10 @@ linux_proc_readlink(int kind, int pid, char *out, uint capacity)
         memmove(target + length, " (deleted)", 10);
         length += 10;
       }
+    } else if(source->type==FD_EXT4_RW) {
+      struct ext4_rw_stat st;rc=ext4_rw_stat(source,&st);
+      if(rc){fileclose(source);return rc;}
+      if(!st.nlink){memmove(target+length," (deleted)",10);length+=10;}
     }
     fileclose(source);
   } else return -22;
@@ -240,11 +261,12 @@ proc_stat_text(char *data, const struct linux_process_info *p)
   text_string(&b, p->name);
   text_string(&b, ") ");
   text_char(&b, p->state);
-  // The supported stat record ends at field 24 (RSS). There is no process
-  // group/session/controlling-tty or fault-accounting model; those fields are
-  // zero. A task has one thread and fixed default scheduling priority/nice.
+  // Record ends at field 24. No controlling tty or fault accounting;
+  // process group/session identities come from the actual task group.
   uint64 fields[21] = {0}; // fields 4 through 24
   fields[0] = p->ppid;
+  fields[1] = p->pgid;
+  fields[2] = p->sid;
   fields[10] = p->user_ticks * 10; // native 10 Hz ticks -> Linux USER_HZ 100
   fields[11] = p->system_ticks * 10;
   fields[12] = p->child_user_ticks * 10;
@@ -466,20 +488,27 @@ sys_linux_prlimit64(void)
   uint resource = (uint)raw_resource;
   if (resource >= 16 || pid < 0) return -22;
   struct proc *p = myproc();
-  // Self-only: no cross-task credential/capability model. STACK remains the
-  // read-only fixed exec policy; NOFILE is enforced at descriptor allocation.
-  if ((pid && pid != proc_tgid(p)) || (resource != 3 && resource != 7) ||
-      (resource == 3 && newaddr)) return -95;
-  // The standard Linux exec stack is fixed at this cap with a guard and no
-  // automatic growth. Legacy private ELF stacks can be smaller. This query
-  // reports the policy, not allocated bytes or arbitrary mmap-backed stacks.
-  uint64 cap = (uint64)LINUX_USERSTACK * PGSIZE;
-  struct linux_rlimit64 limit = {cap, cap};
-  if (resource == 7) {
-    acquire(&p->files->lock);
-    limit = (struct linux_rlimit64){p->files->nofile_cur, p->files->nofile_max};
-    release(&p->files->lock);
+  // Self-only: no cross-task credential/capability model. Stack limits belong
+  // to the process group; they affect subsequent exec, not existing mappings.
+  if ((pid && pid != proc_tgid(p)) || (resource != 3 && resource != 7)) return -95;
+  struct linux_rlimit64 limit;
+  if(resource==3) {
+    struct linux_rlimit64 next;
+    if(newaddr && copyin(p->mm->root,p->mm->sz,(char *)&next,newaddr,sizeof(next))<0)return -14;
+    if(newaddr && next.current>next.maximum)return -22;
+    proc_signal_lock();
+    limit=(struct linux_rlimit64){p->group->stack_cur,p->group->stack_max};
+    int error=0;
+    if(newaddr && (next.maximum>limit.maximum || next.maximum>(uint64)LINUX_USERSTACK*PGSIZE))error=-1;
+    // copyout's PT-only path is safe under wait_lock. This keeps snapshot,
+    // old-value output and publication atomic against another group member.
+    if(!error && oldaddr && copyout(p->mm->root,p->mm->sz,oldaddr,(char *)&limit,sizeof(limit))<0)error=-14;
+    if(!error && newaddr){p->group->stack_cur=next.current;p->group->stack_max=next.maximum;}
+    proc_signal_unlock();return error;
   }
+  acquire(&p->files->lock);
+  limit = (struct linux_rlimit64){p->files->nofile_cur, p->files->nofile_max};
+  release(&p->files->lock);
   struct linux_rlimit64 requested;
   if (newaddr) {
     // Snapshot before output, including aliased input/output buffers. Validate
@@ -505,6 +534,26 @@ sys_linux_prlimit64(void)
   return 0;
 }
 
+int
+linux_random_read(int user, uint64 address, int count)
+{
+  if (count <= 0) return count < 0 ? -22 : 0;
+  uint n = count > 256 ? 256 : (uint)count;
+  uchar bytes[256];
+  int rc = user_random(bytes, n);
+  uint done = 0;
+  while (!rc && done < n) {
+    uint size = PGSIZE - (address + done) % PGSIZE;
+    if (size > n - done) size = n - done;
+    if (address + done < address ||
+        either_copyout(user, address + done, bytes + done, size) < 0) break;
+    done += size;
+  }
+  // All allocated blocks are consumed, including on a failed copy.
+  for (uint i = 0; i < sizeof(bytes); i++) ((volatile uchar *)bytes)[i] = 0;
+  return rc ? rc : done ? (int)done : -14;
+}
+
 uint64
 sys_linux_getrandom(void)
 {
@@ -513,26 +562,7 @@ sys_linux_getrandom(void)
   argaddr(0, &address); argaddr(1, &length); argint(2, &raw_flags);
   uint flags = (uint)raw_flags;
   if (flags & ~7U) return -22;
-  // GRND_RANDOM and GRND_INSECURE require policies this boot-seeded subset
-  // does not provide. Zero length still validates flags before returning.
   if (flags & 6U) return -95;
-  if (!length) return 0;
-  uint n = length > 256 ? 256 : (uint)length;
-  uchar bytes[256];
-  int rc = user_random(bytes, n);
-  struct proc *p = myproc();
-  uint done = 0;
-  while (!rc && done < n) {
-    uint count = PGSIZE - (address + done) % PGSIZE;
-    if (count > n - done) count = n - done;
-    if (address + done < address ||
-        copyout(p->mm->root, p->mm->sz, address + done,
-                  (char *)bytes + done, count) < 0) break;
-    done += count;
-  }
-  // Allocated blocks are consumed even when the user pointer fails. Wipe all
-  // temporary output before returning, and report only the copied prefix.
-  for (uint i = 0; i < sizeof(bytes); i++) ((volatile uchar *)bytes)[i] = 0;
-  if (rc) return rc == -11 && !(flags & 1U) ? -5 : rc;
-  return done ? (uint64)done : (uint64)-14;
+  int rc = linux_random_read(1, address, length > 256 ? 256 : (int)length);
+  return rc == -11 && !(flags & 1U) ? -5 : rc;
 }

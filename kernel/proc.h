@@ -38,6 +38,7 @@ enum group_phase { GROUP_RUNNING, GROUP_EXEC_PREPARE, GROUP_EXEC_COMMIT, GROUP_E
 // lock, ordered wait_lock -> task lock -> sig_lock -> sighand lock.
 struct task_group {
   int ref, tgid;
+  int pgid, sid; // wait_lock; inherited by fork, retained by exec
   enum group_phase phase;
   uint64 epoch, exec_owner_cookie;
   struct proc *anchor;
@@ -47,6 +48,12 @@ struct task_group {
   int exit_kind, exit_status, fatal_signum, zombie, notified;
   int stop_signum, stop_pending, continued_pending, stop_requested, stop_notified;
   uint64 start_clock, user_ticks, system_ticks, child_user_ticks, child_system_ticks;
+  uint64 stack_cur, stack_max; // RLIMIT_STACK, protected by wait_lock.
+  // ITIMER_REAL uses wait_lock. An expired periodic timer keeps its phase
+  // until the process dequeues SIGALRM and the timer can be queued again.
+  struct task_group *alarm_next;
+  uint64 alarm_deadline, alarm_interval;
+  int alarm_armed;
   struct spinlock sig_lock;
   uint64 pending;
   struct linux_signal_info info[LINUX_NSIG];
@@ -120,6 +127,7 @@ struct proc {
   enum syscall_abi syscall_abi; // 当前用户镜像的系统调用 ABI
   uint64 kstack;               // Virtual address of kernel stack
   uint64 set_child_tid, clear_child_tid; // Linux clone TID addresses; clear/wake pending
+  uint64 robust_head; // Per-task LP64 user list; p.lock protects registration/query.
   struct files_context *files;
   struct fs_context *fs;
   struct file *exe_file;      // Pinned executed object; independent of its pathname.
@@ -140,6 +148,8 @@ uint64 proc_trapframe_va(const struct proc *);
 void proc_user_checkpoint(void);
 struct proc *proc_parent_anchor_locked(struct proc *);
 void proc_group_wake_locked(struct task_group *);
+int proc_group_alarm_locked(struct task_group *);
+void proc_group_kick(void);
 void proc_signal_lock(void);
 void proc_signal_unlock(void);
 // Relationship lock held; no task/sighand/group-signal lock held by caller.
@@ -150,9 +160,11 @@ void proc_group_exec_abort(struct proc *);
 int proc_group_exec_commit(struct proc *);
 void proc_group_exec_finish(struct proc *);
 void proc_exit_group(int, int) __attribute__((noreturn));
+int proc_slots_pressure(void);
 int linux_tkill(int, int, int);
 // Acquires wait_lock; locked relationship readers must not call this helper.
 int proc_parent_tgid(struct proc *);
+int proc_new_session(void);
 
 // A descriptor lookup pins the open file while the caller may sleep.
 // The caller releases the returned reference with fileclose(). Closing a

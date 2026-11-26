@@ -51,9 +51,11 @@ basic 主要覆盖成功路径。映射读出字符串不证明全部 SHARED 写
 
 - Linux ABI、结构布局、fd/信号/错误码以[ABI 契约](syscall-abi.md)为准；普通fork仍复制地址空间，
   P2接通共享mm/files/fs/sighand、独立TLS、CLONE_THREAD及组生命周期，
-  同mm支持多CPU并行；futex已接通WAIT/WAKE及bitset初始切片，robust、取消和完整pthread仍待P3。验收状态另见测试表。
+  同mm支持多CPU并行；futex已接通WAIT/WAKE、bitset与最小REQUEUE，P3已补非PI robust和内部定向32/33。
+  源码构建的展开库已解除glibc动态取消缺库，但static/dynamic取消点仍有原运行库断言差异；
+  不能由接口存在推定完整pthread通过，最终验收见测试表E76。
 - ELF/auxv/AT_RANDOM、解释器与执行文件身份见[装载契约](linux-dynamic-elf.md)；
-  PRIVATE/SHARED、ext4 PRIVATE、FIXED、NONE 和 EOF 故障见[映射契约](linux-memory-mapping.md)。
+  原生PRIVATE/SHARED、ext4 PRIVATE及官方只读源的只读SHARED、FIXED、NONE和EOF故障见[映射契约](linux-memory-mapping.md)。
 - 原生名称分量上限 62 字节、路径缓冲 128 字节及磁盘格式见[名称契约](native-filenames.md)。
   自有 MBR/FAT16 资源和真实挂载边界见[挂载契约](mount-resources.md)。
 - 官方 ext4 软件只读，元数据校验尚不完整，仅支持可信测试镜像，见[只读契约](ext4-readonly.md)。

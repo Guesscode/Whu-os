@@ -1,24 +1,46 @@
 #ifndef WHU_LINUX_MMAP_H
 #define WHU_LINUX_MMAP_H
-#define LINUX_VMAS 32
+#define LINUX_VMAS 8192
+#define LINUX_VMA_CHUNK 64
+#define LINUX_VMA_PAGES (LINUX_VMAS / LINUX_VMA_CHUNK)
 #define LINUX_BRK_LIMIT (32ULL * 1024 * 1024)
 #define LINUX_MAP_LIMIT LINUX_BRK_LIMIT
+#define LINUX_RESERVE_LIMIT (128ULL * 1024 * 1024)
 #define LINUX_MAP_SHARED 1
 #define LINUX_MAP_PRIVATE 2
 #define LINUX_MAP_FIXED 0x10
 #define LINUX_MAP_ANONYMOUS 0x20
 #define LINUX_MAP_DENYWRITE 0x800 // ignored by Linux; it grants no write denial
+#define LINUX_MAP_NORESERVE 0x4000 // Advisory; allocation still fails honestly on fault/OOM.
+#define LINUX_MAP_STACK 0x20000 // Linux advisory no-op; not automatic stack growth.
 struct file;
+struct linux_shm_attachment;
+struct ext4_rw_mapping;
 struct proc;
 struct mm_context;
 struct inode;
+int linux_mmap_sync_all(void);
 struct linux_vma {
   uint64 start, end, offset;
   struct file *file;
   uint prot;
-  uint flags:31, discarded:1; // Sticky anonymous-DONTNEED hole eligibility.
+  uint flags:31, discarded:1; // Anonymous demand-zero holes: DONTNEED or PROT_NONE reservation.
+  struct linux_shm_attachment *shm; // SysV attachment, independent of an OFD.
+  struct ext4_rw_mapping *rw_mapping; // Original PRIVATE source range pin.
 };
-_Static_assert(sizeof(struct linux_vma) == 40, "VMA stack snapshots stay bounded");
+_Static_assert(sizeof(struct linux_vma) == 56, "VMA layout stays bounded");
+// Tables use independent order-0 pages; no physical contiguity is required.
+struct linux_vma_table {
+  struct linux_vma *page[LINUX_VMA_PAGES];
+  uint count, pages; // Sorted, compact intervals; unused capacity owns no references.
+};
+static inline struct linux_vma *
+linux_vma_at(const struct linux_vma_table *table, int slot)
+{ return &table->page[slot / LINUX_VMA_CHUNK][slot % LINUX_VMA_CHUNK]; }
+int linux_vma_table_alloc(struct linux_vma_table *, uint);
+void linux_vma_table_free(struct linux_vma_table *);
+void linux_vma_table_zero(struct linux_vma_table *);
+
 uint64 linux_mmap_base(struct proc *);
 uint64 linux_mmap(struct proc *, uint64, uint64, uint64, uint64, uint64, uint64);
 int linux_munmap(struct proc *, uint64, uint64);

@@ -8,8 +8,11 @@ TLS及G1单成员组与稳定身份的已验收基线见[状态表E68](official-
 G2—G6现已完成多成员线程组、组exec及共享mm并行的实现与约定回归，见[状态表E69](official-test-status.md)；
 PR #8已交付初始futex及最小REQUEUE3/131切片；C250出现的条件变量回退已在D修复，
 D完成专项与完整平台约定验收，结果/限制统一见[测试表E73](official-test-status.md)。
-完整pthread同步仍需robust及内部取消信号，
-未支持的组合保持明确错误。初始切片的当前契约见[ABI](syscall-abi.md#futex-初始切片)。
+P3已实现非PI robust及libc内部定向32/33；E75扩展64项VMA并修复只读盘等待的调度延迟。
+E76增加源码构建的用户态展开资源，完整平台792/868，较E75零旧PASS回退、4增益；
+2026-11-19已批准分开交付，P3内核功能子阶段完成；每架构static/dynamic取消点仍FAIL，
+原库符合性及P3原身份总门槛继续未满足。不能仅凭接口存在或子阶段完成推定完整pthread通过。
+当前契约见[ABI](syscall-abi.md#futex-初始切片)，最终规定回归见[测试表E76](official-test-status.md)。
 
 ## 1. 共享资源、线程组与 clone
 
@@ -103,8 +106,8 @@ PARENT_SETTID、SYSVSEM、DETACHED；syscall 表没有98/99/100/130/131，getpid
 对应实现见 [clone 分派](../../kernel/sysproc.c)、[task 生命周期](../../kernel/proc.c)、
 [syscall 表](../../kernel/syscall.c)和[信号路径](../../kernel/linux_signal.c)。
 G1后已有独立TGID/TID；P2进一步补齐THREAD组合、组退出/exec、清TID及普通130/131。
-PR #8再接入98的WAIT/WAKE/BITSET及clear-TID唤醒；99/100、REQUEUE和内部32/33
-仍属后续P3，不能把历史缺口整表写成当前缺口。
+PR #8再接入98的WAIT/WAKE/BITSET及clear-TID唤醒，并经D候选补最小REQUEUE；
+本批继续实现99/100及内部定向32/33，不能把G0历史缺口整表写成当前缺口。
 
 资源与工具缺口单列：原盘已核对的 `/glibc`、`/glibc/lib` 和默认库搜索目录没有
 提供 libgcc_s.so.1，glibc dynamic 的取消参考因此 abort，不能用其 SIGABRT(6)
@@ -215,7 +218,11 @@ D250已按授权实现最小REQUEUE3/131，并通过双架构1/4CPU公共探针�
 原5秒及官方盘SHA保持，正式结果和剩余失败见[测试表E73](official-test-status.md)。
 REQUEUE按a3低32位整数、负count先EINVAL、0/0验证key、wake+move计总数及same-key合同，
 仅转移当前key/pin，保留原WAIT节点/参数/期限；详细现状见ABI。
-以下robust及取消仍为待审阅后续目标，不能据小范围REQUEUE批准将整节标完成。
+robust及内部取消已按审阅后的P3.2—P3.4方案实现：99/100、退出CAS/链与pending清理、
+libc定向32/33已有专项和原消费者证据。E74/E75为历史；E76完整平台792/868，
+原TLS及dynamic取消/退出取消双架构通过。glibc统一使用随launcher离线构建的真实C展开库，
+安装及借用/清理合同见[提交契约](platform-submission.md)；不复制工具链二进制或修改官方盘。
+每架构static/dynamic取消点仍在原非阻塞join断言FAIL，原ELF Linux参考同样复现；不能标完整P3验收完成。
 
 - `futex(98)` 按1.1节原调用分片实现 WAIT/WAKE、WAIT_BITSET 和 REQUEUE，
   逐项处理 PRIVATE、REALTIME、NULL timeout 与 MATCH_ANY；不是只实现WAIT/WAKE即完成。
@@ -271,6 +278,23 @@ EOPNOTSUPP。只读 ext4 没有可写脏数据，fsync 返回成功。后端范�
 exe、VMA 和进行中 I/O，完成真实同步后撤销路由；失败保留可诊断状态。
 可写 mmap/exec 在文件锁、写入互斥、脏页与 EOF 规则验收前不开放。
 
+P4公共适配已完成guest专项及本批完整平台回归；各源码快照、专项与平台状态分别记账：
+
+- `ext4_rw.c`调用已交付B接口，不改后端或固定上游。普通文件IO只接受内核缓冲；
+  native文件也改由公共层完成逐页用户复制，再调用readi/writei的内核缓冲分支。
+- p3从LBA71680开始，262144个512B扇区，即128MiB；p1/p2范围及两设备角色保持。
+  新内核仍可读取旧两分区盘，缺p3时返回无设备。格式化参数和特性由mkaux与B准入双重检查。
+- 库运行时使用独立size_t符号与有界堆，递归睡眠锁由task cookie识别拥有者。
+  正常打开、元数据临时引用和cwd阻止卸载；已覆盖路径的缺失/失败不得回退到native/lower。
+- raw写与挂载租约在块层同一IO锁下互斥，挂载前打开的raw fd也不能写活跃p3。
+  初批只开放rw挂载，readonly/remount不支持；当时exec/mmap明确EOPNOTSUPP；后续iozone已接exec pin/PRIVATE与EOF洞，验收见[iozone计划](../plans/iozone-public-integration.md)，SHARED仍拒绝。
+  PR13文件整合已接真实symlink创建/删除、最终链接lstat和readlink，后端直接读取inode元数据；
+  公共路径解析器处理相对/绝对目标及循环，unlink/rename操作最终链接自身，已有名字创建EEXIST。
+  长目标创建失败回收目录项/inode并平衡写回状态，具体边界与验收见[挂载契约](mount-resources.md)
+  和[文件整合计划](../plans/iozone-public-integration.md#9-pr13文件部分整合2026-11-23已批准)。
+- close的最后释放错误返回给Linux close；sync和unmount保留真实后端/FLUSH错误。
+  未完全卸载/注销时保留租约及故障路由，不把失败当成功后暴露下层名称。
+
 验收：私有镜像 4 MiB 文件与两份 8000 KiB 文件并存且逐字节可核对；
 长名称、目录、链接、rename、截断、空间耗尽、I/O 故障、卸载、重启与双架构
 真实 virtio 适配。宿主后端测试不等于 guest 集成通过。
@@ -286,3 +310,38 @@ libcbench 可在当前文件系统下先运行以定位非 FS 缺口；iozone/lm
 TCP listen/connect/accept/收发/关闭、NONBLOCK、poll、信号和资源耗尽必须
 真实工作。首批不承诺外部网络、路由或完整 socket API；具体调用按原
 functional/socket 程序取证后写入其独立规格。
+
+<a id="b-的网络与文件后端待-a-接入项"></a>
+<a id="loopback-network-contract"></a>
+
+## IPv4回环公共接口（NET1/NET2验证中）
+
+当前接线来源为[网络后端PR #15](https://github.com/sevailen/Whu-os/pull/15)的
+`7a15359ba7c7433c272ae2329f13b9d527a7f027`；仅取网络后端、设备和必要消费者，
+未整体覆盖参考集成快照的文件系统或pselect实现。完整范围与进度见[网络计划](../plans/loopback-network-public-integration.md)。
+
+- `FD_SOCKET`的端点归OFD所有。成功安装fd才移交file引用，失败路径回收未发布端点；
+  dup、fork、共享fd表沿既有引用合同，阻塞IO临时pin，最后close在file表锁外进入后端回收。
+- 文件层接标量/向量IO、poll、stat与空路径元数据。零长度UDP写仍发布真实数据报；
+  socket inode在OFD存活时稳定，元数据句柄只保存inode值，不保存已释放端点指针。
+  seek返回ESPIPE，同步/定位IO沿非文件错误合同。CLOEXEC按槽管理、NONBLOCK按OFD共享。
+- 198、200—210、242分发13个asm-generic入口。UDP/TCP仅支持本机127/8和ANY绑定，
+  外部地址、AF_UNIX、外部网卡与完整socket API不在范围。单TCP方向最多64KiB，
+  UDP最多32包且256KiB；队满允许丢报，统计不冒充物理网络拥塞或重传。
+- 网络锁保护端点注册、队列和peer链接。睡眠释放该锁，syscall重入前释放临时OFD及向量页；
+  首次阻塞保存有限/无限等待策略，内部exec暂停保留原期限，失败exec不重置超时。
+  已完成IO前缀先返回实际字节，真实信号按EINTR/原SA_RESTART合同处理，不重复提交前缀。
+- `linux_random_read(int user,uint64 address,int count)`复用既有DTB种子的公共随机域，
+  每次后端读取至多256字节、逐页复制、错误保留已完成前缀并擦除临时输出；readv可逐段累计。278的flags与错误政策保持。
+  `/dev/urandom`只读，readv可由多个片段读取；Linux stat报告null 1:3、urandom 1:9，
+  不改变原生设备表槽号，不新增熵池或随机syscall。
+- `task_group`的PGID/SID受关系锁保护。普通fork继承、线程共享、exec保留；
+  setsid(157)拒绝现有组长，否则以真实TGID建立新身份，`/proc/PID/stat`字段5/6报告该值。
+  尚无setpgid、组等待/组kill、控制终端或完整job control，不以会话字段推定它们已具备。
+
+`linux_socktest`、`linux_devtest`、`linux_randomtest`、`linux_systemtest`与私有exec矩阵验证上述边界。
+原iperf使用独立私有guest、原盘只读、明确1CPU/1GiB画像；运行器不接默认提交入口。
+NET3已实现ITIMER_REAL及SA_INTERRUPT兼容，计时、周期、错误和线程组生命周期见
+[系统调用契约](syscall-abi.md#itimer_real)。netperf仍用独立运行器，原脚本结果见测试表。
+NET4的默认入口仍待审。
+正式原身份和断言成绩统一维护在[测试表](official-test-status.md)，源码接通不等于验收完成。

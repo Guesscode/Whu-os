@@ -39,9 +39,12 @@ void            exec_random_init(const uchar*);
 int             exec_random(uchar[16]);
 int             user_random(uchar*, uint);
 
+// sysfile.c: takes over the file reference only on successful installation.
+int             fdalloc_from(struct file*, int, int);
+
 // file.c
 struct file*    filealloc(void);
-void            fileclose(struct file*);
+int             fileclose(struct file*);
 struct file*    filedup(struct file*);
 void            fileinit(void);
 uint            filegetflags(struct file*);

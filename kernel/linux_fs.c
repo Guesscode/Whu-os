@@ -33,6 +33,7 @@ ext4_errno(int rc)
 static int
 lookup_raw(const char *path, int *type, char *target)
 {
+  int rw=ext4_rw_lookup(path,type,target);if(rw!=1)return rw;
   struct linux_mount *mount;struct fat16_node node;
   int fat=linux_fat_lookup(path,&mount,&node);
   if(fat!=1) {
@@ -213,6 +214,7 @@ linux_resolve_at_flags(int dirfd, const char *input, char *out, int follow_final
       removed = !f->ip->nlink;
       iunlock(f->ip);
     } else if(f->type==FD_FAT) directory=!!(f->fat_node.attr&FAT16_ATTR_DIRECTORY);
+    else if (f->type == FD_EXT4_RW) directory=(f->rw_stat.mode&0170000)==0040000;
     else if (f->type == FD_PROC) directory = f->special_kind==1 || f->special_kind==2;
     else if (f->type == FD_EXT4) directory = (f->ext4_inode.mode & 0170000) == 0040000;
     fileclose(f);

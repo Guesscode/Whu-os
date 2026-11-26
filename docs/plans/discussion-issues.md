@@ -187,7 +187,7 @@ D250已补最小REQUEUE3/131，并通过双架构1/4CPU公共probe、56场景/8�
 和原musl条件变量8身份窄测，随后完成完整入口/exec/平台约定验收；
 真实结果和剩余失败统一见[测试表E73](../spec/official-test-status.md)。
 robust、取消及完整bench/lwext4合作方案仍待审阅。当前没有完整pthread同步功能基线，不能因线程可创建就转入调度优化。
-后续分工与待审阅范围见[合作方案](next-stage-linux-compatibility.md)。
+后续分工与待审阅范围见[A/B 验收计划](team-validation-roadmap.md)。
 
 F7LY的`proc_manager.cc:2560`中clone经fork（`:2690`起）共享mm、fd/sighand等资源，
 在`:2599—2601`设置TLS；

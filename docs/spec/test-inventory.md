@@ -8,6 +8,40 @@
 12 组官方测试的内容、原理、内核能力要求及开发优先级见
 [官方测试要求分析](official-test-requirements.md)，其中包含 basic 32 项逐项说明。
 
+## 安装当前测试环境
+
+日常初赛回归使用 [oscomp/testsuits-for-oskernel 的固定提交](https://github.com/oscomp/testsuits-for-oskernel/tree/8b58dd16d26d30f7c74d48d5832d870d3051b703)（`pre-2025`）。lmbench 和 LTP 的原入口分别在源码的 `scripts/lmbench/` 和 `scripts/ltp/`。双架构测试盘来自同仓库的 [pre-20250615 发布页](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615)。上游默认分支 [final-2026](https://github.com/oscomp/testsuits-for-oskernel/tree/b5ec6ef8497e1818cbdec3b54bb722f036e57972) 对应 CAgent 和 BuildStorm 决赛题。
+
+在 Linux 项目根目录执行以下命令。首次需要 git、curl、xz、flock、GNU coreutils 和至少两张 4 GiB 原盘的空间。
+
+```sh
+bash scripts/boot/setup-test-environment.sh
+bash scripts/boot/docker-submission.sh
+```
+
+安装器固定源码提交，下载时核对压缩包和原盘的 SHA-256，两张盘均通过校验后才更新 `testsuits/current`。重复运行会就地核验已有输入。源码在 `testsuits/current/source/`，原盘在 `testsuits/current/images/`。多个工作树可以将 `WHU_TESTSUITS_DIR` 设为同一个绝对路径，安装和运行共用该目录。传入两个镜像路径仍可复现指定的历史输入。
+
+2026-11-23 迁移前的本机环境收在 `testsuits/archive/2026-11-23-before-upstream/`。其中 `resources/` 保留旧盘、原压缩包和 QEMU 构建记录，两个 `reference-judge*` 目录保留旧评分器及其版本，归档内的 README 指向原始运行日志。新旧原盘摘要相同，活动目录使用独立文件。源码、镜像与运行日志保存在本机，Git 维护安装脚本和版本记录。
+
+## 一次运行线上回执中的 11 组
+
+在项目根目录运行 `scripts/docker-run-plus.sh`，默认依次启动 RISC-V 和 LoongArch，各测 glibc 与 musl。原有提交入口负责 basic、BusyBox、Lua、libctest、libcbench 和 iozone。扩展入口另外运行 iPerf、Netperf 的独立提交候选，以及原盘的 cyclictest 和 lmbench 脚本。LTP 分组抽查 getpid01、getppid01、getuid01 和 getgid01，结果按用例记录，整套 LTP 得分留空。
+
+```sh
+scripts/docker-run-plus.sh --help
+SUBMISSION_QEMU_VOLUME=whu-qemu-9-2-1 PLUS_JUDGES="$PWD/testsuits/current/judges" scripts/docker-run-plus.sh
+scripts/docker-run-plus.sh riscv-qemu netperf
+```
+
+`SUBMISSION_QEMU_VOLUME` 可指向已安装的 QEMU 卷，省略时使用 Docker 镜像内的 QEMU。`PLUS_JUDGES` 可指向可信的本地 `judge_*.py` 目录。本机核分使用 oscomp/autotest-for-oskernel 的 `a8583923` 版本；另一台机器可省略该变量，保留串口与场景判定。每次输出独立放在 `logs/run/docker-plus-*/`，内有源码快照摘要、各架构的 `summary.json` 和原始日志。指定评分器时同时生成 `scores.json`。缺组、缺评分器、非有限测量和 LTP 抽样分别标记。独立脚本的每次运行默认限时 600 秒，可用 `PLUS_TIMEOUT` 调整。出现失败、超时或未核分的 lmbench 会返回非零；查看报告可区分原因。
+
+保留串口后，切换评分器版本无需再启动 QEMU。例如在项目根目录执行
+`python3 scripts/boot/plus_scores.py logs/run/<本轮目录>/riscv-qemu testsuits/current/judges`。
+输出包含每组的分数、各测试点的名称和得分，以及所用评分脚本的 SHA-256。
+同一入口也能读取 `docker-submission.sh` 生成的架构目录。
+
+`all` 和 `ltp` 会把完整的盘内 LTP 文件名清单写入各架构的 `image-cases.tsv`，该表也收录 basic、libctest 和 BusyBox。当前两张盘各有 2,840 个 glibc LTP 文件和 2,820 个 musl LTP 文件，实际执行的身份查询用例见 `summary.json`。
+
 ## 清单工具
 
 `scripts/inventory-image-cases.sh <镜像>` 使用 `debugfs` 只读提取 `/musl`、
@@ -21,15 +55,15 @@
 
 ```sh
 mkdir -p logs/run
-./scripts/basic-image-inventory.sh images/oscomp-preliminary-riscv64.img \
+./scripts/basic-image-inventory.sh testsuits/current/images/sdcard-rv.img \
   > logs/run/output_rv_basic_inventory.tsv
-./scripts/inventory-image-cases.sh images/oscomp-preliminary-riscv64.img \
+./scripts/inventory-image-cases.sh testsuits/current/images/sdcard-rv.img \
   > logs/run/output_rv_partial_inventory.tsv
 ```
 
 ## RISC-V 测试资源
 
-- 工作镜像：`images/oscomp-preliminary-riscv64.img`。
+- 工作镜像：`testsuits/current/images/sdcard-rv.img`。
 - 已核验 SHA-256：
   `95973543db6b84a9a5e70f30da466ce292867aff5b689fb14c88dc9406e378b8`。
 - `/musl`、`/glibc` 各含 32 项 basic；程序请求
@@ -43,8 +77,8 @@ mkdir -p logs/run
   已核验提交 `8b58dd16d26d30f7c74d48d5832d870d3051b703`。
 - 官方压缩包：
   <https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-la.img.xz>。
-- 工作副本：`images/oscomp-preliminary-loongarch64.img`。
-- 基线副本：`images/bak/oscomp-preliminary-loongarch64.img`。
+- 工作副本：`testsuits/current/images/sdcard-la.img`。
+- 迁移前的基线副本路径：`images/bak/oscomp-preliminary-loongarch64.img`。
 - 解压后大小：`4294967296` 字节（4 GiB）。
 
 ```text
@@ -60,12 +94,11 @@ oscomp-preliminary-loongarch64.img: 1aa79d03cf41e2a80ae4ed43771101c1e67ec8db41c3
 只读核验命令：
 
 ```sh
-sha256sum images/oscomp-preliminary-loongarch64.img \
-  images/bak/oscomp-preliminary-loongarch64.img
-e2fsck -fn images/oscomp-preliminary-loongarch64.img
-./scripts/basic-image-inventory.sh images/oscomp-preliminary-loongarch64.img \
+sha256sum testsuits/current/images/sdcard-la.img
+e2fsck -fn testsuits/current/images/sdcard-la.img
+./scripts/basic-image-inventory.sh testsuits/current/images/sdcard-la.img \
   > logs/run/output_la_basic_inventory.tsv
-./scripts/inventory-image-cases.sh images/oscomp-preliminary-loongarch64.img \
+./scripts/inventory-image-cases.sh testsuits/current/images/sdcard-la.img \
   > logs/run/output_la_partial_inventory.tsv
 ```
 
@@ -87,22 +120,22 @@ bash scripts/boot/docker-smoke.sh riscv-qemu --cpus 4 --bootargs boot.selftest=s
 bash scripts/boot/docker-smoke.sh loongarch-qemu --cpus 4 --bootargs boot.selftest=services
 
 # 官方 basic；追加 --shared 可检查同一单核客体中的连续执行
-bash scripts/boot/docker-basic.sh riscv-qemu images/oscomp-preliminary-riscv64.img
-bash scripts/boot/docker-basic.sh loongarch-qemu images/oscomp-preliminary-loongarch64.img
+bash scripts/boot/docker-basic.sh riscv-qemu testsuits/current/images/sdcard-rv.img
+bash scripts/boot/docker-basic.sh loongarch-qemu testsuits/current/images/sdcard-la.img
 
 # basic 的 mount/umount 四例专项；只看评分面证据，不要求挂载后访问挂点内文件
-bash scripts/xv6-mount-umount-test.sh images/oscomp-preliminary-riscv64.img
+bash scripts/xv6-mount-umount-test.sh testsuits/current/images/sdcard-rv.img
 
 # 原 BusyBox/Lua 脚本；另一架构使用对应 profile 和官方盘
-bash scripts/boot/docker-busybox.sh riscv-qemu images/oscomp-preliminary-riscv64.img
-bash scripts/boot/docker-lua.sh riscv-qemu images/oscomp-preliminary-riscv64.img
+bash scripts/boot/docker-busybox.sh riscv-qemu testsuits/current/images/sdcard-rv.img
+bash scripts/boot/docker-lua.sh riscv-qemu testsuits/current/images/sdcard-rv.img
 
 # 完整原 libctest：static107 + dynamic110，保留每项原 5 秒限制
-bash scripts/boot/docker-libctest.sh riscv-qemu images/oscomp-preliminary-riscv64.img --full
-bash scripts/boot/docker-libctest.sh loongarch-qemu images/oscomp-preliminary-loongarch64.img --full
+bash scripts/boot/docker-libctest.sh riscv-qemu testsuits/current/images/sdcard-rv.img --full
+bash scripts/boot/docker-libctest.sh loongarch-qemu testsuits/current/images/sdcard-la.img --full
 
 # 从源码构建导出，按提交磁盘顺序无输入串行执行并关机
-bash scripts/boot/docker-submission.sh images/oscomp-preliminary-riscv64.img images/oscomp-preliminary-loongarch64.img
+bash scripts/boot/docker-submission.sh
 ```
 
 `docker-libctest.sh` 不加 `--full` 仍只运行原清单中的 argv/clock_gettime/env/fdopen/string

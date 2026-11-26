@@ -7,6 +7,12 @@
 #include "linux_poll.h"
 #include "syscall.h"
 #include "defs.h"
+#include "futex.h"
+#include "linux_socket.h"
+#include "linux_itimer.h"
+
+extern uint64 sys_linux_set_robust_list(void);
+extern uint64 sys_linux_get_robust_list(void);
 
 // Fetch the uint64 at addr from the current process.
 int
@@ -129,6 +135,7 @@ extern uint64 sys_linux_statx(void);
 extern uint64 sys_linux_getdents64(void);
 extern uint64 sys_linux_brk(void);
 extern uint64 sys_linux_getppid(void);
+extern uint64 sys_linux_setsid(void);
 extern uint64 sys_linux_sched_yield(void);
 extern uint64 sys_linux_uname(void);
 extern uint64 sys_linux_mmap(void);
@@ -145,6 +152,7 @@ extern uint64 sys_linux_pwrite64(void);
 extern uint64 sys_linux_truncate(void);
 extern uint64 sys_linux_ftruncate(void);
 extern uint64 sys_linux_fsync(void);
+extern uint64 sys_linux_sync(void);
 extern uint64 sys_linux_gettimeofday(void);
 extern uint64 sys_linux_clock_gettime(void);
 extern uint64 sys_linux_nanosleep(void);
@@ -171,6 +179,10 @@ extern uint64 sys_linux_prlimit64(void);
 extern uint64 sys_linux_getrandom(void);
 extern uint64 sys_linux_statfs(void);
 extern uint64 sys_linux_fstatfs(void);
+extern uint64 sys_linux_shmget(void);
+extern uint64 sys_linux_shmctl(void);
+extern uint64 sys_linux_shmat(void);
+extern uint64 sys_linux_shmdt(void);
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
 static uint64 (*syscalls[])(void) = {
@@ -202,6 +214,20 @@ static uint64 (*syscalls[])(void) = {
 };
 
 static uint64 (*linux_syscalls[])(void) = {
+  [LINUX_SYS_socket] = sys_linux_socket,
+  [LINUX_SYS_bind] = sys_linux_bind,
+  [LINUX_SYS_listen] = sys_linux_listen,
+  [LINUX_SYS_accept] = sys_linux_accept,
+  [LINUX_SYS_connect] = sys_linux_connect,
+  [LINUX_SYS_getsockname] = sys_linux_getsockname,
+  [LINUX_SYS_getpeername] = sys_linux_getpeername,
+  [LINUX_SYS_sendto] = sys_linux_sendto,
+  [LINUX_SYS_recvfrom] = sys_linux_recvfrom,
+  [LINUX_SYS_setsockopt] = sys_linux_setsockopt,
+  [LINUX_SYS_getsockopt] = sys_linux_getsockopt,
+  [LINUX_SYS_shutdown] = sys_linux_shutdown,
+  [LINUX_SYS_accept4] = sys_linux_accept4,
+
   [LINUX_SYS_symlinkat] = sys_linux_symlinkat,
   [LINUX_SYS_renameat] = sys_linux_renameat,
   [LINUX_SYS_renameat2] = sys_linux_renameat2,
@@ -236,16 +262,21 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_write] = sys_linux_write,
   [LINUX_SYS_writev] = sys_linux_writev,
   [LINUX_SYS_ppoll] = sys_linux_ppoll,
+  [LINUX_SYS_pselect6] = sys_linux_pselect6,
   [LINUX_SYS_fstat] = sys_linux_fstat,
   [LINUX_SYS_statx] = sys_linux_statx,
   [LINUX_SYS_exit] = sys_linux_exit,
   [LINUX_SYS_exit_group] = sys_linux_exit_group,
   [LINUX_SYS_set_tid_address] = sys_linux_set_tid_address,
   [LINUX_SYS_futex] = sys_linux_futex,
+  [LINUX_SYS_set_robust_list] = sys_linux_set_robust_list,
+  [LINUX_SYS_get_robust_list] = sys_linux_get_robust_list,
   [LINUX_SYS_getpid] = sys_linux_getpid,
   [LINUX_SYS_getppid] = sys_linux_getppid,
+  [LINUX_SYS_setsid] = sys_linux_setsid,
   [LINUX_SYS_gettid] = sys_linux_gettid,
   [LINUX_SYS_nanosleep] = sys_linux_nanosleep,
+  [LINUX_SYS_setitimer] = sys_linux_setitimer,
   [LINUX_SYS_clock_gettime] = sys_linux_clock_gettime,
   [LINUX_SYS_sched_yield] = sys_linux_sched_yield,
   [LINUX_SYS_kill] = sys_linux_kill,
@@ -265,11 +296,16 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_pwrite64] = sys_linux_pwrite64,
   [LINUX_SYS_truncate] = sys_linux_truncate,
   [LINUX_SYS_ftruncate] = sys_linux_ftruncate,
+  [LINUX_SYS_sync] = sys_linux_sync,
   [LINUX_SYS_fsync] = sys_linux_fsync,
   [LINUX_SYS_fdatasync] = sys_linux_fsync,
   [LINUX_SYS_geteuid] = sys_linux_root_id,
   [LINUX_SYS_getgid] = sys_linux_root_id,
   [LINUX_SYS_getegid] = sys_linux_root_id,
+  [LINUX_SYS_shmget] = sys_linux_shmget,
+  [LINUX_SYS_shmctl] = sys_linux_shmctl,
+  [LINUX_SYS_shmat] = sys_linux_shmat,
+  [LINUX_SYS_shmdt] = sys_linux_shmdt,
   [LINUX_SYS_brk] = sys_linux_brk,
   [LINUX_SYS_mmap] = sys_linux_mmap,
   [LINUX_SYS_munmap] = sys_linux_munmap,
@@ -312,7 +348,8 @@ syscall(void)
       p->trapframe->a0 = -38; // Linux ENOSYS
     }
     if (num == LINUX_SYS_brk || num == LINUX_SYS_mmap || num == LINUX_SYS_munmap ||
-        num == LINUX_SYS_mprotect || num == LINUX_SYS_execve) proc_publish_vm(p);
+        num == LINUX_SYS_mprotect || num == LINUX_SYS_execve ||
+        num == LINUX_SYS_shmat || num == LINUX_SYS_shmdt) proc_publish_vm(p);
     return;
   }
   if (num > 0 && num < NELEM(syscalls) && syscalls[num]) {

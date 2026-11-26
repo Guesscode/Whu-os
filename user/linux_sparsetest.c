@@ -103,8 +103,11 @@ sparse_entry(word *initial)
   word guard=(load[2]+load[5]+PAGE-1)&~(PAGE-1);
   word *empty=(void *)(phdr+2*56);
   CHECK((unsigned int)empty[0]==1 && empty[2]==EMPTY && empty[4]==0 && empty[5]==0);
-  CHECK(call(214,0,0,0,0,0,0)==(long)(guard+17*PAGE));
-  CHECK(random_entries==1 && random_addr>=guard+PAGE && random_addr<=guard+17*PAGE-16);
+  word limit[2]={0};
+  CHECK(call(261,0,3,0,(word)limit,0,0)==0 && limit[0]==128*PAGE && limit[1]==limit[0]);
+  word stack_end=guard+PAGE+limit[0];
+  CHECK(call(214,0,0,0,0,0,0)==(long)stack_end);
+  CHECK(random_entries==1 && random_addr>=guard+PAGE && random_addr<=stack_end-16);
   volatile unsigned char *random=(void *)random_addr;
   unsigned char saved_random[16];
   for(int i=0;i<16;i++)saved_random[i]=random[i]; // Actual user reads of all 16 bytes.

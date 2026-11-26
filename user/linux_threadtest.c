@@ -86,6 +86,19 @@ static long start(word flags,word stack,void (*fn)(word),word arg,
   return threadtest_clone(flags,(word)frame,ptid,tls,ctid);
 #endif
 }
+// Capture the raw child SP before restoring 16-byte alignment for C.
+#if defined(__loongarch__)
+__asm__(".global threadtest_clone8\nthreadtest_clone8:\n"
+        " li.d $a7,220\n syscall 0\n bnez $a0,1f\n"
+        " ld.d $t0,$sp,0\n ld.d $a0,$sp,8\n st.d $sp,$a0,0\n"
+        " addi.d $sp,$sp,24\n jirl $ra,$t0,0\n break 0\n1: jirl $zero,$ra,0\n");
+#else
+__asm__(".global threadtest_clone8\nthreadtest_clone8:\n"
+        " li a7,220\n ecall\n bnez a0,1f\n"
+        " ld t0,0(sp)\n ld a0,8(sp)\n sd sp,0(a0)\n"
+        " addi sp,sp,24\n jalr t0\n ebreak\n1: ret\n");
+#endif
+long threadtest_clone8(word,word,word,word,word);
 static word map(word pages)
 {
   word area=call(222,0,pages*PAGE,3,0x22,~0UL,0);CHECK(area<(word)-4095);return area;
@@ -134,8 +147,22 @@ static word bytes(word address,int count)
   word result=0;for(int i=0;i<count;i++)result|=(word)*(volatile unsigned char *)(address+i)<<(8*i);
   return result;
 }
+struct stack8_probe { volatile word observed; word expected; };
+static void stack8_worker(word argument)
+{ (void)argument;task_exit(0); }
+static void stack8_test(void)
+{
+  word area=map(2);
+  struct stack8_probe job={0,area+2*PAGE-24};
+  word *frame=(void *)job.expected;frame[0]=(word)stack8_worker;frame[1]=(word)&job;frame[2]=0;
+  long child=threadtest_clone8(17|VM,job.expected,0,0,0);
+  CHECK(child>0);wait_child(child);
+  CHECK(job.observed==job.expected && (job.observed&15)==8);
+  unmap(area,2);
+}
 static void clone_tests(void)
 {
+  stack8_test();
   phase="clone";
   volatile struct guard parent_guard,child_guard;word tls=map(1);
   for(int shared=0;shared<2;shared++)for(int set_child=0;set_child<2;set_child++) {
@@ -191,8 +218,14 @@ static void clone_tests(void)
   initialize(&parent_guard);
   CHECK(clone_raw(17|SIGHAND,0,(word)&parent_guard.value,0,0)==-22);
   CHECK(clone_raw(17|(1UL<<40),0,(word)&parent_guard.value,0,0)==-22);
-  CHECK(clone_raw(17|PARENT_SETTID,7,(word)&parent_guard.value,0,0)==-22);
   CHECK(parent_guard.value==0xa1b2c3d4);canaries(&parent_guard);
+  // Linux publishes a supplied SP without probing it. The first child load
+  // from an aligned, explicitly unmapped address must cause real SIGSEGV.
+  CHECK(call(64,1,0x1008,8,0,0,0)==-14);
+  long bad=threadtest_clone8(17|PARENT_SETTID,0x1008,(word)&parent_guard.value,0,0);
+  CHECK(bad>0 && parent_guard.value==(unsigned)bad);canaries(&parent_guard);
+  int status=-1;
+  CHECK(call(260,bad,(word)&status,0,0,0,0)==bad && status==11);
 }
 struct timespec64 {long sec,nsec;};
 static word now(void)
@@ -584,6 +617,8 @@ static void signal_driver(word pointer)
   struct signal_action action={(word)signal_handler,4,0};
   CHECK(call(134,10,(word)&action,0,8,0,0)==0);
   CHECK(call(134,12,(word)&action,0,8,0,0)==0);
+  CHECK(call(134,32,(word)&action,0,8,0,0)==0);
+  CHECK(call(134,33,(word)&action,0,8,0,0)==0);
   signal_mask((1UL<<9)|(1UL<<11));
   CHECK(call(96,(word)&job->leader_clear.value,0,0,0,0,0)==tid());
   long member=start(pthread_flags(0,1),job->area+5*PAGE,signal_member,pointer,
@@ -621,14 +656,21 @@ static void signal_case(int kill_stopped)
   CHECK(call(131,group+100000,member,0,0,0,0)==-3);
   CHECK(call(130,member+100000,0,0,0,0,0)==-3);
   CHECK(call(131,group,member,0,0,0,0)==0);
-  CHECK(call(130,member,32,0,0,0,0)==-95 && call(131,group,member,33,0,0,0)==-95);
+  CHECK(call(130,member,34,0,0,0,0)==-95 && call(131,group,member,35,0,0,0)==-95);
   struct signal_action internal={(word)signal_handler,4,0};
-  CHECK(call(134,32,(word)&internal,0,8,0,0)==-95);
+  CHECK(call(134,34,(word)&internal,0,8,0,0)==-95);
   job->expected_sender=group;
   sendword(job->command[1][1],22);CHECK(receive(job->events[0])==211);
   CHECK(job->count[0]==1 && job->count[1]==2);
   sendword(job->command[0][1],23);pair_events(job->events[0],100,212);
   CHECK(job->count[0]==2 && job->last_signal[0]==12 && job->count[1]==2);
+  // Reserved libc signals retain real directed SI_TKILL sender identity.
+  job->expected_sender=pid();job->expected_code=-6;
+  CHECK(call(130,member,32,0,0,0,0)==0 && receive(job->events[0])==101);
+  CHECK(job->last_signal[1]==32);
+  CHECK(call(131,group,member,33,0,0,0)==0 && receive(job->events[0])==101);
+  CHECK(job->last_signal[1]==33);
+  CHECK(call(129,group,32,0,0,0,0)==-95);
   CHECK(call(129,group,19,0,0,0,0)==0);
   CHECK(signal_wait(group,2)==((19<<8)|0x7f));
   CHECK(call(260,group,0,3,0,0,0)==0);
@@ -1047,6 +1089,31 @@ static void parallel_test(void)
   CHECK(job->elapsed[0]<50000000UL && job->elapsed[1]<50000000UL);
   unmap(area,5);
 }
+struct stack_limit_job {int events[2],gate[2];word soft,hard;};
+static void stack_limit_worker(word argument)
+{
+  struct stack_limit_job *job=(void *)argument;word values[2]={job->soft,job->hard};
+  CHECK(call(261,0,3,(word)values,0,0,0)==0);
+  sendword(job->events[1],1);receive(job->gate[0]);task_exit(0);
+}
+static void stack_limit_tests(void)
+{
+  phase="rlimit";word area=map(10);struct stack_limit_job *jobs=(void *)area;
+  for(int i=0;i<2;i++) {
+    CHECK(call(59,(word)jobs[i].events,0,0,0,0,0)==0);
+    CHECK(call(59,(word)jobs[i].gate,0,0,0,0,0)==0);
+  }
+  jobs[0].soft=jobs[0].hard=100*1024;
+  CHECK(start(VM|SIGHAND|THREAD,area+5*PAGE,stack_limit_worker,(word)&jobs[0],0,0,0)>0);
+  CHECK(receive(jobs[0].events[0])==1);word values[2]={0};
+  CHECK(call(261,0,3,0,(word)values,0,0)==0 && values[0]==100*1024 && values[1]==values[0]);
+  jobs[1].soft=2*PAGE;jobs[1].hard=4*PAGE;
+  long child=start(17|VM,area+10*PAGE,stack_limit_worker,(word)&jobs[1],0,0,0);CHECK(child>0);
+  CHECK(receive(jobs[1].events[0])==1);
+  CHECK(call(261,0,3,0,(word)values,0,0)==0 && values[0]==100*1024 && values[1]==values[0]);
+  sendword(jobs[1].gate[1],1);wait_child(child);
+  // The blocked thread and mapped user stacks retire with the real group exit.
+}
 void __attribute__((noreturn)) threadtest_entry(word *stack)
 {
   const char **argv=(void *)(stack+1);
@@ -1070,6 +1137,7 @@ void __attribute__((noreturn)) threadtest_entry(word *stack)
   else if(same(mode,"observers"))observer_tests();
   else if(same(mode,"signal-discard"))discard_tests();
   else if(same(mode,"parallel"))parallel_test();
+  else if(same(mode,"rlimit"))stack_limit_tests();
   else CHECK(0);
   print("linux_threadtest: PASS ");print(mode);print("\n");finish(0);
 }

@@ -14,6 +14,7 @@ uint64 sys_linux_futex(void);
 // Does not acquire the sleepable VM transaction: exec waits for peer teardown
 // while holding that transaction. Invalid clear registrations remain harmless.
 int linux_futex_clear_tid(struct mm_context *, uint64);
+void linux_robust_exit(struct proc *, int owner_tid);
 
 // For wait_restart.nr == 98 only. Detach the persistent waiter and drop its
 // key references outside task/relationship/PT locks. The common wait reset

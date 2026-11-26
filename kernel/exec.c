@@ -14,10 +14,13 @@
 #include "virtio_ro.h"
 #include "linux_mount.h"
 #include "linux_system.h"
+#include "futex.h"
 
 // Each read-only ext4 executable handle owns a scratch page.
 struct execfile {
   struct inode *ip;
+  struct file *rw;
+  int native_op;
   struct ext4_ro_volume volume;
   struct ext4_ro_inode inode;
   void *scratch;
@@ -55,16 +58,24 @@ execopen(struct execfile *f, char *path)
     rc = linux_proc_exe_get(pid, &source);
     if (rc) return rc;
     filegetpath(source, f->path);
-    if (source->type == FD_INODE) f->ip = idup(source->ip);
+    if (source->type == FD_INODE) {begin_op();f->native_op=1;f->ip = idup(source->ip);}
     else if (source->type == FD_EXT4) {
       f->volume = source->ext4_volume;
       f->inode = source->ext4_inode;
-    } else { fileclose(source); return -95; }
+    } else if(source->type==FD_EXT4_RW)f->rw=filedup(source);
+    else { fileclose(source); return -95; }
     fileclose(source);
+    if(f->rw) {
+      struct ext4_rw_stat st;int error=ext4_rw_exec_pin(f->rw);
+      if(!error)error=ext4_rw_stat(f->rw,&st);
+      if(!error && st.size>0xffffffffULL)error=-27;
+      if(error){fileclose(f->rw);f->rw=0;return error;}
+      f->size=st.size;return 0;
+    }
     if (f->ip) {
       ilock(f->ip);
       if (f->ip->type != T_FILE || !(f->ip->mode & 0111)) {
-        iunlockput(f->ip); f->ip = 0; return -13;
+        iunlockput(f->ip); f->ip = 0;end_op();f->native_op=0;return -13;
       }
       f->size = f->ip->size;
       return 0;
@@ -77,20 +88,33 @@ execopen(struct execfile *f, char *path)
     return 0;
   }
   if (path[0] == '/') safestrcpy(f->path, path, sizeof(f->path));
+  if (path[0]=='/' && ext4_rw_covered(path)) {
+    struct file *rw=filealloc();if(!rw)return -23;
+    int rc=ext4_rw_open_path(path,0,0,rw);struct ext4_rw_stat st;
+    if(!rc)rc=ext4_rw_exec_pin(rw);
+    if(!rc)rc=ext4_rw_stat(rw,&st);
+    if(!rc && st.size>0xffffffffULL)rc=-27;
+    if(rc){fileclose(rw);return rc==1?-2:rc;}
+    f->rw=rw;f->size=st.size;return 0;
+  }
   int linux_path = myproc()->syscall_abi == ABI_LINUX ||
                    strncmp(path, "/musl/", 6) == 0 ||
                    strncmp(path, "/glibc/", 7) == 0;
-  if ((!linux_path || linux_overlay_compatible(path)) &&
-      (f->ip = namei(path)) != 0) {
+  if (!linux_path || linux_overlay_compatible(path)) {
+    begin_op();f->native_op=1;f->ip=namei(path);
+  }
+  if (f->ip) {
     ilock(f->ip);
     if (f->ip->type != T_FILE || !(f->ip->mode & 0111)) {
       iunlockput(f->ip);
       f->ip = 0;
+      end_op();f->native_op=0;
       return -13;
     }
     f->size = f->ip->size;
     return 0;
   }
+  if(f->native_op){end_op();f->native_op=0;}
   if (path[0] != '/') return -2;
   if (!virtio_ro_available()) return virtio_ro_present() ? -5 : -2;
   if (!(f->scratch = kalloc())) return -12;
@@ -123,6 +147,7 @@ execopen(struct execfile *f, char *path)
 static struct file *
 execpin(struct execfile *source)
 {
+  if(source->rw)return filedup(source->rw);
   struct file *pin = filealloc();
   if (!pin) return 0;
   if (source->ip) { pin->type = FD_INODE; pin->ip = idup(source->ip); }
@@ -140,8 +165,11 @@ static void
 execclose(struct execfile *f)
 {
   if (f->ip) iunlockput(f->ip);
+  if(f->native_op)end_op();
+  if(f->rw)fileclose(f->rw);
   if (f->scratch) kfree(f->scratch);
   f->ip = 0;
+  f->native_op=0;f->rw=0;
   f->scratch = 0;
 }
 
@@ -150,6 +178,7 @@ execread(struct execfile *f, uint64 dst, uint off, uint len)
 {
   unsigned int actual;
   if (f->ip) return readi(f->ip, 0, dst, off, len);
+  if(f->rw)return ext4_rw_read_at(f->rw,off,(void *)dst,len);
   if (ext4_ro_pread(&f->volume, &f->inode, off, (void *)dst, len,
                     f->scratch, &actual)) return -1;
   return actual;
@@ -244,9 +273,9 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   uint64 stackbase, off, phdr = 0, bias = 0, interp_base = 0, entry, new_a1 = 0;
   uint64 load_end = 0;
   uint stack_pages = USERSTACK;
+  uint64 stack_bytes = USERSTACK * PGSIZE;
   int linux_stack = 0, entry_ok = 0, has_interp = 0, has_dynamic = 0;
   int error = -8;
-  int in_op = 1;
   char interp[MAXPATH];
   struct elfhdr elf;
   enum syscall_abi new_abi;
@@ -272,13 +301,11 @@ kexec(char *path, char **argv, char **envp, char *execfn)
     opened_path = canonical;
   int checked = exec_backend_check(opened_path);
   if (checked) { linux_namespace_unlock(); return checked; }
-  begin_op();
 
   // Open the executable file.
   int opened = execopen(&file, opened_path);
   linux_namespace_unlock();
   if (opened < 0) {
-    end_op();
     return opened;
   }
 
@@ -298,14 +325,10 @@ kexec(char *path, char **argv, char **envp, char *execfn)
     if (rc) { error = rc; goto bad; }
     struct exec_script *next = &scripts->entry[scripts->depth - 1];
     execclose(&file);
-    end_op();
-    in_op = 0;
     linux_namespace_lock();
     rc = linux_abspath(next->interpreter, next->resolved);
     if (!rc) rc = exec_backend_check(next->resolved);
     if (rc) { linux_namespace_unlock(); error = rc; goto bad; }
-    begin_op();
-    in_op = 1;
     rc = execopen(&file, next->resolved);
     linux_namespace_unlock();
     if (rc) { error = rc; goto bad; }
@@ -348,7 +371,11 @@ kexec(char *path, char **argv, char **envp, char *execfn)
     goto bad;
   entry = elf.entry + bias;
 
-  stack_pages=linux_stack?LINUX_USERSTACK:USERSTACK;
+  if(linux_stack) {
+    proc_signal_lock();stack_bytes=p->group->stack_cur;proc_signal_unlock();
+    if(!stack_bytes){error=-7;goto bad;}
+    stack_pages=PGROUNDUP(stack_bytes)/PGSIZE;
+  }
   if ((pagetable = proc_pagetable(p)) == 0) {
     error = -12;
     goto bad;
@@ -450,14 +477,10 @@ kexec(char *path, char **argv, char **envp, char *execfn)
       interp_path = LINUX_INTERP_IMAGE;
     // No inode or log reservation may span namespace/FAT path resolution.
     // resolve_from first copies its input, so interp may also be the output.
-    end_op();
-    in_op = 0;
     linux_namespace_lock();
     int rc = linux_abspath(interp_path, interp);
     if (!rc) rc = exec_backend_check(interp);
     if (rc) { linux_namespace_unlock(); error = rc; goto bad; }
-    begin_op();
-    in_op = 1;
     rc = loadinterp(pagetable, interp, &sz, &interp_base, &entry);
     linux_namespace_unlock();
     if (rc < 0) {
@@ -465,8 +488,6 @@ kexec(char *path, char **argv, char **envp, char *execfn)
       goto bad;
     }
   }
-  end_op();
-  in_op = 0;
 
   p = myproc();
 
@@ -483,7 +504,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   sz = sz1;
   uvmclear(pagetable, sz - (stack_pages + 1) * PGSIZE);
   sp = sz;
-  stackbase = sp - stack_pages * PGSIZE;
+  stackbase = sp - stack_bytes;
 
   // Copy argument strings into new stack, remember their
   // addresses in ustack[].
@@ -559,7 +580,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
 
   // All fallible image construction is complete. A failed mapping writeback
   // leaves the old address space intact, and the new image is discarded.
-  newmm = (struct mm_context *)kalloc();
+  newmm = mm_alloc();
   if (!newmm) { error = -12; goto bad; }
   // Abort is cookie-checked and harmless when another exec owns the group.
   // Also unwind our preparation if a fatal request interrupts its wait.
@@ -582,10 +603,12 @@ kexec(char *path, char **argv, char **envp, char *execfn)
 
   // This is the irreversible point. All errno-producing image/writeback work
   // has finished. Peers now perform real exit/clear-TID and retire off-CPU.
+  int robust_tid = proc_tid(p); // de_thread can replace this visible TID.
   error = proc_group_exec_commit(p);
   if (error) goto bad;
   linux_wait_reset(p);
   p->set_child_tid = 0;
+  linux_robust_exit(p, robust_tid);
   linux_clear_child_tid(p);
   linux_mmap_exec_release(p);
 
@@ -663,11 +686,9 @@ bad:
   if (group_prepared) proc_group_exec_abort(p);
   if (pagetable)
     proc_freepagetable(pagetable, sz);
-  if (newmm) kfree(newmm);
+  if (newmm) { mm_live_put(newmm); mm_put(newmm); }
   linux_signal_exec_discard(new_sighand);
   execclose(&file);
-  if (in_op)
-    end_op();
   // Dropping the snapshot's last OFD references may sleep in inode teardown.
   proc_files_exec_discard(new_files);
   if (new_exe) fileclose(new_exe);
@@ -675,7 +696,7 @@ bad:
   return error;
 }
 
-// 在主程序之后加载独立解释器；调用者持有文件系统事务。
+// 在主程序之后加载独立解释器；execfile管理所选后端的事务/pin。
 static int
 loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
 {

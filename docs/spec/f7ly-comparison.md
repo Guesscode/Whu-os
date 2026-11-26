@@ -1,11 +1,11 @@
 # WHU-OS与F7LY的实现差异
 
-更新：2026-11-16。本页只保留后续开发有用的机制对照，不维护第二份阶段流水或成绩表。
+更新：2026-11-22。阶段8—10的历史表与本轮LM2-R补充分开，不维护第二份阶段流水或成绩表。
 WHU当前能力见[ABI](syscall-abi.md)及[测试表](official-test-status.md)。
 
 ## 来源与证据
 
-F7LY实际审阅目录为/mnt/d/os-companion，无.git，HEAD/remote未知。下表根据阶段8—10
+F7LY来源为os-companion只读源码快照，未提供可核验的HEAD/remote。历史表根据阶段8—10
 已固定的只读源码快照，未在本轮重新审阅它的全部变化，未构建/运行或借用其成绩。
 
 - logs/run/stage8-dynamic-f7ly-UY2Ww0AO/f7ly-source-manifest.json：21份参考文件、原字节及逐文件SHA。
@@ -16,7 +16,10 @@ F7LY实际审阅目录为/mnt/d/os-companion，无.git，HEAD/remote未知。下
 proc_manager.cc为fe46a7a6812383b589ae6f3f19b5728d8b0e706ca59a5f974787f0c07e92d966。
 函数位置属于该快照，不当成永久接口或整体正确性结论。
 
-## 当前机制对照
+## 阶段8—10机制对照（历史）
+
+下表保留当时的WHU实现边界；其中待补的线程/futex等描述不能当作当前未实现。
+当前合同与验收沿页首链接查询。
 
 | 主题 | WHU-OS | 所读F7LY | 后续意义 |
 | --- | --- | --- | --- |
@@ -32,9 +35,20 @@ proc_manager.cc为fe46a7a6812383b589ae6f3f19b5728d8b0e706ca59a5f974787f0c07e92d9
 pid在16、uid在20。结构大小一致不能证明两libc读取字段正确，也不据一处观察断言参考全部路径失败。
 F7LY运行库路径别名是其布局政策；WHU按真实PT_INTERP/库文件和LD路径准备，不按测例名分支。
 
+## LM2-R只读共享页补充
+
+本批参考10份源码及SHA位于`logs/run/lmbench-followup-20261122/final/f7ly-reference.json`。
+所读F7LY沿共享文件对象、FileVmObject源页及PTE引用维护独立open/fork的共享；
+它的全局clean页缓存用于PRIVATE候选，明确绕过SHARED，不能把两者混为一套机制。
+WHU沿现有GNU11和eager填页，为固定官方只读源使用独立128页表及file身份pin，
+支持NONE/R/RX与真实同帧、失败回滚和TLB确认后的回收；保留原生共享表及B可写后端的合同。
+代价是冷读全局串行且容量有界，未迁入F7LY的C++对象、HAL或文件按需缺页。
+当前实现、范围及证据见[映射契约](linux-memory-mapping.md#文件映射)和[LM2-R计划](../plans/lmbench-original-workload.md#lm2-r-proposal)，
+不借用参考内核成绩，也不宣称性能收益。
+
 ## 后续使用方式
 
 先核对实际定义、调用者、锁和失败/退出路径，再对照两架构参数槽、PTE/TLB及用户拷贝。
-类名、syscall分派或README不是可用依赖接口。共享mm、futex和socket仍是
-[下一功能阶段](../plans/next-stage-linux-compatibility.md)；channel/Pipe、伙伴分配器及调度
+类名、syscall分派或README不是可用依赖接口。实际批次进度与剩余项见
+[合作计划](../plans/team-validation-roadmap.md)；channel/Pipe、伙伴分配器及调度
 性能的具体取舍保留在[讨论簿](../plans/discussion-issues.md)，先完成所需功能与同条件测量。

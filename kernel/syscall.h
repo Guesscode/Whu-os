@@ -52,6 +52,8 @@
 #define LINUX_SYS_readlinkat  78
 #define LINUX_SYS_newfstatat  79
 #define LINUX_SYS_fstat       80
+#define LINUX_SYS_pselect6    72
+#define LINUX_SYS_sync        81
 #define LINUX_SYS_fsync       82
 #define LINUX_SYS_fdatasync   83
 #define LINUX_SYS_utimensat   88
@@ -59,7 +61,10 @@
 #define LINUX_SYS_exit_group  94
 #define LINUX_SYS_set_tid_address 96
 #define LINUX_SYS_futex       98
+#define LINUX_SYS_set_robust_list 99
+#define LINUX_SYS_get_robust_list 100
 #define LINUX_SYS_nanosleep   101
+#define LINUX_SYS_setitimer   103
 #define LINUX_SYS_clock_gettime 113
 #define LINUX_SYS_clock_nanosleep 115
 #define LINUX_SYS_sched_yield 124
@@ -82,6 +87,10 @@
 #define LINUX_SYS_getgid      176
 #define LINUX_SYS_getegid     177
 #define LINUX_SYS_gettid      178
+#define LINUX_SYS_shmget 194
+#define LINUX_SYS_shmctl 195
+#define LINUX_SYS_shmat 196
+#define LINUX_SYS_shmdt 197
 #define LINUX_SYS_brk         214
 #define LINUX_SYS_munmap      215
 #define LINUX_SYS_clone       220
@@ -104,3 +113,20 @@
 
 #define LINUX_SYS_statfs 43
 #define LINUX_SYS_fstatfs 44
+
+// Linux asm-generic IPv4 socket entry points.
+#define LINUX_SYS_socket 198
+#define LINUX_SYS_bind 200
+#define LINUX_SYS_listen 201
+#define LINUX_SYS_accept 202
+#define LINUX_SYS_connect 203
+#define LINUX_SYS_getsockname 204
+#define LINUX_SYS_getpeername 205
+#define LINUX_SYS_sendto 206
+#define LINUX_SYS_recvfrom 207
+#define LINUX_SYS_setsockopt 208
+#define LINUX_SYS_getsockopt 209
+#define LINUX_SYS_shutdown 210
+#define LINUX_SYS_accept4 242
+
+#define LINUX_SYS_setsid 157

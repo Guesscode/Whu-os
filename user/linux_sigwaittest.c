@@ -99,6 +99,8 @@ static void delay(void)
 }
 
 static volatile int caught;
+static int select_mode;
+static int select_fd = -1;
 static volatile long expected_sender;
 static void handler(int sig, struct info_prefix *info, struct context_prefix *uc)
 {
@@ -120,7 +122,13 @@ static void suspend_once(void)
 {
   // KILL and STOP must be removed from the temporary user mask.
   word temporary = BIT(9) | BIT(19);
-  CHECK(call(133, (word)&temporary, 8, 0, 0, 0, 0) == -4);
+  word select_mask[2]={(word)&temporary,8};
+  word selected[2]={0,0};
+  if(select_mode==2)selected[select_fd/64]=1UL<<(select_fd%64);
+  CHECK((select_mode?call(72,select_mode==2?select_fd+1:0,
+                         select_mode==2?(word)selected:0,0,0,0,(word)select_mask):
+         call(133, (word)&temporary, 8, 0, 0, 0, 0)) == -4);
+  if(select_mode==2)CHECK(selected[select_fd/64]==(1UL<<(select_fd%64)));
   CHECK(caught == 1 && mask_get() == ORIGINAL && pending() == 0);
 }
 
@@ -170,6 +178,9 @@ static char state(long child)
 static void await_sleep(long child)
 {
   for (int attempt = 0; attempt < 100; attempt++) {
+    // Tick-driven fd polling can wake both observer and waiter together.
+    // Give the waiter a turn before sampling its real /proc sleep state.
+    CHECK(call(124,0,0,0,0,0,0)==0);
     char current = state(child);
     CHECK(current == 'R' || current == 'S');
     if (current == 'S') return;
@@ -263,12 +274,142 @@ static void fatal(void)
   }
 }
 
+static void pselect_tests(void)
+{
+  print("linux_sigwaittest: pselect6 begin\n");
+  struct timespec64 t={0,0},a,b;
+  word temporary=0,args[2]={(word)&temporary,8};
+  CHECK(call(72,-1,0,0,0,(word)&t,0)==-22);
+  CHECK(call(72,1,0,0,0,(word)&t,0)==0);
+  CHECK(call(72,0,0,0,0,~0UL,0)==-14);
+  CHECK(call(72,0,0,0,0,(word)&t,~0UL)==-14);
+  args[1]=7;CHECK(call(72,0,0,0,0,(word)&t,(word)args)==-22);args[1]=8;
+  args[0]=~0UL;CHECK(call(72,0,0,0,0,(word)&t,(word)args)==-14);args[0]=(word)&temporary;
+  t.sec=-1;CHECK(call(72,0,0,0,0,(word)&t,0)==-22);t.sec=0;
+  t.nsec=1000000000;CHECK(call(72,0,0,0,0,(word)&t,0)==-22);
+  t.nsec=0;CHECK(call(72,0,0,0,0,(word)&t,(word)args)==0);
+  t.nsec=20000000;CHECK(call(113,1,(word)&a,0,0,0,0)==0);
+  CHECK(call(72,0,0,0,0,(word)&t,0)==0 && t.sec==0 && t.nsec==0);
+  CHECK(call(113,1,(word)&b,0,0,0,0)==0);
+  CHECK((b.sec-a.sec)*1000000000L+b.nsec-a.nsec>=20000000);
+  select_mode=1;
+  for(int restart=0;restart<2;restart++){
+    prepare(pid(),restart);CHECK(send(pid(),USR1)==0);suspend_once();
+  }
+  mask_set(0);asynchronous(1);select_mode=0;mask_set(0);
+  int fds[2];pipe_new(fds);select_fd=fds[0];select_mode=2;
+  for(int restart=0;restart<2;restart++){
+    prepare(pid(),restart);CHECK(send(pid(),USR1)==0);suspend_once();
+  }
+  mask_set(0);asynchronous(0);asynchronous(1);select_mode=0;mask_set(0);
+  close_fd(fds[0]);close_fd(fds[1]);select_fd=-1;
+  print("linux_sigwaittest: pselect6 zero-fd timeout/errors/EINTR/mask/stop-cont PASS\n");
+}
+
+static void set_fd(word bits[2],int fd)
+{bits[fd/64]|=1UL<<(fd%64);}
+static long select_now(int n,word *r,word *w,word *e)
+{struct timespec64 t={0,0};return call(72,n,(word)r,(word)w,(word)e,(word)&t,0);}
+static long regular_file(void)
+{long f=call(56,-100,(word)"/select-check",0x242,0600,0,0);CHECK(f>=0);return f;}
+
+static void select_sets(void)
+{
+  print("linux_sigwaittest: pselect6 fd sets begin\n");
+  long f=regular_file();word r[2]={0,0},w[2]={0,0},e[2]={0,0};
+  set_fd(r,f);set_fd(w,f);set_fd(e,f);
+  CHECK(select_now(f+1,r,w,e)==2 && r[0]==(1UL<<f) && w[0]==r[0] && !e[0]);
+  CHECK(call(24,f,70,0,0,0,0)==70 && call(24,f,127,0,0,0,0)==127);
+  r[0]=0;r[1]=~0UL;CHECK(select_now(71,r,0,0)==-9); // Includes closed 64..69.
+  r[0]=0;r[1]=1UL<<6;CHECK(select_now(71,r,0,0)==1 && r[1]==(1UL<<6));
+  r[1]=1UL<<63;CHECK(select_now(0x7fffffff,r,0,0)==1 && r[1]==(1UL<<63));
+  close_fd(70);close_fd(127);
+  // Only low nfds bits are selected. Ignored trailing bits are cleared.
+  r[0]=0;r[1]=~0UL;CHECK(select_now(1,r,0,0)==0 && !r[0] && r[1]==~0UL);
+  r[0]=1UL<<63;CHECK(select_now(1,r,0,0)==0 && !r[0]);
+  r[0]=1UL<<f;r[1]=0;e[0]=0;e[1]=1UL<<(99-64);
+  CHECK(select_now(100,r,0,e)==-9 && r[0]==(1UL<<f));
+  CHECK(select_now(1,(word *)~0UL,0,0)==-14);
+  r[0]=1UL<<f;CHECK(select_now(f+1,r,0,(word *)1)==-14 && r[0]==(1UL<<f));
+  CHECK(select_now(0,(word *)~0UL,(word *)1,(word *)1)==0);
+
+  int p[2];pipe_new(p);
+  r[0]=1UL<<p[0];e[0]=r[0];e[1]=0;
+  CHECK(select_now(p[0]+1,r,0,e)==0 && !r[0] && !e[0]);
+  put_byte(p[1]);r[0]=1UL<<p[0];e[0]=r[0];
+  CHECK(select_now(p[0]+1,r,0,e)==1 && r[0]==(1UL<<p[0]) && !e[0]);
+  // Snapshot aliased inputs; read then except copyout leaves the shared set 0.
+  r[0]=1UL<<p[0];CHECK(select_now(p[0]+1,r,0,r)==1 && !r[0]);
+  get_byte(p[0]);
+  volatile char block[512];for(int i=0;i<512;i++)block[i]='a';
+  CHECK(call(64,p[1],(word)block,512,0,0,0)==512);
+  w[0]=1UL<<p[1];CHECK(select_now(p[1]+1,0,w,0)==0 && !w[0]);
+  CHECK(call(63,p[0],(word)block,512,0,0,0)==512);
+  w[0]=1UL<<p[1];CHECK(select_now(p[1]+1,0,w,0)==1 && w[0]==(1UL<<p[1]));
+  close_fd(p[1]);r[0]=1UL<<p[0];e[0]=r[0];
+  CHECK(select_now(p[0]+1,r,0,e)==1 && r[0]==(1UL<<p[0]) && !e[0]);close_fd(p[0]);
+  pipe_new(p);close_fd(p[0]);w[0]=1UL<<p[1];e[0]=w[0];
+  CHECK(select_now(p[1]+1,0,w,e)==1 && w[0]==(1UL<<p[1]) && !e[0]);close_fd(p[1]);
+
+  word page=call(222,0,8192,3,0x22,~0UL,0);CHECK((long)page>0);
+  CHECK(call(226,page+4096,4096,0,0,0,0)==0);
+  word *edge=(word *)(page+4096-8);*edge=1UL<<f;
+  CHECK(select_now(65,edge,0,0)==-14 && *edge==(1UL<<f));
+  CHECK(call(226,page,4096,1,0,0,0)==0);
+  CHECK(select_now(f+1,edge,0,0)==-14);
+  struct timespec64 *t=(void *)page;
+  CHECK(call(226,page,4096,3,0,0,0)==0);t->sec=1;t->nsec=0;
+  CHECK(call(226,page,4096,1,0,0,0)==0);
+  r[0]=1UL<<f;CHECK(call(72,f+1,(word)r,0,0,(word)t,0)==1); // Readonly remaining is best effort.
+  CHECK(call(215,page,8192,0,0,0,0)==0);
+
+  pipe_new(p);struct timespec64 timeout={0,20000000},a,b;
+  r[0]=1UL<<p[0];CHECK(call(113,1,(word)&a,0,0,0,0)==0);
+  CHECK(call(72,p[0]+1,(word)r,0,0,(word)&timeout,0)==0 && !r[0]);
+  CHECK(call(113,1,(word)&b,0,0,0,0)==0);
+  CHECK((b.sec-a.sec)*1000000000L+b.nsec-a.nsec>=20000000);
+  close_fd(p[0]);close_fd(p[1]);close_fd(f);
+  CHECK(call(35,-100,(word)"/select-check",0,0,0,0)==0);
+  print("linux_sigwaittest: pselect6 sets/counts/EOF/errors/alias/timeout PASS\n");
+}
+
+static void select_shared_close(int reuse)
+{
+  int p[2],ready[2];pipe_new(p);pipe_new(ready);long f=regular_file();
+  long child=call(220,17|1024,0,0,0,0,0);CHECK(child>=0);
+  if(!child){
+    word r[2]={0,0};set_fd(r,p[0]);put_byte(ready[1]);
+    long result=call(72,p[0]+1,(word)r,0,0,0,0);
+    CHECK(result==(reuse?1:-9) && r[p[0]/64]==(1UL<<(p[0]%64)));quit(0);
+  }
+  get_byte(ready[0]);await_sleep(child);
+  if(reuse)CHECK(call(24,f,p[0],0,0,0,0)==p[0]);else close_fd(p[0]);
+  CHECK(wait_status(child,0)==0);
+  if(reuse)close_fd(p[0]);
+  close_fd(p[1]);close_fd(ready[0]);close_fd(ready[1]);close_fd(f);
+  CHECK(call(35,-100,(word)"/select-check",0,0,0,0)==0);
+}
+
+static void select_allocation_failure(void)
+{
+  // Only used with a private once-failing scratch allocator overlay.
+  long f=regular_file();word r[2]={0,0};set_fd(r,f);
+  struct timespec64 t={0,0};word temporary=0,args[2]={(word)&temporary,8};mask_set(ORIGINAL);
+  CHECK(call(72,f+1,(word)r,0,0,(word)&t,(word)args)==-12 && mask_get()==ORIGINAL);
+  CHECK(r[0]==(1UL<<f));CHECK(select_now(f+1,r,0,0)==1);
+  close_fd(f);CHECK(call(35,-100,(word)"/select-check",0,0,0,0)==0);
+  mask_set(0);print("linux_sigwaittest: pselect6 allocation-failure/retry/mask PASS\n");
+}
+
 void __attribute__((noreturn)) sigwait_entry(word *stack)
 {
+  if(stack[0]==2){select_allocation_failure();quit(0);}
   CHECK(stack[0] == 1);
   errors_and_pending();
   for (int attempt = 0; attempt < 4; attempt++) asynchronous(0);
   asynchronous(1); stopped_pending(); fatal();
+  pselect_tests();
+  select_sets();select_shared_close(0);select_shared_close(1);
   print("linux_sigwaittest: PASS errors pending masks async ignored stop-cont fatal\n");
   quit(0);
 }

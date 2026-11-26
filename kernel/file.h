@@ -1,14 +1,16 @@
 #include "param.h"
 #include "ext4_ro.h"
 #include "fat16.h"
+#include "ext4_rw.h"
 struct linux_mount;
 
 struct file {
-  enum { FD_NONE, FD_PIPE, FD_INODE, FD_DEVICE, FD_EXT4, FD_PROC, FD_FAT } type;
+  enum { FD_NONE, FD_PIPE, FD_INODE, FD_DEVICE, FD_EXT4, FD_PROC, FD_FAT, FD_EXT4_RW, FD_SOCKET } type;
   int ref; // reference count
   char readable;
   char writable;
   uint status_flags; // Linux access/status bits, shared by dup/fork; ftable.lock
+  struct linux_socket *socket; // FD_SOCKET; owned by the open description
   struct pipe *pipe; // FD_PIPE
   struct inode *ip;  // FD_INODE and FD_DEVICE
   int special_kind, special_pid; // FD_PROC
@@ -16,6 +18,8 @@ struct file {
   uint special_size;
   struct linux_mount *mount;
   struct fat16_node fat_node;
+  struct ext4_rw_handle *rw_handle;
+  struct ext4_rw_stat rw_stat;
   uint64 off;        // Shared open-description position; nonnegative signed off_t.
   short major;       // FD_DEVICE
   struct ext4_ro_volume ext4_volume;

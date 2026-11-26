@@ -13,12 +13,33 @@
 | --- | --- | --- |
 | `kernel-rv` | RISC-V ELF64，machine=243 | RV `-kernel` |
 | `kernel-la` | LoongArch ELF64，machine=258 | LA `-kernel` |
-| `disk.img` | RV 35MiB MBR辅助盘：原生v3 p1含用户程序，真实FAT16 p2 | RV 第二块盘 x1 |
+| `disk.img` | RV 163MiB MBR辅助盘：原生v3 p1含用户程序、FAT16 p2、128MiB ext4 p3 | RV 第二块盘 x1 |
 | `disk-la.img` | LA同布局辅助盘，含对应架构用户程序 | LA 第二块盘 x1 |
 
 产物从 `build/submission/<profile>/` 导出；每次复制当前构建结果，不能靠旧同名文件。
 源码无需 `.git` 或其他隐藏目录，不提交预编译二进制。`make build` 继续输出
 `build/<profile>/` 的交互模式，进入 shell，保留已有开发测试入口。
+
+安装`linux_libctest`时（包含`make all`）同时从`user/runtime/gcc-unwind/`固定上游源码
+离线构建真实C展开资源，作为独立mkfs输入放入原生p1的`/libgcc_s.so.1`。
+默认未安装该launcher的交互盘不新增该依赖；四个导出产物和分区几何保持不变。
+编译使用独立Linux GCC用户ABI参数（RV/LA均lp64d），不经过原生程序改ELF OSABI的规则。
+源码/许可、构建脚本、实际工具及ABI摘要纳入缓存身份；失败或损坏缓存不得被mkfs消费。
+提交构建兼容 Python 3.8。展开库脚本按块计算文件的 SHA-256，并在解析符号链接后检查源码路径。
+用 Python 3.8.20 在比赛工具链镜像中从干净源码执行 `make all`，两个架构均生成了内核和辅助盘。
+两个架构的 `--tool-id` 均与原脚本在 Python 3.12 下的结果相同，随后增量构建的四个产物散列也与首次构建一致。
+
+构建 `libgcc_s.so.1` 时，以交叉编译器报告的 DWARF 寄存器布局选择展开列映射。RV 已验证的
+`__LIBGCC_DWARF_FRAME_REGISTERS__` 值为 66（直接映射）和 129（含 VLENB 映射及按需读取），
+两者的信号返回列为 64、栈指针列为 2。其他 RV 布局会报出实际值并终止构建。LA 沿用直接映射。
+编译器缺少 CIE 数据对齐因子宏时，脚本用目标 `readelf` 读取同一编译器生成的探针 ELF，
+取其中唯一的数据对齐因子。构建记录保存所选布局及探针实际取得的值。
+用 RV GCC 12.3 和 13.3 分别执行干净的 `make all`，两次均生成四个提交产物。GCC 12.3 探得的数据对齐因子为
+`-4`。在 WHU-OS 上，RV（GCC 12.3）和 LA（GCC 13.2）均通过官方盘 glibc 动态
+`pthread_cancel`、`pthread_exit_cancel`。RV GCC 13.3 和 LA GCC 13.2 产出的展开库与修复前逐字节一致。
+该资源只提供GCC C展开/personality接口，不宣称完整算术libgcc或C++运行库；来源与许可见
+[固定源码清单](../../user/runtime/gcc-unwind/SOURCE.json)。本轮新资源的最终实测仍查状态表。
+
 
 LA 辅助盘名称按用户提供的平台示例使用 `disk-la.img`。重新提交时应在实际 QEMU
 日志确认平台收集了第二块盘；不能只上传内核而遗漏构建生成的辅助盘。
@@ -27,7 +48,8 @@ LA 辅助盘名称按用户提供的平台示例使用 `disk-la.img`。重新提
 
 提交模式：官方未分区 ext4 为 x0，自带原生盘为 x1。日常模式保持原生 x0、官方 x1。
 通过编译期 `PLATFORM_SUBMISSION` 选择两个明确配置，不扫描猜测磁盘角色。
-ext4仍只读；写入沿用原生upper，另提供受限真实FAT16 mount。辅助盘分区和逻辑设备身份见
+官方ext4仍只读；写入沿用原生upper，另提供受限真实FAT16及辅助p3可写ext4 mount。
+libcbench启动器使用独占`/tmp`挂载p3；默认接线的实际验收状态见统一测试表。辅助盘分区和逻辑设备身份见
 [挂载契约](mount-resources.md)，不能把默认/dev/vda2当成字符串别名或虚构设备。
 
 平台官方盘没有 `readonly=on`；驱动的“只读访问”不要求设备本身设置 RO feature，
@@ -58,9 +80,14 @@ contest: end /musl/basic/brk exit=0
 每组240秒watchdog，原shell退出码与自有false/追加/后台/回收专项分别输出。
 随后由`linux_lua musl/glibc`运行原样Lua九项脚本及独立补充语义，每组180秒watchdog；
 /bin/busybox普通链接由启动器按libc创建/核对/回收，原盘及脚本不改。
-最后由`linux_libctest <libc> suite`执行各组原`libctest_testcode.sh`，通过同libc的
+随后由`linux_libctest <libc> suite`执行各组原`libctest_testcode.sh`，通过同libc的
 `busybox ash`执行原run-static.sh→run-dynamic.sh（107+110次），实际dispatcher/applet写入
 协议。LA盘内`sh`选hush且无无shebang回退，不能用它的零退出或其他架构成绩填补未运行。
+glibc族调用统一预检持久根库的文件身份、ELF架构及ABI，并准备默认搜索路径的普通链接：
+RV为`/lib/libgcc_s.so.1`，LA为`/usr/lib64/libgcc_s.so.1`，都指向`/libgcc_s.so.1`。
+错误资源不启动原程序；正确已有对象只借用，自建对象在子代闭合后按身份核对逆序清理，
+持久根库始终保留。身份被替换时拒删；未知活后代仍defer，不新增自动补清理队列。
+该namespace合同限当前私有单工作负载VM，不承诺与任意外部重命名竞争时的原子删除。
 完整组watchdog为1800秒，原runtest每项5秒不变。启动门闩保证watchdog先建立再运行launcher；
 完整组使用有界多轮/proc快照确认新增后代已经退出/成为已关闭资源的Z，遇活任务、
 读取失败、容量上限或未稳定即defer并中止剩余提交，不沿用固定五项的继承fd假设。
@@ -70,15 +97,51 @@ contest: end /musl/basic/brk exit=0
 已知 basic 的正常路径会等待自己的子进程；runner 没有为任意未知测试提供通用的
 后代进程隔离机制，也不据此自动扩大到其他套件。
 
+libctest之后串行执行`linux_libcbench musl/glibc`：父进程独占mkdir `/tmp`并记录底层
+目录身份，真实挂载`/dev/vda3`，再fork，以同libc静态BusyBox ash执行原
+`libcbench_testcode.sh`，cwd为`/<libc>`、PATH为`/<libc>`、LC_ALL=C。
+已有`/tmp`（含目录/文件/软链接）一律拒绝，不能隐藏、借用或删除别人的对象。
+原脚本退出后沿用有界多轮/proc确认新增后代资源已关闭，才核验挂载根、真实卸载、
+核验底层目录dev/ino/type后删除自建空目录；未知后代defer，卸载或身份失败保留现场。
+原脚本和27次RUN的工作量不变，整组watchdog600秒，不套用libctest逐项5秒预算。
+任意launcher非零或超时均中止本轮并关机，不继续下一组。以上闭合依赖当前私有VM、
+稳定native父进程/watchdog及单工作负载，不承诺对任意外部rename的原子删除。
+host按固定四份ELF/BusyBox/脚本SHA及P4指令审计身份核对27标签/正计时、组序及清理协议；
+输入变化要求重做审计。输出完成不等于创建量/实际IO完成，二者由私有诊断另外核验。
+`smaps`未支持，virt/res/dirty的0不作为测量。服务器总时限未有数值证据；项目host每架构
+4200秒窗口只用于本地验证，不能据此宣称线上预算充足。
+
+libcbench之后串行执行`linux_iozone musl/glibc`。启动器独占新建`/iozone-stage`，
+拒绝覆盖已有路径或非空p3；只在独占空卷复制本组原iozone、BusyBox、脚本与libc/loader，
+O_EXCL创建后核对权限、长度及逐字节回读。随后卸下staging，准备真实musl解释器链接，
+把同一卷挂到原`/<libc>`目录，以原BusyBox ash、cwd/脚本/8个argv执行；PATH和LD_LIBRARY_PATH
+分别指向该组原目录与lib目录。已有正确解释器链接只借用，错误链接保留并失败。
+原首项4MiB和后续4进程×1MiB、1KiB记录及stonewall均不改；每组1800秒watchdog。
+完成后先证明新增后代已关闭资源，再按dev/ino/type只清理本轮拥有的复制资源、数据文件、
+解释器别名和staging，检查卷只余原lost+found并真实卸载；失败或未知后代即中止剩余提交。
+该租约/删除合同仍限私有串行VM，不提供任意外部rename下的原子清理。
+host固定四组合原输入SHA、架构/PT_INTERP，逐行核对8个argv、阶段、完成标记与清理顺序。
+四个原ELF未编入11/12向量模式：末项只回退普通写入，严格保留unsupported，不能算8/8。
+默认stonewall允许最小吞吐/传输为0；输出完整不代表每个worker均传完1MiB，也不代表性能增益。
+本地每架构4200秒外层窗口保持，原程序与libctest预算不变；服务器总时限仍无数值来源。
+
 init 在 runner 结束后 `sync()` 并调用原生 poweroff：RV 使用 SBI SRST，LA 使用
-QEMU GED；只允许PID1。当前只接入basic、BusyBox、Lua及libctest，其他套件未运行。
-正常完成的汇总为`contest: complete basic=64 busybox-groups=2 lua-groups=2 libctest-groups=2 nonzero=0`。
+QEMU GED；只允许PID1。当前接入basic、BusyBox、Lua、libctest、libcbench和iozone，其他套件未运行。
+正常完成的汇总为`contest: complete basic=64 busybox-groups=2 lua-groups=2 libctest-groups=2 libcbench-groups=2 iozone-groups=2 nonzero=0`。
 其中nonzero统计launcher/原生子程序退出，不表示全部libctest断言通过：原runtest在Pass
 时也exit1，原top脚本最后echo仍可返回0。host对全部217身份的START/END/Pass/FAIL、
 正文与控制记录严格判断，分别报告harness_status和functional_status；任一真实FAIL
-仍使严格平台driver非零，不为暂缓线程/socket等改成skip或PASS。
+仍使严格平台driver非零；iozone原向量模式不支持也保持非零，不为暂缓socket或原资源限制改成skip/PASS。
 当前完整结果和源码绑定见[阶段总结](../plans/README.md)及
 [状态表](official-test-status.md)，不是全套libctest已通过声明。
+
+### iperf 线上试测候选
+
+私有候选在原六套件之后顺序运行 `iperf-musl`、`iperf-glibc`，采用原盘脚本的组名和场景边界。
+原客户端程序、argv 和两秒场景时长保持一致。前台服务端每次真正监听后才放行对应客户端。
+场景的结束标记取自真实客户端退出，监听、argv、退出码和回收证据写在组外，供显式的本地七组验收读取。
+子进程、临时路径或端口的清理出错即中止后续组，由 init 关机。
+候选与当前默认六组入口的验收状态见[NET4](../plans/loopback-network-public-integration.md#net4-iperf-platform)。
 
 ### 提交模式的 syscall 诊断
 
@@ -111,6 +174,46 @@ WSL 可设置 `DOCKER_BIN` 指向 Docker Desktop 客户端。无法直接 bind W
 平台文档的 LA 示例把 PCI 设备指定到 MMIO bus，与实际评测日志矛盾；复现采用实际
 日志里的 `virtio-blk-pci,drive=xN`，不添加该无效 bus 参数。
 
+### 复用已有测试容器
+
+按[AI规范](../../agent.md#6-docker-环境与验证)，先核对容器镜像、工具、服务入口与占用。
+同一服务容器一次运行一批验证，完整入口与平台提交复用入口共用容器内批次锁。当前脚本支持：
+
+```sh
+export DOCKER_REUSE_CONTAINER=<已核对的空闲服务容器>
+export DOCKER_REUSE_RV_DISK=/container/resources/riscv64.img
+export DOCKER_REUSE_LA_DISK=/container/resources/loongarch64.img
+export QEMU_RISCV=/qemu-9.2.1/bin/qemu-system-riscv64
+export QEMU_LOONGARCH=/qemu-9.2.1/bin/qemu-system-loongarch64
+bash scripts/boot/docker-submission.sh /host/resources/riscv64.img /host/resources/loongarch64.img
+```
+
+路径为示意，须指向已存在的同一批官方资源，脚本比较host/container散列。
+复用模式只接受已运行、指定镜像ID且入口为`sleep infinity`的服务容器；
+每轮新建私有源码、构建、venv和日志，前后校验源盘，保留原严格退出状态；不创建/删除容器。
+本阶段只使用QEMU9.2.1。上述工具路径为已确认的安装布局，其他兼容布局可显式设置。
+
+### 双架构并行验证
+
+完成上述环境配置后，在同一快照上可并行验证两架构：
+
+```sh
+WHU_SUBMISSION_JOBS=auto bash scripts/boot/docker-submission.sh \
+  /host/resources/riscv64.img /host/resources/loongarch64.img
+```
+
+`auto`在容器内读取`MemAvailable`、可见cgroup v2内存上限/用量和CPU配额。
+至少有4 GiB可用内存和2个有效CPU时，最多运行两个QEMU，每架构仍为1核/1 GiB。
+资源不足或无法读取时串行。默认及显式`WHU_SUBMISSION_JOBS=1`均串行。
+两架构使用同一源码快照、各自的构建目录和QEMU写盘snapshot，日志分架构保存。
+客体内仍按原顺序运行六组，保留原超时、断言、退出码及源盘前后散列检查。
+`schedule.json`记录实际并发数、资源预算与各架构耗时。若并发轮出现疑似受宿主竞争影响的
+超时，用同一快照串行复验并保留两轮证据。性能数据使用独占环境采集。
+
+开发迭代先在私有快照构建受影响画像并通过[smoke入口](../../scripts/boot/docker-smoke.sh)运行相关专项，
+同一快照、同一画像的多个专项可复用本轮产物。公共机制改动覆盖双架构，阶段交付再对最终快照运行完整平台。
+修改日志解析器时，先用已有的原串口日志检查解析行为，保留日志所属的源码和工具版本。
+
 ### QEMU 9.2.1 工具来源
 
 现有 Docker 镜像内 QEMU 为 10.0.2；为验证用户提供的平台版本，在相同基础镜像的
@@ -138,6 +241,8 @@ export QEMU_LOONGARCH=/submission-qemu/bin/qemu-system-loongarch64
 
 `docker-submission.sh`、`docker-smoke.sh`及`firmware-entry-test.sh`均透传这三个变量；
 后两者同时记录所选QEMU版本。当前新增验收按用户决定只运行9.2.1，保留历史10.x记录。
+`scripts/docker-run.sh` 使用同一个只读工具卷，并按画像选择相应的 QEMU 变量。
+交互检查可通过 `TEST_PROGRAMS=linux_ext4test` 将对应专项程序加入私有盘。
 
 卷内 `BUILD-RECORD.txt`、`build-logs/`、`binaries.sha256` 保存构建依据。
 RV/LA 二进制散列分别为：
@@ -159,4 +264,4 @@ RV/LA 二进制散列分别为：
 
 完整libctest存在真实FAIL，host严格CLI会返回1，即使harness已闭环和QEMU自然关机。
 不要为交付将它改成0；平台原参考计分、功能验收和用户线上回执分开记录。
-纯文档整理/提交与主目录快进若240产品输入不变，可引用已绑定B证据，明确不是新客体实跑。
+仅文档整理且被测源码、构建输入与产物不变时，可引用已绑定的证据，明确不是新客体实跑。

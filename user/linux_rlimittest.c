@@ -1,9 +1,9 @@
-// Raw Linux prlimit64 stack query and enforced descriptor limits.
+// Raw Linux prlimit64 stack/descriptor limits and their real exec boundaries.
 #include "syscall_arch.h"
 
 typedef unsigned long word;
 #define PAGE 4096UL
-#define CAP (16UL * PAGE)
+#define CAP (128UL * PAGE)
 #define STACK_RESOURCE 3
 #define CANARY 0x6b92a7134cdef580UL
 #define BIT(n) (1UL << ((n) - 1))
@@ -139,15 +139,20 @@ static void queries_and_errors(void)
   }
   rejected(0x7fffffffUL, STACK_RESOURCE, 0, -95);
   rejected(0xffffffff7fffffffUL, STACK_RESOURCE, ~0UL, -95);
-  const struct limit64 requests[] = {{PAGE, PAGE}, {CAP, CAP}, {100 * 1024UL, 100 * 1024UL},
-                                      {CAP + 1, CAP}, {~0UL, ~0UL}};
-  for (word i = 0; i < sizeof(requests) / sizeof(requests[0]); i++)
-    rejected(0, STACK_RESOURCE, (word)&requests[i], -95);
-  rejected(0, STACK_RESOURCE, 1, -95);
-  rejected(0, STACK_RESOURCE, ~0UL, -95);
+  const struct limit64 invalid_pair = {CAP + 1, CAP}, too_large = {~0UL, ~0UL};
+  rejected(0, STACK_RESOURCE, (word)&invalid_pair, -22);
+  rejected(0, STACK_RESOURCE, (word)&too_large, -1);
+  rejected(0, STACK_RESOURCE, 1, -14);
+  rejected(0, STACK_RESOURCE, ~0UL, -14);
   struct limit64 alias = {PAGE, 2 * PAGE};
-  CHECK(limit(pid(), STACK_RESOURCE, (word)&alias, (word)&alias) == -95);
-  CHECK(alias.cur == PAGE && alias.max == 2 * PAGE); unchanged();
+  long child=fork_child();
+  if(!child) {
+    CHECK(limit(pid(), STACK_RESOURCE, (word)&alias, (word)&alias) == 0);
+    CHECK(alias.cur==CAP && alias.max==CAP);
+    CHECK(limit(0,STACK_RESOURCE,0,(word)&alias)==0 && alias.cur==PAGE && alias.max==2*PAGE);
+    quit(0);
+  }
+  CHECK(wait_status(child)==0);unchanged();
 }
 
 static void pointer_errors(void)
@@ -164,7 +169,7 @@ static void pointer_errors(void)
   CHECK(limit(0, STACK_RESOURCE, 0, (word)(pages + 17)) == 0);
   for (int i = 0; i < 64; i++) {
     int offset = i - 17;
-    unsigned char expected = offset >= 0 && offset < 16 ? (offset % 8 == 2 ? 1 : 0) : 0xa5;
+    unsigned char expected = offset >= 0 && offset < 16 ? ((CAP >> (8 * (offset % 8))) & 255) : 0xa5;
     CHECK(pages[i] == expected);
   }
   word edge = (word)(pages + PAGE - 8);
@@ -172,15 +177,23 @@ static void pointer_errors(void)
   CHECK(limit(0, STACK_RESOURCE, 0, edge) == -14);
   CHECK(pages[PAGE - 9] == 0x5a); unchanged();
   // Partial output on EFAULT is permitted; it never changes the limit itself.
-  rejected(0, STACK_RESOURCE, edge, -95);
+  rejected(0, STACK_RESOURCE, edge, -14);
   struct limit64 *read_only = (void *)pages;
   read_only->cur = PAGE; read_only->max = 2 * PAGE;
   protect(pages, 1);
   CHECK(limit(0, STACK_RESOURCE, 0, (word)read_only) == -14);
   CHECK(read_only->cur == PAGE && read_only->max == 2 * PAGE); unchanged();
-  CHECK(limit(0, STACK_RESOURCE, (word)read_only, (word)read_only) == -95);
+  CHECK(limit(0, STACK_RESOURCE, (word)read_only, (word)read_only) == -14);
   CHECK(read_only->cur == PAGE && read_only->max == 2 * PAGE);
-  rejected(0, STACK_RESOURCE, (word)read_only, -95);
+  unchanged();
+  long child=fork_child();
+  if(!child) {
+    CHECK(limit(0,STACK_RESOURCE,(word)read_only,0)==0);
+    struct limit64 actual={0};
+    CHECK(limit(0,STACK_RESOURCE,0,(word)&actual)==0 && actual.cur==PAGE && actual.max==2*PAGE);
+    quit(0);
+  }
+  CHECK(wait_status(child)==0);unchanged();
   unmap(pages, 2 * PAGE);
 }
 
@@ -205,7 +218,7 @@ static void stack_bounds(word initial_sp)
   if (!child) {
     // Touch the low byte of every mapped stack page, below our small active
     // frame. Save/restore before calling CHECK so live stack data is unchanged.
-    for (word i = 0; i < 16; i++) {
+    for (word i = 0; i < CAP / PAGE; i++) {
       volatile unsigned char *byte = (void *)(stack_top - CAP + i * PAGE);
       unsigned char saved = *byte;
       *byte = saved ^ 0x5a;
@@ -248,6 +261,39 @@ static void fork_and_exec(void)
     CHECK(0);
   }
   CHECK(wait_status(child) == 0); unchanged();
+}
+
+static void stack_setting_tests(void)
+{
+  phase="stack-setting";
+  long child=fork_child();
+  if(!child) {
+    struct limit64 small={PAGE,CAP},old={0},restored={2*PAGE,CAP};
+    CHECK(limit(0,3,(word)&small,(word)&old)==0 && old.cur==CAP && old.max==CAP);
+    CHECK(limit(0,3,(word)&restored,0)==0); // Soft may rise within the existing hard limit.
+    struct limit64 target={100*1024,100*1024};
+    CHECK(limit(0,3,(word)&target,0)==0);
+    CHECK(limit(0,3,(word)&restored,0)==-1); // Lowered hard cannot rise again.
+    CHECK(limit(0,3,(word)&small,~0UL)==-1);
+    struct limit64 zero={0,100*1024};
+    CHECK(limit(0,3,(word)&zero,~0UL)==-14);
+    CHECK(limit(0,3,0,(word)&old)==0 && old.cur==target.cur && old.max==target.max);
+    CHECK(limit(0,3,(word)&zero,0)==0);
+    char *args[]={(char *)self,"after-stack-exec",0},*env[]={0};
+    CHECK(call(221,(word)self,(word)args,(word)env,0,0,0)==-7 && marker==CANARY);
+    CHECK(limit(0,3,(word)&target,0)==0);
+    static char large[PAGE];static char *many[31];
+    for(word i=0;i<PAGE-1;i++)large[i]='x';
+    large[PAGE-1]=0;
+    many[0]=(char *)self;for(int i=1;i<30;i++)many[i]=large;many[30]=0;
+    CHECK(call(221,(word)self,(word)many,(word)env,0,0,0)==-7 && marker==CANARY);
+    CHECK(limit(0,3,0,(word)&old)==0 && old.cur==target.cur && old.max==target.max);
+    long grandchild=fork_child();
+    if(!grandchild){CHECK(limit(0,3,0,(word)&old)==0 && old.cur==target.cur && old.max==target.max);quit(0);}
+    CHECK(wait_status(grandchild)==0);
+    call(221,(word)self,(word)args,(word)env,0,0,0);CHECK(0);
+  }
+  CHECK(wait_status(child)==0);unchanged();
 }
 
 static void nofile_query(word current, word maximum)
@@ -316,6 +362,15 @@ void __attribute__((noreturn)) rlimit_entry(word *initial)
   stack_top = call(214, 0, 0, 0, 0, 0, 0);
   CHECK(stack_top == (((word)initial + PAGE - 1) & ~(PAGE - 1)));
   if (argc == 2) {
+    if(equal(argv[1],"after-stack-exec")) {
+      phase="limited-exec";struct limit64 actual={0};
+      CHECK(limit(0,3,0,(word)&actual)==0 && actual.cur==100*1024 && actual.max==actual.cur);
+      volatile unsigned char *low=(void *)(stack_top-actual.cur);
+      unsigned char saved=*low;*low=saved^0x5a;CHECK(*low==(unsigned char)(saved^0x5a));*low=saved;
+      long child=fork_child();
+      if(!child){*(volatile unsigned char *)(stack_top-actual.cur-1)=7;quit(99);}
+      CHECK(wait_status(child)==11);quit(0);
+    }
     if (equal(argv[1], "after-nofile-exec")) {
       nofile_query(42, 42); quit(0);
     }
@@ -329,7 +384,7 @@ void __attribute__((noreturn)) rlimit_entry(word *initial)
   int retained[2]; pipe_new(retained); put_byte(retained[1]);
   queries_and_errors(); pointer_errors();
   CHECK(mask_get() == blocked && pending() == BIT(10));
-  fork_and_exec(); stack_bounds((word)initial); nofile_tests();
+  fork_and_exec(); stack_bounds((word)initial); stack_setting_tests(); nofile_tests();
   CHECK(mask_get() == blocked && pending() == BIT(10) && marker == CANARY);
   get_byte(retained[0]); close_fd(retained[0]); close_fd(retained[1]);
   word set = BIT(10); struct timespec64 zero = {0, 0};

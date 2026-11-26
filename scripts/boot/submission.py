@@ -2,6 +2,7 @@
 """Exercise exported submission artifacts without injecting guest commands."""
 import argparse
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -9,11 +10,53 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(0, str(ROOT / 'scripts/boot'))
 from basic_validate import validate
+
+
+def submission_schedule(mode, proc=Path('/proc'), cgroups=Path('/sys/fs/cgroup')):
+    """Budget for two 1 GiB guests plus QEMU, input checks and host headroom."""
+    schedule = dict(requested=mode, jobs=1)
+    if mode == '1':
+        return schedule
+    try:
+        memory = re.search(r'^MemAvailable:\s+(\d+) kB$',
+                           (proc / 'meminfo').read_text(), re.M)
+        group = next(line[3:] for line in (proc / 'self/cgroup').read_text().splitlines()
+                     if line.startswith('0::/'))
+        current = cgroups / group.lstrip('/')
+        if not memory or not current.is_dir():
+            raise ValueError('memory or cgroup data unavailable')
+        available = int(memory[1]) * 1024
+        cpus = len(os.sched_getaffinity(0))
+        for path in (current, *current.parents):
+            if (path / 'memory.current').exists():
+                usage = int((path / 'memory.current').read_text())
+                for name in ('memory.max', 'memory.high'):
+                    limit = (path / name).read_text().strip()
+                    if limit != 'max':
+                        available = min(available, max(0, int(limit) - usage))
+            if (path / 'cpu.max').exists():
+                quota, period = (path / 'cpu.max').read_text().split()
+                if quota != 'max':
+                    cpus = min(cpus, int(quota) // int(period))
+            if path == cgroups:
+                break
+    except (OSError, ValueError, StopIteration):
+        schedule['reason'] = 'resource information unavailable'
+        return schedule
+    schedule.update(available_bytes=available, effective_cpus=cpus,
+                    minimum_available_bytes=4 * 1024**3)
+    if available < schedule['minimum_available_bytes'] or cpus < 2:
+        schedule['reason'] = 'insufficient memory or CPU headroom'
+    else:
+        schedule['jobs'] = 2
+    return schedule
 
 
 def digest(path):
@@ -82,7 +125,7 @@ def suite_scope_errors(data, spans):
     """
     errors, valid = [], []
     for number, (suite, libc, start, end) in enumerate(spans, 1):
-        if suite not in ('busybox', 'lua', 'libctest') or libc not in ('musl', 'glibc'):
+        if suite not in ('busybox', 'lua', 'libctest', 'libcbench', 'iozone') or libc not in ('musl', 'glibc'):
             errors.append(f'suite scope: unknown body type {number}: {suite}/{libc}')
             continue
         if not 0 <= start <= end <= len(data):
@@ -93,6 +136,10 @@ def suite_scope_errors(data, spans):
                 errors.append(f'suite scope: overlapping bodies {previous} and {number}')
         valid.append((number, suite, libc, start, end))
     for token in re.finditer(rb'testcase |linux-suite: |linux-lua: |linux-libctest: |'
+                             rb'linux-libcbench: |b_[a-z0-9_]+ \([^\n]*|  time: [^\n]*|'
+                             rb'linux-iozone: |iozone (?:automatic|throughput|throughtput|test complete\.)|'
+                             rb'Command line used: |Children see throughput for|Parent sees throughput for|'
+                             rb'Selected test not available on the version\.|'
                              rb'========== (?:START|END) entry-(?:static|dynamic)\.exe |'
                              rb'^Pass!$|^FAIL ', data, re.M):
         line = data.count(b'\n', 0, token.start()) + 1
@@ -105,6 +152,19 @@ def suite_scope_errors(data, spans):
             suite = 'busybox' if token[0] == b'linux-suite: ' else 'lua'
             identity = re.match(rb'(musl|glibc) ', tail)
             libc = identity[1].decode() if identity else None
+        elif token[0] == b'linux-libcbench: ' or token[0].startswith((b'b_', b'  time: ')):
+            suite = 'libcbench'
+            identity = True
+            if token[0] == b'linux-libcbench: ':
+                identity = re.match(rb'[a-z-]+ (musl|glibc) ', tail)
+                libc = identity[1].decode() if identity else None
+        elif (token[0] == b'linux-iozone: ' or token[0].startswith((b'iozone ', b'Command line used:',
+              b'Children see throughput for', b'Parent sees throughput for', b'Selected test not available'))):
+            suite = 'iozone'
+            identity = True
+            if token[0] == b'linux-iozone: ':
+                identity = re.match(rb'[a-z-]+ (musl|glibc) ', tail)
+                libc = identity[1].decode() if identity else None
         else:
             suite = 'libctest'
             identity = True
@@ -122,12 +182,12 @@ def suite_scope_errors(data, spans):
     return errors
 
 
-def contest_contract_errors(data, basic_paths):
+def contest_contract_errors(data, basic_paths, *, expect_iperf=False):
     """Check the complete platform order and exact successful runner summary."""
     errors = []
     marker_forms = (
         (rb'#### OS COMP TEST GROUP',
-         rb'#### OS COMP TEST GROUP (?:START|END) (?:basic|busybox|lua|libctest)-(?:musl|glibc) ####\n'),
+         rb'#### OS COMP TEST GROUP (?:START|END) (?:basic|busybox|lua|libctest|libcbench|iozone|iperf)-(?:musl|glibc) ####\n'),
         (rb'contest: start\b', rb'contest: start \S+\n'),
         (rb'contest: end\b', rb'contest: end \S+ exit=-?\d+\n'),
     )
@@ -140,14 +200,17 @@ def contest_contract_errors(data, basic_paths):
         for token, form in marker_forms:
             if re.search(token, line) and not re.fullmatch(form, line):
                 errors.append(f'line {number}: malformed or prefixed platform marker')
+    suites = ('busybox', 'lua', 'libctest', 'libcbench', 'iozone')
+    if expect_iperf:
+        suites += ('iperf',)
     expected_groups = [f'#### OS COMP TEST GROUP {edge} {suite}-{libc} ####'.encode()
-                       for suite in ('basic', 'busybox', 'lua', 'libctest')
+                       for suite in ('basic', *suites)
                        for libc in ('musl', 'glibc') for edge in ('START', 'END')]
     groups = re.findall(rb'^#### OS COMP TEST GROUP .*? ####$', data, re.M)
     if groups != expected_groups:
-        errors.append('missing/out-of-order basic/BusyBox/Lua/libctest group markers')
+        errors.append('missing/out-of-order platform group markers')
     expected = list(basic_paths) + [f'/{libc}/{suite}_testcode.sh'
-                                  for suite in ('busybox', 'lua', 'libctest')
+                                  for suite in suites
                                   for libc in ('musl', 'glibc')]
     boundaries = list(re.finditer(rb'^contest: (start|end) (\S+)(?: exit=(-?\d+))?$',
                                  data, re.M))
@@ -156,7 +219,10 @@ def contest_contract_errors(data, basic_paths):
     if observed != ordered or any((match[1] == b'end') != (match[3] is not None)
                                   for match in boundaries):
         errors.append('runner order/coverage differs from official manifest')
-    complete = b'contest: complete basic=64 busybox-groups=2 lua-groups=2 libctest-groups=2 nonzero=0'
+    complete = b'contest: complete basic=64 busybox-groups=2 lua-groups=2 libctest-groups=2 libcbench-groups=2 iozone-groups=2'
+    if expect_iperf:
+        complete += b' iperf-groups=2'
+    complete += b' nonzero=0'
     summaries = list(re.finditer(rb'contest: complete[^\n]*', data))
     if (len(summaries) != 1 or summaries[0][0] != complete or
             (summaries[0].start() and data[summaries[0].start() - 1] != 10) or
@@ -171,13 +237,16 @@ def parse_suite_body(data, profile, suite, libc, manifest):
     from busybox import parse_transcript as parse_busybox
     from lua import parse_transcript as parse_lua
     from libctest import parse_suite_transcript as parse_libctest
-    parser = {'busybox': parse_busybox, 'lua': parse_lua, 'libctest': parse_libctest}[suite]
+    from libcbench_validate import parse_transcript as parse_libcbench
+    from iozone_validate import parse_transcript as parse_iozone
+    parser = {'busybox': parse_busybox, 'lua': parse_lua, 'libctest': parse_libctest,
+              'libcbench': parse_libcbench, 'iozone': parse_iozone}[suite]
     path = f'/{libc}/{suite}_testcode.sh'
     pattern = (rb'^contest: start ' + re.escape(path.encode()) + rb'\n(.*?)'
                rb'^contest: end ' + re.escape(path.encode()) + rb' exit=(-?\d+)\n')
     matches = list(re.finditer(pattern, data, re.M | re.S))
     body = matches[0][1] if matches else b''
-    result = (parser(body, profile, libc, manifest) if suite == 'libctest' else
+    result = (parser(body, profile, libc, manifest) if suite in ('libctest', 'libcbench', 'iozone') else
               parser(body, profile, libc, manifest, require_semantics=True))
     result['launcher_exit'] = int(matches[0][2]) if len(matches) == 1 else None
     if len(matches) != 1:
@@ -186,7 +255,7 @@ def parse_suite_body(data, profile, suite, libc, manifest):
         result['errors'].append('launcher missing or nonzero')
     if result['errors']:
         result['status'] = 'failed'
-        if suite == 'libctest':
+        if suite in ('libctest', 'libcbench', 'iozone'):
             result['harness_status'] = 'failed'
     spans = [(suite, libc, *match.span(1)) for match in matches]
     return result, body, spans
@@ -211,18 +280,28 @@ def run(profile, disk, out, timeout):
     from mkaux import inspect as inspect_aux
     layout=inspect_aux(native)
     (out/'aux-layout.json').write_text(json.dumps(layout,indent=2)+'\n')
-    sys.path.insert(0,str(ROOT/'scripts/boot'))
     from busybox import extract_inputs as extract_busybox_inputs
     from lua import extract_inputs as extract_lua_inputs
     from libctest import extract_inputs as extract_libctest_inputs
     busybox_inputs=extract_busybox_inputs(profile,disk,out/'busybox-inputs',('musl','glibc'))
     lua_inputs=extract_lua_inputs(profile,disk,out/'lua-inputs',('musl','glibc'))
     libctest_inputs=extract_libctest_inputs(profile,disk,out/'libctest-inputs',('musl','glibc'),full=True)
+    from libcbench_validate import extract_inputs as extract_libcbench_inputs
+    libcbench_inputs=extract_libcbench_inputs(profile,disk,out/'libcbench-inputs',('musl','glibc'))
+    from iozone_validate import extract_inputs as extract_iozone_inputs
+    from netbench import digests as network_digests, parse_run as parse_netbench
+    iozone_inputs=extract_iozone_inputs(profile,disk,out/'iozone-inputs',('musl','glibc'))
+    iperf_inputs = out / 'iperf-inputs'
+    iperf_inputs.mkdir()
+    network_sha = network_digests(profile, disk, iperf_inputs, submission_argv='iperf')
+    iperf_argv = json.loads((iperf_inputs / 'iperf-argv.json').read_text())
     before = {str(p): digest(p) for p in (disk, native)}
     (out / 'images.before.json').write_text(json.dumps(before, indent=2) + '\n')
     expected_sha = os.environ.get('RV_SHA' if rv else 'LA_SHA')
     if expected_sha and before[str(disk)] != expected_sha:
         raise RuntimeError('container disk differs from host input')
+    if before[str(disk)] != network_sha:
+        raise RuntimeError('official iperf disk differs from frozen input')
     manifest = subprocess.check_output(['bash', 'scripts/basic-image-inventory.sh', str(disk)])
     (out / 'manifest.tsv').write_bytes(manifest)
     rows = [line.split('\t') for line in manifest.decode().splitlines()[1:]]
@@ -246,10 +325,12 @@ def run(profile, disk, out, timeout):
     (out / 'command.json').write_text(json.dumps(cmd, indent=2) + '\n')
     (out / 'qemu-version.txt').write_bytes(subprocess.check_output([qemu, '--version']))
     problem = ''
-    with (out / 'guest.log').open('wb') as log:
+    with (out / 'guest.log').open('wb') as log, tempfile.TemporaryDirectory(
+            prefix='qemu-snapshot-', dir=out.resolve()) as snapshots:
         try:
             result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=log,
-                                    stderr=subprocess.STDOUT, timeout=timeout)
+                                    stderr=subprocess.STDOUT, timeout=timeout,
+                                    env={**os.environ, 'TMPDIR': snapshots})
             if result.returncode:
                 problem = f'QEMU exited {result.returncode}'
         except subprocess.TimeoutExpired:
@@ -262,7 +343,9 @@ def run(profile, disk, out, timeout):
     errors = [problem] if problem else []
     if b'panic:' in data or b'BOOT-FAIL:' in data:
         errors.append('kernel boot/panic failure')
-    errors.extend(contest_contract_errors(data, [row[3] for row in rows]))
+    errors.extend(contest_contract_errors(data, [row[3] for row in rows], expect_iperf=True))
+    if len(re.findall(rb'^submission: runner exit=0; powering off$', data, re.M)) != 1:
+        errors.append('submission did not reach successful guest poweroff')
     cases = []
     for libc, ordinal, name, path, sha, interpreter in rows:
         pattern = (rb'^contest: start ' + re.escape(path.encode()) + rb'\n(.*?)'
@@ -322,11 +405,64 @@ def run(profile, disk, out, timeout):
                                              harness_status=result['harness_status'],
                                              cases=counts, shell_exit=result['shell_exit'],
                                              launcher_exit=result['launcher_exit']))
+    suite_results['libcbench'] = []
+    for libc in ('musl', 'glibc'):
+        result, body, spans = parse_suite_body(data, profile, 'libcbench', libc, libcbench_inputs[libc])
+        suite_spans.extend(spans)
+        if result['errors']:
+            errors.append(f'{libc}: libcbench output/lifecycle validation failed')
+        (out / f'libcbench-{libc}.json').write_text(json.dumps(result, indent=2) + '\n')
+        (out / f'libcbench-{libc}.log').write_bytes(body)
+        suite_results['libcbench'].append(dict(libc=libc, status=result['status'],
+                                             records=len(result['rows']), shell_exit=result['shell_exit'],
+                                             launcher_exit=result['launcher_exit'],
+                                             workload_semantics=result['workload_semantics'],
+                                             memory_statistics=result['memory_statistics']))
+    suite_results['iozone'] = []
+    for libc in ('musl', 'glibc'):
+        result, body, spans = parse_suite_body(data, profile, 'iozone', libc, iozone_inputs[libc])
+        suite_spans.extend(spans)
+        if result['errors']:
+            errors.append(f'{libc}: iozone output/lifecycle validation failed')
+        elif result['unsupported']:
+            errors.append(f'{libc}: iozone original vector mode unsupported')
+        (out / f'iozone-{libc}.json').write_text(json.dumps(result, indent=2) + '\n')
+        (out / f'iozone-{libc}.log').write_bytes(body)
+        suite_results['iozone'].append(dict(libc=libc, status=result['status'],
+                                           harness_status=result['harness_status'],
+                                           supported_output_completed=result['supported_output_completed'],
+                                           unsupported=result['unsupported'],
+                                           shell_exit=result['shell_exit'], launcher_exit=result['launcher_exit'],
+                                           workload_semantics=result['workload_semantics']))
     errors.extend(suite_scope_errors(data, suite_spans))
+    iperf_spans = []
+    suite_results['iperf'] = []
+    for libc in ('musl', 'glibc'):
+        path = f'/{libc}/iperf_testcode.sh'
+        prefix = f'contest: end {path} exit='.encode()
+        escaped = re.escape(path.encode())
+        pattern = rb'^contest: start ' + escaped + rb'\n(.*?)^' + re.escape(prefix) + rb'-?\d+\n'
+        matches = list(re.finditer(pattern, data, re.M | re.S))
+        body = matches[0][0] if len(matches) == 1 else b''
+        result = parse_netbench('iperf-submit', libc, body, expected_argv=iperf_argv[libc],
+                                launcher_prefix=prefix, platform_iperf=True)
+        if (len(matches) != 1 or result['errors'] or
+                any(row['status'] != 'passed' for row in result['scenarios'])):
+            errors.append(f'{libc}: iperf validation failed')
+        else:
+            iperf_spans.append(matches[0].span())
+        (out / f'iperf-{libc}.json').write_text(json.dumps(result, indent=2) + '\n')
+        (out / f'iperf-{libc}.log').write_bytes(body)
+        suite_results['iperf'].append(result)
+    for match in re.finditer(rb'^(?:====== iperf |netbench: )[^\n]*$', data, re.M):
+        if sum(start <= match.start() < end for start, end in iperf_spans) != 1:
+            errors.append('iperf record outside a validated launcher or has invalid ownership')
+            break
     summary = dict(profile=profile, status='failed' if errors else 'passed', errors=errors,
                    cases=dict(collections.Counter(case['status'] for case in cases)),
                    busybox=suite_results['busybox'], lua=suite_results['lua'],
-                   libctest=suite_results['libctest'])
+                   libctest=suite_results['libctest'], libcbench=suite_results['libcbench'],
+                   iozone=suite_results['iozone'], iperf=suite_results['iperf'])
     (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     print(json.dumps(summary), flush=True)
     return bool(errors)
@@ -338,16 +474,38 @@ def main():
     parser.add_argument('--la-disk', type=Path, required=True)
     parser.add_argument('--logs', type=Path, required=True)
     parser.add_argument('--timeout', type=int, default=4200)
+    parser.add_argument('--jobs', choices=('1', 'auto'),
+                        default=os.environ.get('WHU_SUBMISSION_JOBS', '1'),
+                        help='run serially (1), or run both profiles when resources allow (auto)')
     args = parser.parse_args()
+    if args.jobs not in ('1', 'auto'):
+        parser.error('WHU_SUBMISSION_JOBS must be 1 or auto')
     os.chdir(ROOT)
-    failed = False
-    for profile, disk in (('riscv-qemu', args.rv_disk), ('loongarch-qemu', args.la_disk)):
+    args.logs.mkdir(parents=True, exist_ok=True)
+    schedule = submission_schedule(args.jobs)
+    (args.logs / 'schedule.json').write_text(json.dumps(schedule, indent=2) + '\n')
+    print(f'submission schedule: {json.dumps(schedule)}', flush=True)
+    profiles = (('riscv-qemu', args.rv_disk), ('loongarch-qemu', args.la_disk))
+
+    def check_profile(task):
+        profile, disk = task
+        started = time.monotonic()
         try:
-            failed |= run(profile, disk.resolve(), args.logs / profile, args.timeout)
+            failed = run(profile, disk.resolve(), args.logs / profile, args.timeout)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             print(f'{profile}: {error}', flush=True)
             failed = True
-    return int(failed)
+        return dict(profile=profile, failed=failed, seconds=round(time.monotonic() - started, 3))
+
+    started = time.monotonic()
+    if schedule['jobs'] == 2:
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(check_profile, profiles))
+    else:
+        results = list(map(check_profile, profiles))
+    schedule.update(profiles=results, seconds=round(time.monotonic() - started, 3))
+    (args.logs / 'schedule.json').write_text(json.dumps(schedule, indent=2) + '\n')
+    return int(any(result['failed'] for result in results))
 
 
 if __name__ == '__main__':

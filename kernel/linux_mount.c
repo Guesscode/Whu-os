@@ -72,6 +72,7 @@ int linux_fat_lookup(const char *path,struct linux_mount **result,struct fat16_n
   *result=m;return 0;
 }
 int linux_mount_protected(const char *path) {
+  int rc=ext4_rw_protected(path);if(rc)return rc;
   struct linux_mount *m=&fat_mount;
   acquire(&m->ref_lock);int busy=m->active && prefix(m->path,path);release(&m->ref_lock);
   return busy?-16:0;
@@ -124,8 +125,10 @@ static long mount_impl(void) {
   argaddr(3,&flags);argaddr(4,&data);
   if(flags&~1UL)return -22;
   if(data)return -95;
-  if(strncmp(type,"vfat",5))return -19;
+  if(strncmp(type,"vfat",5) && strncmp(type,"ext4",5))return -19;
   int rc=linux_abspath(input,path);if(rc)return rc;
+  if(!strncmp(type,"ext4",5))return ext4_rw_mount(source,path,flags);
+  if(ext4_rw_covered(path)||ext4_rw_protected(path))return -16;
   if(!strncmp(path,"/",2)||(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/')))return -16;
   if(linux_mount_cover_busy(path)||linux_native_cwd_busy(path))return -16;
   struct linux_mount *m=&fat_mount;
@@ -173,6 +176,7 @@ static long umount_impl(void) {
   if(flags)return -22;
   if(argstr(0,input,sizeof(input))<0)return -14;
   int rc=linux_abspath(input,path);if(rc)return rc;
+  int rw=ext4_rw_umount(path);if(rw!=1)return rw;
   struct linux_mount *m=&fat_mount;
   acquire(&m->ref_lock);
   if(!m->active||strncmp(path,m->path,MAXPATH))rc=-22;
@@ -208,7 +212,9 @@ int linux_mounts_text(char *buf,uint capacity) {
       if(escape){buf[n++]='\\';buf[n++]='0'+(c>>6);buf[n++]='0'+((c>>3)&7);buf[n++]='0'+(c&7);}else buf[n++]=c;
     }}
   }
-  release(&m->ref_lock);buf[n]=0;return n;
+  release(&m->ref_lock);int rw=ext4_rw_mount_text(buf+n,capacity-n);
+  if(rw<0)return rw;
+  return n+rw;
 }
 
 int linux_block_check(uint minor,int access) {
@@ -218,6 +224,7 @@ int linux_block_check(uint minor,int access) {
 }
 int linux_block_poll(uint minor) { return linux_block_check(minor,0)?LINUX_POLLERR:LINUX_POLLIN|LINUX_POLLOUT; }
 int linux_block_sync(uint minor) {
+  if(minor==DISK_EXT4)return disk_flush(minor);
   if(minor!=DISK_FAT)return -95;
   linux_mount_lock(&fat_mount);
   int rc=disk_flush(minor);
@@ -229,7 +236,7 @@ int linux_block_io(struct file *f,uint64 address,int length,int writing) {
   if(writing) {
     linux_mount_lock(&fat_mount);
     acquire(&fat_mount.ref_lock);int active=fat_mount.active;release(&fat_mount.ref_lock);
-    if(minor!=DISK_FAT || active){linux_mount_unlock(&fat_mount);return -16;} // root/cache and active FAT are live
+    if((minor!=DISK_FAT && minor!=DISK_EXT4) || (minor==DISK_FAT && active)){linux_mount_unlock(&fat_mount);return -16;} // root/cache and active FAT are live
   }
   if(f->off>=size){if(writing)linux_mount_unlock(&fat_mount);return writing?-28:0;}
   if((uint64)length>size-f->off)length=size-f->off;
@@ -239,7 +246,7 @@ int linux_block_io(struct file *f,uint64 address,int length,int writing) {
     uint page=PGSIZE-(address+done)%PGSIZE;
     if(n>page)n=page;
     if(writing && copyin(myproc()->mm->root,myproc()->mm->sz,data,address+done,n)<0){rc=-14;break;}
-    rc=writing?disk_write(minor,f->off,data,n):disk_read(minor,f->off,data,n);
+    rc=writing?disk_raw_write(minor,f->off,data,n):disk_read(minor,f->off,data,n);
     if(rc)break;
     if(!writing && copyout(myproc()->mm->root,myproc()->mm->sz,address+done,data,n)<0){rc=-14;break;}
     f->off+=n;done+=n;

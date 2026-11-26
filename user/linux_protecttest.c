@@ -115,7 +115,9 @@ static void memory_tests(void)
   store(heap,8);CHECK(protect(heap,PAGE,1)==0);fault(heap,0);
   CHECK(protect(heap,PAGE,3)==0);store(heap,9);
   CHECK(call(214,heap,0,0,0,0,0)==(long)heap);
-  word stack=heap-16*PAGE,guard=stack-PAGE;
+  word limit[2]={0};
+  CHECK(call(261,0,3,0,(word)limit,0,0)==0 && limit[0]==128*PAGE && limit[1]==limit[0]);
+  word stack=heap-limit[0],guard=stack-PAGE;
   CHECK(protect(stack,PAGE,1)==0 && call(169,stack,0,0,0,0,0)==-14);
   CHECK(protect(stack,PAGE,3)==0 && protect(guard,PAGE,3)==-12);
   message("linux_protecttest: memory/atomicity PASS\n");
@@ -138,16 +140,16 @@ static void execution_tests(void)
 
 static void capacity_tests(void)
 {
-  word maps[32];
-  for(int i=0;i<32;i++){maps[i]=anon(i?PAGE:3*PAGE,(i&1)?1:3);CHECK(valid(maps[i]));}
+  word maps[8192];
+  for(int i=0;i<8192;i++){maps[i]=anon(i?PAGE:3*PAGE,(i&1)?1:3);CHECK(valid(maps[i]));}
   word a=maps[0];
   CHECK(protect(a+PAGE,PAGE,1)==-12);
-  CHECK(unmap(maps[31],PAGE)==0 && protect(a+PAGE,PAGE,1)==-12);
+  CHECK(unmap(maps[8191],PAGE)==0 && protect(a+PAGE,PAGE,1)==-12);
   store(a,1);store(a+PAGE,2);store(a+2*PAGE,3);
-  CHECK(unmap(maps[30],PAGE)==0 && protect(a+PAGE,PAGE,1)==0);
+  CHECK(unmap(maps[8190],PAGE)==0 && protect(a+PAGE,PAGE,1)==0);
   fault(a+PAGE,0);store(a,4);store(a+2*PAGE,5);
   CHECK(load(a+PAGE)==2 && unmap(a,3*PAGE)==0);
-  for(int i=1;i<30;i++)CHECK(unmap(maps[i],PAGE)==0);
+  for(int i=1;i<8190;i++)CHECK(unmap(maps[i],PAGE)==0);
   a=anon(3*PAGE,3);CHECK(valid(a) && unmap(a,3*PAGE)==0);
   message("linux_protecttest: VMA capacity/recovery PASS\n");
 }
@@ -257,7 +259,9 @@ static void none_tests(void)
   word elf=(word)elf_page;store(elf,55);CHECK(protect(elf,PAGE,0)==0);
   CHECK(call(66,1,elf,1,0,0,0)==-14);
   CHECK(protect(elf,PAGE,3)==0 && load(elf)==55);
-  word heap=call(214,0,0,0,0,0,0),guard=heap-17*PAGE;
+  word limit[2]={0};
+  CHECK(call(261,0,3,0,(word)limit,0,0)==0 && limit[0]==128*PAGE && limit[1]==limit[0]);
+  word heap=call(214,0,0,0,0,0,0),guard=heap-limit[0]-PAGE;
   CHECK(protect(guard,PAGE,0)==-12 && protect(guard,PAGE,3)==-12);
   message("linux_protecttest: NONE/access/fork/guard PASS\n");
 }
@@ -281,18 +285,18 @@ static void fixed_tests(const char *path)
   access_fault(a+PAGE,1,11);CHECK(unmap(a,3*PAGE)==0);
 
   // A fully occupied interval table cannot silently destroy the old middle.
-  word maps[32];
-  for(int i=0;i<32;i++){maps[i]=anon(i?PAGE:3*PAGE,(i&1)?1:3);CHECK(valid(maps[i]));}
+  word maps[8192];
+  for(int i=0;i<8192;i++){maps[i]=anon(i?PAGE:3*PAGE,(i&1)?1:3);CHECK(valid(maps[i]));}
   a=maps[0];store(a,66);store(a+PAGE,77);store(a+2*PAGE,88);
   CHECK(fixed_map(a+PAGE,PAGE,1,0x22,-1,0)==(word)-12);
-  CHECK(unmap(maps[31],PAGE)==0);
+  CHECK(unmap(maps[8191],PAGE)==0);
   CHECK(fixed_map(a+PAGE,PAGE,1,0x22,-1,0)==(word)-12);
   CHECK(load(a)==66 && load(a+PAGE)==77 && load(a+2*PAGE)==88);
-  CHECK(unmap(maps[30],PAGE)==0);
+  CHECK(unmap(maps[8190],PAGE)==0);
   CHECK(fixed_map(a+PAGE,PAGE,1,0x22,-1,0)==a+PAGE);
   CHECK(load(a)==66 && load(a+PAGE)==0 && load(a+2*PAGE)==88);
   CHECK(unmap(a,3*PAGE)==0);
-  for(int i=1;i<30;i++)CHECK(unmap(maps[i],PAGE)==0);
+  for(int i=1;i<8190;i++)CHECK(unmap(maps[i],PAGE)==0);
 
   fd=open_file(path,2);CHECK(fd>=0);a=file_map(fd,3*PAGE,3,1);CHECK(valid(a));close_file(fd);
   store(a,'L');store(a+PAGE,'M');store(a+2*PAGE,'N');
@@ -366,12 +370,167 @@ static void ext4_tests(const char *self,const char *path)
   message("linux_protecttest: ext4 PRIVATE/offset/EOF/SIGBUS/lifecycle PASS\n");
 }
 
+static word cached_kib(void)
+{
+  char text[1024];long fd=open_file("/proc/meminfo",0);CHECK(fd>=0);
+  long n=call(63,fd,(word)text,sizeof(text)-1,0,0,0);close_file(fd);CHECK(n>0);text[n]=0;
+  for(char *p=text;*p;p++) {
+    const char *key="Cached:";char *q=p;while(*key && *q==*key){q++;key++;}
+    if(*key)continue;
+    while(*q==' ' || *q=='\t')q++;
+    CHECK(*q>='0' && *q<='9');word value=0;
+    while(*q>='0' && *q<='9')value=value*10+*q++-'0';
+    return value;
+  }
+  CHECK(0);return 0;
+}
+
+static void roshare_probe(word a,word b)
+{
+  // getpid ignores these arguments. A private observation overlay checks the
+  // two actual PTE frames; the same user ELF also runs on the public kernel.
+  CHECK(call(172,a,b,0x4c4d325253414d45UL,0,0,0)>0);
+}
+
+static void roshare_race(const char *path,word before)
+{
+  int start[2],ready[2],release[2];long children[2];char bytes[2]={'x','x'};
+  CHECK(call(59,(word)start,0,0,0,0,0)==0 && call(59,(word)ready,0,0,0,0,0)==0);
+  CHECK(call(59,(word)release,0,0,0,0,0)==0);
+  for(int i=0;i<2;i++) {
+    children[i]=clone();CHECK(children[i]>=0);
+    if(!children[i]) {
+      long fd=open_file(path,0);CHECK(fd>=0);
+      CHECK(call(63,start[0],(word)bytes,1,0,0,0)==1);
+      word a=call(222,0,PAGE,1,1,fd,16*PAGE);CHECK(valid(a));close_file(fd);
+      roshare_probe(a,a);
+      CHECK(call(64,ready[1],(word)bytes,1,0,0,0)==1);
+      CHECK(call(63,release[0],(word)bytes,1,0,0,0)==1);
+      CHECK(unmap(a,PAGE)==0);quit(0);
+    }
+  }
+  CHECK(call(64,start[1],(word)bytes,2,0,0,0)==2);
+  for(int i=0;i<2;i++)CHECK(call(63,ready[0],(word)bytes,1,0,0,0)==1);
+  CHECK(cached_kib()==before+4);
+  CHECK(call(64,release[1],(word)bytes,2,0,0,0)==2);
+  for(int i=0;i<2;i++)CHECK(wait_child(children[i])==0);
+  close_file(start[0]);close_file(start[1]);close_file(ready[0]);close_file(ready[1]);
+  close_file(release[0]);close_file(release[1]);CHECK(cached_kib()==before);
+}
+
+static void roshare_tests(const char *self,const char *path)
+{
+  word before=cached_kib();long fd=open_file(path,0),other=open_file(path,0);CHECK(fd>=0 && other>=0);
+  word size=call(62,fd,0,2,0,0,0),rounded=(size+PAGE-1)&~(PAGE-1);
+  CHECK(valid(size) && size>129*PAGE);
+  CHECK(call(67,fd,(word)buffer,sizeof(buffer),0,0,0)==sizeof(buffer));
+  CHECK(call(62,fd,17,0,0,0,0)==17);
+  CHECK(file_map(fd,PAGE,3,1)==(word)-13);
+  word a=file_map(fd,3*PAGE,1,1),b=file_map(other,3*PAGE,1,1);CHECK(valid(a) && valid(b));
+  CHECK(call(62,fd,0,1,0,0,0)==17 && cached_kib()==before+12);
+  for(word i=0;i<3*PAGE;i++)CHECK(load(a+i)==buffer[i] && load(b+i)==buffer[i]);
+  for(int i=0;i<3;i++)roshare_probe(a+i*PAGE,b+i*PAGE);
+  word none=file_map(other,PAGE,0,1);CHECK(valid(none));access_fault(none,0,11);
+  CHECK(protect(none,PAGE,5)==0 && load(none)==buffer[0]);roshare_probe(a,none);
+  CHECK(unmap(none,PAGE)==0 && cached_kib()==before+12);
+  word rx=file_map(other,PAGE,5,1);CHECK(valid(rx) && load(rx)==buffer[0]);
+  roshare_probe(a,rx);CHECK(protect(rx,PAGE,7)==-13 && unmap(rx,PAGE)==0);
+  word private=file_map(fd,PAGE,3,2);CHECK(valid(private));store(private,buffer[0]^0xff);
+  CHECK(load(a)==buffer[0] && unmap(private,PAGE)==0);
+  close_file(fd);close_file(other);
+  CHECK(protect(a,PAGE,3)==-13);access_fault(a,1,11);
+  char *missing[]={"/linux_protecttest/absent",0};
+  CHECK(call(221,(word)missing[0],(word)missing,0,0,0,0)<0 && load(a)==buffer[0]);
+  long child=clone();CHECK(child>=0);
+  if(!child) {
+    CHECK(load(a+PAGE)==buffer[PAGE] && cached_kib()==before+12);
+    roshare_probe(a,b);CHECK(protect(a+PAGE,PAGE,0)==0);
+    CHECK(unmap(b,PAGE)==0);
+    char *args[]={(char *)self,(char *)path,"after-roshare-exec",0};
+    call(221,(word)self,(word)args,0,0,0,0);quit(2);
+  }
+  CHECK(wait_child(child)==0 && load(a+PAGE)==buffer[PAGE]);
+  // The cache's first OFD must remain pinned after its own VMA/fd vanish.
+  CHECK(unmap(a,3*PAGE)==0);fd=open_file(path,0);CHECK(fd>=0);
+  a=file_map(fd,3*PAGE,1,1);CHECK(valid(a));close_file(fd);roshare_probe(a,b);
+  CHECK(protect(a+PAGE,PAGE,0)==0);access_fault(a+PAGE,0,11);
+  CHECK(protect(a+PAGE,PAGE,1)==0 && load(a+PAGE)==buffer[PAGE]);
+  CHECK(unmap(a+PAGE,PAGE)==0 && unmap(b,3*PAGE)==0 && cached_kib()==before+8);
+  CHECK(fixed_map(a,PAGE,3,0x22,-1,0)==a);store(a,91);
+  CHECK(cached_kib()==before+4 && load(a+2*PAGE)==buffer[2*PAGE]);
+  CHECK(unmap(a,3*PAGE)==0 && cached_kib()==before);
+  roshare_race(path,before);
+
+  fd=open_file(path,0);CHECK(fd>=0);
+  a=call(222,0,3*PAGE,1,1,fd,rounded-PAGE);CHECK(valid(a));
+  word tail=size-(rounded-PAGE);
+  CHECK(call(67,fd,(word)buffer,PAGE,rounded-PAGE,0,0)==(long)tail);
+  for(word i=0;i<tail;i++)CHECK(load(a+i)==buffer[i]);
+  for(word i=tail;i<PAGE;i++)CHECK(load(a+i)==0);
+  close_file(fd);CHECK(cached_kib()==before+4);
+  CHECK(call(66,1,a+PAGE,1,0,0,0)==-14);
+  access_fault(a+PAGE,0,7);access_fault(a+PAGE,1,11);
+  CHECK(protect(a+PAGE,PAGE,3)==-13 && protect(a+PAGE,PAGE,0)==0);
+  access_fault(a+PAGE,0,11);CHECK(protect(a+PAGE,PAGE,1)==0);
+  CHECK(fixed_map(a+PAGE,PAGE,3,0x22,-1,0)==a+PAGE);store(a+PAGE,92);
+  CHECK(unmap(a,3*PAGE)==0 && cached_kib()==before);
+
+  fd=open_file(path,0);CHECK(fd>=0);
+  a=file_map(fd,128*PAGE,1,1);CHECK(valid(a) && cached_kib()==before+512);
+  CHECK(call(222,0,2*PAGE,1,1,fd,127*PAGE)==-12); // Cached hit then failed cold page.
+  CHECK(cached_kib()==before+512 && load(a)==0x7f);
+  child=clone();CHECK(child>=0);
+  if(!child){CHECK(load(a)==0x7f);quit(0);}CHECK(wait_child(child)==0);
+  CHECK(unmap(a,PAGE)==0);
+  b=call(222,0,PAGE,1,1,fd,128*PAGE);CHECK(valid(b));
+  CHECK(call(67,fd,(word)buffer,1,128*PAGE,0,0)==1 && load(b)==buffer[0]);
+  close_file(fd);CHECK(unmap(a,128*PAGE)==0 && unmap(b,PAGE)==0 && cached_kib()==before);
+  for(int i=0;i<140;i++) {
+    fd=open_file(path,0);CHECK(fd>=0);a=file_map(fd,PAGE,1,1);CHECK(valid(a));
+    close_file(fd);CHECK(load(a)==0x7f && unmap(a,PAGE)==0);
+  }
+  CHECK(cached_kib()==before);
+  message("linux_protecttest: readonly SHARED aliases/fork/permissions/EOF/FIXED/capacity/pins PASS\n");
+}
+
+static void roshare_failure(const char *path,long expected)
+{
+  long fd=open_file(path,0);CHECK(fd>=0);word before=cached_kib();
+  // Private overlays fail the second cold page, after the first was staged.
+  CHECK(file_map(fd,3*PAGE,1,1)==(word)expected && cached_kib()==before);
+  word a=file_map(fd,3*PAGE,1,1);CHECK(valid(a) && load(a)==0x7f);
+  close_file(fd);CHECK(unmap(a,3*PAGE)==0 && cached_kib()==before);
+  message("linux_protecttest: readonly SHARED injected failure rollback/retry PASS\n");
+}
+
+static void roshare_oom(const char *path)
+{
+  long fd=open_file(path,0);CHECK(fd>=0);word before=cached_kib();
+  word maps[128],lengths[128];int count=0;
+  const word sizes[]={32*1024*1024,1024*1024,65536,PAGE};
+  for(int s=0;s<4;s++)for(;;) {
+    word a=anon(sizes[s],3);
+    if(!valid(a)){CHECK(a==(word)-12);break;}
+    CHECK(count<128);maps[count]=a;lengths[count++]=sizes[s];
+  }
+  CHECK(file_map(fd,3*PAGE,1,1)==(word)-12);
+  for(int i=0;i<count;i++)CHECK(unmap(maps[i],lengths[i])==0);
+  word a=file_map(fd,3*PAGE,1,1);CHECK(valid(a) && load(a)==0x7f);
+  close_file(fd);CHECK(unmap(a,3*PAGE)==0 && cached_kib()==before);
+  message("linux_protecttest: readonly SHARED real OOM rollback/recovery PASS\n");
+}
+
 void __attribute__((noreturn)) protect_entry(word *initial)
 {
   CHECK(initial[0]==3);
   const char *self=(void *)initial[1],*path=(void *)initial[2],*mode=(void *)initial[3];
   if(equal(mode,"after-exec")){read_file(path,'L','y','z');truncate_file(path);quit(0);}
   if(equal(mode,"after-mapping-exec"))quit(0);
+  if(equal(mode,"after-roshare-exec"))quit(0);
+  if(equal(mode,"roshare")){roshare_tests(self,path);quit(0);}
+  if(equal(mode,"roshare-oom")){roshare_oom(path);quit(0);}
+  if(equal(mode,"roshare-alloc-fail")){roshare_failure(path,-12);quit(0);}
+  if(equal(mode,"roshare-read-fail")){roshare_failure(path,-5);quit(0);}
   if(equal(mode,"io-fail")){io_failure_test(path);quit(0);}
   if(equal(mode,"mapping")) {
     none_tests();fixed_tests(path);fixed_oom_test();ext4_tests(self,path);quit(0);

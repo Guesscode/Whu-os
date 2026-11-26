@@ -9,6 +9,7 @@
 #include "fcntl.h"
 #include "linux_poll.h"
 #include "linux_device.h"
+#include "linux_system.h"
 #include "linux_signal.h"
 #include "boot/boot.h"
 
@@ -17,7 +18,7 @@ struct linux_rtc_time {
 };
 _Static_assert(sizeof(struct linux_rtc_time) == 36, "Linux RTC_RD_TIME payload");
 _Static_assert(LINUX_DEVICE_NULL < NDEV && LINUX_DEVICE_RTC < NDEV &&
-               LINUX_DEVICE_ZERO < NDEV,
+               LINUX_DEVICE_ZERO < NDEV && LINUX_DEVICE_URANDOM < NDEV,
                "native device table slots");
 
 static int
@@ -83,6 +84,8 @@ linux_device_init(void)
   devsw[LINUX_DEVICE_NULL].write = null_write;
   devsw[LINUX_DEVICE_ZERO].read = zero_read;
   devsw[LINUX_DEVICE_ZERO].write = null_write;
+  devsw[LINUX_DEVICE_URANDOM].read = linux_random_read;
+  devsw[LINUX_DEVICE_URANDOM].write = rtc_write;
   devsw[LINUX_DEVICE_RTC].read = rtc_read;
   devsw[LINUX_DEVICE_RTC].write = rtc_write;
 }
@@ -91,13 +94,15 @@ int
 linux_device_check(int major, int minor, int access, uint flags)
 {
   if (minor != 0 || (major != CONSOLE && major != LINUX_DEVICE_NULL &&
-                     major != LINUX_DEVICE_RTC && major != LINUX_DEVICE_ZERO))
+                     major != LINUX_DEVICE_RTC && major != LINUX_DEVICE_ZERO &&
+                     major != LINUX_DEVICE_URANDOM))
     return -6; // ENXIO: no such device instance.
   if (access < 0 || access > 2)
     return -22;
-  if (major == LINUX_DEVICE_RTC && access != 0)
-    return -13; // This RTC interface is read-only.
+  if ((major == LINUX_DEVICE_RTC || major == LINUX_DEVICE_URANDOM) && access != 0)
+    return -13; // RTC and urandom are read-only.
   if (major != LINUX_DEVICE_NULL && major != LINUX_DEVICE_ZERO &&
+      major != LINUX_DEVICE_URANDOM &&
       (flags & LINUX_O_NONBLOCK))
     return -95; // No nonblocking console or RTC event-stream contract.
   if (major == LINUX_DEVICE_RTC) {
@@ -116,6 +121,7 @@ linux_device_poll(int major, int minor)
     return consolepoll();
   if (major == LINUX_DEVICE_NULL || major == LINUX_DEVICE_ZERO)
     return LINUX_POLLIN | LINUX_POLLOUT | LINUX_POLLRDNORM | LINUX_POLLWRNORM;
+  if (major == LINUX_DEVICE_URANDOM) return LINUX_POLLIN | LINUX_POLLRDNORM;
   if (major == LINUX_DEVICE_RTC) {
     uint64 now;
     // Reading the clock is an ioctl; no alarm/event source has been enabled.

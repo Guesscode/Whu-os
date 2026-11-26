@@ -110,6 +110,26 @@ Makefile、README 和 mkfs 等。相同输入复用已有对应镜像，输入�
 这是教学文件名。它帮助避免误用旧盘，不是把当前可写文件系统的所有内容都做成不可变对象。
 QEMU 快照等机制继续保护测试运行中的基盘。
 
+比赛日志里，Python 先报 `hashlib` 缺少 `file_digest`，
+随后 Make 报“无法识别展开库构建工具”。读这段日志要从第一条异常开始。
+Make 在读取规则时就会运行 `build-unwind.py --tool-id`，让宿主 Python 给交叉编译器等工具计算摘要。
+旧脚本读到第一个工具文件便抛出异常，Make 收到空的工具标识，于是停止。此时还没开始编译内核。
+
+现在脚本每次读取 256 KiB，按文件顺序把每块交给同一个 SHA-256 对象，读到文件末尾才取摘要。
+分块只限制一次读入的内存，文件内容和顺序都保留下来。我们用 Python 3.8.20 运行新脚本，用 Python 3.12
+运行旧脚本，两套架构各自的工具标识都逐字相同。要单独复查 RV 的这一步，可在交叉工具链环境运行
+`python3 user/runtime/build-unwind.py --tool-id --profile riscv-qemu`，正常会输出 64 个十六进制字符。
+
+另一次提交通过了这一步，却在编译展开库时报 `AssertionError: (66, 128)`。展开库沿调用栈往回走时，
+要根据编译器生成的 DWARF 信息找到上一帧保存的寄存器。这里的 66 是当前编译器报告的
+`__LIBGCC_DWARF_FRAME_REGISTERS__`，128 是仓库所带 GCC 13.2 头文件里的 `FIRST_PSEUDO_REGISTER`。
+旧脚本假设每种工具链都会给向量寄存器字节数（VLENB）预留一列，于是要求前者等于后者加一。
+
+在实际测试的 GCC 12.3 上，展开列按寄存器号直接索引。GCC 13.3 则把 VLENB 的 DWARF 编号映射到第 129 列，
+在需要时读取寄存器值。两种映射必须与编译器的表大小配套。脚本现在用编译器报告的布局选择映射和读取函数，
+并把选择写入 `build-record.json` 的 `unwind_columns`。线程取消会沿栈调用清理函数，因此可以用它检验
+生成的库能否真正回溯到调用者。[GCC 12 的寄存器定义](https://raw.githubusercontent.com/gcc-mirror/gcc/releases/gcc-12.2.0/gcc/config/riscv/riscv.h) · [项目固定的 GCC 13 定义](../../user/runtime/gcc-unwind/source/gcc/config/riscv/riscv.h)
+
 `mkfs.c` 改为取路径 basename：`build/loongarch-qemu/user/_sh` 最后取 `_sh`，
 再沿用已有用户文件命名处理。否则旧代码只会去掉开头的 `user/`，无法接受新目录。
 
@@ -192,3 +212,26 @@ WSL 如果默认 `docker` 不可用，要先按本机情况设置 `DOCKER_BIN`�
 `xv6-ro-build-switch-test.sh` 把原 `kernel/ext4_probe.o` 检查位置改为
 `build/riscv-qemu/kernel/ext4_probe.o`，继续检查故障注入开关切换是否残留。
 文件路径改对只说明脚本能指向新产物；当前验收未把这个专项单独列为通过项。
+
+## 11. 从上游脚本到客体里的一次测量
+
+以 lmbench 为例，`testsuits/current/source/scripts/lmbench/lmbench_testcode.sh` 给出的第一条命令是 `./lmbench_all lat_syscall -P 1 null`。选 RISC-V 盘时，`/musl/lmbench_all` 和 `/glibc/lmbench_all` 是盘里的两个可执行文件。宿主 Docker 提供编译器和 QEMU，QEMU 启动当前项目的内核，客体再从只读测试盘取程序。复现一次结果要同时记录内核提交、测试盘摘要、libc 和串口输出。
+
+可以先用一个用例检查这条路径：
+
+```sh
+bash scripts/boot/setup-test-environment.sh
+bash scripts/boot/docker-smoke.sh riscv-qemu --cpus 1 --memory 1G \
+  --disk testsuits/current/images/sdcard-rv.img \
+  --commands 'linux_run /musl/lmbench_all lat_syscall -P 1 null'
+```
+
+`linux_run` 报告子进程退出状态。要判断 lmbench 是否产出了评分输入，还要在同一轮的 `guest/guest.log` 里找到带数值和单位的 `Simple syscall` 行。LTP 则应核对原程序的结果行，例如 `getpid01` 的 `TPASS`。只看到可执行文件，或者只看到退出码 0，都不足以记录一次通过。版本选择与归档位置见[测试资源清单](../spec/test-inventory.md)。
+
+在 `58befd5` 的八次独立启动中，两种架构、两种 libc 都复现了相同现象。读 lmbench 源码可以看到，`lat_syscall.c` 的 `null` 分支在测量后调用 `micro()`；`lib_timing.c` 的 `micro()` 遇到零耗时会直接返回，否则向计时输出流（默认 stderr）写一行。要定位本轮的缺行，仍需核对实际计时值和 stderr 去向。LTP 的串口给出了更明确的执行位置：测试框架创建临时目录后调用 `chown`，系统调用 54 返回 `ENOSYS`，框架随即以 `TBROK` 退出。此时 `getpid01` 还没执行到检查进程号的断言。
+
+## 如何对照平台分数和本地场景数
+
+扩展入口为 lmbench 单独启动一个带快照的客体，将辅助盘的可写 ext4 分区 `/dev/vda3` 挂到 `/var/tmp`。原脚本会在这里写 1 MiB 文件并测试文件映射。直接在 xv6 原生文件系统上创建同名目录，单文件大小和可用块数都可能先限制测量。串口记录了挂载命令、退出码和每个已输出的测量值。
+
+运行 `scripts/docker-run-plus.sh` 后，先看本轮实际用的源码快照、镜像和运行入口，再读分数。例如四组 iPerf 各跑六个场景，本地可以完成 24 个场景，线上回执仍可能写成 16 分。前者数的是完成的场景，后者来自平台评分。对照时逐架构、逐 libc 把原始串口交给对应版本的评分器，保留没有匹配输出的指标。LTP 的四个抽查用例单独登记，整组尚未执行时不填写总分。使用方法见[测试资源清单](../spec/test-inventory.md)。

@@ -93,8 +93,9 @@ static int key_locked(struct mm_context *mm, uint64 address, int private,
     return -14;
   *word = (uint32 *)(pa_to_kva(PTE2PA(*pte)) + address % PGSIZE);
   if (private) return 0;
-  for (int i = 0; i < LINUX_VMAS; i++) {
-    struct linux_vma *v = &mm->vma[i];
+  for (int i = 0; i < mm->vma.count; i++) {
+    struct linux_vma *v = linux_vma_at(&mm->vma,i);
+    if(v->shm && address>=v->start && address<v->end)return -95; // SysV cross-mm futex keys are not opened yet.
     if (!v->end || address < v->start || address >= v->end ||
         !v->file || v->flags != LINUX_MAP_SHARED) continue;
     if (v->file->type != FD_INODE) return -95;
@@ -398,6 +399,84 @@ int linux_futex_clear_tid(struct mm_context *mm, uint64 address)
   return error;
 }
 
+#define ROBUST_WAITERS 0x80000000U
+#define ROBUST_OWNER_DIED 0x40000000U
+#define ROBUST_TID_MASK 0x3fffffffU
+#define ROBUST_LIST_LIMIT 2048
+
+struct robust_head { uint64 next; long offset; uint64 pending; };
+_Static_assert(sizeof(struct robust_head) == 24, "Linux LP64 robust head");
+
+// No VM transaction: a group exec can hold it while waiting for this task's
+// exit. The PT lock stabilizes the backing; CAS also serializes with userspace
+// stores on another CPU. Non-PI robust locks use the ordinary SHARED key.
+static int robust_death(struct proc *p, int owner_tid, uint64 node, long offset, int pending)
+{
+  uint64 address = node + (uint64)offset;
+  if ((offset < 0 && address > node) || (offset >= 0 && address < node) ||
+      address_error(address)) return -14;
+  uint32 ignored;
+  if (copyin(p->mm->root, p->mm->sz, (char *)&ignored, address, sizeof(ignored)))
+    return -14;
+  struct futex_waiter *ready = 0;
+  struct futex_key key;
+  struct file *file;
+  uint32 *word;
+  acquire(&futex_lock);
+  mm_pt_lock(p->mm);
+  int error = key_locked(p->mm, address, 0, 1, &key, &file, &word);
+  pte_t *pte = error ? 0 : walk(p->mm->root, address, 0);
+  if (!error && (!pte || !(*pte & PTE_W))) error = -14;
+  if (!error) {
+    uint32 value = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+    for (int retry = 0; retry < 128; retry++) {
+      // A pending unlock may have cleared the owner before waking its waiter.
+      if (pending && !(value & ROBUST_TID_MASK)) {
+        select_wake(key, 1, FUTEX_BITSET_MATCH_ANY, &ready);
+        break;
+      }
+      if ((value & ROBUST_TID_MASK) != (uint)owner_tid) break;
+      uint32 dead = (value & ROBUST_WAITERS) | ROBUST_OWNER_DIED;
+      if (__atomic_compare_exchange_n(word, &value, dead, 0,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        p->mm->copy_seq++;
+        if (value & ROBUST_WAITERS)
+          select_wake(key, 1, FUTEX_BITSET_MATCH_ANY, &ready);
+        break;
+      }
+    }
+  }
+  mm_pt_unlock(p->mm);
+  wake_selected(ready);
+  release(&futex_lock);
+  return error;
+}
+
+void linux_robust_exit(struct proc *p, int owner_tid)
+{
+  acquire(&p->lock);
+  uint64 headaddr = p->robust_head;
+  p->robust_head = 0;
+  release(&p->lock);
+  struct robust_head head;
+  if (!headaddr || copyin(p->mm->root, p->mm->sz, (char *)&head,
+                          headaddr, sizeof(head))) return;
+  uint64 entry = head.next;
+  for (int count = 0; (entry & ~1UL) != headaddr && count < ROBUST_LIST_LIMIT;
+       count++) {
+    uint64 node = entry & ~1UL, next;
+    if (!node || copyin(p->mm->root, p->mm->sz, (char *)&next, node, sizeof(next)))
+      break;
+    // Low bit marks PI entries. PI operations are unsupported and must never
+    // be interpreted as ordinary locks or make an exit fail.
+    if (!(entry & 1) && node != (head.pending & ~1UL) &&
+        robust_death(p, owner_tid, node, head.offset, 0)) break;
+    entry = next;
+  }
+  if (head.pending && !(head.pending & 1))
+    (void)robust_death(p, owner_tid, head.pending, head.offset, 1);
+}
+
 static int interrupt_result(struct futex_waiter *waiter, int error)
 {
   if (error == -LINUX_EQUIESCE) return error;
@@ -535,7 +614,13 @@ uint64 sys_linux_futex(void)
   if (command == FUTEX_WAKE || command == FUTEX_WAKE_BITSET) {
     uint bitset = command == FUTEX_WAKE_BITSET ? (uint)value3 : FUTEX_BITSET_MATCH_ANY;
     if (!bitset) return -22;
-    return futex_wake(p->mm, address, (int)(uint)value, private, bitset);
+    int woke=futex_wake(p->mm,address,(int)(uint)value,private,bitset);
+    // WAKE has released every kernel lock. Under near-full task-table pressure,
+    // let a real awakened waiter run before this caller reacquires its user
+    // lock. Otherwise short exiting threads can all queue behind a creator.
+    // The hint changes scheduling only; it never changes WAKE's actual count.
+    if(woke>0 && proc_slots_pressure())yield();
+    return woke;
   }
   if (command != FUTEX_WAIT && command != FUTEX_WAIT_BITSET) return -38;
   uint bitset = command == FUTEX_WAIT_BITSET ? (uint)value3 : FUTEX_BITSET_MATCH_ANY;

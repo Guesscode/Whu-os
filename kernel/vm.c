@@ -488,7 +488,7 @@ static uint64
 vmfault_locked(pagetable_t pagetable, uint64 psz, uint64 va, uint access)
 {
   uint64 mem;
-  // Only an explicit DONTNEED anonymous VMA hole may fault back in for Linux;
+  // Only an explicit anonymous demand-zero VMA hole may fault in for Linux;
   // gaps, ELF/stack guards and file EOF must not gain lazy-sbrk permissions.
   struct proc *p = myproc();
   // The caller may have sampled sz before waiting for the PT lock. A shared
