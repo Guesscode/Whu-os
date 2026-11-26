@@ -225,6 +225,7 @@ int             ismapped(pagetable_t, uint64);
 uint64          vmfault(pagetable_t, uint64, uint64, int);
 // Access is one Linux protection bit: read=1, write=2, instruction=4.
 uint64          vmfault_access(pagetable_t, uint64, uint64, uint);
+int             vmfault_user(struct proc *, uint64, uint);
 
 // virtio_disk.c
 void            virtio_disk_init(void);

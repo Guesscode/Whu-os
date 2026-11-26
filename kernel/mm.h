@@ -19,6 +19,7 @@ struct mm_context {
   // Shared published process-info snapshot, protected by pt_lock.
   uint64 published_vm_bytes,published_resident_pages;
   uint64 sz, linux_brk_min, linux_brk;
+  uint used_p3_shared; // Sticky for this mm. Ordinary user I/O skips file preparation.
   struct linux_vma_table vma;
 };
 _Static_assert(sizeof(struct mm_context) <= PGSIZE, "mm context fits one page");

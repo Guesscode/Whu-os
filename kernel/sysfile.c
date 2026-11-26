@@ -237,6 +237,7 @@ sys_linux_getdents64(void)
   argint(0, &fd); argaddr(1, &addr); argaddr(2, &count);
   struct file *f = proc_fdget(myproc(), fd);
   if (!f) return -9;
+  linux_mmap_prepare_user(myproc(), addr, count, 2);
   long rc = linux_getdents64_file(f, addr, count);
   fileclose(f);
   return rc;
@@ -255,6 +256,7 @@ sys_linux_read(void)
   if (count > 0x7ffff000ULL) count = 0x7ffff000ULL;
   if (!count) { fileclose(f); return 0; }
   if (addr > ~(uint64)0 - count) { fileclose(f); return -14; }
+  linux_mmap_prepare_user(myproc(), addr, count, 2);
   int n = fileread(f, addr, (int)count);
   fileclose(f);
   return n == -1 ? -5 : n;
@@ -273,6 +275,7 @@ sys_linux_pread64(void)
   if (position > 0x7fffffffffffffffUL) { fileclose(f); return -22; }
   if (count > 0x7ffff000UL) count = 0x7ffff000UL;
   if (address > ~0UL - count) { fileclose(f); return -14; }
+  linux_mmap_prepare_user(myproc(), address, count, 2);
   int result = filepread(f, address, (int)count, position);
   fileclose(f);
   return result;
@@ -291,6 +294,7 @@ sys_linux_pwrite64(void)
   if (position > 0x7fffffffffffffffUL) { fileclose(f); return -22; }
   if (count > 0x7ffff000UL) count = 0x7ffff000UL;
   if (address > ~0UL - count) { fileclose(f); return -14; }
+  linux_mmap_prepare_user(myproc(), address, count, 1);
   int result = filepwrite(f, address, (int)count, position);
   fileclose(f);
   return result;
@@ -419,6 +423,7 @@ sys_linux_write(void)
   if (count > 0x7ffff000ULL) count = 0x7ffff000ULL;
   if (!count && f->type != FD_SOCKET) { fileclose(f); return 0; }
   if (addr > ~(uint64)0 - count) { fileclose(f); return -14; }
+  linux_mmap_prepare_user(myproc(), addr, count, 1);
   int n = filewrite(f, addr, (int)count);
   fileclose(f);
   return n == -1 ? -5 : n;
@@ -471,6 +476,13 @@ linux_vector_io(int writing)
   // Linux caps a single transfer at MAX_RW_COUNT, including vector calls.
   if (sum > 0x7ffff000ULL)
     sum = 0x7ffff000ULL;
+  uint64 remaining = sum;
+  for (int i = 0; i < count && remaining; i++) {
+    struct file_iovec *v = file_iov_at(pages, i);
+    uint64 bytes = v->len < remaining ? v->len : remaining;
+    linux_mmap_prepare_user(p, v->base, bytes, writing ? 1 : 2);
+    remaining -= bytes;
+  }
   result = filevector(f, pages, count, (int)sum, writing);
   if (result == -1) result = -5;
 out:
@@ -655,8 +667,12 @@ linux_truncate_impl(void)
   return result;
 }
 
+static void prepare_path(int);
 uint64 sys_linux_truncate(void)
-{linux_namespace_lock();uint64 rc=linux_truncate_impl();linux_namespace_unlock();return rc;}
+{
+  prepare_path(0);
+  linux_namespace_lock();uint64 rc=linux_truncate_impl();linux_namespace_unlock();return rc;
+}
 
 static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid)
 {
@@ -1555,13 +1571,24 @@ linux_openat_impl(void)
   return fd;
 }
 
+static void
+prepare_path(int n)
+{
+  uint64 address;
+  argaddr(n,&address);
+  linux_mmap_prepare_user(myproc(),address,MAXPATH,1);
+}
+
 uint64 sys_linux_chdir(void) {
+  prepare_path(0);
   linux_namespace_lock(); uint64 rc = linux_chdir_impl(); linux_namespace_unlock(); return rc;
 }
 uint64 sys_linux_mkdirat(void) {
+  prepare_path(1);
   linux_namespace_lock(); uint64 rc = linux_mkdirat_impl(); linux_namespace_unlock(); return rc;
 }
 uint64 sys_linux_openat(void) {
+  prepare_path(1);
   linux_namespace_lock(); uint64 rc = linux_openat_impl(); linux_namespace_unlock(); return rc;
 }
 
@@ -1819,15 +1846,22 @@ linux_renameat_impl(int with_flags)
 }
 
 uint64 sys_linux_symlinkat(void) {
+  prepare_path(0);prepare_path(2);
   linux_namespace_lock(); uint64 rc = linux_symlinkat_impl(); linux_namespace_unlock(); return rc;
 }
 uint64 sys_linux_readlinkat(void) {
+  prepare_path(1);
+  uint64 address,count;
+  argaddr(2,&address);argaddr(3,&count);
+  linux_mmap_prepare_user(myproc(),address,count>PGSIZE?PGSIZE:count,2);
   linux_namespace_lock(); uint64 rc = linux_readlinkat_impl(); linux_namespace_unlock(); return rc;
 }
 uint64 sys_linux_renameat(void) {
+  prepare_path(1);prepare_path(3);
   linux_namespace_lock(); uint64 rc = linux_renameat_impl(0); linux_namespace_unlock(); return rc;
 }
 uint64 sys_linux_renameat2(void) {
+  prepare_path(1);prepare_path(3);
   linux_namespace_lock(); uint64 rc = linux_renameat_impl(1); linux_namespace_unlock(); return rc;
 }
 
@@ -2213,6 +2247,7 @@ uint64 sys_chdir(void) {
 }
 
 uint64 sys_linux_unlinkat(void) {
+  prepare_path(1);
   linux_namespace_lock(); uint64 rc = linux_unlinkat_impl(); linux_namespace_unlock(); return rc;
 }
 

@@ -422,6 +422,15 @@ uvmclear(pagetable_t pagetable, uint64 va)
   pt_leave(locked);
 }
 
+static int
+copy_file_fault(pagetable_t root, uint64 address, uint access)
+{
+  if (!intr_get()) return 0;
+  struct proc *p = myproc();
+  return p && !p->sleep_locks && p->mm->root == root &&
+         linux_mmap_file_fault(p, address, access) > 0;
+}
+
 // Copy from kernel to user.
 // Copy len bytes from src to virtual address dstva in a given page table.
 // Return 0 on success, -1 on error.
@@ -433,7 +442,11 @@ copyout(pagetable_t root,uint64 psz,uint64 dst,char *src,uint64 len)
     uint64 page=PGROUNDDOWN(dst),pa=walkaddr(root,page);
     if(!pa)pa=vmfault(root,psz,page,0);
     pte_t *pte=pa?walk(root,page,0):0;
-    if(!pte || !(*pte&PTE_W)) {pt_leave(locked);return -1;}
+    if(!pte || !(*pte&PTE_W)) {
+      pt_leave(locked);
+      if(!pa && copy_file_fault(root,page,2))continue;
+      return -1;
+    }
     uint64 n=PGSIZE-(dst-page);if(n>len)n=len;
     memmove((void *)(pa+dst-page),src,n);
     struct mm_context *mm=current_mm(root);
@@ -453,7 +466,11 @@ copyin(pagetable_t root,uint64 psz,char *dst,uint64 src,uint64 len)
     struct mm_context *locked=pt_enter(root);
     uint64 page=PGROUNDDOWN(src),pa=walkaddr(root,page);
     if(!pa)pa=vmfault(root,psz,page,1);
-    if(!pa) {pt_leave(locked);return -1;}
+    if(!pa) {
+      pt_leave(locked);
+      if(copy_file_fault(root,page,1))continue;
+      return -1;
+    }
     uint64 n=PGSIZE-(src-page);if(n>len)n=len;
     memmove(dst,(void *)(pa+src-page),n);
     pt_leave(locked);
@@ -468,7 +485,11 @@ copyinstr(pagetable_t root,uint64 psz,char *dst,uint64 src,uint64 max)
     struct mm_context *locked=pt_enter(root);
     uint64 page=PGROUNDDOWN(src),pa=walkaddr(root,page);
     if(!pa)pa=vmfault(root,psz,page,1);
-    if(!pa) {pt_leave(locked);return -1;}
+    if(!pa) {
+      pt_leave(locked);
+      if(copy_file_fault(root,page,1))continue;
+      return -1;
+    }
     uint64 n=PGSIZE-(src-page);if(n>max)n=max;
     const char *from=(void *)(pa+src-page);
     while(n--) {
@@ -528,6 +549,15 @@ vmfault_access(pagetable_t root,uint64 psz,uint64 va,uint access)
 uint64
 vmfault(pagetable_t root,uint64 psz,uint64 va,int read)
 { return vmfault_access(root,psz,va,read?1:2); }
+
+int
+vmfault_user(struct proc *p, uint64 address, uint access)
+{
+  if (vmfault_access(p->mm->root, p->mm->sz, address, access)) return 1;
+  if (p->syscall_abi != ABI_LINUX) return 0;
+  intr_on();
+  return linux_mmap_file_fault(p, address, access);
+}
 
 int
 ismapped(pagetable_t pagetable, uint64 va)

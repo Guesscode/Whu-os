@@ -47,8 +47,10 @@ usertrap(void)
 
   // save user program counter.
   p->trapframe->epc = r_sepc();
+  uint64 cause = r_scause(), fault_address = r_stval();
+  int fault_result = 0;
 
-  if (r_scause() == 8) {
+  if (cause == 8) {
     // system call
 
     if (killed(p))
@@ -65,22 +67,22 @@ usertrap(void)
     syscall();
   } else if ((which_dev = devintr()) != 0) {
     // ok
-  } else if ((r_scause() == 15 || r_scause() == 13 || r_scause() == 12) &&
-             vmfault_access(p->mm->root, p->mm->sz, r_stval(),
-                            r_scause() == 12 ? 4 : r_scause() == 13 ? 1 : 2) != 0) {
-    // Native lazy sbrk or a discarded anonymous VMA, with original permissions.
+  } else if ((cause == 15 || cause == 13 || cause == 12) &&
+             (fault_result=vmfault_user(p, fault_address,
+                                        cause == 12 ? 4 : cause == 13 ? 1 : 2)) > 0) {
+    // The requested page is now resident with its original permissions.
   } else {
-    printk("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
-    printk("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
+    printk("usertrap(): unexpected scause 0x%lx pid=%d\n", cause, p->pid);
+    printk("            sepc=0x%lx stval=0x%lx\n", p->trapframe->epc, fault_address);
     if (p->syscall_abi == ABI_LINUX) {
-      uint64 cause = r_scause(), address = p->trapframe->epc;
+      uint64 address = p->trapframe->epc;
       int sig = 4, code = 4; // ILL_ILLTRP for an unknown user trap
       if (cause == 0 || cause == 4 || cause == 6) { sig = 7; code = 1; }
       else if (cause == 1 || cause == 5 || cause == 7) { sig = 11; code = 2; }
       else if (cause == 2) { sig = 4; code = 1; }
       else if (cause == 3) { sig = 5; code = 1; }
       else if (cause == 12 || cause == 13 || cause == 15) {
-        address = r_stval(); sig = 11; code = 1;
+        address = fault_address; sig = 11; code = 1;
         mm_pt_lock(p->mm);
         pte_t *pte = address < MAXVA ? walk(p->mm->root, address, 0) : 0;
         if (pte && (*pte & PTE_V) && (pte_is_user(*pte) || (*pte & PTE_NONE)))
@@ -89,6 +91,7 @@ usertrap(void)
         uint access = cause == 12 ? 4 : cause == 15 ? 2 : 1;
         int mapped_signal = linux_mmap_fault_signal(p, address, access);
         if (mapped_signal) { sig = mapped_signal; code = 2; }
+        if (fault_result < 0) { sig = 7; code = 2; }
       }
       linux_signal_force(p, sig, code, address);
     } else setkilled(p);

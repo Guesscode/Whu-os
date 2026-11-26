@@ -32,7 +32,9 @@ acquiresleep(struct sleeplock *lk)
     lk->waiters--;
   }
   lk->locked = 1;
-  lk->owner_cookie = proc_task_cookie(myproc());
+  struct proc *p = myproc();
+  lk->owner_cookie = proc_task_cookie(p);
+  if (p) p->sleep_locks++;
   release(&lk->lk);
 }
 
@@ -54,7 +56,9 @@ acquiresleep_interruptible(struct sleeplock *lk)
     lk->waiters--;
   }
   lk->locked = 1;
-  lk->owner_cookie = proc_task_cookie(myproc());
+  struct proc *p = myproc();
+  lk->owner_cookie = proc_task_cookie(p);
+  if (p) p->sleep_locks++;
   release(&lk->lk);
   return 0;
 }
@@ -63,6 +67,12 @@ void
 releasesleep(struct sleeplock *lk)
 {
   acquire(&lk->lk);
+  struct proc *p = myproc();
+  if (p) {
+    if (!p->sleep_locks || lk->owner_cookie != proc_task_cookie(p))
+      panic("sleep lock owner");
+    p->sleep_locks--;
+  }
   lk->locked = 0;
   lk->owner_cookie = 0;
   // Registration and this test use the same guard. A prepared waiter counts
