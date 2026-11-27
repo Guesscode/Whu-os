@@ -2,7 +2,7 @@
 
 > 2026-11-24：NET1公共网络接线完成规定验收，400项源的完整平台libctest为800/868；8个原socket身份新增通过，原身份和评分断言零回退。NET2原iperf仍保留启动竞态，见[网络计划](../plans/loopback-network-public-integration.md)。
 
-维护日期：2026-11-27（Asia/Shanghai）。当前工作分支新增正式 LTP 扫描入口；新整机组合未运行。
+维护日期：2026-11-27（Asia/Shanghai）。当前工作分支改用官方盘 `runtest/syscalls` 启动 LTP，双架构专项已跑完。
 以下六套件数据仍绑定 LM4 已验源码快照，网络成绩也沿用各自试测版本。
 libctest 800/868，原评分重放 1460/1544，相对 LM3 的 1252 个原身份及评分断言逐项零新增回退。
 [LM4 默认回归](../plans/lmbench-original-workload.md#lm4-default-regression)
@@ -16,11 +16,11 @@ libctest 800/868，原评分重放 1460/1544，相对 LM3 的 1252 个原身份�
 
 线上对照使用 NET4 七套件候选，候选的本地 libctest 为 800/868、iperf 为 24/24。
 用户确认服务器与本地使用相同测试集；环境、源码绑定和原评分器仍需分别核对。
-**最新线上回执（2026-11-26，用户提供）为 1332.1401782965274 分；其中 LTP 为 0，Netperf 为 22.5517095635，iPerf 为 16。该回执未附提交 SHA，暂不能绑定到本地合并或当前代码。**
+**2026-11-26 线上回执为 1332.1401782965274 分**，其中 LTP 为 0，Netperf 为 22.5517095635，iPerf 为 16。该回执未附提交 SHA。
 
-### 2026-11-27 正式提交入口接入 LTP（尚无运行回执）
+### 2026-11-27 首次将 LTP 接入提交（`6e7b955`）
 
-当前分支将 `linux_ltp` 加入 `SUBMISSION=1` 构建，并在 `contest` 的网络组后按 musl、glibc
+`6e7b955` 将 `linux_ltp` 加入 `SUBMISSION=1` 构建，并在 `contest` 的网络组后按 musl、glibc
 顺序遍历官方盘 `ltp/testcases/bin/` 的全部普通文件。启动器建立 `/dev/shm`，将辅助盘 p3
 ext4 挂载为 `/tmp`，每组 watchdog 为 3600 秒；提交验收器记录逐项名字和退出码，LTP 组标为
 `completed-unscored`，不把本地退出码或 TPASS 数换算成官方分数。
@@ -28,6 +28,49 @@ ext4 挂载为 `/tmp`，每组 watchdog 为 3600 秒；提交验收器记录逐�
 新增 `user/linux_ltp.c` 已在比赛 Docker 镜像中分别通过 RV、LA 交叉编译。尚未运行完整提交客体，
 因此解释器链接、p3 挂载及全盘执行的 guest 行为仍待验证；线上最新 LTP 得分仍为前述 0 分回执，
 不属于本次新代码的成绩。
+
+### 2026-11-27 线上回执与 LTP 卡点复现
+
+用户提供的最新评测从 12:36:19.100369 跑到 14:12:44.456577（UTC+8），耗时 1:36:25.356208，
+总分 1331.3933616650318。LTP 四列仍为 0。与 11-26 回执相比总分减少 0.7468166315，变化来自
+libcbench（-0.5423455579）和 Netperf（-0.2044710736）；其他项目分数一致。回执未给提交 SHA，
+因此暂不绑定到 `6e7b955`。
+
+按 `6e7b955` 的源码做单项本地复现：
+`SUBMISSION_QEMU_VOLUME=whu-qemu-9-2-1 PLUS_TIMEOUT=300 LTP_CASE_TIMEOUT=120 LTP_CASE_FILTER=cpuctl_fj_cpu-hog scripts/docker-run-plus.sh riscv-qemu ltp-full`。
+RISC-V musl、glibc 两组均记录 `timeout`，单项上限 120 秒；完整日志位于
+`logs/run/docker-plus-hSQTHZ1r/riscv-qemu/ltp-full/`。对应 LTP 源码
+`testcases/kernel/controllers/cpuctl_fj/cpuctl_fj_cpu-hog.c` 先安装 SIGUSR1 handler，再调用
+`sigsuspend()` 等信号。该程序是 `run_cpuctl_test_fj.sh` 后台启动并由父测试发信号的辅助子进程；
+旧提交启动器把目录内每个普通文件单独运行。执行到这个辅助程序时，没有父脚本负责发信号，
+它就一直停在 `sigsuspend()`。
+
+另一份合并后完整本地扫描 `logs/run/docker-plus-0JHYtdaV/` 在 11,320 个组合用例中出现 59 次
+单项超时及客体重启，常见复现名有 `cpuctl_fj_cpu-hog`、`doio`、`fork_exec_loop`、
+`cgroup_regression_fork_processes`、`kill08`、`kill10`、`pthserv`、`timed_forkbomb`；这些名称横跨
+RISC-V/LoongArch 与 musl/glibc。当前分支新跑的全盘扫描在 RISC-V/musl 的第 327 个文件附近
+复现该等待后已停止，单项限时版本分别确认 musl、glibc 都超时。
+
+若线上运行 `6e7b955`，一个辅助程序卡住就可能耗完 LTP 一小时的整组限时。这能解释为什么线上先收到
+前序套件的分数，整轮却用了 96 分钟。回执缺少串口和提交 SHA，线上最后运行的用例以及计分过程仍待确认。
+
+### 2026-11-27 改用 runtest 清单
+
+提交启动器现在核对盘内 `runtest/syscalls` 中的 29 条审核命令，按清单顺序及原始参数逐条执行。
+原先单独运行的 `cpuctl_fj_cpu-hog` 没有进入这份启动清单。单项默认限时 30 秒，`pipe04` 为 75 秒。
+超时后确认后代进程释放资源，再继续下一项。文件职责与运行约定见[提交契约](platform-submission.md#ltp)。
+
+比赛 Docker 镜像与 QEMU 9.2.1 下，`make -j4 all` 生成双架构四个提交产物。随后在交互客体中
+直接调用同一个 LTP 启动器，两架构的 musl 和 glibc 都按官方盘顺序完成 29 项，共 116 条退出记录、0 次超时。
+每架构 musl 有 11 项退出码为 0，glibc 有 10 项。记录位于 `logs/run/ltp-runtest-onY5cqNr/`。
+在 `logs/run/ltp-runtest-timeout-l21YWh0T/` 的隔离副本中，将 `execve05` 的时限设为 0 秒，
+RISC-V 两组均记录超时和信号 9 对应的退出状态 137，余下命令完整结束。线上分数等待新回执。
+
+`scripts/boot/docker-submission.sh` 的正式入口复测归档在 `logs/run/submission-docker-exWNf6VJ/`。
+两架构均执行完 58 条 LTP 命令，四组无超时，`contest` 汇总 `ltp-groups=2` 并正常关机。
+LTP 两组客体计时合计为 RV 14.3 秒、LA 14.4 秒。官方源盘散列前后一致，增量构建产物散列一致。
+整体验收仍因 glibc libctest 及两套 libc 的 iozone 向量模式返回 1。LTP 逐项校验没有报错。
+
 原PR #3已在P2基线上修复并合入`xv6-test`，交付提交`aa26609`。
 此前NET1完整平台：libctest800/868、68个真实FAIL保留；iozone四组合各7项输出完成、1项原向量模式不支持；
 相对已验收NET0快照，1252个原身份及1544个原评分断言均零回退、8增益。每项原5秒预算保持，未拼接窄测成绩。

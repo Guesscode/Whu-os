@@ -171,7 +171,8 @@ unwind-runtime-check:
 $(UNWIND_FILES): | unwind-runtime-check
 	@test -f $@ && test -f $(UNWIND_OUTPUT)/success.json
 endif
-FS_KEY := $(shell { printf '%s\n' '$(CC)' '$(DYN_LD)' '$(UFLAGS)' '$(LDFLAGS)' '$(NAMES)' '$(UNWIND_KEY)'; $(CC) -dumpfullversion; python3 scripts/mkaux.py --tool-id; sha256sum $(USER_INPUTS) $(KERNEL_HEADERS) Makefile README mkfs/mkfs.c scripts/mkaux.py mk/platform/$(PROFILE).mk; } | sha256sum | cut -c1-12)
+LTP_INPUTS := $(if $(filter linux_ltp,$(NAMES)),scripts/boot/ltp_runtest.py scripts/boot/ltp-cases.json)
+FS_KEY := $(shell { printf '%s\n' '$(CC)' '$(DYN_LD)' '$(UFLAGS)' '$(LDFLAGS)' '$(NAMES)' '$(UNWIND_KEY)'; $(CC) -dumpfullversion; python3 scripts/mkaux.py --tool-id; sha256sum $(USER_INPUTS) $(LTP_INPUTS) $(KERNEL_HEADERS) Makefile README mkfs/mkfs.c scripts/mkaux.py mk/platform/$(PROFILE).mk; } | sha256sum | cut -c1-12)
 NATIVE_FS_IMAGE := $(B)/native-fs-$(FS_KEY).img
 FS_IMAGE ?= $(B)/fs-$(FS_KEY).img
 # FS_IMAGE 在目标声明前展开；build 依赖在此补入。
@@ -236,9 +237,15 @@ $(B)/user/_linux_filetest: user/linux_filetest.c $(B)/user-config.stamp
 $(B)/user/_linux_clocktest: user/linux_clocktest.c $(B)/user-config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
-$(B)/user/_linux_devtest $(B)/user/_linux_mounttest $(B)/user/_linux_systemtest $(B)/user/_linux_sigwaittest $(B)/user/_linux_itimertest $(B)/user/_linux_timedwaittest $(B)/user/_linux_rlimittest $(B)/user/_linux_randomtest $(B)/user/_linux_libctest $(B)/user/_linux_libcbench $(B)/user/_linux_lua $(B)/user/_linux_execerrtest $(B)/user/_linux_exetest $(B)/user/_linux_preadtest $(B)/user/_linux_threadtest $(B)/user/_linux_synctest $(B)/user/_linux_execmat $(B)/user/_linux_futextest $(B)/user/_linux_futexex $(B)/user/_linux_ext4test $(B)/user/_linux_shmtest $(B)/user/_linux_iozone $(B)/user/_linux_iozonecheck $(B)/user/_linux_socktest $(B)/user/_linux_netbench $(B)/user/_linux_ltp $(B)/user/_linux_lmbench $(B)/user/_lmbench_hello: $(B)/user/_%: user/%.c $(B)/user-config.stamp
+$(B)/user/_linux_devtest $(B)/user/_linux_mounttest $(B)/user/_linux_systemtest $(B)/user/_linux_sigwaittest $(B)/user/_linux_itimertest $(B)/user/_linux_timedwaittest $(B)/user/_linux_rlimittest $(B)/user/_linux_randomtest $(B)/user/_linux_libctest $(B)/user/_linux_libcbench $(B)/user/_linux_lua $(B)/user/_linux_execerrtest $(B)/user/_linux_exetest $(B)/user/_linux_preadtest $(B)/user/_linux_threadtest $(B)/user/_linux_synctest $(B)/user/_linux_execmat $(B)/user/_linux_futextest $(B)/user/_linux_futexex $(B)/user/_linux_ext4test $(B)/user/_linux_shmtest $(B)/user/_linux_iozone $(B)/user/_linux_iozonecheck $(B)/user/_linux_socktest $(B)/user/_linux_netbench $(B)/user/_linux_lmbench $(B)/user/_lmbench_hello: $(B)/user/_%: user/%.c $(B)/user-config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/ltp_runtest.h: scripts/boot/ltp_runtest.py scripts/boot/ltp-cases.json
+	@mkdir -p $(@D)
+	python3 $< > $@.tmp
+	mv $@.tmp $@
+$(B)/user/_linux_ltp: user/linux_ltp.c $(B)/user/ltp_runtest.h $(B)/user-config.stamp
+	$(CC) $(UFLAGS) -I$(B)/user -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
 # Preserve native ABI and LOAD bytes; omit unneeded symbol/debug sections in this
 # new wrapper to retain space for the existing writebig regression.
 $(B)/user/_linux_entry: $(B)/user/linux_entry.o $(ULIB) user/user.ld

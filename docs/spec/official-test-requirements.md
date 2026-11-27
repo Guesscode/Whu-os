@@ -62,7 +62,7 @@ LTP 的普通文件包括测试和辅助程序，有的需要参数、设备或�
 直接当作有效测例数或通过率分母。两架构的目录计数相同，也不能推导两套 libc 的所有
 文件身份相同。项目已有的 `inventory-image-cases.sh` 只枚举部分套件，不能作为 12 组总体分母。
 
-**入口核对：** 该固定测试环境的独立 `scripts/ltp/ltp_testcode.sh` 会遍历这些普通文件；`source/scripts/test_all.sh` 第 23–24 行的 LTP 调用仍被注释。当前提交分支现由 `contest` 独立调用新增的 `linux_ltp`，不依赖 `test_all.sh`。平台线上回执仍是唯一正式得分来源；本地接线不能证明线上调度已识别该组或分数已提升。
+**入口核对：** 该固定测试环境的独立 `scripts/ltp/ltp_testcode.sh` 会遍历这些普通文件。`source/scripts/test_all.sh` 的 LTP 调用仍被注释。提交分支由 `contest` 调用 `linux_ltp`，从官方盘 `runtest/syscalls` 核对并执行审核过的 29 条命令。组标记和每项退出状态继续写入串口。平台能否识别这批记录仍待线上回执。
 
 ## 2. 测试如何作用于内核，以及怎样安排优先级
 
@@ -402,7 +402,7 @@ mlockall 就将它列为这些命令的确定前提。
 确认按每个测例的 PASS 统计。扩展 runner 因此同时记录 `TPASS` token（诊断用）和退出码为 0 的
 用例数（与本地包装脚本的 PASS 判据一致）；后者仍只是本地代理，不代替线上评分回执，也不能推导每项的官方权重。
 
-**B 侧 smoke 与正式入口：** `scripts/boot/ltp-cases.json` 固定本地候选清单和用例前提；`ltp` 为每个用例冷启动，`ltp-batch` 在单客体顺序运行候选清单，均用于快速诊断。正式提交现由 `linux_ltp` 按官方脚本规则遍历盘内全部普通文件，接线本身不等于通过。候选统计、具体 syscall 缺口及失败证据见[最新测试状态](official-test-status.md)；本轮线上 LTP 得分尚未回执。
+**B 侧 smoke 与正式入口：** `scripts/boot/ltp-cases.json` 记录 28 条本地候选命令及前提。`ltp` 为每个用例冷启动，`ltp-batch` 在单客体顺序运行候选清单。正式入口使用这 28 项，并带原参数执行 `execve05`。候选统计、卡点和 syscall 缺口见[最新测试状态](official-test-status.md)。
 
 ## 7. 对照当前内核时要核对什么
 

@@ -127,7 +127,7 @@ host固定四组合原输入SHA、架构/PT_INTERP，逐行核对8个argv、阶�
 
 init 在 runner 结束后 `sync()` 并调用原生 poweroff：RV 使用 SBI SRST，LA 使用
 QEMU GED，只允许 PID 1。默认依次运行 basic、BusyBox、Lua、libctest、libcbench、iozone、iperf、netperf 和 LTP。
-正常完成的汇总为`contest: complete basic=64 busybox-groups=2 lua-groups=2 libctest-groups=2 libcbench-groups=2 iozone-groups=2 iperf-groups=2 netperf-groups=2 nonzero=0`。
+正常完成的汇总为`contest: complete basic=64 busybox-groups=2 lua-groups=2 libctest-groups=2 libcbench-groups=2 iozone-groups=2 iperf-groups=2 netperf-groups=2 ltp-groups=2 nonzero=0`。
 其中nonzero统计launcher/原生子程序退出，不表示全部libctest断言通过：原runtest在Pass
 时也exit1，原top脚本最后echo仍可返回0。host对全部217身份的START/END/Pass/FAIL、
 正文与控制记录严格判断，分别报告harness_status和functional_status；任一真实FAIL
@@ -150,11 +150,17 @@ QEMU GED，只允许 PID 1。默认依次运行 basic、BusyBox、Lua、libctest
 
 ### LTP
 
-提交构建包含 `linux_ltp`，`contest` 在网络测试后分别对 musl、glibc 官方盘运行
-`ltp/testcases/bin/` 下的每个普通文件。运行前建立 `/dev/shm`，将辅助盘 p3 ext4 挂载到
-`/tmp`，musl 组建立对应架构的解释器链接；每组 3600 秒 watchdog，超时即停止提交流程。
-日志保留每个二进制的名字和退出码。当前 A 侧尚有 LTP 所需 syscall 缺口；接入表示真实执行测试，
-不代表套件通过或分数提升，平台计分仍以线上回执为准。
+`Makefile` 把 `linux_ltp` 装进辅助盘，并根据 `scripts/boot/ltp-cases.json` 内的审核清单生成程序输入。
+`contest.c` 在网络测试之后分别调度 musl 和 glibc，每组保留 1200 秒外层看门狗。
+`linux_ltp.c` 读取官方盘 `/<libc>/ltp/runtest/syscalls`，核对 29 条已审核命令的标签、程序名和参数。
+核对通过后按盘上顺序运行，保留例如 `execve05 -i 5 -n 32` 的原始参数。清单变化或缺项使该组启动失败。
+辅助程序由对应测试启动。全盘目录扫描保留作本地诊断。
+
+启动器使用 `/dev/shm`，并把辅助盘 p3 ext4 挂载到 `/tmp`。musl 组准备对应架构的解释器链接。
+每条命令限时 30 秒，`pipe04` 保留 75 秒以覆盖其内部 60 秒 alarm。超时时记录 `TIMEOUT LTP CASE`，
+向本项新增进程发送 `SIGKILL`，最多观察 2 秒确认后代资源关闭后继续。清理无法确认时中止。
+日志保留 `RUN LTP CASE`、`FAIL LTP CASE` 和真实退出状态。宿主按盘上顺序校验 29 条记录，并分别保存超时与退出状态。
+卡点复现与尚缺的系统调用见[测试状态](official-test-status.md#2026-11-27-线上回执与-ltp-卡点复现)。
 
 ### lmbench 独立提交候选
 
@@ -166,7 +172,7 @@ glibc 盘内原脚本。构建在各架构的 `run.conf`
 每个 launcher 有 3600 秒客体看门狗，超时或退出非零时停止后续组，由 init 同步并关机。
 每组重新取得 p3 和辅助路径，检查独占卷及清理回执，沿用
 [LM4 运行契约](workload-probes.md#lm4-optional-runner)。
-成功的 runner 汇总在 `netperf-groups=2` 后带有 `lmbench-groups=2`。
+成功的 runner 汇总在 `ltp-groups=2` 后带有 `lmbench-groups=2`。
 
 使用相同 Docker/QEMU 配置运行 `WHU_SUBMISSION_LMBENCH=1 bash scripts/boot/docker-submission.sh`。
 验收记录原盘脚本、ELF 和 24 个 argv，逐组核对 24 条负载输出、36 个计分字段、
