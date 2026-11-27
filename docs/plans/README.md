@@ -5,6 +5,7 @@
 
 | 主题 | 当前入口 |
 | --- | --- |
+| LTP 测例准备与 A/B 边界 | [A/B 后续功能验收计划](team-validation-roadmap.md#交付顺序)、[LTP 要求与判定](../spec/official-test-requirements.md#64-ltp按能力族选取p1-开始p3-扩大) |
 | iperf、netperf 与默认入口 | [回环网络验收](loopback-network-public-integration.md) |
 | lmbench 原负载与剩余接口 | [lmbench 计划](lmbench-original-workload.md) |
 | libcbench、iozone 与可写 ext4 的已交付接口 | [iozone 和文件接线证据](iozone-public-integration.md) |

@@ -55,5 +55,8 @@ int whu_lwext4_volume_mount_disk(
     void *lock_context);
 int whu_lwext4_volume_sync(struct whu_lwext4_volume *volume);
 int whu_lwext4_volume_unmount(struct whu_lwext4_volume *volume);
+/* Returns 1 if open handles or live objects would block unmount, 0 if idle,
+ * or a negative errno when the volume is not in a mounted state. */
+int whu_lwext4_volume_busy(struct whu_lwext4_volume *volume);
 
 #endif
