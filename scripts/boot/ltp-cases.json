@@ -363,6 +363,14 @@
       "selection_reason": "Smallest identity probe. The runner provisions /dev/shm so setup_ipc avoids tst_tmpdir/fchownat; current runs log nonfatal sched_getaffinity(123) and then stop at root-filesystem fchmodat(53) before the getuid assertion."
     }
   ],
+  "submission_extra": [
+    {
+      "name": "execve05",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "execve05 execve05 -i 5 -n 32",
+      "source": "testcases/kernel/syscalls/execve/execve05.c"
+    }
+  ],
   "deferred": [
     {
       "name": "wait01",

@@ -213,7 +213,8 @@ main(void)
     strcpy(path,"/");strcpy(path+strlen(path),libcs[libc]);
     strcpy(path+strlen(path),"/ltp_testcode.sh");
     int started=uptime();
-    int result=run_case(path,"linux_ltp",libcs[libc],0,36000);
+    // Individual deadlines and descendant cleanup are owned by linux_ltp.
+    int result=run_case(path,"linux_ltp",libcs[libc],0,12000);
     printf("contest: ltp %s ticks=%d\n",libcs[libc],uptime()-started);
     if(result) { printf("submission: aborted; remaining tests not run\n");exit(2); }
     ltp_groups++;

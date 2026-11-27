@@ -235,3 +235,7 @@ bash scripts/boot/docker-smoke.sh riscv-qemu --cpus 1 --memory 1G \
 扩展入口为 lmbench 单独启动一个带快照的客体，将辅助盘的可写 ext4 分区 `/dev/vda3` 挂到 `/var/tmp`。原脚本会在这里写 1 MiB 文件并测试文件映射。直接在 xv6 原生文件系统上创建同名目录，单文件大小和可用块数都可能先限制测量。串口记录了挂载命令、退出码和每个已输出的测量值。
 
 运行 `scripts/docker-run-plus.sh` 后，先看本轮实际用的源码快照、镜像和运行入口，再读分数。例如四组 iPerf 各跑六个场景，本地可以完成 24 个场景，线上回执仍可能写成 16 分。前者数的是完成的场景，后者来自平台评分。对照时逐架构、逐 libc 把原始串口交给对应版本的评分器，保留没有匹配输出的指标。LTP 的四个抽查用例单独登记，整组尚未执行时不填写总分。使用方法见[测试资源清单](../spec/test-inventory.md)。
+
+正式提交的 LTP 路径分三步。`Makefile` 把启动器打包进辅助盘，`contest.c` 选择 libc、安排运行顺序和整组限时，`linux_ltp.c` 决定启动哪条命令。以 `execve05` 为例，盘上的 `runtest/syscalls` 写着 `execve05 execve05 -i 5 -n 32`。第一列是写入日志的测例标签，后面是程序名和原始参数。
+
+直接运行 `ltp/testcases/bin/` 下所有文件时，`cpuctl_fj_cpu-hog` 会一直等待父测试发来的 `SIGUSR1`。RISC-V 的两套 libc 都复现过这次等待。现在启动器调度审核过的 `runtest` 命令，并分别限制每项时间。超时后要确认这一项派生的进程已释放资源，下一项才能开始。完整规则见[提交契约](../spec/platform-submission.md#ltp)。

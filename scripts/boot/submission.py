@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(0, str(ROOT / 'scripts/boot'))
 from basic_validate import validate
+from ltp_runtest import GROUP_BUDGET as LTP_GROUP_BUDGET, expected_tags as ltp_expected_tags
 
 SCRIPT_SUITES = ('busybox', 'lua', 'libctest', 'libcbench', 'iozone')
 NETWORK_SUITES = ('iperf', 'netperf')
@@ -148,7 +149,14 @@ def suite_scope_errors(data, spans):
                              rb'Command line used: |Children see throughput for|Parent sees throughput for|'
                              rb'Selected test not available on the version\.|'
                              rb'========== (?:START|END) entry-(?:static|dynamic)\.exe |'
-                             rb'^Pass!$|^FAIL LTP CASE [^\n]*|^FAIL ', data, re.M):
+                             rb'^Pass!$|^(?:RUN|TIMEOUT|FAIL) LTP CASE [^\n]*|^FAIL ', data, re.M):
+        owners = [owner for owner in valid
+                  if owner[3] <= token.start() and token.end() <= owner[4]]
+        # Treat incidental workload text inside an LTP case as case output.
+        # Calibrate LTP against its own anchored case records below.
+        ltp_record = b' LTP CASE ' in token[0]
+        if len(owners) == 1 and owners[0][1] == 'ltp' and not ltp_record:
+            continue
         line = data.count(b'\n', 0, token.start()) + 1
         tail = data[token.end():]
         libc = None
@@ -183,7 +191,7 @@ def suite_scope_errors(data, spans):
             if token[0] == b'linux-iozone: ':
                 identity = re.match(rb'[a-z-]+ (musl|glibc) ', tail)
                 libc = identity[1].decode() if identity else None
-        elif token[0].startswith(b'FAIL LTP CASE '):
+        elif ltp_record:
             suite = 'ltp'
             identity = True
         else:
@@ -194,8 +202,6 @@ def suite_scope_errors(data, spans):
                 libc = identity[1].decode() if identity else None
         if not identity:
             errors.append(f'suite scope: line {line} has unknown record type')
-        owners = [owner for owner in valid
-                  if owner[3] <= token.start() and token.end() <= owner[4]]
         if len(owners) != 1:
             errors.append(f'suite scope: line {line} token belongs to {len(owners)} bodies')
         else:
@@ -222,6 +228,7 @@ def contest_contract_errors(data, basic_paths, *, lmbench=False, network=False, 
         (rb'contest: start\b', rb'contest: start \S+\n'),
         (rb'contest: end\b', rb'contest: end \S+ exit=-?\d+\n'),
         (rb'contest: lmbench\b', rb'contest: lmbench (?:musl|glibc) ticks=[0-9]+\n' if lmbench else rb'(?!)'),
+        (rb'contest: ltp\b', rb'contest: ltp (?:musl|glibc) ticks=[0-9]+\n' if ltp else rb'(?!)'),
     )
     # Inspect every candidate before extracting valid lines. Otherwise an
     # extra prefixed marker or malformed exit could disappear from the order
@@ -265,7 +272,7 @@ def contest_contract_errors(data, basic_paths, *, lmbench=False, network=False, 
         timings = list(re.finditer(rb'^contest: ltp (musl|glibc) ticks=([0-9]+)\n', data, re.M))
         exits = list(re.finditer(rb'^contest: end /(?:musl|glibc)/ltp_testcode\.sh exit=0\n', data, re.M))
         if ([match[1].decode() for match in timings] != list(LIBCS) or len(exits) != len(LIBCS) or
-                any(timing.start() != end.end() or not 0 < int(timing[2]) <= 36000
+                any(timing.start() != end.end() or not 0 < int(timing[2]) <= LTP_GROUP_BUDGET * TICKS_PER_SECOND
                     for timing, end in zip(timings, exits))):
             errors.append('missing, misplaced or invalid LTP watchdog timing')
     complete += b' nonzero=0'
@@ -324,14 +331,53 @@ def parse_suite_body(data, profile, suite, libc, manifest):
     return result, body, spans
 
 
-def run_guest(cmd, out, budget, lmbench, ltp):
+def parse_ltp_body(data, libc, tags):
+    path = re.escape(f'/{libc}/ltp_testcode.sh'.encode())
+    start = list(re.finditer(rb'^contest: start ' + path + rb'\n', data, re.M))
+    body, spans, launcher_exit = b'', [], None
+    if len(start) == 1:
+        offset = start[0].end()
+        boundary = re.search(rb'^contest: (?:start |end |timeout )|^submission: ', data[offset:], re.M)
+        end = offset + boundary.start() if boundary else len(data)
+        body = data[offset:end]
+        spans = [('ltp', libc, offset, end)]
+        exit_record = re.match(rb'contest: end ' + path + rb' exit=(-?\d+)\n', data[end:])
+        if exit_record:
+            launcher_exit = int(exit_record[1])
+
+    records = iter(re.findall(rb'^((?:RUN|TIMEOUT|FAIL) LTP CASE [^\n]*)$', body, re.M))
+    rows = []
+    for tag in tags:
+        name = tag.encode()
+        if next(records, None) != b'RUN LTP CASE ' + name:
+            break
+        line = next(records, b'')
+        timed_out = line == b'TIMEOUT LTP CASE ' + name
+        if timed_out:
+            line = next(records, b'')
+        status = re.fullmatch(rb'FAIL LTP CASE ' + re.escape(name) + rb' : (\d{1,3})', line)
+        if not status or int(status[1]) > 255:
+            break
+        rows.append(dict(name=tag, exit=int(status[1]), timed_out=timed_out))
+    group_end = f'#### OS COMP TEST GROUP END ltp-{libc} ####\n'.encode()
+    complete = (launcher_exit == 0 and len(rows) == len(tags) and
+                next(records, None) is None and body.endswith(group_end))
+    result = dict(libc=libc, status='completed-unscored' if complete else 'incomplete',
+                  recorded_exits=len(rows), zero_exit=sum(row['exit'] == 0 for row in rows),
+                  nonzero_exit=sum(row['exit'] != 0 for row in rows),
+                  timeouts=sum(row['timed_out'] for row in rows), launcher_exit=launcher_exit,
+                  expected_cases=len(tags), cases=rows, official_score=None)
+    return result, body, spans
+
+
+def run_guest(cmd, out, budget, lmbench, ltp=False):
     # Observe candidate output after the acceptance window, bounded by both
     # extra launcher watchdogs. The acceptance budget remains independent.
     limit = budget
     if lmbench:
         limit += len(LIBCS) * LMBENCH_WATCHDOG_TICKS // TICKS_PER_SECOND
     if ltp:
-        limit += 2 * 3600
+        limit += len(LIBCS) * LTP_GROUP_BUDGET
     report = dict(budget_seconds=budget, observation_limit_seconds=limit)
     errors = []
     with (out / 'guest.log').open('wb') as log, tempfile.TemporaryDirectory(
@@ -408,6 +454,12 @@ def run(profile, disk, out, timeout):
     manifest = subprocess.check_output(['bash', 'scripts/basic-image-inventory.sh', str(disk)])
     (out / 'manifest.tsv').write_bytes(manifest)
     rows = [line.split('\t') for line in manifest.decode().splitlines()[1:]]
+    ltp_tags = {}
+    for libc in LIBCS:
+        listing = subprocess.check_output(['debugfs', '-R', f'cat /{libc}/ltp/runtest/syscalls', str(disk)],
+                                          stderr=subprocess.DEVNULL)
+        (out / f'ltp-{libc}-syscalls.txt').write_bytes(listing)
+        ltp_tags[libc] = ltp_expected_tags(listing.decode('ascii'))
     # snapshot keeps source disks unchanged while exposing the platform's writable
     # VirtIO device features (readonly=on would hide that compatibility problem).
     qemu = os.environ.get('QEMU_RISCV' if rv else 'QEMU_LOONGARCH',
@@ -537,23 +589,10 @@ def run(profile, disk, out, timeout):
             suite_results[suite].append(result)
     suite_results['ltp'] = []
     for libc in LIBCS:
-        path = f'/{libc}/ltp_testcode.sh'
-        pattern = (rb'^contest: start ' + re.escape(path.encode()) + rb'\n(.*?)'
-                   rb'^contest: end ' + re.escape(path.encode()) + rb' exit=(-?\d+)\n')
-        matches = list(re.finditer(pattern, data, re.M | re.S))
-        body = matches[0][1] if len(matches) == 1 else b''
-        suite_spans.extend(('ltp', libc, *match.span(1)) for match in matches)
-        runs = re.findall(rb'^RUN LTP CASE (\S+)$', body, re.M)
-        exits = re.findall(rb'^FAIL LTP CASE (\S+) : (\d+)$', body, re.M)
-        result = dict(libc=libc, status='completed-unscored' if len(matches) == 1 else 'incomplete',
-                      executed=len(runs), recorded_exits=len(exits),
-                      zero_exit=sum(int(row[1]) == 0 for row in exits),
-                      nonzero_exit=sum(int(row[1]) != 0 for row in exits),
-                      launcher_exit=int(matches[0][2]) if len(matches) == 1 else None,
-                      official_score=None)
-        if len(matches) != 1 or len(runs) != len(exits) or runs != [row[0] for row in exits]:
+        result, body, spans = parse_ltp_body(data, libc, ltp_tags[libc])
+        suite_spans.extend(spans)
+        if result['status'] != 'completed-unscored':
             errors.append(f'{libc}: LTP transcript incomplete or case order differs')
-            result['status'] = 'failed'
         (out / f'ltp-{libc}.json').write_text(json.dumps(result, indent=2) + '\n')
         (out / f'ltp-{libc}.log').write_bytes(body)
         suite_results['ltp'].append(result)
