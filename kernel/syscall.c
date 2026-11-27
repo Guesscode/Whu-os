@@ -136,6 +136,9 @@ extern uint64 sys_linux_getdents64(void);
 extern uint64 sys_linux_brk(void);
 extern uint64 sys_linux_getppid(void);
 extern uint64 sys_linux_setsid(void);
+extern uint64 sys_linux_setpgid(void);
+extern uint64 sys_linux_getpgid(void);
+extern uint64 sys_linux_getsid(void);
 extern uint64 sys_linux_sched_yield(void);
 extern uint64 sys_linux_uname(void);
 extern uint64 sys_linux_mmap(void);
@@ -164,6 +167,8 @@ extern uint64 sys_linux_symlinkat(void);
 extern uint64 sys_linux_renameat(void);
 extern uint64 sys_linux_renameat2(void);
 extern uint64 sys_linux_faccessat(void);
+extern uint64 sys_linux_fchmodat(void);
+extern uint64 sys_linux_fchownat(void);
 extern uint64 sys_linux_readlinkat(void);
 extern uint64 sys_linux_newfstatat(void);
 extern uint64 sys_linux_utimensat(void);
@@ -233,6 +238,8 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_renameat] = sys_linux_renameat,
   [LINUX_SYS_renameat2] = sys_linux_renameat2,
   [LINUX_SYS_faccessat] = sys_linux_faccessat,
+  [LINUX_SYS_fchmodat] = sys_linux_fchmodat,
+  [LINUX_SYS_fchownat] = sys_linux_fchownat,
   [LINUX_SYS_readlinkat] = sys_linux_readlinkat,
   [LINUX_SYS_newfstatat] = sys_linux_newfstatat,
   [LINUX_SYS_utimensat] = sys_linux_utimensat,
@@ -275,6 +282,9 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_getpid] = sys_linux_getpid,
   [LINUX_SYS_getppid] = sys_linux_getppid,
   [LINUX_SYS_setsid] = sys_linux_setsid,
+  [LINUX_SYS_setpgid] = sys_linux_setpgid,
+  [LINUX_SYS_getpgid] = sys_linux_getpgid,
+  [LINUX_SYS_getsid] = sys_linux_getsid,
   [LINUX_SYS_gettid] = sys_linux_gettid,
   [LINUX_SYS_nanosleep] = sys_linux_nanosleep,
   [LINUX_SYS_setitimer] = sys_linux_setitimer,

@@ -39,6 +39,7 @@ enum group_phase { GROUP_RUNNING, GROUP_EXEC_PREPARE, GROUP_EXEC_COMMIT, GROUP_E
 struct task_group {
   int ref, tgid;
   int pgid, sid; // wait_lock; inherited by fork, retained by exec
+  int did_exec; // wait_lock; parent may set this child's PGID until exec
   enum group_phase phase;
   uint64 epoch, exec_owner_cookie;
   struct proc *anchor;
@@ -166,6 +167,8 @@ int linux_tkill(int, int, int);
 // Acquires wait_lock; locked relationship readers must not call this helper.
 int proc_parent_tgid(struct proc *);
 int proc_new_session(void);
+int proc_set_pgid(int, int);
+int proc_get_group_id(int, int);
 
 // A descriptor lookup pins the open file while the caller may sleep.
 // The caller releases the returned reference with fileclose(). Closing a

@@ -29,6 +29,8 @@ bash scripts/boot/docker-submission.sh
 
 `ltp-full` 模式依据 `testsuits/current/source/scripts/ltp/ltp_testcode.sh` 从盘内清单取得普通文件名，并按 shell glob 顺序直接执行，四组合各使用一个客体；只有用例超时或客体异常时才重启客体。本地扩展 runner 会把辅助盘 p3 ext4 挂载到 `/tmp`，并在每项开始前清理 LTP 专属的 `/tmp/LTP_*` 与 `/dev/shm/ltp_*` 残留；原仓库 `ltp_testcode.sh` 本身不做这两项准备。`LTP_CASE_FILTER` 可用逗号分隔的文件名限定短范围，例如 `LTP_CASE_FILTER=linkat02,fallocate02`。每项默认等待 120 秒，可用 `LTP_CASE_TIMEOUT` 调整；到时由宿主结束 QEMU 并保存超时日志，不依赖客体信号机制。整组最长运行时间由 `PLUS_TIMEOUT` 控制，例如 `LTP_CASE_TIMEOUT=180 PLUS_TIMEOUT=7200 scripts/docker-run-plus.sh both ltp-full`。2026-11-27 合并前源码快照的全盘扫描已覆盖 11,320 个普通文件，207 次二进制退出码为 0、45 项严格通过、407 个 TPASS token；官方回执仍为 LTP 0。合并后 28 项 smoke 四组合各 202 个 TPASS token、21 次退出码为 0、18 项严格通过；增加 p3 `/tmp` 后 28 项统计仍相同。各次结果及源码绑定见[最新测试状态](official-test-status.md)。`ltp` 与 `ltp-batch` 仍用于快速回归候选清单。
 
+提供 `PLUS_JUDGES` 时，`ltp`、`ltp-batch` 和 `ltp-full` 将 `RUN LTP CASE`、原始串口和真实退出码交给公开评分器。终端逐组合显示参考分和计分覆盖情况。`ltp-reference-scores.json` 记录分数、用例范围、评分器散列和没有退出记录的用例。`Summary:` 和 `passed` 行来自测试框架。运行环境设置 `LTPROOT` 以便用例找到测试盘资源，`TMPDIR` 指向可写 `/tmp`。
+
 ```sh
 scripts/docker-run-plus.sh --help
 SUBMISSION_QEMU_VOLUME=whu-qemu-9-2-1 PLUS_JUDGES="$PWD/testsuits/current/judges" scripts/docker-run-plus.sh

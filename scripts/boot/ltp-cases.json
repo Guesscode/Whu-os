@@ -356,11 +356,11 @@
       "source": "testcases/kernel/syscalls/getuid/getuid01.c",
       "requires": [
         "LTP framework IPC setup; runner creates /dev/shm to avoid its /tmp fallback",
-        "chmod on the LTP IPC file (currently returns ENOSYS on the root filesystem)",
+        "fchmodat(53) on the LTP IPC file",
         "sched_getaffinity(123) probe; current ENOSYS is logged but setup continues",
-        "getuid returns a positive uid"
+        "getuid reports the current process uid"
       ],
-      "selection_reason": "Smallest identity probe. The runner provisions /dev/shm so setup_ipc avoids tst_tmpdir/fchownat; current runs log nonfatal sched_getaffinity(123) and then stop at root-filesystem fchmodat(53) before the getuid assertion."
+      "selection_reason": "Small identity probe. Exercises shared result initialization and emits a native Summary after the getuid assertion."
     }
   ],
   "submission_extra": [
@@ -369,42 +369,27 @@
       "runtest_file": "runtest/syscalls",
       "runtest_command": "execve05 execve05 -i 5 -n 32",
       "source": "testcases/kernel/syscalls/execve/execve05.c"
-    }
-  ],
-  "deferred": [
+    },
     {
       "name": "wait01",
       "runtest_file": "runtest/syscalls",
       "runtest_command": "wait01 wait01",
-      "source": "testcases/kernel/syscalls/wait/wait01.c",
-      "additional_requirements": [
-        "LTP new test.h harness",
-        "wait4(260) reports ECHILD when called without children",
-        "fchmodat(53) for mandatory framework IPC initialization"
-      ],
-      "reason": "The framework invokes setup_ipc() before test dispatch; current getuid01 run already proves this blocks on fchmodat(53), so running another modern-framework case cannot reach its assertion until the public VFS syscall is implemented."
+      "source": "testcases/kernel/syscalls/wait/wait01.c"
     },
     {
       "name": "getpid01",
       "runtest_file": "runtest/syscalls",
       "runtest_command": "getpid01 getpid01",
-      "source": "testcases/kernel/syscalls/getpid/getpid01.c",
-      "additional_requirements": [
-        "/proc/sys/kernel/pid_max readable",
-        "100 fork/wait iterations"
-      ],
-      "reason": "The test setup reads /proc/sys/kernel/pid_max before checking child PIDs."
+      "source": "testcases/kernel/syscalls/getpid/getpid01.c"
     },
     {
       "name": "getppid01",
       "runtest_file": "runtest/syscalls",
       "runtest_command": "getppid01 getppid01",
-      "source": "testcases/kernel/syscalls/getppid/getppid01.c",
-      "additional_requirements": [
-        "/proc/sys/kernel/pid_max readable"
-      ],
-      "reason": "The test setup reads /proc/sys/kernel/pid_max before checking getppid."
-    },
+      "source": "testcases/kernel/syscalls/getppid/getppid01.c"
+    }
+  ],
+  "deferred": [
     {
       "name": "getgid01",
       "runtest_file": "runtest/syscalls",

@@ -64,12 +64,61 @@ RISC-V/LoongArch 与 musl/glibc。当前分支新跑的全盘扫描在 RISC-V/mu
 直接调用同一个 LTP 启动器，两架构的 musl 和 glibc 都按官方盘顺序完成 29 项，共 116 条退出记录、0 次超时。
 每架构 musl 有 11 项退出码为 0，glibc 有 10 项。记录位于 `logs/run/ltp-runtest-onY5cqNr/`。
 在 `logs/run/ltp-runtest-timeout-l21YWh0T/` 的隔离副本中，将 `execve05` 的时限设为 0 秒，
-RISC-V 两组均记录超时和信号 9 对应的退出状态 137，余下命令完整结束。线上分数等待新回执。
+RISC-V 两组均记录超时和信号 9 对应的退出状态 137，余下命令完整结束。
 
 `scripts/boot/docker-submission.sh` 的正式入口复测归档在 `logs/run/submission-docker-exWNf6VJ/`。
 两架构均执行完 58 条 LTP 命令，四组无超时，`contest` 汇总 `ltp-groups=2` 并正常关机。
 LTP 两组客体计时合计为 RV 14.3 秒、LA 14.4 秒。官方源盘散列前后一致，增量构建产物散列一致。
 整体验收仍因 glibc libctest 及两套 libc 的 iozone 向量模式返回 1。LTP 逐项校验没有报错。
+
+推送 `d1f51ef` 后收到 2026-11-27 16:48 至 17:24（UTC+8）的线上回执。总分为 1331.0402035074699，
+LTP 四列仍为 0。总耗时从 1 小时 36 分 25 秒降到 35 分 45 秒，约缩短一小时。与上一轮相比少 0.3532 分，
+来自 libcbench 和 Netperf。回执未附被测 SHA 或串口。本地复测中四组共记录 42 次退出码为 0。
+
+### LTP 公开评分器重放
+
+GitLab `ltp-b-role-20261127` 指向 `d1f51ef`。以公开评分器 `d1bb3a3` 重放该分支的本地正式提交串口，
+两架构两套 libc 各识别 29 项，四组得分均为 0。四组共有 404 条 `TPASS`，没有原生 `Summary:`。
+评分器取 `Summary:` 中的 `passed` 数。`connect01` 使用旧 LTP 框架，会输出七条 `TPASS` 和退出码 0。
+`getuid01` 和 `execve05` 使用新框架，但在共享结果区初始化时遇到 `/dev/shm` 上的 `chmod` 返回
+`ENOSYS`，提前以 `TBROK` 结束。之前 11,320 项本地扫盘日志也没有原生 `Summary:`。
+
+重放结果和评分器散列位于 `logs/run/ltp-public-judge-453eC9FN/`。四组的盘内脚本与提交日志使用相同的
+libc 组名和逐项结束格式。线上仍待用原始串口确认是否收到 `Summary:` 以及平台评分器的具体版本。
+
+### LTP 新框架初始化回归
+
+添加 `fchmodat` 后，四组 `getuid01` 和 `wait01` 初始化的第一个失败从共享文件 `chmod` 变为子进程 `setpgid(0,0)`。
+接通进程组后，两项均开始执行真实断言，每项每组原生输出 `passed 1`。五项定向回归的公开评分为每组 11 分，
+合计 44 分，其中 `getpgid01` 每组 8 分，`getsid01` 每组 1 分，旧框架 `setpgid01` 为 0 分。
+记录为 `logs/run/docker-plus-XUY5tSaJ/`，使用公开评分器 `d1bb3a3`。
+
+随后接通所有者更新、可写 ext4 的路径时间更新及进程组信号。扩大回归使用两种架构、两套 libc 的同一批 97 条接口用例，
+选择记录位于 `logs/run/ltp-compat-selection-4QRBQU8m/cases.txt`。同一评分器重放旧扫盘的对应日志时，四组各 97 项都是 0 分。
+新一轮记录位于 `logs/run/docker-plus-7QhgfXT0/`，RISC-V musl 的 `chmod01` 已原生输出 `passed 32`。
+同一次运行中 RISC-V musl 和 glibc 分别获得 223、227 分，LoongArch musl 和 glibc 分别获得 229、222 分，合计 901 分。
+四组各启动 97 项、计分 87 项、超时 10 项。超时项保留串口并单列为未核分。源码归档 SHA-256 为
+`22a16a3f7aa8d6475efc74114dc0c95e01bba752fdcc0966c73b3548b3b6fd52`。
+
+**2026-11-28 本地回归。** 新增真实的 `/proc/<pid>/status` 和 `/proc/sys/kernel/pid_max` 后，沿用这 97 项、
+同一评分器和 QEMU 9.2.1 重跑。四组各启动 97 项，87 项计分、10 项超时未计分。
+
+| 组合 | 旧扫盘重放 | 补齐初始化接口 | 补齐 `/proc` 后 |
+| --- | ---: | ---: | ---: |
+| RISC-V musl | 0 | 223 | 335 |
+| RISC-V glibc | 0 | 227 | 339 |
+| LoongArch musl | 0 | 229 | 341 |
+| LoongArch glibc | 0 | 222 | 334 |
+| 合计 | 0 | 901 | 1349 |
+
+四组的 `getpid01` 都自行打印 `passed 100` 并退出 0。此前缺少任一 `/proc` 文件而中止的 9 项在四组均退出 0。
+40 次未计分运行发生在测试块设备准备期间，最后的串口记录包含 `fallocate(47)` 返回 `ENOSYS`。
+LTP 默认尝试创建 300 MiB 的测试设备镜像，`fallocate` 失败后改用普通写入。本轮 `/tmp` 在 128 MiB 辅助分区上。
+当前证据只能定位到该准备阶段。
+
+`logs/run/docker-plus-DVbxOiDC/` 保存此次 `ltp-full` 过滤运行的四组原始串口与评分文件。
+源码归档 SHA-256 为 `07a4bc7f4ae77d98354064e6c83d28a3b19db33583e8fc153de6809ed67115b0`。
+本轮覆盖固定的 97 项，并保留 40 次超时。全盘复测与此源码的线上回执待更新。
 
 原PR #3已在P2基线上修复并合入`xv6-test`，交付提交`aa26609`。
 此前NET1完整平台：libctest800/868、68个真实FAIL保留；iozone四组合各7项输出完成、1项原向量模式不支持；

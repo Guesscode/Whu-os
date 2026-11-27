@@ -48,7 +48,8 @@ struct dinode {
   uint64 atime, mtime, ctime; // Signed seconds stored as their 64-bit bit pattern
   uint atime_ns, mtime_ns, ctime_ns;
   uint addrs[NDIRECT + 1]; // Data block addresses
-  uint reserved[6];
+  uint uid, gid;           // Previously zeroed reserved words in native v3.
+  uint reserved[4];
 };
 _Static_assert(sizeof(struct dinode) == 128, "native v3 inode format");
 _Static_assert(BSIZE % sizeof(struct dinode) == 0, "whole inodes per block");
@@ -57,6 +58,7 @@ _Static_assert(__builtin_offsetof(struct dinode, size) == 12, "inode size offset
 _Static_assert(__builtin_offsetof(struct dinode, atime) == 16, "inode time offset");
 _Static_assert(__builtin_offsetof(struct dinode, atime_ns) == 40, "inode ns offset");
 _Static_assert(__builtin_offsetof(struct dinode, addrs) == 52, "inode blocks offset");
+_Static_assert(__builtin_offsetof(struct dinode, uid) == 104, "inode owner offset");
 
 // Inodes per block.
 #define IPB (BSIZE / sizeof(struct dinode))

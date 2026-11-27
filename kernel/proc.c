@@ -170,7 +170,7 @@ proc_new_session(void)
 {
   struct task_group *g = myproc()->group;
   acquire(&wait_lock);
-  // No setpgid or PID reuse: every created PGID equals its leader TGID.
+  // No PID reuse: a new process group starts with its leader's TGID.
   // Thus another live process group cannot have this task group's TGID.
   int result = -1; // EPERM for an existing process-group leader.
   if (g->pgid != g->tgid) {
@@ -179,6 +179,55 @@ proc_new_session(void)
   }
   release(&wait_lock);
   return result;
+}
+
+// wait_lock protects the group's relationship fields and the lifetime of a
+// published group during this lookup. A matching task may already be a zombie.
+static struct task_group *
+find_group_locked(int id, int by_pgid, int sid)
+{
+  for (struct proc *p = proc; p < proc + NPROC; p++) {
+    struct task_group *group = 0;
+    acquire(&p->lock);
+    if (p->state != UNUSED && p->state != USED) {
+      struct task_group *g = p->group;
+      if (by_pgid ? g->pgid == id && g->sid == sid : g->tgid == id)
+        group = g;
+    }
+    release(&p->lock);
+    if (group) return group;
+  }
+  return 0;
+}
+
+int
+proc_set_pgid(int pid, int pgid)
+{
+  if (pgid < 0) return -22;
+  struct task_group *caller = myproc()->group;
+  acquire(&wait_lock);
+  struct task_group *target = pid ? find_group_locked(pid, 0, 0) : caller;
+  int rc = 0;
+  if (!target || (target != caller && target->parent != caller)) rc = -3;
+  else if (target->sid != caller->sid || target->tgid == target->sid) rc = -1;
+  else if (target != caller && target->did_exec) rc = -13;
+  else {
+    if (!pgid) pgid = target->tgid;
+    if (pgid != target->tgid && !find_group_locked(pgid, 1, caller->sid)) rc = -1;
+    else target->pgid = pgid;
+  }
+  release(&wait_lock);
+  return rc;
+}
+
+int
+proc_get_group_id(int pid, int session)
+{
+  acquire(&wait_lock);
+  struct task_group *g = pid ? find_group_locked(pid, 0, 0) : myproc()->group;
+  int id = g ? (session ? g->sid : g->pgid) : -3;
+  release(&wait_lock);
+  return id;
 }
 
 struct proc *
@@ -342,7 +391,7 @@ proc_group_exec_commit(struct proc *p)
   if(g->phase!=GROUP_EXEC_PREPARE || g->exec_owner_cookie!=p->task_cookie || p->killed) {
     release(&wait_lock);return -4;
   }
-  g->phase=GROUP_EXEC_COMMIT;g->epoch++;
+  g->phase=GROUP_EXEC_COMMIT;g->did_exec=1;g->epoch++;
   for(struct proc *q=proc;q<proc+NPROC;q++) {
     acquire(&q->lock);
     if(q!=p && q->group==g && q->state!=UNUSED && q->state!=ZOMBIE) {
@@ -545,14 +594,13 @@ static int
 alloc_identity(struct proc *p)
 {
   acquire(&pid_lock);
-  if (nextpid <= 0) {
+  if (nextpid >= LINUX_PID_LIMIT) {
     release(&pid_lock);
     return -1;
   }
   // Zero denotes no owner. Exhaustion must not reuse a stable identity.
   if (!next_task_cookie) panic("task cookie exhausted");
-  p->pid = nextpid;
-  nextpid = nextpid == 0x7fffffff ? 0 : nextpid + 1;
+  p->pid = nextpid++;
   p->task_cookie = next_task_cookie++;
   release(&pid_lock);
   return 0;
@@ -1261,30 +1309,19 @@ group_continue_locked(struct task_group *g)
   if(resumed)g->continued_pending=1;
   return resumed;
 }
-int
-linux_kill(int pid,int sig)
+static int
+signal_group_locked(struct task_group *g, int sig, int sender)
 {
-  if(sig<0 || sig>LINUX_NSIG)return -22;
-  if(sig>=32)return -95;
-  if(pid<=0)return -38;
-  int sender=proc_tgid(myproc());
-  acquire(&wait_lock);
-  struct task_group *g=0;
-  for(struct proc *p=proc;p<proc+NPROC;p++) {
-    acquire(&p->lock);
-    if(p->state!=UNUSED && p->state!=USED && p->group->tgid==pid)g=p->group;
-    release(&p->lock);if(g)break;
-  }
-  if(!g) {release(&wait_lock);return -3;}
   struct proc *target=group_live_task_locked(g);
-  if(!sig || !target) {release(&wait_lock);return 0;}
+  if(!sig || !target) return 0;
   if(sig==LINUX_SIGKILL) {
-    if(g==initproc->group) {release(&wait_lock);return -1;}
-    group_exit_request_locked(g,-1,sig);release(&wait_lock);proc_group_kick();return 0;
+    if(g==initproc->group) return -1;
+    group_exit_request_locked(g,-1,sig);
+    return 0;
   }
   if(sig>=19 && sig<=22) {
     acquire(&target->lock);int error=linux_signal_can_queue_locked(target,sig);release(&target->lock);
-    if(error) {release(&wait_lock);return error;}
+    if(error) return error;
     proc_signal_discard_locked(g,1UL<<(LINUX_SIGCONT-1));
   }
   int resumed=sig==LINUX_SIGCONT?group_continue_locked(g):0;
@@ -1293,7 +1330,39 @@ linux_kill(int pid,int sig)
   release(&target->lock);
   proc_group_wake_locked(g);
   if(resumed)linux_signal_notify_parent(target,LINUX_CLD_CONTINUED,LINUX_SIGCONT);
-  release(&wait_lock);proc_group_kick();return result;
+  return result;
+}
+
+int
+linux_kill(int pid, int sig)
+{
+  if (sig < 0 || sig > LINUX_NSIG) return -22;
+  if (sig >= 32) return -95;
+  if (pid == -1) return -38; // The system-wide broadcast is unsupported.
+  struct task_group *caller = myproc()->group;
+  int rc = -3;
+  acquire(&wait_lock);
+  if (pid > 0) {
+    struct task_group *g = find_group_locked(pid, 0, 0);
+    if (g) rc = signal_group_locked(g, sig, caller->tgid);
+  } else {
+    long pgid = pid == 0 ? caller->pgid : -(long)pid;
+    for (struct proc *p = proc; p < proc + NPROC; p++) {
+      struct task_group *g = 0;
+      acquire(&p->lock);
+      if (p->state != UNUSED && p->state != USED &&
+          p->group->anchor == p && p->group->pgid == pgid)
+        g = p->group;
+      release(&p->lock);
+      if (g) {
+        int sent = signal_group_locked(g, sig, caller->tgid);
+        if (!sent || rc == -3) rc = sent;
+      }
+    }
+  }
+  release(&wait_lock);
+  if (sig) proc_group_kick();
+  return rc;
 }
 int
 linux_tkill(int tgid,int tid,int sig)
