@@ -528,6 +528,49 @@ int ext4_rw_mkdir(const char *path,uint mode)
   if(!rc)rc=whu_lwext4_chmod(&rw.volume,internal,(mode&0777)&~022U);
   unlock(0);return rc;
 }
+
+int
+ext4_rw_chmod_path(const char *path, uint mode)
+{
+  char internal[MAXPATH + 5];
+  lock(0);
+  int rc = path_locked(path, internal);
+  if (!rc) rc = whu_lwext4_chmod(&rw.volume, internal, mode);
+  unlock(0);
+  return rc == 1 ? -116 : rc;
+}
+
+int
+ext4_rw_chown_path(const char *path, uint uid, uint gid)
+{
+  char internal[MAXPATH + 5];
+  lock(0);
+  int rc = path_locked(path, internal);
+  if (!rc) rc = whu_lwext4_chown(&rw.volume, internal, uid, gid);
+  unlock(0);
+  return rc == 1 ? -116 : rc;
+}
+
+int
+ext4_rw_set_times_path(struct file *f, const struct ext4_rw_stat *requested, uint fields)
+{
+  char internal[MAXPATH + 5];
+  struct whu_lwext4_stat current;
+  lock(0);
+  int rc = path_locked(f->linux_path, internal);
+  if (!rc) rc = whu_lwext4_stat_path(&rw.volume, internal, &current);
+  if (!rc && current.inode != f->rw_stat.ino) rc = -116;
+  if (!rc) {
+    rc = whu_lwext4_set_times(&rw.volume, internal,
+           fields & INODE_TIME_ATIME ? requested->atime : current.atime,
+           fields & INODE_TIME_ATIME ? requested->atime_ns : current.atime_nsec,
+           fields & INODE_TIME_MTIME ? requested->mtime : current.mtime,
+           fields & INODE_TIME_MTIME ? requested->mtime_ns : current.mtime_nsec,
+           requested->ctime, requested->ctime_ns);
+  }
+  unlock(0);
+  return rc == 1 ? -116 : rc;
+}
 int ext4_rw_unlink(const char *path,int directory)
 {
   char internal[MAXPATH+5];lock(0);int rc=path_locked(path,internal);

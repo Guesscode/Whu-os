@@ -16,7 +16,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 ## Linux 已分派接口
 
-分派表共 **99个入口**（NET3新增setitimer103，NET1/NET2新增13个socket入口和setsid157；iozone后为84）（iozone新增pselect6(72)、sync81与SysV194—197）（P3新增robust99/100；PR #8新增futex98，PR #4新增madvise233；P2新增普通信号tkill/tgkill，PR #3接入truncate/ftruncate、fsync/fdatasync及定位写68；阶段10为67、阶段8为62、A+B为61、
+分派表共 **104 个入口**（LTP 新增 fchmodat、fchownat、setpgid、getpgid、getsid；NET3新增setitimer103，NET1/NET2新增13个socket入口和setsid157；iozone后为84）（iozone新增pselect6(72)、sync81与SysV194—197）（P3新增robust99/100；PR #8新增futex98，PR #4新增madvise233；P2新增普通信号tkill/tgkill，PR #3接入truncate/ftruncate、fsync/fdatasync及定位写68；阶段10为67、阶段8为62、A+B为61、
 137轮为60、阶段6G为59、阶段5B为32）。阶段10还在既有mmap/mprotect/prlimit等入口
 补真实语义，不因扩展能力重复计算syscall数量；
 历史小集合和最新全量结果分别见[当前状态](official-test-status.md)。P2线程组已完成约定验收（E69）；本节描述接口，不能代替当前快照的guest及官方测试证据。
@@ -41,11 +41,12 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 68 | `pwrite64` | OFD锁内定位写后恢复共享位置；native/FAT/可写ext4及可写块设备复用真实写路径，保留APPEND及后端边界 |
 | 36、38、78、276 | `symlinkat`、`renameat`、`readlinkat`、`renameat2` | 原生与p3可写ext4符号链接，rename遵守各后端合同；renameat2 仅 0 / NOREPLACE，跨后端 EXDEV、下层迁移不支持 |
 | 48、79、88 | `faccessat`、`newfstatat`、`utimensat` | raw faccessat 旧三参 ABI；root 单用户检查、持久 mode/time、NOFOLLOW / EMPTY_PATH，见下节 |
+| 53、54 | `fchmodat`、`fchownat` | 更新原生及可写 ext4 的真实权限、所有者；旧三参 `fchmodat` 跟随符号链接；`fchownat` 的 `-1` 保留字段 |
 | 80、291 | `fstat`、`statx` | 转换原生 / ext4 元数据；`statx` 支持限定 path / fd / flags，不能外推完整身份、时间戳或文件系统能力 |
 | 81 | `sync` | 写回原生共享页、等待日志提交、同步活跃可写ext4缓存及辅助设备FLUSH；真实分配/I/O/能力错误继续返回，不影响原生sys_sync合同 |
 | 72 | `pselect6` | LP64 read/write/except集合、真实就绪位总数、期限/临时mask/EINTR和内部暂停；负nfds为EINVAL，按NOFILE已分配表容量裁剪，已选坏fd为EBADF。LM1-A已完成规定验收，详见下节 |
 | 82、83 | `fsync`、`fdatasync` | native先写回共享映射缓存、等待日志提交，再发送virtio FLUSH；FAT在挂载锁内FLUSH；可写ext4同步真实后端缓存和设备；未协商能力返回EOPNOTSUPP，管道返回EINVAL |
-| 157 | `setsid` | 以真实TGID创建PGID/SID，现有组长EPERM；fork继承、exec保留，尚无完整作业控制，见功能合同 |
+| 154–157 | `setpgid`、`getpgid`、`getsid`、`setsid` | 按任务组记录 PGID 和 SID；fork 继承，exec 保留；父进程可在直接子进程 exec 前设置同会话进程组 |
 | 198、200—210、242 | `socket`、`bind`至`shutdown`、`accept4` | 有界IPv4本机UDP/TCP，fd/OFD、标量/向量IO、poll与stat接线；非外部网络，见[公共合同](next-stage-functional-contract.md#loopback-network-contract) |
 | 93、94 | `exit`、`exit_group` | raw exit只退当前task；exit_group固定一次组退出原因并终止全部成员，普通状态取低8位 |
 | 96、178 | `set_tid_address`、`gettid` | 登记4字节退出清零目标并返回task TID；旧mm有其他live使用者时真实清零并唤醒一个非PRIVATE futex等待者 |
@@ -282,7 +283,7 @@ Linux wait4普通退出编码为exit低8位<<8，signal终止低7位为signo；�
 STOPPED与continued事件在copyout成功后消费，原生wait仍返回原xstate。
 显式SIGCHLD IGN/NOCLDWAIT使子进程退出时移交真实init reaper，原parent无可等待child；
 默认SIGCHLD忽略不会自动回收。wait_lock与proc.lock协调parent通知、状态发布和回收。
-正PID kill检查真实进程，signal0只探测；无进程返回ESRCH，PID1受保护，向进程组投递信号尚不支持。
+`kill` 的正 PID 指定进程，0 指定调用者进程组，小于 -1 指定对应 PGID。信号 0 只探测；无目标返回 ESRCH，PID 1 仍受保护。全系统广播 `kill(-1, sig)` 暂不支持。
 
 clone在子forkret首次回用户前写4字节child_tid，独立或共享mm均适用；忽略坏地址错误且保持Linux洞未映射。
 没有对应flag时忽略额外指针。parent/child TID各写4字节且地址相互独立，坏目标忽略，
@@ -364,11 +365,12 @@ cwd在rename成功后按完整分量前缀更新。被覆盖/删除的目录fd�
 下层目录materialize逐层短事务，rename的名称变更和父`..`/nlink在一个原生日志事务完成；
 空间不足时在清源之前失败。O_EXCL在父inode锁内检查并创建，已有文件mode不变。
 
-原生FS v3持久mode、时间有效位及atime/mtime/ctime秒与纳秒；详见
+原生FS v3持久 mode、UID/GID、时间有效位及atime/mtime/ctime秒与纳秒；详见
 [原生格式契约](native-filenames.md)。固定root单用户，创建采用默认umask022，链接权限0777。
 raw faccessat为三参旧接口，不读取未定义的第四寄存器；root可绕过R/W DAC，但普通文件X仍
 要求任一执行位。只读ext4写检查及utimens返回EROFS。读取noatime；显式utimens支持NOW/OMIT，
 完整预检后再写，两个OMIT按Linux不查路径立即成功。stat/statx保留真实mode、分配块和时间有效位。
+可写 ext4 支持路径形式的 `utimensat`，由后端设置可编码的时间字段。可写 ext4 的仅描述符形式仍返回不支持。
 
 clock_nanosleep仅clock0/1、flags0/TIMER_ABSTIME，其他clock/flag为EINVAL；相对等待按硬件
 已逝时间，绝对等待与相应clock_gettime同源。相对EINTR写剩余，绝对模式忽略remaining，
@@ -483,7 +485,10 @@ native越EOF定位写仍拒绝稀疏洞；短写、坏指针及错误均保留�
 
 ## 系统观察与设备
 
-proc提供root/PID目录、PID/stat(字段1–24)、meminfo、mounts，以及当前self/exe链接。
+proc 提供根目录、PID 目录、`PID/stat`（字段 1–24）、`PID/status`、`meminfo`、`mounts`、
+`sys/kernel/pid_max`，以及当前 `self` 和 `exe` 链接。`PID/status` 报告进程组代表的名称、
+状态、进程号、父进程号、当前固定的 root UID/GID 和线程数。`pid_max` 是分配器的排他上限，
+用尽 PID 后分配失败。`sys` 和 `sys/kernel` 可读目录，`pid_max` 只读。
 普通文本/目录每open一页
 稳定快照，dup/fork共享偏移，最后close释放；cmdline未实现，用户程序以真实comm回退。
 PID/PPID/state来自组/任务表，VM/RSS由共享mm统一发布；观察者pin mm后读取同一对

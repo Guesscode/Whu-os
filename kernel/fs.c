@@ -270,6 +270,8 @@ iupdate(struct inode *ip)
   dip->minor = ip->minor;
   dip->nlink = ip->nlink;
   dip->mode = ip->mode;
+  dip->uid = ip->uid;
+  dip->gid = ip->gid;
   dip->time_valid = ip->time_valid;
   dip->size = ip->size;
   dip->atime = ip->atime; dip->mtime = ip->mtime; dip->ctime = ip->ctime;
@@ -350,6 +352,8 @@ ilock(struct inode *ip)
     ip->minor = dip->minor;
     ip->nlink = dip->nlink;
     ip->mode = dip->mode;
+    ip->uid = dip->uid;
+    ip->gid = dip->gid;
     ip->time_valid = dip->time_valid;
     ip->size = dip->size;
     ip->atime = dip->atime; ip->mtime = dip->mtime; ip->ctime = dip->ctime;

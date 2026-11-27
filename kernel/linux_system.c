@@ -58,16 +58,53 @@ text_number(struct text_buffer *b, uint64 value)
 static uint64
 proc_ino(int kind, int pid)
 {
-  if (kind == PROC_PID || kind == PROC_STAT || kind == PROC_EXE)
-    return ((uint64)(uint)pid << 8) | (kind == PROC_PID ? 16 : kind == PROC_STAT ? 17 : 18);
-  if (kind == PROC_SELF) return 4;
-  return kind == PROC_ROOT ? 1 : kind == PROC_MEMINFO ? 2 : 3;
+  switch (kind) {
+  case PROC_ROOT: return 1;
+  case PROC_MEMINFO: return 2;
+  case PROC_MOUNTS: return 3;
+  case PROC_SELF: return 4;
+  case PROC_SYS: return 5;
+  case PROC_SYS_KERNEL: return 6;
+  case PROC_PID_MAX: return 7;
+  case PROC_PID: return ((uint64)(uint)pid << 8) | 16;
+  case PROC_STAT: return ((uint64)(uint)pid << 8) | 17;
+  case PROC_EXE: return ((uint64)(uint)pid << 8) | 18;
+  case PROC_STATUS: return ((uint64)(uint)pid << 8) | 19;
+  }
+  return 0;
+}
+
+int
+linux_proc_is_dir(int kind)
+{
+  return kind == PROC_ROOT || kind == PROC_PID ||
+         kind == PROC_SYS || kind == PROC_SYS_KERNEL;
 }
 
 static int
 component(const char *start, int n, const char *word)
 {
   return strlen(word) == n && !strncmp(start, word, n);
+}
+
+static int
+proc_lookup_sys(const char *path, int *kind)
+{
+  while (*path == '/') path++;
+  *kind = PROC_SYS;
+  if (!*path) return 0;
+  const char *name = path;
+  while (*path && *path != '/') path++;
+  if (!component(name, path - name, "kernel")) return -2;
+  while (*path == '/') path++;
+  *kind = PROC_SYS_KERNEL;
+  if (!*path) return 0;
+  name = path;
+  while (*path && *path != '/') path++;
+  if (!component(name, path - name, "pid_max")) return -2;
+  if (*path) return -20;
+  *kind = PROC_PID_MAX;
+  return 0;
 }
 
 int
@@ -81,6 +118,10 @@ linux_proc_lookup(const char *path, int *kind, int *pid)
   const char *name = p;
   while (*p && *p != '/') p++;
   int n = p - name;
+  if (component(name, n, "sys")) {
+    *pid = 0;
+    return proc_lookup_sys(p, kind);
+  }
   int special = component(name, n, "meminfo") ? PROC_MEMINFO :
                 component(name, n, "mounts") ? PROC_MOUNTS : 0;
   if (special) {
@@ -94,7 +135,7 @@ linux_proc_lookup(const char *path, int *kind, int *pid)
     if (!n || name[0] == '0') return -2;
     for (int i = 0; i < n; i++) {
       if (name[i] < '0' || name[i] > '9' ||
-          number > (0x7fffffffU - (name[i] - '0')) / 10) return -2;
+          number > (LINUX_PID_LIMIT - 1U - (name[i] - '0')) / 10) return -2;
       number = number * 10 + name[i] - '0';
     }
   }
@@ -104,12 +145,14 @@ linux_proc_lookup(const char *path, int *kind, int *pid)
   if (!*p) { *kind = self ? PROC_SELF : PROC_PID; *pid = number; return 0; }
   name = p;
   while (*p && *p != '/') p++;
-  int executable = component(name, p - name, "exe");
-  if (!executable && !component(name, p - name, "stat")) return -2;
+  int entry = component(name, p - name, "stat") ? PROC_STAT :
+              component(name, p - name, "status") ? PROC_STATUS :
+              component(name, p - name, "exe") ? PROC_EXE : 0;
+  if (!entry) return -2;
   if (*p) return -20;
-  if (executable && number != proc_tgid(myproc())) return -95;
-  if (executable && !myproc()->exe_file) return -2;
-  *kind = executable ? PROC_EXE : PROC_STAT; *pid = number;
+  if (entry == PROC_EXE && number != proc_tgid(myproc())) return -95;
+  if (entry == PROC_EXE && !myproc()->exe_file) return -2;
+  *kind = entry; *pid = number;
   return 0;
 }
 
@@ -230,8 +273,21 @@ proc_pid_directory(char *data, int pid)
   int rc = dirent_add(data, &used, proc_ino(PROC_PID, pid), 4, ".");
   if (!rc) rc = dirent_add(data, &used, 1, 4, "..");
   if (!rc) rc = dirent_add(data, &used, proc_ino(PROC_STAT, pid), 8, "stat");
+  if (!rc) rc = dirent_add(data, &used, proc_ino(PROC_STATUS, pid), 8, "status");
   if (!rc && pid == proc_tgid(myproc()) && myproc()->exe_file)
     rc = dirent_add(data, &used, proc_ino(PROC_EXE, pid), 10, "exe");
+  return rc ? rc : (int)used;
+}
+
+static int
+proc_sys_directory(char *data, int kind)
+{
+  int at_sys = kind == PROC_SYS;
+  uint used = 0;
+  int rc = dirent_add(data, &used, proc_ino(kind, 0), 4, ".");
+  if (!rc) rc = dirent_add(data, &used, proc_ino(at_sys ? PROC_ROOT : PROC_SYS, 0), 4, "..");
+  if (!rc) rc = dirent_add(data, &used, proc_ino(at_sys ? PROC_SYS_KERNEL : PROC_PID_MAX, 0),
+                           at_sys ? 4 : 8, at_sys ? "kernel" : "pid_max");
   return rc ? rc : (int)used;
 }
 
@@ -241,7 +297,7 @@ static const struct {
   const char *name;
 } proc_root_entries[] = {
   {PROC_ROOT, 4, "."}, {PROC_ROOT, 4, ".."}, {PROC_MEMINFO, 8, "meminfo"},
-  {PROC_MOUNTS, 8, "mounts"}, {PROC_SELF, 10, "self"},
+  {PROC_MOUNTS, 8, "mounts"}, {PROC_SELF, 10, "self"}, {PROC_SYS, 4, "sys"},
 };
 
 struct proc_root_snapshot {
@@ -360,12 +416,51 @@ proc_meminfo(char *data)
   return b.error ? b.error : (int)b.used;
 }
 
+static void
+proc_status_number(struct text_buffer *b, const char *label, uint64 value)
+{
+  text_string(b, label);
+  text_number(b, value);
+  text_char(b, '\n');
+}
+
+static int
+proc_status_text(char *data, const struct linux_process_info *p)
+{
+  struct text_buffer b = {data, 0, 0};
+  const char *state = p->state == 'R' ? "R (running)" :
+                      p->state == 'S' ? "S (sleeping)" :
+                      p->state == 'T' ? "T (stopped)" : "Z (zombie)";
+  text_string(&b, "Name:\t");
+  text_string(&b, p->name);
+  text_string(&b, "\nState:\t");
+  text_string(&b, state);
+  text_char(&b, '\n');
+  proc_status_number(&b, "Tgid:\t", p->pid);
+  proc_status_number(&b, "Pid:\t", p->pid);
+  proc_status_number(&b, "PPid:\t", p->ppid);
+  // This ABI currently has one fixed root credential for every process.
+  text_string(&b, "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n");
+  proc_status_number(&b, "Threads:\t", p->num_threads);
+  return b.error ? b.error : (int)b.used;
+}
+
+static int
+proc_pid_limit_text(char *data)
+{
+  struct text_buffer b = {data, 0, 0};
+  text_number(&b, LINUX_PID_LIMIT);
+  text_char(&b, '\n');
+  return b.error ? b.error : (int)b.used;
+}
+
 int
 linux_proc_open(struct file *f, int kind, int pid)
 {
-  if (!f || f->special_data || kind < PROC_ROOT || kind > PROC_MOUNTS) return -22;
+  if (!f || f->special_data || !proc_ino(kind, pid) ||
+      kind == PROC_SELF || kind == PROC_EXE) return -22;
   struct linux_process_info info;
-  if ((kind == PROC_PID || kind == PROC_STAT) &&
+  if ((kind == PROC_PID || kind == PROC_STAT || kind == PROC_STATUS) &&
       linux_process_info(pid, &info) < 0) return -2;
   char *data = kalloc();
   if (!data) return -12;
@@ -374,7 +469,10 @@ linux_proc_open(struct file *f, int kind, int pid)
   if (kind == PROC_ROOT) n = proc_root_directory((void *)data);
   else if (kind == PROC_PID) n = proc_pid_directory(data, pid);
   else if (kind == PROC_STAT) n = proc_stat_text(data, &info);
+  else if (kind == PROC_STATUS) n = proc_status_text(data, &info);
   else if (kind == PROC_MEMINFO) n = proc_meminfo(data);
+  else if (kind == PROC_PID_MAX) n = proc_pid_limit_text(data);
+  else if (linux_proc_is_dir(kind)) n = proc_sys_directory(data, kind);
   else n = linux_mounts_text(data, PGSIZE);
   if (n < 0 || (kind != PROC_ROOT && n > PGSIZE)) {
     kfree(data);
@@ -396,7 +494,7 @@ linux_proc_open(struct file *f, int kind, int pid)
 int
 linux_proc_read(struct file *f, uint64 address, int count)
 {
-  if (f->special_kind == PROC_ROOT || f->special_kind == PROC_PID) return -21;
+  if (linux_proc_is_dir(f->special_kind)) return -21;
   if (count < 0) return -22;
   if (!count || f->off >= f->special_size) return 0;
   if (address > ~(uint64)0 - (uint)count) return -14;
@@ -439,7 +537,7 @@ proc_root_getdents(struct file *f, uint64 address, uint64 count)
 int
 linux_proc_getdents(struct file *f, uint64 address, uint64 count)
 {
-  if (f->special_kind != PROC_ROOT && f->special_kind != PROC_PID) return -20;
+  if (!linux_proc_is_dir(f->special_kind)) return -20;
   if (count > 0x7ffff000UL) count = 0x7ffff000UL;
   if (address > ~(uint64)0 - count) return -14;
   if (f->off >= f->special_size) return 0;
@@ -469,18 +567,19 @@ linux_proc_getdents(struct file *f, uint64 address, uint64 count)
 int
 linux_proc_stat(struct file *f, uint64 *ino, uint *mode, uint64 *size)
 {
-  if (!f || !ino || !mode || !size ||
-      f->special_kind < PROC_ROOT || f->special_kind > PROC_EXE) return -22;
+  if (!f || !ino || !mode || !size) return -22;
+  uint64 inode = proc_ino(f->special_kind, f->special_pid);
+  if (!inode) return -22;
   if (f->special_kind == PROC_SELF || f->special_kind == PROC_EXE) {
     char target[MAXPATH + 11];
     int n = linux_proc_readlink(f->special_kind, f->special_pid, target, sizeof(target));
     if (n < 0) return n;
-    *ino = proc_ino(f->special_kind, f->special_pid);
+    *ino = inode;
     *mode = 0120777; *size = n;
     return 0;
   }
-  int directory = f->special_kind == PROC_ROOT || f->special_kind == PROC_PID;
-  *ino = proc_ino(f->special_kind, f->special_pid);
+  int directory = linux_proc_is_dir(f->special_kind);
+  *ino = inode;
   *mode = directory ? 0040555 : 0100444;
   *size = directory ? 0 : f->special_size;
   return 0;

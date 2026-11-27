@@ -239,3 +239,11 @@ bash scripts/boot/docker-smoke.sh riscv-qemu --cpus 1 --memory 1G \
 正式提交的 LTP 路径分三步。`Makefile` 把启动器打包进辅助盘，`contest.c` 选择 libc、安排运行顺序和整组限时，`linux_ltp.c` 决定启动哪条命令。以 `execve05` 为例，盘上的 `runtest/syscalls` 写着 `execve05 execve05 -i 5 -n 32`。第一列是写入日志的测例标签，后面是程序名和原始参数。
 
 直接运行 `ltp/testcases/bin/` 下所有文件时，`cpuctl_fj_cpu-hog` 会一直等待父测试发来的 `SIGUSR1`。RISC-V 的两套 libc 都复现过这次等待。现在启动器调度审核过的 `runtest` 命令，并分别限制每项时间。超时后要确认这一项派生的进程已释放资源，下一项才能开始。完整规则见[提交契约](../spec/platform-submission.md#ltp)。
+
+新 LTP 框架把通过数写在文件映射的共享结果区。测试准备时先创建文件、设置权限和映射共享页，随后创建子进程并通过 `setpgid` 给它独立的进程组。`getuid01` 越过这些步骤后才检查 `getuid()`，父进程最后用真实计数打印 `Summary:`。公开评分器从这里读 `passed`。见[重放记录](../spec/official-test-status.md#ltp-公开评分器重放)。
+
+部分用例还需要先读客体内核的状态。`getuid03` 读取 `/proc/self/status` 的 `Uid`，然后与 `getuid()` 的返回值比较。`getpid01` 先从 `/proc/sys/kernel/pid_max` 读取实际分配上限，再创建子进程检查分配到的进程号。加上 `PLUS_JUDGES` 运行 `docker-run-plus.sh` 时，终端会显示每个架构和 libc 的本地参考分、已计分项数和未计分项数。原生 `Summary:` 仍保存在逐项串口记录里。
+
+固定清单回归中，四组 `getpid01` 都从内核读到上限，完成 100 次子进程检查并自行打印 `passed 100`。公开评分器从这四份汇总各读出 100 分。97 项对照的四组总分从 0 增至 1349，40 次没有退出记录的超时单独列出。逐组结果见[测试状态](../spec/official-test-status.md#ltp-新框架初始化回归)。
+
+正式提交清单加入通过四组合回归的 `getpid01`、`getppid01` 和 `wait01`，共 32 条。启动器仍按盘内 `runtest/syscalls` 的顺序执行，并将真实退出码随测试输出写入串口。

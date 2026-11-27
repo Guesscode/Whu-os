@@ -62,7 +62,7 @@ LTP 的普通文件包括测试和辅助程序，有的需要参数、设备或�
 直接当作有效测例数或通过率分母。两架构的目录计数相同，也不能推导两套 libc 的所有
 文件身份相同。项目已有的 `inventory-image-cases.sh` 只枚举部分套件，不能作为 12 组总体分母。
 
-**入口核对：** 该固定测试环境的独立 `scripts/ltp/ltp_testcode.sh` 会遍历这些普通文件。`source/scripts/test_all.sh` 的 LTP 调用仍被注释。提交分支由 `contest` 调用 `linux_ltp`，从官方盘 `runtest/syscalls` 核对并执行审核过的 29 条命令。组标记和每项退出状态继续写入串口。平台能否识别这批记录仍待线上回执。
+**入口核对：** 该固定测试环境的独立 `scripts/ltp/ltp_testcode.sh` 会遍历这些普通文件。`source/scripts/test_all.sh` 的 LTP 调用仍被注释。提交分支由 `contest` 调用 `linux_ltp`，从官方盘 `runtest/syscalls` 核对并执行审核过的 32 条命令。组标记和每项退出状态继续写入串口。平台能否识别这批记录仍待线上回执。
 
 ## 2. 测试如何作用于内核，以及怎样安排优先级
 
@@ -394,15 +394,14 @@ mlockall 就将它列为这些命令的确定前提。
 其他 futex、IPC、namespace、proc/sys、压力与特殊文件系统项目应按各自源码 / 元数据
 建立清单，不能从目录总数直接推出“实现多少 syscall 就能全过”。
 
-**计分口径：** `ltp_testcode.sh` 对每个普通文件单独运行并保存 `$?`，随后无条件打印
-`FAIL LTP CASE <name> : <ret>`；这个固定前缀不能用于 grep 失败，实际观测量是每个二进制的退出码。
-测试源码的 `tst_exit()` 会把 `TFAIL`、`TBROK`、`TWARN`、`TCONF` 标志按位累积后作为退出码，
-所以即使串口有多个 `TPASS`，只要最终退出码非零，这个二进制仍不能记作 PASS。
-官方 testsuits 仓库维护者在 [issue #54](https://github.com/oscomp/testsuits-for-oskernel/issues/54)
-确认按每个测例的 PASS 统计。扩展 runner 因此同时记录 `TPASS` token（诊断用）和退出码为 0 的
-用例数（与本地包装脚本的 PASS 判据一致）；后者仍只是本地代理，不代替线上评分回执，也不能推导每项的官方权重。
+**计分口径：** `ltp_testcode.sh` 无条件打印 `FAIL LTP CASE <name> : <ret>`，其中 `<ret>` 是程序退出码。
+公开评分器 `d1bb3a3` 用 `RUN LTP CASE` 和 `FAIL LTP CASE` 划定单项范围，读取原生 `Summary:` 中
+的 `passed` 数作为该项分数。它读取退出码字段，但没有把该字段或正文 `TPASS` 行用于计算分数。
+因此旧 LTP 框架的程序可以打印 `TPASS`、退出 0，评分仍为 0。扩展 runner 的断言数和退出码用于诊断。
+评分实现见 [公开 LTP 评分器](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge/judge_ltp-musl.py)，
+重放见[测试状态](official-test-status.md#ltp-公开评分器重放)。
 
-**B 侧 smoke 与正式入口：** `scripts/boot/ltp-cases.json` 记录 28 条本地候选命令及前提。`ltp` 为每个用例冷启动，`ltp-batch` 在单客体顺序运行候选清单。正式入口使用这 28 项，并带原参数执行 `execve05`。候选统计、卡点和 syscall 缺口见[最新测试状态](official-test-status.md)。
+**B 侧 smoke 与正式入口：** `scripts/boot/ltp-cases.json` 记录 28 条本地候选命令及前提。`ltp` 为每个用例冷启动，`ltp-batch` 在单客体顺序运行候选清单。正式入口另含 `execve05 -i 5 -n 32`、`getpid01`、`getppid01` 和 `wait01`。候选统计、卡点和 syscall 缺口见[最新测试状态](official-test-status.md)。
 
 ## 7. 对照当前内核时要核对什么
 

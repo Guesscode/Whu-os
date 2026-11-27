@@ -64,6 +64,7 @@ struct inode {
   uint64 atime, mtime, ctime;
   uint atime_ns, mtime_ns, ctime_ns;
   uint addrs[NDIRECT + 1];
+  uint uid, gid;
 };
 
 // map major device number to device functions.

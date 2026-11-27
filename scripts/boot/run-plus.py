@@ -83,6 +83,15 @@ def cleanup_ltp_tempdirs(guest, timeout=20):
                            f'{body.decode(errors="replace")[-500:]}')
 
 
+def ltp_environment(libc):
+    return [f'export LTPROOT=/{libc}/ltp TMPDIR=/tmp',
+            f'export PATH=/{libc}/ltp/testcases/bin:/{libc}:/bin',
+            './busybox mkdir -p /dev/shm',
+            f'./busybox ln -sf /{libc}/busybox /bin/sh',
+            f'./busybox ln -sf /{libc}/busybox /bin/cp',
+            './busybox mount -n -o loud -t ext4 /dev/vda3 /tmp']
+
+
 def shell_case(profile, libc, suite, case, timeout):
     out = OUT / suite / libc / case
     out.mkdir(parents=True)
@@ -96,14 +105,7 @@ def shell_case(profile, libc, suite, case, timeout):
         setup = [f'export PATH=/{libc}:/bin', f'export LD_LIBRARY_PATH=/{libc}/lib',
                  f'cd /{libc}', './busybox mkdir -p /tmp /var/tmp /bin']
         if suite == 'ltp':
-            # LTP's framework uses /dev/shm for its private IPC file. Without
-            # that standard path it falls back to tst_tmpdir(), whose chown
-            # currently requires the unimplemented fchownat syscall.
-            setup.append('./busybox mkdir -p /dev/shm')
-            # LTP also creates many per-case files under /tmp. Give it the
-            # same writable p3 ext4 scratch volume used by lmbench, rather
-            # than letting unrelated cases exhaust the small native root.
-            setup.append('./busybox mount -n -o loud -t ext4 /dev/vda3 /tmp')
+            setup.extend(ltp_environment(libc))
         applets = {'cyclictest': ('sleep',), 'ltp': (), 'lmbench': ('cp', 'sh')}
         setup.extend(f'./busybox ln -sf /{libc}/busybox /bin/{name}' for name in applets[suite])
         if suite == 'lmbench':
@@ -121,6 +123,8 @@ def shell_case(profile, libc, suite, case, timeout):
                       else './busybox sh ./' + suite + '_testcode.sh')
         code, body = shell_command(guest, invocation, timeout)
         text = body.decode(errors='replace')
+        if suite == 'ltp':
+            (out / 'case.log').write_bytes(body)
         if code == 127:
             return dict(status='missing-or-exec-failed', exit=code)
         if suite == 'ltp':
@@ -167,8 +171,8 @@ def shell_ltp_batch(profile, libc, cases, timeout):
         guest.expect(b'$ ', 120)
         guest.send('linux_run /glibc/busybox sh')
         setup = [f'export PATH=/{libc}:/bin', f'export LD_LIBRARY_PATH=/{libc}/lib',
-                 f'cd /{libc}', './busybox mkdir -p /tmp /var/tmp /bin /dev/shm',
-                 './busybox mount -n -o loud -t ext4 /dev/vda3 /tmp']
+                 f'cd /{libc}', './busybox mkdir -p /tmp /var/tmp /bin']
+        setup.extend(ltp_environment(libc))
         if libc == 'musl':
             d = '/lib' if profile == 'riscv-qemu' else '/lib64'
             loaders = ('ld-musl-riscv64.so.1', 'ld-musl-riscv64-sf.so.1') if d == '/lib' else ('ld-musl-loongarch-lp64d.so.1',)
@@ -244,8 +248,8 @@ def shell_ltp_full(profile, libc, timeout):
         current.expect(b'$ ', 120)
         current.send('linux_run /glibc/busybox sh')
         setup = [f'export PATH=/{libc}:/bin', f'export LD_LIBRARY_PATH=/{libc}/lib',
-                 f'cd /{libc}', './busybox mkdir -p /tmp /var/tmp /bin /dev/shm',
-                 './busybox mount -n -o loud -t ext4 /dev/vda3 /tmp']
+                 f'cd /{libc}', './busybox mkdir -p /tmp /var/tmp /bin']
+        setup.extend(ltp_environment(libc))
         if libc == 'musl':
             d = '/lib' if profile == 'riscv-qemu' else '/lib64'
             loaders = ('ld-musl-riscv64.so.1', 'ld-musl-riscv64-sf.so.1') if d == '/lib' else ('ld-musl-loongarch-lp64d.so.1',)
@@ -303,6 +307,36 @@ def shell_ltp_full(profile, libc, timeout):
         if guest is not None:
             guest.close()
     return results
+
+
+def score_ltp_runs(suite, results, judges):
+    """Replay case output, preserving the guest exit code and native Summary."""
+    root = OUT / ('ltp-full' if suite == 'ltp-full' else 'ltp')
+    log_name = 'guest.log' if suite in ('ltp-batch', 'ltp-full') else 'case.log'
+    groups = {}
+    for libc in LIBCS:
+        prefix = f'ltp/{libc}/'
+        completed = []
+        missing = []
+        body = bytearray()
+        for key, row in results.items():
+            if not key.startswith(prefix):
+                continue
+            name = key[len(prefix):]
+            log = root / libc / name / log_name
+            if 'exit' not in row or not log.is_file():
+                missing.append(name)
+                continue
+            body.extend(f'RUN LTP CASE {name}\n'.encode())
+            body.extend(log.read_bytes().replace(b'\r\n', b'\n').rstrip(b'\n'))
+            body.extend(f'\nFAIL LTP CASE {name} : {row["exit"]}\n'.encode())
+            completed.append(name)
+        reference = (score_group(body, judges / f'judge_ltp-{libc}.py')
+                     if completed else dict(status='no-completed-cases'))
+        if reference['status'] == 'scored' and [row['name'] for row in reference['cases']] != completed:
+            reference.update(status='judge-output-mismatch', points=None)
+        groups[libc] = dict(reference, source=suite, unscored_cases=missing)
+    return groups
 
 
 def main(profile, suite, timeout):
@@ -420,8 +454,22 @@ def main(profile, suite, timeout):
             cases=ltp_results))
     if submission.digest(DISK) != before:
         raise RuntimeError('source image changed')
-    if Path('/judges').is_dir():
-        write(OUT / 'scores.json', replay(OUT, Path('/judges')))
+    judges = Path('/judges')
+    if judges.is_dir():
+        scores = replay(OUT, judges)
+        if suite in ('all', 'ltp', 'ltp-batch', 'ltp-full'):
+            ltp_scores = score_ltp_runs(suite, ltp_results, judges)
+            write(OUT / 'ltp-reference-scores.json', ltp_scores)
+            for libc, score in ltp_scores.items():
+                if score['status'] == 'scored':
+                    print(f'{profile} {libc} LTP 参考分 {score["points"]}，'
+                          f'已计分 {score["items"]} 项，未计分 {len(score["unscored_cases"])} 项',
+                          flush=True)
+                else:
+                    print(f'{profile} {libc} LTP 参考分不可用（{score["status"]}）', flush=True)
+            if suite != 'all':
+                scores['ltp'] = ltp_scores
+        write(OUT / 'scores.json', scores)
     return int(any(row['status'] != 'passed' for row in summary.values()))
 
 

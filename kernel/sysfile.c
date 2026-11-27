@@ -715,6 +715,7 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
   } else if (f->type == FD_INODE || f->type == FD_DEVICE) {
     ilock(f->ip);
     st->dev = f->ip->dev; st->ino = f->ip->inum; st->nlink = f->ip->nlink;
+    st->uid = f->ip->uid; st->gid = f->ip->gid;
     st->mode = (f->ip->type == T_DIR ? 0040000 :
                f->ip->type == T_DEVICE ? 0020000 :
                f->ip->type == T_BLOCK ? 0060000 : f->ip->type == T_SYMLINK ? 0120000 : 0100000) | f->ip->mode;
@@ -866,7 +867,8 @@ sys_linux_utimensat(void)
         (nsec < 0 || nsec >= 1000000000L)) { rc = -22; goto out; }
   }
   if (metadata.type == FD_EXT4) { rc = -30; goto out; }
-  if (metadata.type != FD_INODE && metadata.type != FD_DEVICE) { rc = -95; goto out; }
+  if (metadata.type != FD_INODE && metadata.type != FD_DEVICE &&
+      metadata.type != FD_EXT4_RW) { rc = -95; goto out; }
   uint64 now;
   rc = boot_realtime_ns(&now);
   if (rc) goto out;
@@ -875,6 +877,18 @@ sys_linux_utimensat(void)
       requested[i].sec = now / 1000000000UL;
       requested[i].nsec = now % 1000000000UL;
     }
+  }
+  if (metadata.type == FD_EXT4_RW) {
+    if (!input[0] && dirfd != LINUX_AT_FDCWD) { rc = -95; goto out; }
+    uint fields = (requested[0].nsec != LINUX_UTIME_OMIT ? INODE_TIME_ATIME : 0) |
+                  (requested[1].nsec != LINUX_UTIME_OMIT ? INODE_TIME_MTIME : 0);
+    struct ext4_rw_stat change = {
+      .atime = requested[0].sec, .mtime = requested[1].sec,
+      .atime_ns = requested[0].nsec, .mtime_ns = requested[1].nsec,
+      .ctime = now / 1000000000UL, .ctime_ns = now % 1000000000UL,
+    };
+    rc = ext4_rw_set_times_path(&metadata, &change, fields);
+    goto out;
   }
   begin_op();
   struct inode *ip = metadata.ip;
@@ -1295,7 +1309,7 @@ linux_chdir_impl(void)
     backend=2;
   } else if(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/')) {
     int kind,pid;rc=linux_proc_lookup(path,&kind,&pid);if(rc)return rc;
-    if(kind!=1&&kind!=2)return -20;
+    if(!linux_proc_is_dir(kind))return -20;
     backend=1;
   }
   if(backend) {
@@ -1461,7 +1475,7 @@ linux_openat_impl(void)
       return fd;
     }
     if (mode || trunc) return -30;
-    if ((flags&0x10000) && kind!=1 && kind!=2) return -20;
+    if ((flags&0x10000) && !linux_proc_is_dir(kind)) return -20;
     f=filealloc();if(!f)return -23;
     rc=linux_proc_open(f,kind,pid);
     if(rc){fileclose(f);return rc;}
@@ -1590,6 +1604,101 @@ uint64 sys_linux_mkdirat(void) {
 uint64 sys_linux_openat(void) {
   prepare_path(1);
   linux_namespace_lock(); uint64 rc = linux_openat_impl(); linux_namespace_unlock(); return rc;
+}
+
+// Linux fchmodat predates the flags-bearing fchmodat2 ABI. The raw
+// three-argument call follows the final symlink.
+uint64
+sys_linux_fchmodat(void)
+{
+  int dirfd, mode;
+  char input[MAXPATH];
+  argint(0, &dirfd);
+  argint(2, &mode);
+  prepare_path(1);
+  if (argstr(1, input, sizeof(input)) < 0) return -14;
+
+  struct file metadata;
+  linux_namespace_lock();
+  int rc = linux_metadata_at(dirfd, input, 0, &metadata);
+  if (!rc) {
+    switch (metadata.type) {
+    case FD_INODE:
+    case FD_DEVICE:
+      begin_op();
+      ilock(metadata.ip);
+      metadata.ip->mode = mode & 07777;
+      iupdate(metadata.ip);
+      iunlock(metadata.ip);
+      end_op();
+      break;
+    case FD_EXT4:
+      rc = -30; // The lower filesystem is read-only.
+      break;
+    case FD_EXT4_RW:
+      rc = ext4_rw_chmod_path(metadata.linux_path, mode & 07777);
+      break;
+    default:
+      rc = -95;
+      break;
+    }
+    linux_metadata_put(&metadata);
+  }
+  linux_namespace_unlock();
+  return rc;
+}
+
+uint64
+sys_linux_fchownat(void)
+{
+  int dirfd, uid, gid, flags;
+  char input[MAXPATH];
+  argint(0, &dirfd);
+  argint(2, &uid);
+  argint(3, &gid);
+  argint(4, &flags);
+  if (flags & ~(LINUX_AT_SYMLINK_NOFOLLOW | LINUX_AT_EMPTY_PATH)) return -22;
+  prepare_path(1);
+  if (argstr(1, input, sizeof(input)) < 0) return -14;
+
+  struct file metadata;
+  linux_namespace_lock();
+  int rc = linux_metadata_at(dirfd, input, flags, &metadata);
+  if (!rc) {
+    switch (metadata.type) {
+    case FD_INODE:
+    case FD_DEVICE: {
+      begin_op();
+      struct inode *ip = metadata.ip;
+      ilock(ip);
+      if (uid != -1) ip->uid = (uint)uid;
+      if (gid != -1) ip->gid = (uint)gid;
+      if (ip->type == T_FILE) {
+        ip->mode &= ~04000;
+        if (ip->mode & 0010) ip->mode &= ~02000;
+      }
+      iupdate(ip);
+      iunlock(ip);
+      end_op();
+      break;
+    }
+    case FD_EXT4:
+      rc = -30;
+      break;
+    case FD_EXT4_RW:
+      // The backend adapter addresses paths. An open descriptor's current
+      // name can have been unlinked or reused, so only use resolved names.
+      rc = input[0] || dirfd == LINUX_AT_FDCWD
+             ? ext4_rw_chown_path(metadata.linux_path, uid, gid) : -95;
+      break;
+    default:
+      rc = -95;
+      break;
+    }
+    linux_metadata_put(&metadata);
+  }
+  linux_namespace_unlock();
+  return rc;
 }
 
 static uint64

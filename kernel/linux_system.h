@@ -18,10 +18,13 @@ uint linux_system_processes(uint64 loads[3]);
 uint linux_cached_pages(void);
 
 enum { PROC_ROOT=1, PROC_PID, PROC_STAT, PROC_MEMINFO, PROC_MOUNTS,
-       PROC_SELF, PROC_EXE };
+       PROC_SELF, PROC_EXE, PROC_STATUS, PROC_SYS, PROC_SYS_KERNEL, PROC_PID_MAX };
+// Exclusive upper bound shared by the allocator and /proc/sys/kernel/pid_max.
+#define LINUX_PID_LIMIT 0x7fffffff
 // Proc file contents are bounded per-open snapshots. SELF is a dynamic link;
 // EXE follows the current task's pinned object, never its displayed pathname.
 int linux_proc_lookup(const char*, int*, int*);
+int linux_proc_is_dir(int);
 int linux_proc_exe_get(int, struct file**);
 int linux_proc_exe_copy(struct file*, int);
 int linux_proc_readlink(int, int, char*, uint);

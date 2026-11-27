@@ -27,6 +27,7 @@
 
 目录项仍64字节；dinode从v2的64字节升级为128字节。mode/time_valid在8/10偏移，size在12，
 atime/mtime/ctime秒在16/24/32、纳秒在40/44/48，13个block指针从52开始；布局由fs.h静态断言固定。
+UID/GID 使用原先清零的保留字，偏移为 104 和 108，旧 v3 镜像仍读取为所有者 0/0。
 FSMAGIC_V1=0x10203040、V2=0x10203041在日志恢复前拒绝，禁止按v3解释或原地转换。
 mkfs采用确定性的mode0777、有效Epoch0，不借用宿主mtime；运行创建按Linux mode/umask022，
 写入/截断更新真实mtime/ctime，显式utimens持久更新，读取noatime。RTC缺失不伪造时间。
