@@ -131,7 +131,7 @@ def suite_scope_errors(data, spans):
     """
     errors, valid = [], []
     for number, (suite, libc, start, end) in enumerate(spans, 1):
-        if suite not in (*SCRIPT_SUITES, *NETWORK_SUITES, 'lmbench') or libc not in LIBCS:
+        if suite not in (*SCRIPT_SUITES, *NETWORK_SUITES, 'lmbench', 'ltp') or libc not in LIBCS:
             errors.append(f'suite scope: unknown body type {number}: {suite}/{libc}')
             continue
         if not 0 <= start <= end <= len(data):
@@ -148,7 +148,7 @@ def suite_scope_errors(data, spans):
                              rb'Command line used: |Children see throughput for|Parent sees throughput for|'
                              rb'Selected test not available on the version\.|'
                              rb'========== (?:START|END) entry-(?:static|dynamic)\.exe |'
-                             rb'^Pass!$|^FAIL ', data, re.M):
+                             rb'^Pass!$|^FAIL LTP CASE [^\n]*|^FAIL ', data, re.M):
         line = data.count(b'\n', 0, token.start()) + 1
         tail = data[token.end():]
         libc = None
@@ -183,6 +183,9 @@ def suite_scope_errors(data, spans):
             if token[0] == b'linux-iozone: ':
                 identity = re.match(rb'[a-z-]+ (musl|glibc) ', tail)
                 libc = identity[1].decode() if identity else None
+        elif token[0].startswith(b'FAIL LTP CASE '):
+            suite = 'ltp'
+            identity = True
         else:
             suite = 'libctest'
             identity = True
@@ -202,12 +205,14 @@ def suite_scope_errors(data, spans):
     return errors
 
 
-def contest_contract_errors(data, basic_paths, *, lmbench=False, network=False):
+def contest_contract_errors(data, basic_paths, *, lmbench=False, network=False, ltp=False):
     """Check the complete platform order and exact successful runner summary."""
     errors = []
     suites = SCRIPT_SUITES
     if network:
         suites += NETWORK_SUITES
+    if ltp:
+        suites += ('ltp',)
     if lmbench:
         suites += ('lmbench',)
     group_names = b'|'.join(suite.encode() for suite in ('basic', *suites))
@@ -255,6 +260,14 @@ def contest_contract_errors(data, basic_paths, *, lmbench=False, network=False):
                 any(timing.start() != end.end() or not 0 < int(timing[2]) <= LMBENCH_WATCHDOG_TICKS
                     for timing, end in zip(timings, exits))):
             errors.append('missing, misplaced or invalid lmbench watchdog timing')
+    if ltp:
+        complete += b' ltp-groups=2'
+        timings = list(re.finditer(rb'^contest: ltp (musl|glibc) ticks=([0-9]+)\n', data, re.M))
+        exits = list(re.finditer(rb'^contest: end /(?:musl|glibc)/ltp_testcode\.sh exit=0\n', data, re.M))
+        if ([match[1].decode() for match in timings] != list(LIBCS) or len(exits) != len(LIBCS) or
+                any(timing.start() != end.end() or not 0 < int(timing[2]) <= 36000
+                    for timing, end in zip(timings, exits))):
+            errors.append('missing, misplaced or invalid LTP watchdog timing')
     complete += b' nonzero=0'
     summaries = list(re.finditer(rb'contest: complete[^\n]*', data))
     if (len(summaries) != 1 or summaries[0][0] != complete or
@@ -262,7 +275,7 @@ def contest_contract_errors(data, basic_paths, *, lmbench=False, network=False):
             summaries[0].end() == len(data) or not boundaries or
             summaries[0].start() <= boundaries[-1].end()):
         errors.append('runner did not complete with the exact successful summary')
-    if lmbench or network:
+    if lmbench or network or ltp:
         shutdowns = list(re.finditer(rb'submission: runner exit=[^\n]*', data))
         if (len(shutdowns) != 1 or shutdowns[0][0] != b'submission: runner exit=0; powering off' or
                 shutdowns[0].start() == 0 or data[shutdowns[0].start() - 1] != 10 or
@@ -311,12 +324,14 @@ def parse_suite_body(data, profile, suite, libc, manifest):
     return result, body, spans
 
 
-def run_guest(cmd, out, budget, lmbench):
+def run_guest(cmd, out, budget, lmbench, ltp):
     # Observe candidate output after the acceptance window, bounded by both
     # extra launcher watchdogs. The acceptance budget remains independent.
     limit = budget
     if lmbench:
         limit += len(LIBCS) * LMBENCH_WATCHDOG_TICKS // TICKS_PER_SECOND
+    if ltp:
+        limit += 2 * 3600
     report = dict(budget_seconds=budget, observation_limit_seconds=limit)
     errors = []
     with (out / 'guest.log').open('wb') as log, tempfile.TemporaryDirectory(
@@ -412,7 +427,7 @@ def run(profile, disk, out, timeout):
             '-netdev', 'user,id=net' if rv else 'user,id=net0', '-rtc', 'base=utc', '-snapshot']
     (out / 'command.json').write_text(json.dumps(cmd, indent=2) + '\n')
     (out / 'qemu-version.txt').write_bytes(subprocess.check_output([qemu, '--version']))
-    errors = run_guest(cmd, out, timeout, lmbench)
+    errors = run_guest(cmd, out, timeout, lmbench, True)
     after = {str(p): digest(p) for p in (disk, native)}
     (out / 'images.after.json').write_text(json.dumps(after, indent=2) + '\n')
     if before != after:
@@ -420,7 +435,7 @@ def run(profile, disk, out, timeout):
     data = (out / 'guest.log').read_bytes().replace(b'\r\n', b'\n')
     if b'panic:' in data or b'BOOT-FAIL:' in data:
         errors.append('kernel boot/panic failure')
-    errors.extend(contest_contract_errors(data, [row[3] for row in rows], lmbench=lmbench, network=True))
+    errors.extend(contest_contract_errors(data, [row[3] for row in rows], lmbench=lmbench, network=True, ltp=True))
     cases = []
     for libc, ordinal, name, path, sha, interpreter in rows:
         pattern = (rb'^contest: start ' + re.escape(path.encode()) + rb'\n(.*?)'
@@ -520,6 +535,28 @@ def run(profile, disk, out, timeout):
             (out / f'{suite}-{libc}.json').write_text(json.dumps(result, indent=2) + '\n')
             (out / f'{suite}-{libc}.log').write_bytes(body)
             suite_results[suite].append(result)
+    suite_results['ltp'] = []
+    for libc in LIBCS:
+        path = f'/{libc}/ltp_testcode.sh'
+        pattern = (rb'^contest: start ' + re.escape(path.encode()) + rb'\n(.*?)'
+                   rb'^contest: end ' + re.escape(path.encode()) + rb' exit=(-?\d+)\n')
+        matches = list(re.finditer(pattern, data, re.M | re.S))
+        body = matches[0][1] if len(matches) == 1 else b''
+        suite_spans.extend(('ltp', libc, *match.span(1)) for match in matches)
+        runs = re.findall(rb'^RUN LTP CASE (\S+)$', body, re.M)
+        exits = re.findall(rb'^FAIL LTP CASE (\S+) : (\d+)$', body, re.M)
+        result = dict(libc=libc, status='completed-unscored' if len(matches) == 1 else 'incomplete',
+                      executed=len(runs), recorded_exits=len(exits),
+                      zero_exit=sum(int(row[1]) == 0 for row in exits),
+                      nonzero_exit=sum(int(row[1]) != 0 for row in exits),
+                      launcher_exit=int(matches[0][2]) if len(matches) == 1 else None,
+                      official_score=None)
+        if len(matches) != 1 or len(runs) != len(exits) or runs != [row[0] for row in exits]:
+            errors.append(f'{libc}: LTP transcript incomplete or case order differs')
+            result['status'] = 'failed'
+        (out / f'ltp-{libc}.json').write_text(json.dumps(result, indent=2) + '\n')
+        (out / f'ltp-{libc}.log').write_bytes(body)
+        suite_results['ltp'].append(result)
     if lmbench:
         suite_results['lmbench'] = []
         for libc in LIBCS:

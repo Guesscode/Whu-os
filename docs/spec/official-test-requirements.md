@@ -62,7 +62,7 @@ LTP 的普通文件包括测试和辅助程序，有的需要参数、设备或�
 直接当作有效测例数或通过率分母。两架构的目录计数相同，也不能推导两套 libc 的所有
 文件身份相同。项目已有的 `inventory-image-cases.sh` 只枚举部分套件，不能作为 12 组总体分母。
 
-**入口核对：** 该固定测试环境的独立 `scripts/ltp/ltp_testcode.sh` 会遍历这些普通文件；但 `source/scripts/test_all.sh` 第 23–24 行把打印提示和 `./ltp_testcode.sh` 调用都注释掉了。因此，若某个上层评测只启动 `test_all.sh`，LTP 组不会执行；若平台另行调用 LTP 入口，则仍按二进制返回码计分。当前本地仓库没有线上调度器日志，不能仅凭线上 0 分判断这两条路径中的哪一条发生。
+**入口核对：** 该固定测试环境的独立 `scripts/ltp/ltp_testcode.sh` 会遍历这些普通文件；`source/scripts/test_all.sh` 第 23–24 行的 LTP 调用仍被注释。当前提交分支现由 `contest` 独立调用新增的 `linux_ltp`，不依赖 `test_all.sh`。平台线上回执仍是唯一正式得分来源；本地接线不能证明线上调度已识别该组或分数已提升。
 
 ## 2. 测试如何作用于内核，以及怎样安排优先级
 
@@ -402,7 +402,7 @@ mlockall 就将它列为这些命令的确定前提。
 确认按每个测例的 PASS 统计。扩展 runner 因此同时记录 `TPASS` token（诊断用）和退出码为 0 的
 用例数（与本地包装脚本的 PASS 判据一致）；后者仍只是本地代理，不代替线上评分回执，也不能推导每项的官方权重。
 
-**当前 B 侧 smoke 清单：** `scripts/boot/ltp-cases.json` 固定所选 LTP 版本、`runtest/syscalls` 命令及用例前提，当前选 28 个二进制。`ltp` 为每个用例冷启动，`ltp-batch` 在每个架构/libc 的单个客体里顺序运行同一清单；双架构对照结果相同，差异和边界见状态表。最新 28 项双架构四组合运行目录为 `logs/run/docker-plus-wincghEk/`（单客体批处理，含逐项断言支撑与严格通过统计）。每架构有 21 个退出码为 0 的运行（musl 11、glibc 10），共 42 次；其中 `fork05` 虽退出 0，但只有 TINFO、没有结果行，故不能当作功能断言通过。`string01`、`sigaction01/02`、`kill12`、`connect01`、`listen01`、`send01`、`sendto01`、`set_robust_list01` 四组合均为零退出；musl `sysconf01` 也两架构零退出，glibc `sysconf01` 因 `_SC_CHILD_MAX` 的 TFAIL 非零退出。新增 `fdatasync02` 在四组合都产生两条 TPASS，但旧框架 signal 48 的 TWARN 令退出码为 4，不能记候选级通过。新增 `set_robust_list01` 四组合均为 2 TPASS，`sigaction01` 四组合各 4 TPASS；两者均退出码 0、无 TWARN。`recv01`、`recvfrom01` 四组合均报告 errno 语义失败，详见状态表。全批 404 个 TPASS token 是断言数；42 次零退出中，38 次至少有一个 TPASS，36 次满足本地严格通过分类（无 TFAIL/TBROK/TCONF/TWARN 且退出 0）。这些本地数不代替官方回执。扩展 runner 同时记录这两个指标；退出码计数只是和本地包装脚本一致的代理，不代替官方回执。`getuid01` 仍在公共 `fchmodat(53)` 处 TBROK；该测试通过创建 `/dev/shm` 避开 `tst_tmpdir/fchownat(54)`，但当前根文件系统 chmod 缺口仍在。`wait01` 因同一框架 IPC 初始化列为 deferred。`getpid01`/`getppid01` 还需要 `/proc/sys/kernel/pid_max`，`getgid01` 会查询 `nobody` 并调用 `setgid`；未纳入的 `get_robust_list01` 在检查跨进程权限前会调用当前未支持的 `setuid(1)`，已列为 deferred。此清单仅服务 B 侧本地候选复核，不改变正式提交入口。
+**B 侧 smoke 与正式入口：** `scripts/boot/ltp-cases.json` 固定本地候选清单和用例前提；`ltp` 为每个用例冷启动，`ltp-batch` 在单客体顺序运行候选清单，均用于快速诊断。正式提交现由 `linux_ltp` 按官方脚本规则遍历盘内全部普通文件，接线本身不等于通过。候选统计、具体 syscall 缺口及失败证据见[最新测试状态](official-test-status.md)；本轮线上 LTP 得分尚未回执。
 
 ## 7. 对照当前内核时要核对什么
 
