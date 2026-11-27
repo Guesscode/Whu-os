@@ -43,9 +43,9 @@ main(void)
 
 #ifdef PLATFORM_SUBMISSION
 #ifdef SUBMISSION_LMBENCH
-  printf("init: starting official basic BusyBox Lua libctest libcbench iozone iperf netperf and lmbench tests\n");
+  printf("init: starting official basic BusyBox Lua libctest libcbench iozone iperf netperf LTP and lmbench tests\n");
 #else
-  printf("init: starting official basic BusyBox Lua libctest libcbench iozone iperf and netperf tests\n");
+  printf("init: starting official basic BusyBox Lua libctest libcbench iozone iperf netperf and LTP tests\n");
 #endif
   pid = fork();
   if (pid == 0) {

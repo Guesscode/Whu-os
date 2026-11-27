@@ -126,7 +126,7 @@ host固定四组合原输入SHA、架构/PT_INTERP，逐行核对8个argv、阶�
 本地每架构4200秒外层窗口保持，原程序与libctest预算不变；服务器总时限仍无数值来源。
 
 init 在 runner 结束后 `sync()` 并调用原生 poweroff：RV 使用 SBI SRST，LA 使用
-QEMU GED，只允许 PID 1。默认依次运行 basic、BusyBox、Lua、libctest、libcbench、iozone、iperf 和 netperf。
+QEMU GED，只允许 PID 1。默认依次运行 basic、BusyBox、Lua、libctest、libcbench、iozone、iperf、netperf 和 LTP。
 正常完成的汇总为`contest: complete basic=64 busybox-groups=2 lua-groups=2 libctest-groups=2 libcbench-groups=2 iozone-groups=2 iperf-groups=2 netperf-groups=2 nonzero=0`。
 其中nonzero统计launcher/原生子程序退出，不表示全部libctest断言通过：原runtest在Pass
 时也exit1，原top脚本最后echo仍可返回0。host对全部217身份的START/END/Pass/FAIL、
@@ -148,10 +148,18 @@ QEMU GED，只允许 PID 1。默认依次运行 basic、BusyBox、Lua、libctest
 退出码和资源闭合。若启动、运行、清理或记录写入失败，runner 中止后续组，由 init 关机。
 旧候选与新整机状态见[NET4 默认网络入口](../plans/loopback-network-public-integration.md#net4-default-network)。
 
+### LTP
+
+提交构建包含 `linux_ltp`，`contest` 在网络测试后分别对 musl、glibc 官方盘运行
+`ltp/testcases/bin/` 下的每个普通文件。运行前建立 `/dev/shm`，将辅助盘 p3 ext4 挂载到
+`/tmp`，musl 组建立对应架构的解释器链接；每组 3600 秒 watchdog，超时即停止提交流程。
+日志保留每个二进制的名字和退出码。当前 A 侧尚有 LTP 所需 syscall 缺口；接入表示真实执行测试，
+不代表套件通过或分数提升，平台计分仍以线上回执为准。
+
 ### lmbench 独立提交候选
 
 `make all WHU_SUBMISSION_LMBENCH=1` 生成相同四个导出文件。在辅助盘安装
-`linux_lmbench` 和源码构建的 `lmbench_hello`，在两组 netperf 后串行运行 musl、
+`linux_lmbench` 和源码构建的 `lmbench_hello`，在 LTP 后串行运行 musl、
 glibc 盘内原脚本。构建在各架构的 `run.conf`
 写入生效的 `SUBMISSION_LMBENCH`，Docker 验收入口将同一开关传给构建和验收器。
 

@@ -207,6 +207,17 @@ main(void)
       network_groups[suite]++;
     }
   }
+  int ltp_groups=0;
+  for(uint libc=0;libc<sizeof(libcs)/sizeof(libcs[0]);libc++) {
+    char path[128];
+    strcpy(path,"/");strcpy(path+strlen(path),libcs[libc]);
+    strcpy(path+strlen(path),"/ltp_testcode.sh");
+    int started=uptime();
+    int result=run_case(path,"linux_ltp",libcs[libc],0,36000);
+    printf("contest: ltp %s ticks=%d\n",libcs[libc],uptime()-started);
+    if(result) { printf("submission: aborted; remaining tests not run\n");exit(2); }
+    ltp_groups++;
+  }
 #ifdef SUBMISSION_LMBENCH
   int lmbench_groups=0;
   for(uint libc=0;libc<sizeof(libcs)/sizeof(libcs[0]);libc++) {
@@ -224,12 +235,12 @@ main(void)
   }
 #endif
   printf("contest: complete basic=%d busybox-groups=%d lua-groups=%d libctest-groups=%d libcbench-groups=%d iozone-groups=%d"
-         " iperf-groups=%d netperf-groups=%d"
+         " iperf-groups=%d netperf-groups=%d ltp-groups=%d"
 #ifdef SUBMISSION_LMBENCH
          " lmbench-groups=%d"
 #endif
          " nonzero=%d\n", executed,busybox_groups,lua_groups,libctest_groups,libcbench_groups,iozone_groups,
-         network_groups[0],network_groups[1],
+         network_groups[0],network_groups[1],ltp_groups,
 #ifdef SUBMISSION_LMBENCH
          lmbench_groups,
 #endif
