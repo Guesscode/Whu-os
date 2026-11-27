@@ -1,9 +1,11 @@
 """Container entry for docker-run-plus.sh. All machine-readable results are local."""
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 import submission
 from plus_scores import replay, score_group
@@ -13,7 +15,45 @@ OUT = Path('/results')
 DISK = Path('/disk.img')
 LIBCS = ('musl', 'glibc')
 EXTRA = ('iperf', 'netperf', 'cyclictest', 'ltp', 'lmbench')
-LTP = ('getpid01', 'getppid01', 'getuid01', 'getgid01')
+LTP_MANIFEST = Path('scripts/boot/ltp-cases.json')
+
+
+def ltp_cases():
+    manifest = json.loads(LTP_MANIFEST.read_text())
+    if manifest.get('schema_version') != 1 or not isinstance(manifest.get('selected'), list):
+        raise ValueError(f'invalid LTP case manifest: {LTP_MANIFEST}')
+    names = [case.get('name') for case in manifest['selected']]
+    if not names or any(not isinstance(name, str) or not name for name in names):
+        raise ValueError(f'LTP manifest has no valid selected cases: {LTP_MANIFEST}')
+    if len(names) != len(set(names)):
+        raise ValueError(f'LTP manifest contains duplicate selected cases: {LTP_MANIFEST}')
+    return manifest, names
+
+
+def classify_ltp(text, exit_code):
+    tokens = re.findall(r'\b(TPASS|TFAIL|TBROK|TCONF|TWARN)\b', text)
+    counts = {name: tokens.count(name) for name in ('TPASS', 'TFAIL', 'TBROK', 'TCONF', 'TWARN')}
+    unimplemented = sorted({int(number) for number in re.findall(
+        r'linux syscall (\d+) not implemented', text)})
+    result = dict(exit=exit_code, results=counts,
+                  unimplemented_syscalls=unimplemented)
+    if counts['TBROK']:
+        result['status'] = 'broken'
+    elif counts['TFAIL']:
+        result['status'] = 'failed'
+    elif counts['TCONF']:
+        result['status'] = 'conf' if not counts['TPASS'] else 'partial'
+    elif counts['TPASS']:
+        result['status'] = 'partial' if exit_code or counts['TWARN'] else 'passed'
+    elif counts['TWARN']:
+        result['status'] = 'warning'
+    elif exit_code:
+        result['status'] = 'failed'
+    else:
+        result['status'] = 'no-result'
+    result['detail'] = next((line for line in text.splitlines()
+                             if re.search(r'\b(TFAIL|TBROK|TCONF)\b', line)), None)
+    return result
 
 
 def write(path, data):
@@ -33,6 +73,16 @@ def shell_command(guest, text, timeout):
     return int(code[1]), body
 
 
+def cleanup_ltp_tempdirs(guest, timeout=20):
+    """Remove only LTP-owned temp paths left behind by a prior case."""
+    command = ('for p in /tmp/LTP_* /dev/shm/ltp_*; do '
+               '[ -e "$p" ] || continue; ./busybox rm -rf "$p" || exit $?; done')
+    code, body = shell_command(guest, command, timeout)
+    if code:
+        raise RuntimeError(f'LTP temporary-path cleanup failed ({code}): '
+                           f'{body.decode(errors="replace")[-500:]}')
+
+
 def shell_case(profile, libc, suite, case, timeout):
     out = OUT / suite / libc / case
     out.mkdir(parents=True)
@@ -45,6 +95,15 @@ def shell_case(profile, libc, suite, case, timeout):
         guest.send('linux_run /glibc/busybox sh')
         setup = [f'export PATH=/{libc}:/bin', f'export LD_LIBRARY_PATH=/{libc}/lib',
                  f'cd /{libc}', './busybox mkdir -p /tmp /var/tmp /bin']
+        if suite == 'ltp':
+            # LTP's framework uses /dev/shm for its private IPC file. Without
+            # that standard path it falls back to tst_tmpdir(), whose chown
+            # currently requires the unimplemented fchownat syscall.
+            setup.append('./busybox mkdir -p /dev/shm')
+            # LTP also creates many per-case files under /tmp. Give it the
+            # same writable p3 ext4 scratch volume used by lmbench, rather
+            # than letting unrelated cases exhaust the small native root.
+            setup.append('./busybox mount -n -o loud -t ext4 /dev/vda3 /tmp')
         applets = {'cyclictest': ('sleep',), 'ltp': (), 'lmbench': ('cp', 'sh')}
         setup.extend(f'./busybox ln -sf /{libc}/busybox /bin/{name}' for name in applets[suite])
         if suite == 'lmbench':
@@ -65,11 +124,7 @@ def shell_case(profile, libc, suite, case, timeout):
         if code == 127:
             return dict(status='missing-or-exec-failed', exit=code)
         if suite == 'ltp':
-            passed = 'TPASS' in text and not re.search(r'TFAIL|TBROK|TCONF', text)
-            if not passed:
-                reason = next((line for line in text.splitlines() if re.search(r'TFAIL|TBROK|TCONF', line)),
-                              'no TPASS record')
-                return dict(status='failed', exit=code, detail=reason)
+            return classify_ltp(text, code)
         elif suite == 'cyclictest':
             scenarios = re.findall(r'====== cyclictest (\w+) end: success ======', text)
             passed = (set(scenarios) == {'NO_STRESS_P1', 'NO_STRESS_P8', 'STRESS_P1', 'STRESS_P8'}
@@ -100,21 +155,180 @@ def shell_case(profile, libc, suite, case, timeout):
             guest.close()
 
 
+def shell_ltp_batch(profile, libc, cases, timeout):
+    """Run selected LTP binaries sequentially in one guest, like the suite wrapper."""
+    guest = None
+    results = {}
+    out_root = OUT / 'ltp' / libc
+    out_root.mkdir(parents=True, exist_ok=True)
+    try:
+        argv = command(profile, 1, disk=str(DISK), memory='1G')
+        guest = Guest(argv, out_root / 'batch-guest.log')
+        guest.expect(b'$ ', 120)
+        guest.send('linux_run /glibc/busybox sh')
+        setup = [f'export PATH=/{libc}:/bin', f'export LD_LIBRARY_PATH=/{libc}/lib',
+                 f'cd /{libc}', './busybox mkdir -p /tmp /var/tmp /bin /dev/shm',
+                 './busybox mount -n -o loud -t ext4 /dev/vda3 /tmp']
+        if libc == 'musl':
+            d = '/lib' if profile == 'riscv-qemu' else '/lib64'
+            loaders = ('ld-musl-riscv64.so.1', 'ld-musl-riscv64-sf.so.1') if d == '/lib' else ('ld-musl-loongarch-lp64d.so.1',)
+            setup.append('./busybox mkdir -p ' + d)
+            setup.extend('./busybox ln -sf /musl/lib/libc.so ' + d + '/' + name for name in loaders)
+        for step in setup:
+            code, body = shell_command(guest, step, 20)
+            if code:
+                raise RuntimeError(f'LTP batch setup failed ({code}): {step}')
+        for case in cases:
+            out = out_root / case
+            out.mkdir(parents=True)
+            write(out / 'command.json', dict(qemu=argv, invocation=f'./ltp/testcases/bin/{case}',
+                                             batch=True, timeout=timeout, libc=libc,
+                                             pre_case_cleanup=['/tmp/LTP_*', '/dev/shm/ltp_*']))
+            try:
+                cleanup_ltp_tempdirs(guest)
+                code, body = shell_command(guest, f'./ltp/testcases/bin/{case}', timeout)
+                (out / 'guest.log').write_bytes(body)
+                text = body.decode(errors='replace')
+                if code == 127:
+                    results[case] = dict(status='missing-or-exec-failed', exit=code)
+                else:
+                    results[case] = classify_ltp(text, code)
+            except (OSError, RuntimeError) as exc:
+                results[case] = dict(status='timeout' if str(exc).startswith('timeout ') else 'error',
+                                     detail=str(exc)[-1200:])
+                raise
+    except (OSError, RuntimeError) as exc:
+        for case in cases:
+            if case not in results:
+                results[case] = dict(status='not-run-batch-aborted', detail=str(exc)[-1200:])
+    finally:
+        if guest is not None:
+            guest.close()
+    return results
+
+
+def shell_ltp_full(profile, libc, timeout):
+    """Mirror ltp_testcode.sh: invoke every regular file in testcases/bin."""
+    guest = None
+    results = {}
+    out_root = OUT / 'ltp-full' / libc
+    out_root.mkdir(parents=True, exist_ok=True)
+    case_timeout = int(os.environ.get('LTP_CASE_TIMEOUT', '120'))
+    started = time.monotonic()
+    guest_number = 0
+    tsv = OUT / 'image-cases.tsv'
+    cases = []
+    with tsv.open() as stream:
+        for row in stream:
+            fields = row.rstrip('\n').split('\t')
+            if len(fields) == 4 and fields[0] == libc and fields[1] == 'ltp':
+                cases.append(fields[3])
+    case_filter = os.environ.get('LTP_CASE_FILTER', '').strip()
+    requested = []
+    if case_filter:
+        requested = [name.strip() for name in case_filter.split(',') if name.strip()]
+        if not requested or len(requested) != len(set(requested)):
+            raise ValueError('LTP_CASE_FILTER must contain unique comma-separated basenames')
+        missing = sorted(set(requested) - set(cases))
+        if missing:
+            raise ValueError(f'LTP_CASE_FILTER names are absent from the image: {missing}')
+        selected = set(requested)
+        cases = [case for case in cases if case in selected]
+
+    def boot_guest():
+        nonlocal guest_number
+        guest_number += 1
+        argv = command(profile, 1, disk=str(DISK), memory='1G')
+        path = out_root / f'batch-guest-{guest_number:04d}.log'
+        current = Guest(argv, path)
+        current.expect(b'$ ', 120)
+        current.send('linux_run /glibc/busybox sh')
+        setup = [f'export PATH=/{libc}:/bin', f'export LD_LIBRARY_PATH=/{libc}/lib',
+                 f'cd /{libc}', './busybox mkdir -p /tmp /var/tmp /bin /dev/shm',
+                 './busybox mount -n -o loud -t ext4 /dev/vda3 /tmp']
+        if libc == 'musl':
+            d = '/lib' if profile == 'riscv-qemu' else '/lib64'
+            loaders = ('ld-musl-riscv64.so.1', 'ld-musl-riscv64-sf.so.1') if d == '/lib' else ('ld-musl-loongarch-lp64d.so.1',)
+            setup.append('./busybox mkdir -p ' + d)
+            setup.extend('./busybox ln -sf /musl/lib/libc.so ' + d + '/' + name for name in loaders)
+        for step in setup:
+            code, _ = shell_command(current, step, 20)
+            if code:
+                current.close()
+                raise RuntimeError(f'LTP full setup failed ({code}): {step}')
+        return current, argv
+
+    try:
+        guest, argv = boot_guest()
+        for index, case in enumerate(cases):
+            if time.monotonic() - started >= timeout:
+                for pending in cases[index:]:
+                    results[pending] = dict(status='not-run-suite-timeout')
+                break
+            out = out_root / case
+            out.mkdir(parents=True, exist_ok=True)
+            invocation = f'./ltp/testcases/bin/{case}'
+            write(out / 'command.json', dict(qemu=argv, invocation=invocation,
+                 guest_number=guest_number, case_timeout=case_timeout, libc=libc,
+                 pre_case_cleanup=['/tmp/LTP_*', '/dev/shm/ltp_*']))
+            start = len(guest.data)
+            try:
+                cleanup_ltp_tempdirs(guest)
+                code, body = shell_command(guest, invocation, case_timeout)
+                text = body.decode(errors='replace')
+                results[case] = (dict(status='missing-or-exec-failed', exit=code)
+                                 if code == 127 else classify_ltp(text, code))
+            except (OSError, RuntimeError) as exc:
+                body = bytes(guest.data[start:])
+                detail = str(exc)[-1200:]
+                status = 'timeout' if detail.startswith('timeout ') else 'error'
+                results[case] = dict(status=status, detail=detail)
+                guest.close()
+                guest = None
+                # A timed-out or crashed test may have left the guest unusable.
+                # Restart it before the next binary so one hang cannot hide the rest.
+                if index + 1 < len(cases) and time.monotonic() - started < timeout:
+                    guest, argv = boot_guest()
+            (out / 'guest.log').write_bytes(body)
+            if index % 25 == 0 or index + 1 == len(cases):
+                write(out_root / 'full-summary.json', dict(
+                    completed=len(results), total_cases=len(cases), guest_restarts=guest_number - 1,
+                    per_case_timeout=case_timeout, suite_timeout=timeout,
+                    case_filter=requested if case_filter else None,
+                    statuses={status: sum(r.get('status') == status for r in results.values())
+                              for status in sorted({r.get('status') for r in results.values()})}))
+    except (OSError, RuntimeError) as exc:
+        results['_runner'] = dict(status='error', detail=str(exc)[-1200:])
+    finally:
+        if guest is not None:
+            guest.close()
+    return results
+
+
 def main(profile, suite, timeout):
     summary = {}
+    ltp_manifest, ltp_selection = (ltp_cases() if suite in ('all', 'ltp', 'ltp-batch') else (None, []))
     expected = json.loads(Path('scripts/boot/netbench-inputs.json').read_text())
     before = submission.digest(DISK)
     if before != expected[profile]['image_sha256']:
         raise ValueError('official image checksum mismatch')
     write(OUT / 'input.json', dict(profile=profile, sha256=before, selection=suite,
-                                   script_timeout=timeout, ltp_cases=list(LTP)))
+                                   script_timeout=timeout,
+                                   ltp_manifest=(dict(path=str(LTP_MANIFEST),
+                                                      release=ltp_manifest['ltp_release'],
+                                                      scope=ltp_manifest['scope'],
+                                                      selected=ltp_manifest['selected'],
+                                                      deferred=ltp_manifest['deferred'])
+                                                 if ltp_manifest else None),
+                                   ltp_cases=ltp_selection,
+                                   ltp_case_filter=os.environ.get('LTP_CASE_FILTER') or None))
 
     def record(name, result):
         summary[name] = result
         write(OUT / 'summary.json', summary)
         print(name, result['status'], flush=True)
 
-    if suite in ('all', 'ltp'):
+    if suite in ('all', 'ltp', 'ltp-batch', 'ltp-full'):
         with (OUT / 'image-cases.tsv').open('wb') as listing:
             inventory = subprocess.run(['bash', 'scripts/inventory-image-cases.sh', str(DISK)], stdout=listing)
         if inventory.returncode:
@@ -131,12 +345,15 @@ def main(profile, suite, timeout):
 
     built = False
     if suite != 'platform':
-        build = subprocess.run(['make', '-j4', 'build', 'PROFILE=' + profile, 'TEST_PROGRAMS=linux_netbench'])
+        build_args = ['make', '-j4', 'build', 'PROFILE=' + profile]
+        if suite in ('all', 'iperf', 'netperf'):
+            build_args.append('TEST_PROGRAMS=linux_netbench')
+        build = subprocess.run(build_args)
         built = build.returncode == 0
         if not built:
             record('build', dict(status='failed', exit=build.returncode))
     if built:
-        for group in EXTRA if suite == 'all' else (suite,):
+        for group in EXTRA if suite == 'all' else (('ltp' if suite in ('ltp-batch', 'ltp-full') else suite),):
             if group in ('iperf', 'netperf'):
                 rc = subprocess.run([sys.executable, 'scripts/boot/netbench.py', '--profile', profile,
                                      '--disk', str(DISK), '--suite', group + '-submit',
@@ -144,8 +361,63 @@ def main(profile, suite, timeout):
                 record(group, dict(status='failed' if rc else 'passed', exit=rc))
             else:
                 for libc in LIBCS:
-                    for case in LTP if group == 'ltp' else (group,):
-                        record('/'.join((group, libc, case)), shell_case(profile, libc, group, case, timeout))
+                    if group == 'ltp' and suite == 'ltp-full':
+                        batch_results = shell_ltp_full(profile, libc, timeout)
+                        for case, result in batch_results.items():
+                            record('/'.join((group, libc, case)), result)
+                    elif group == 'ltp' and suite == 'ltp-batch':
+                        batch_results = shell_ltp_batch(profile, libc, ltp_selection, timeout)
+                        for case in ltp_selection:
+                            record('/'.join((group, libc, case)), batch_results[case])
+                    else:
+                        for case in ltp_selection if group == 'ltp' else (group,):
+                            record('/'.join((group, libc, case)), shell_case(profile, libc, group, case, timeout))
+    if suite in ('all', 'ltp', 'ltp-batch', 'ltp-full'):
+        ltp_results = {name: result for name, result in summary.items()
+                       if name.startswith('ltp/')}
+        by_libc = {
+            libc: sum(result.get('results', {}).get('TPASS', 0)
+                      for name, result in ltp_results.items()
+                      if name.startswith(f'ltp/{libc}/'))
+            for libc in LIBCS
+        }
+        zero_exit_by_libc = {
+            libc: sum(result.get('exit') == 0
+                      for name, result in ltp_results.items()
+                      if name.startswith(f'ltp/{libc}/'))
+            for libc in LIBCS
+        }
+        zero_exit_with_tpass_by_libc = {
+            libc: sum(result.get('exit') == 0 and
+                      result.get('results', {}).get('TPASS', 0) > 0
+                      for name, result in ltp_results.items()
+                      if name.startswith(f'ltp/{libc}/'))
+            for libc in LIBCS
+        }
+        strict_passed_by_libc = {
+            libc: sum(result.get('status') == 'passed'
+                      for name, result in ltp_results.items()
+                      if name.startswith(f'ltp/{libc}/'))
+            for libc in LIBCS
+        }
+        write(OUT / 'ltp-pass-counts.json', dict(
+            profile=profile,
+            metric='TPASS result-token count; not official points',
+            by_libc=by_libc,
+            total=sum(by_libc.values()),
+            case_pass_proxy=dict(
+                metric='selected LTP binary runs exiting 0; mirrors the testsuits wrapper return-code check, not an official score receipt',
+                by_libc=zero_exit_by_libc,
+                total=sum(zero_exit_by_libc.values())),
+            zero_exit_with_tpass=dict(
+                metric='selected LTP binaries exiting 0 with at least one TPASS result token; local diagnostic only',
+                by_libc=zero_exit_with_tpass_by_libc,
+                total=sum(zero_exit_with_tpass_by_libc.values())),
+            strict_passed=dict(
+                metric='no TFAIL/TBROK/TCONF/TWARN, at least one TPASS, and exit 0; local classification, not official score',
+                by_libc=strict_passed_by_libc,
+                total=sum(strict_passed_by_libc.values())),
+            cases=ltp_results))
     if submission.digest(DISK) != before:
         raise RuntimeError('source image changed')
     if Path('/judges').is_dir():

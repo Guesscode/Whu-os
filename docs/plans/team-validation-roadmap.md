@@ -14,8 +14,14 @@
   36 个计分字段。旧六套件加 lmbench 在两架构均满足项目本地 4200 秒预算。当前通过
   `WHU_SUBMISSION_LMBENCH=1` 启用，排在网络组之后。新组合的总耗时和线上字段识别待取证。
   [LM4 整机预算复核](lmbench-original-workload.md#lm4-budget-closure)
-- 已验快照的 libctest 为 800/868，剩余 68 个 glibc 原身份失败。UnixBench、cyclictest 和完整 LTP 尚无当前
-  实测。套件成绩、限制和各自的源码版本统一维护在[测试状态表](../spec/official-test-status.md)。
+- 已验快照的 libctest 为 800/868，剩余 68 个 glibc 原身份失败。UnixBench 和 cyclictest 尚无当前实测。
+  B 已把 LTP 候选源码、前置条件、分类统计和全盘扫描接入扩展评测入口。合并前的全盘本地扫描覆盖四组合
+  11,320 个文件，207 个退出码为 0，45 项符合本地严格通过分类；这些指标不是官方分数。
+  合并后的 28 项 smoke 与合并前结果一致。B 随后修正全盘 runner 的跨用例临时目录污染：LoongArch musl `linkat02`
+  从 ENOSPC 推进到 chown syscall 54 ENOSYS；`chmod01` / `chown05` 则被 syscall 53 ENOSYS 阻塞。当前没有新增 LTP PASS；
+  `chown` / `chmod` 公共 syscall 接线待 A 实现。全盘预合并日志里 syscall 53/54 分别命中 234–1,179 / 15–71 个普通文件运行，
+  只是初始化诊断线索而非分数或有效用例计数。B 已让本地 LTP runner 将 p3 ext4 挂到 `/tmp`；28 项四组合统计仍是 404 TPASS token / 36 严格通过，没有新增通过。
+  随后在 GitLab 合并后的源码快照及 p3 `/tmp` 环境完成 11,320 项全盘扫描：273 个二进制零退出、65 项本地严格通过、545 个 TPASS token，仍非官方分数；线上 LTP 仍为 0。4,696 项日志命中 syscall 53 未实现、600 项命中 syscall 54 未实现。具体证据和公共 syscall 缺口见[测试状态表](../spec/official-test-status.md)。
 
 <a id="next-lm4-unixbench"></a>
 
@@ -82,8 +88,9 @@ B 为涉及可写目录或后端 I/O 的压力场景提供资源与回收证据�
 [cyclictest 原负载要求](../spec/official-test-requirements.md#63-cyclictest--p3)
 
 LTP 从阶段 2 的短用例扩大到信号、线程/futex、IPC、socket、挂载以及身份权限等选定能力族。
-A 维护公共语义，B 维护文件后端与挂载资源。每批先证实前置条件和可复现失败，再决定接口范围及验证组合。
-优先覆盖多场景共享能力和高风险错误路径，完整 LTP 的覆盖目标由盘内清单、现有范围及实际取证逐批确定。
+A 维护公共 syscall/VFS 语义和正式提交入口；B 维护源码前置条件、候选 manifest、扩展 runner、结果归因及 lwext4 专项。
+每批先证实前置条件和可复现失败，再决定接口范围及验证组合。完整盘内扫描按官方脚本的文件顺序运行，
+逐用例超时会保存现场并重启客体；它用于找候选和归因，正式得分仍以线上回执为准。
 
 ## 4．量化优化与最终发布
 

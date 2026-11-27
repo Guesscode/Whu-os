@@ -25,22 +25,25 @@ bash scripts/boot/docker-submission.sh
 
 ## 一次运行线上回执中的 11 组
 
-在项目根目录运行 `scripts/docker-run-plus.sh`，默认依次启动 RISC-V 和 LoongArch，各测 glibc 与 musl。原有提交入口负责 basic、BusyBox、Lua、libctest、libcbench 和 iozone。扩展入口另外运行 iPerf、Netperf 的独立提交候选，以及原盘的 cyclictest 和 lmbench 脚本。LTP 分组抽查 getpid01、getppid01、getuid01 和 getgid01，结果按用例记录，整套 LTP 得分留空。
+在项目根目录运行 `scripts/docker-run-plus.sh`，默认依次启动 RISC-V 和 LoongArch，各测 glibc 与 musl。原有提交入口负责 basic、BusyBox、Lua、libctest、libcbench 和 iozone。扩展入口另外运行 iPerf、Netperf 的独立提交候选，以及原盘的 cyclictest 和 lmbench 脚本。LTP 按 `scripts/boot/ltp-cases.json` 明确选取 28 项：`exit01`、`sched_yield01`、`sysinfo01/02`、`sysconf01`、`string01`、`pipe04/05/09`、`mprotect01`、`munmap03`、`kill09/12`、`connect01`、`listen01`、`send01`、`sendto01`、`recv01`、`recvfrom01`、`fork05`、`pause02/03`、`sigaction01/02`、`sigprocmask01`、`fdatasync02`、`set_robust_list01` 和 `getuid01`。其中 `sigaction01` 四组合各有 4 个 TPASS、退出码为 0；`fdatasync02` 四组合有两条 TPASS，但因旧框架 TWARN 退出非零；`set_robust_list01` 四组合各有 2 个 TPASS 且退出码为 0；`getuid01` 用于定位新框架 IPC 初始化阻塞，`wait01` 因同样会在断言前调用 `setup_ipc()` 且公共文件 chmod 当前返回 ENOSYS，暂列 deferred；`get_robust_list01` 也暂缓，因为它在主体末尾前调用未实现的 `setuid(1)`。LTP smoke 输出 `ltp-pass-counts.json`，同时保留 TPASS token 和二进制退出码为 0 的数量；二者都是本地诊断指标，不等同于官方分数。
+
+`ltp-full` 模式依据 `testsuits/current/source/scripts/ltp/ltp_testcode.sh` 从盘内清单取得普通文件名，并按 shell glob 顺序直接执行，四组合各使用一个客体；只有用例超时或客体异常时才重启客体。本地扩展 runner 会把辅助盘 p3 ext4 挂载到 `/tmp`，并在每项开始前清理 LTP 专属的 `/tmp/LTP_*` 与 `/dev/shm/ltp_*` 残留；原仓库 `ltp_testcode.sh` 本身不做这两项准备。`LTP_CASE_FILTER` 可用逗号分隔的文件名限定短范围，例如 `LTP_CASE_FILTER=linkat02,fallocate02`。每项默认等待 120 秒，可用 `LTP_CASE_TIMEOUT` 调整；到时由宿主结束 QEMU 并保存超时日志，不依赖客体信号机制。整组最长运行时间由 `PLUS_TIMEOUT` 控制，例如 `LTP_CASE_TIMEOUT=180 PLUS_TIMEOUT=7200 scripts/docker-run-plus.sh both ltp-full`。2026-11-27 合并前源码快照的全盘扫描已覆盖 11,320 个普通文件，207 次二进制退出码为 0、45 项严格通过、407 个 TPASS token；官方回执仍为 LTP 0。合并后 28 项 smoke 四组合各 202 个 TPASS token、21 次退出码为 0、18 项严格通过；增加 p3 `/tmp` 后 28 项统计仍相同。各次结果及源码绑定见[最新测试状态](official-test-status.md)。`ltp` 与 `ltp-batch` 仍用于快速回归候选清单。
 
 ```sh
 scripts/docker-run-plus.sh --help
 SUBMISSION_QEMU_VOLUME=whu-qemu-9-2-1 PLUS_JUDGES="$PWD/testsuits/current/judges" scripts/docker-run-plus.sh
 scripts/docker-run-plus.sh riscv-qemu netperf
+SUBMISSION_QEMU_VOLUME=whu-qemu-9-2-1 scripts/docker-run-plus.sh both ltp-batch
 ```
 
-`SUBMISSION_QEMU_VOLUME` 可指向已安装的 QEMU 卷，省略时使用 Docker 镜像内的 QEMU。`PLUS_JUDGES` 可指向可信的本地 `judge_*.py` 目录。本机核分使用 oscomp/autotest-for-oskernel 的 `a8583923` 版本；另一台机器可省略该变量，保留串口与场景判定。每次输出独立放在 `logs/run/docker-plus-*/`，内有源码快照摘要、各架构的 `summary.json` 和原始日志。指定评分器时同时生成 `scores.json`。缺组、缺评分器、非有限测量和 LTP 抽样分别标记。独立脚本的每次运行默认限时 600 秒，可用 `PLUS_TIMEOUT` 调整。出现失败、超时或未核分的 lmbench 会返回非零；查看报告可区分原因。
+`SUBMISSION_QEMU_VOLUME` 可指向已安装的 QEMU 卷，省略时使用 Docker 镜像内的 QEMU。`PLUS_JUDGES` 可指向可信的本地 `judge_*.py` 目录。本机核分使用 oscomp/autotest-for-oskernel 的 `a8583923` 版本；另一台机器可省略该变量，保留串口与场景判定。每次输出独立放在 `logs/run/docker-plus-*/`，内有源码快照摘要、各架构的 `summary.json` 和原始日志。指定评分器时同时生成 `scores.json`。缺组、缺评分器、非有限测量和 LTP 抽样分别标记。独立脚本的每次运行默认限时 600 秒，可用 `PLUS_TIMEOUT` 调整。出现失败、超时或未核分的 lmbench 会返回非零；查看报告可区分原因。`ltp` 为每个用例冷启动客体，便于隔离；`ltp-batch` 则每个架构/libc 仅启动一个客体，按 manifest 顺序运行并分别保存逐项日志，`PLUS_TIMEOUT` 按每个测试程序计时。批处理重用了客体状态，更适合快速筛查；官方成绩仍以正式入口实测为准。
 
 保留串口后，切换评分器版本无需再启动 QEMU。例如在项目根目录执行
 `python3 scripts/boot/plus_scores.py logs/run/<本轮目录>/riscv-qemu testsuits/current/judges`。
 输出包含每组的分数、各测试点的名称和得分，以及所用评分脚本的 SHA-256。
 同一入口也能读取 `docker-submission.sh` 生成的架构目录。
 
-`all` 和 `ltp` 会把完整的盘内 LTP 文件名清单写入各架构的 `image-cases.tsv`，该表也收录 basic、libctest 和 BusyBox。当前两张盘各有 2,840 个 glibc LTP 文件和 2,820 个 musl LTP 文件，实际执行的身份查询用例见 `summary.json`。
+`all` 和 `ltp` 会把完整的盘内 LTP 文件名清单写入各架构的 `image-cases.tsv`，该表也收录 basic、libctest 和 BusyBox。当前两张盘各有 2,840 个 glibc LTP 文件和 2,820 个 musl LTP 文件。最新 28 项批处理 smoke 见 `logs/run/docker-plus-wincghEk/`：每架构/libc 一个客体顺序运行清单；每架构 19 次退出码为 0（musl 10、glibc 9），共 38 次零退出。这是按原测试脚本返回值计算的本地代理，不是官方分数回执；另记录每架构 202 个、合计 404 个 `TPASS` result token（断言计数，不是 PASS 个数）。新增 `fdatasync02` 每组合两条 TPASS，但 signal 48 的 TWARN 令该二进制退出 4；`set_robust_list01` 每组合两条 TPASS 且退出 0，增加了四次本地零退出代理。`pause02/03`、`sigaction02`、`sigprocmask01` 四组合都产生 TPASS；`sigaction02` 每组合 3 个 TPASS，其余每项 1 个 TPASS。`sysconf01` 每组合得到 musl 37 TPASS/19 TCONF，glibc 45 TPASS/10 TCONF/1 TFAIL；失败是 `_SC_CHILD_MAX` 返回 `EOPNOTSUPP(95)`。`getuid01` 四组合仍因公共 `fchmodat(53)` 返回 `ENOSYS` 而 TBROK；旧框架对信号 48、`sched_getaffinity(123)`、`umask(166)` 的不支持警告保留。`wait01` 因新框架在断言前必调 `setup_ipc()`，会遇到相同 chmod 缺口，暂列 deferred。逐项状态和 TPASS 统计在各架构目录的 `summary.json` 和 `ltp-pass-counts.json`。
 
 ## 清单工具
 
@@ -170,3 +173,5 @@ bash scripts/boot/docker-submission.sh
 官方源盘只读挂入 Docker，QEMU 使用各脚本的 readonly/snapshot 保护，运行前后核对 SHA；
 原生可写盘使用独立 snapshot/副本。所有专项、故障注入、性能采样与官方原测例分开记录，
 不相加为总体通过率；最新成绩、源码身份和未覆盖项只维护在[状态表](official-test-status.md)。
+
+合并 GitLab 远端提交后的本地全盘扫描已完整覆盖四组合 11,320 个普通文件，记录在 `logs/run/docker-plus-0JHYtdaV/`：273 个退出码为 0、65 项本地严格通过、545 个 TPASS token。三项是不同本地诊断指标，不能直接换算为官方分数；线上 LTP 仍为 0。

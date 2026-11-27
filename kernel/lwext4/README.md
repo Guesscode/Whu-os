@@ -1,7 +1,7 @@
 # lwext4 独立源码与 B0 编译入口
 
 状态：B0 独立后端、B1 private volume/fileops/namespace、B2 对象与块适配、B3 定位 I/O/namespace/元数据/同步、B4 对象 pin/页源/SHARED 写回原语与 `object_key` 已实现；
-成功挂载时清理崩溃留下的 `.whu-orphan-*`。以下B独立证据与接口限制保持；
+成功挂载时清理崩溃留下的 `.whu-orphan-*`。本地 B 后端还提供 `recursive_lock` 适配器和 `whu_lwext4_volume_busy()`。
 P4公共层已在`kernel/ext4_rw.c`、Makefile和p3接线，并完成本批guest及平台回归，见
 [挂载契约](../../docs/spec/mount-resources.md)与[P4 文件负载验收](../../docs/plans/iozone-public-integration.md)。
 不能把下文历史host通过数当作新guest通过数，后端API不等于所有Linux对象语义均已开放。
@@ -39,7 +39,7 @@ P4公共层已在`kernel/ext4_rw.c`、Makefile和p3接线，并完成本批guest
 | 日志 / 断言 | debug printf 关闭；断言保留且调用专用 noreturn 函数 | 提供真实失败处理，不使用空断言 |
 | 缓存 | 库配置为8块；未接设备 | 测定内存上限与脏块、flush、错误传播 |
 | journal / xattr / extents | 编译开启，运行时未接入 | 具体首批拒绝表和准入条件见 [RUNTIME-CONTRACT.md](RUNTIME-CONTRACT.md)；尚未实现 |
-| 块回调 / 锁 | 512-byte sector adapter、slice-relative→physical sector adapter、`disk_bridge` 对现有 `disk.h` minor/byte API 的转换和 `volume_mount_disk()` 已实现；只读/容量错误拒绝，缺 flush 时 init 拒绝；host 使用递归 mutex；尚未接 p3/raw-write busy 或内核 sleep lock。内核 `sleeplock` 不可重入，直接接到 mount lock 会死锁 | A 补 p3 和 raw-write busy 租约、从挂载路由调用 `volume_mount_disk()`；disk callback 保证完整传输/flush；按 `proc_task_cookie` 给同一 task 做可重入包装，不要把 `acquiresleep` 原样传进来 |
+| 块回调 / 锁 | 512-byte sector adapter、slice、`disk_bridge`、`volume_mount_disk()` 已实现；`backend/recursive_lock.[ch]` 把非递归 base lock 包成同任务可重入；host 用普通 pthread mutex + 该适配器验证嵌套。内核 `sleeplock` 仍不可重入 | A 补 p3/raw-write busy；`acquiresleep`/`releasesleep` 经 `whu_lwext4_recursive_lock_*`，`owner_cookie=proc_task_cookie`，再交给 `volume_mount_disk()`；不要把 `acquiresleep` 原样传入 |
 | 格式化 / MBR 源码 | 本片编译整个库以核对依赖，未注册运行入口 | 生产源码清单后续按真实消费者收敛，不替换公共盘解析 |
 
 双架构合并可重定位对象的未解析符号相同：`ext4_user_malloc/calloc/free`、
@@ -107,8 +107,16 @@ hook 不进入后端架构目标。
 短读专项核对：写 4 字节后从偏移 2 读取，返回 2 且不改动缓冲尾；读到 EOF 返回 0。
 `whu_lwext4_object_key()` 返回 `{mount_generation,inode}`，host 核对 generation 与当前 volume 一致且不为 0，供 A 组成 SHARED futex 键。
 挂载路径在 `volume_mount` 成功后调用 `whu_lwext4_orphan_recover()`：用上游 rename 留下隐藏文件与空目录后卸载再挂载，公开路径与 raw readdir 都看不到残留名。
-固定 Docker 复验命令与收据：`logs/run/lwext4-b-finish-20261118/`（admission.log / host-image.log / riscv|loongarch/receipt.json）；
-hashes 见同目录 `hashes.txt`。
+固定 Docker 复验命令与收据：`logs/run/lwext4-b-finish-20261118/`；交接增量在
+`logs/run/lwext4-b-handoff-20261119/`（含 recursive_lock / volume_busy），hashes 见同目录 `hashes.txt`。
+
+**2026-11-26 当前工作区 host 镜像复核：** `scripts/test-lwext4-host-image.sh` 通过；覆盖 namespace、
+metadata（含 chmod/chown/set-times）、I/O、对象生命周期、映射范围、同步/重挂载、递归挂载锁及时间戳边界，
+最终 `e2fsck -fn` 检查通过。运行源码含未提交工作区改动，文件级 SHA-256 与原始输出保存在
+`logs/run/lwext4-host-ltp-blocker-20261126/`。这只验证可写 ext4 后端，不覆盖 guest 根目录的公共 syscall；
+本轮 LTP `chmod(...,0666)` 失败没有经过该后端。
+
+后续同日复核增加了 Linux `chown` 的 `(uid_t)-1` / `(gid_t)-1` 保留语义：分别只更新 gid、只更新 uid、两个字段均保留，并恢复原属主供后续断言。专项在未修改、哈希校验通过的 vendored lwext4 上再次通过，源文件 hash 和输出见 `logs/run/lwext4-chown-sentinel-pinned-20261126/`。此修正只对实际路由到可写 lwext4 的路径生效。
 
 2026-11-18 增加 `whu_lwext4_stat_open()`：它从仍打开的 `ext4_file` inode 读取 raw inode，不依赖原路径，
 并在对象持有隐藏 orphan 链接时将其从对外 nlink 中扣除。host-image 专项已在 open-unlink 状态核对

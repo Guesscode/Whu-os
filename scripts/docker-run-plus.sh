@@ -2,17 +2,19 @@
 # Run the competition groups against a read-only official disk in a private build.
 set -euo pipefail
 usage() {
-  echo "用法: $0 [both|riscv-qemu|loongarch-qemu] [all|platform|iperf|netperf|lmbench|cyclictest|ltp]"
-  echo "platform 运行默认提交入口，ltp 抽测 getpid01、getppid01、getuid01、getgid01。"
+  echo "用法: $0 [both|riscv-qemu|loongarch-qemu] [all|platform|iperf|netperf|lmbench|cyclictest|ltp|ltp-batch|ltp-full]"
+  echo "ltp 按 scripts/boot/ltp-cases.json 隔离冷启动；ltp-batch 在每个架构/libc 的单个客体中顺序运行同一清单。"
+  echo "ltp-full 按官方 ltp_testcode.sh 规则遍历每个 libc 目录下的全部普通文件，单客体顺序执行。"
+  echo "LTP_CASE_FILTER 可在 ltp-full 中用逗号分隔的文件名缩小诊断范围。"
   echo "PLUS_JUDGES 可指定本机可信的公开评分脚本目录，逐组计算本地参考分。"
-  echo "WHU_TESTSUITS_DIR 指定测试环境，PLUS_TIMEOUT 指定独立客体脚本的秒数（默认 600）。"
+  echo "WHU_TESTSUITS_DIR 指定测试环境，PLUS_TIMEOUT 指定客体运行的总超时秒数（默认 600），LTP_CASE_TIMEOUT 指定 ltp-full 的单测上限（默认 120）。"
 }
 if [[ ${1:-} == --help ]]; then usage; exit; fi
 arch=${1:-both}
 suite=${2:-all}
 case "$arch" in both) profiles=(riscv-qemu loongarch-qemu);; riscv-qemu|loongarch-qemu) profiles=("$arch");; *) usage; exit 2;; esac
-case "$suite" in all|platform|iperf|netperf|lmbench|cyclictest|ltp);; *) usage; exit 2;; esac
-[[ $# -le 2 && ${PLUS_TIMEOUT:-600} =~ ^[1-9][0-9]*$ ]] || { usage; exit 2; }
+case "$suite" in all|platform|iperf|netperf|lmbench|cyclictest|ltp|ltp-batch|ltp-full);; *) usage; exit 2;; esac
+[[ $# -le 2 && ${PLUS_TIMEOUT:-600} =~ ^[1-9][0-9]*$ && ${LTP_CASE_TIMEOUT:-120} =~ ^[1-9][0-9]*$ ]] || { usage; exit 2; }
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 base=${WHU_TESTSUITS_DIR:-$root/testsuits}
 docker=${DOCKER_BIN:-docker}
@@ -47,6 +49,8 @@ for profile in "${profiles[@]}"; do
       --mount "type=bind,src=$out/$profile,dst=/results" "${volumes[@]}" \
       -e QEMU_RISCV="${QEMU_RISCV:-${qemu_prefix}qemu-system-riscv64}" \
       -e QEMU_LOONGARCH="${QEMU_LOONGARCH:-${qemu_prefix}qemu-system-loongarch64}" \
+      -e LTP_CASE_TIMEOUT="${LTP_CASE_TIMEOUT:-120}" \
+      -e LTP_CASE_FILTER="${LTP_CASE_FILTER:-}" \
       "$image" sh -ec 'mkdir /tmp/work; cd /tmp/work; tar xf /source.tar; exec python3 scripts/boot/run-plus.py "$@"' \
       sh "$profile" "$suite" "${PLUS_TIMEOUT:-600}" 2>&1 | tee "$out/$profile/runner.log"; then
     rc=1

@@ -1,0 +1,424 @@
+{
+  "schema_version": 1,
+  "ltp_release": "ltp-full-20240524",
+  "scope": "staged-smoke-only",
+  "selected": [
+    {
+      "name": "exit01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "exit01 exit01",
+      "source": "testcases/kernel/syscalls/exit/exit01.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "fork, wait, exit status encoding, and signal setup",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Legacy one-case fork/exit/wait test; source setup does not call tst_tmpdir or the newer setup_ipc, so it may pass without fchmodat(53)."
+    },
+    {
+      "name": "sched_yield01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "sched_yield01 sched_yield01",
+      "source": "testcases/kernel/syscalls/sched_yield/sched_yield01.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "sched_yield(124) returns zero",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Directly probes an already-dispatched syscall and avoids the new framework IPC setup."
+    },
+    {
+      "name": "sysinfo01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "sysinfo01 sysinfo01",
+      "source": "testcases/kernel/syscalls/sysinfo/sysinfo01.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "sysinfo(179) returns zero",
+        "umask syscall used during setup currently logs ENOSYS but is not asserted",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Checks the implemented sysinfo syscall without filesystem setup; also observes whether the old harness continues after unsupported umask."
+    },
+    {
+      "name": "sysinfo02",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "sysinfo02 sysinfo02",
+      "source": "testcases/kernel/syscalls/sysinfo/sysinfo02.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "sysinfo(179) rejects address -1 with EFAULT",
+        "setup calls umask(166), currently unsupported but does not assert it",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "One direct negative sysinfo pointer assertion; the legacy harness avoids the new-framework IPC chmod blocker. Latest four-way local run produced TPASS in both architectures and both libc variants."
+    },
+    {
+      "name": "sysconf01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "sysconf01 sysconf01",
+      "source": "testcases/kernel/syscalls/sysconf/sysconf01.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "libc sysconf() implementation and errno semantics",
+        "glibc _SC_CHILD_MAX depends on supported self prlimit64(RLIMIT_NPROC) behavior",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "One legacy libc-facing test exercises 56 POSIX/system configuration queries. Latest run yielded 37 musl TPASS (19 TCONF) and 45 glibc TPASS plus one glibc TFAIL on _SC_CHILD_MAX (10 TCONF). The glibc failure maps to the kernel's current prlimit64 resource whitelist; retain it as a concrete syscall gap rather than hide it."
+    },
+    {
+      "name": "string01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "string01 string01",
+      "source": "testcases/kernel/syscalls/string/string01.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "correct libc string routines across small and 96 KiB inputs",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Legacy user-space string conformance test with many table-driven checks and one TPASS result; latest run passed all architecture/libc combinations."
+    },
+    {
+      "name": "pipe05",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "pipe05 pipe05",
+      "source": "testcases/kernel/syscalls/pipe/pipe05.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "pipe2(59) rejects an invalid descriptor-array pointer with EFAULT",
+        "signal handler and setjmp recovery",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Checks the implemented pipe syscall's bad-pointer error path without filesystem setup; latest four-way QEMU run produced TPASS in every architecture/libc combination."
+    },
+    {
+      "name": "pipe09",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "pipe09 pipe09",
+      "source": "testcases/kernel/syscalls/pipe/pipe09.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "pipe2(59), fork/wait, pipe read/write and EOF behavior",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Checks that two children can each write 32,768 bytes and the parent observes the exact combined pipe stream; latest four-way QEMU run produced TPASS in every architecture/libc combination."
+    },
+    {
+      "name": "pipe04",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "pipe04 pipe04",
+      "source": "testcases/kernel/syscalls/pipe/pipe04.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "pipe, fork, kill(SIGKILL), waitpid signal status and EINTR-safe reads",
+        "no LTP temporary directory or setup_ipc path",
+        "external 120-second timeout for the test's 60-second alarm guard"
+      ],
+      "selection_reason": "Source tests killing two children while they write to a full pipe; its setup avoids the new-framework IPC chmod blocker. Kernel dispatches pipe2, fork/wait4 and kill. Latest four-way QEMU run passed both child-termination assertions; the legacy harness still warns that signal 48 is unsupported."
+    },
+    {
+      "name": "mprotect01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "mprotect01 mprotect01",
+      "source": "testcases/kernel/syscalls/mprotect/mprotect01.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "mprotect returns ENOMEM for inaccessible memory, EINVAL for unaligned address, EACCES for adding write access to read-only mapping",
+        "/dev/zero is readable and supports a read-only shared mapping",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Four-way run records two TPASS assertions per combination for ENOMEM and unaligned EINVAL. The third case TBROK when mmap(/dev/zero, MAP_SHARED) fails; keep the evidence visible because this current device mapping limitation prevents the EACCES assertion."
+    },
+    {
+      "name": "munmap03",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "munmap03 munmap03",
+      "source": "testcases/kernel/syscalls/munmap/munmap03.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "munmap rejects unaligned addresses and zero length with EINVAL",
+        "mmap, getrlimit(RLIMIT_DATA), and private anonymous mappings",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Four-way run TBROK before its first munmap assertion: getrlimit(RLIMIT_DATA) returns EOPNOTSUPP(95), consistent with the current prlimit64 resource whitelist. Keep as a concrete A-side prerequisite rather than count it as a runner failure or passing test."
+    },
+    {
+      "name": "kill09",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "kill09 kill09",
+      "source": "testcases/kernel/syscalls/kill/kill09.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "fork, kill(SIGKILL), pause and waitpid after SIGCHLD is ignored",
+        "no LTP temporary directory or setup_ipc path",
+        "external 120-second timeout for the child alarm guard"
+      ],
+      "selection_reason": "One bounded negative-control signal test: a child blocks in pause, the parent sends SIGKILL, and LTP checks that kill succeeds. It exercises the already passing process-kill path independently of pipe behavior."
+    },
+    {
+      "name": "kill12",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "kill12 kill12",
+      "source": "testcases/kernel/syscalls/kill/kill12.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "fork, signal disposition, kill, SIGCHLD delivery and wait status for signals 1 through 13",
+        "no LTP temporary directory or setup_ipc path",
+        "external 120-second timeout"
+      ],
+      "selection_reason": "Four-way run passed: the test exercises child signal dispositions and wait status across signals 1–13 without filesystem setup or TWARN."
+    },
+    {
+      "name": "connect01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "connect01 connect01",
+      "source": "testcases/kernel/syscalls/connect/connect01.c",
+      "requires": [
+        "legacy LTP test.h harness without tst_sig warning sweep",
+        "socket, bind, listen, connect, getsockname, fork and loopback TCP behavior",
+        "no LTP temporary directory or setup_ipc path",
+        "external 120-second timeout"
+      ],
+      "selection_reason": "Four-way run passed all seven connect() success/error cases with exit code 0; the legacy source avoids tst_sig() and new-framework IPC initialization."
+    },
+    {
+      "name": "listen01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "listen01 listen01",
+      "source": "testcases/kernel/syscalls/listen/listen01.c",
+      "requires": [
+        "legacy LTP test.h harness without tst_sig warning sweep",
+        "socket and listen() backlog/error semantics",
+        "no LTP temporary directory or setup_ipc path",
+        "external 120-second timeout"
+      ],
+      "selection_reason": "Four-way run passed all three listen() success/error cases with exit code 0; source avoids signal-warning and framework IPC blockers."
+    },
+    {
+      "name": "send01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "send01 send01",
+      "source": "testcases/kernel/syscalls/send/send01.c",
+      "requires": [
+        "legacy LTP test.h harness without tst_sig warning sweep",
+        "local TCP/UDP socket setup, send() data and error semantics",
+        "fork, bind, listen, connect and getsockname",
+        "no LTP temporary directory or setup_ipc path",
+        "external 120-second timeout"
+      ],
+      "selection_reason": "Four-way run passed all six send() data/error cases with exit code 0 over local stream/datagram sockets."
+    },
+    {
+      "name": "sendto01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "sendto01 sendto01",
+      "source": "testcases/kernel/syscalls/sendto/sendto01.c",
+      "requires": [
+        "legacy LTP test.h harness without tst_sig warning sweep",
+        "local TCP/UDP socket setup, sendto() address and data semantics",
+        "fork, bind, listen, connect and getsockname",
+        "no LTP temporary directory or setup_ipc path",
+        "external 120-second timeout"
+      ],
+      "selection_reason": "Four-way run passed all ten sendto() data/error cases with exit code 0 over local sockets."
+    },
+    {
+      "name": "recv01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "recv01 recv01",
+      "source": "testcases/kernel/syscalls/recv/recv01.c",
+      "requires": [
+        "legacy LTP test.h harness without tst_sig warning sweep",
+        "local TCP/UDP socket setup, recv() data and error semantics",
+        "fork, bind, listen, connect and getsockname",
+        "no LTP temporary directory or setup_ipc path",
+        "external 120-second timeout"
+      ],
+      "selection_reason": "Four-way run reached all five assertions but exited 1: three TPASS, while MSG_OOB returned EOPNOTSUPP(95) instead of EINVAL(22) and MSG_ERRQUEUE returned EOPNOTSUPP instead of EAGAIN(11). Keep as an A-side socket errno gap."
+    },
+    {
+      "name": "recvfrom01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "recvfrom01 recvfrom01",
+      "source": "testcases/kernel/syscalls/recvfrom/recvfrom01.c",
+      "requires": [
+        "legacy LTP test.h harness without tst_sig warning sweep",
+        "local TCP/UDP socket setup, recvfrom() data and peer-address semantics",
+        "fork, bind, listen, connect and getsockname",
+        "no LTP temporary directory or setup_ipc path",
+        "external 120-second timeout"
+      ],
+      "selection_reason": "Four-way run reached all seven assertions but exited 1: four TPASS; invalid sockaddr pointer returned EFAULT(14) rather than ENOTSOCK(88), and unsupported MSG_OOB/MSG_ERRQUEUE returned EOPNOTSUPP(95) instead of EINVAL(22)/EAGAIN(11). Keep as A-side socket validation gaps."
+    },
+    {
+      "name": "fork05",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "fork05 fork05",
+      "source": "testcases/kernel/syscalls/fork/fork05.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "non-x86 architecture path selected by source conditional",
+        "no filesystem setup or signal-warning sweep"
+      ],
+      "selection_reason": "Four-way run exits 0 on both non-x86 architectures but emits no TPASS/TCONF result (no-result). It exercises no WHU-OS kernel behavior, so track separately from meaningful case passes."
+    },
+    {
+      "name": "pause02",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "pause02 pause02",
+      "source": "testcases/kernel/syscalls/pause/pause02.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "fork, kill, pause interruption with EINTR, wait and SIGINT delivery",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Latest four-way QEMU run confirms the child blocked in pause() returns with EINTR after SIGINT (TPASS); legacy harness also warns that signal 48 is unsupported."
+    },
+    {
+      "name": "pause03",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "pause03 pause03",
+      "source": "testcases/kernel/syscalls/pause/pause03.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "fork, kill(SIGKILL), pause and wait status",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Latest four-way QEMU run confirms SIGKILL terminates a child blocked in pause() without pause returning (TPASS); legacy harness also warns that signal 48 is unsupported."
+    },
+    {
+      "name": "sigaction02",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "sigaction02 sigaction02",
+      "source": "testcases/kernel/syscalls/sigaction/sigaction02.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "rt_sigaction rejects invalid signals and user pointers with expected errno",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Latest four-way QEMU run produced three TPASS results for invalid-signal and invalid-pointer error handling through sigaction()."
+    },
+    {
+      "name": "sigaction01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "sigaction01 sigaction01",
+      "source": "testcases/kernel/syscalls/sigaction/sigaction01.c",
+      "requires": [
+        "legacy LTP test.h harness without tst_sig or temporary-directory setup",
+        "rt_sigaction SA_RESETHAND/SA_SIGINFO behavior and handler mask semantics",
+        "self-directed SIGUSR1 via kill and pthread_kill"
+      ],
+      "selection_reason": "The four assertions exercise installed signal actions and self-directed ordinary signals without the generic signal-48 probe. The final cases call pthread_kill(pthread_self()), which may expose the current single-thread/TID implementation; retain only actual guest results."
+    },
+    {
+      "name": "sigprocmask01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "sigprocmask01 sigprocmask01",
+      "source": "testcases/kernel/syscalls/sigprocmask/sigprocmask01.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "rt_sigprocmask block/unblock semantics and pending-signal delivery",
+        "kill and signal disposition handling",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Latest four-way QEMU run confirms blocked SIGINT remains pending until unblocked and is then delivered (TPASS); legacy harness also warns that signal 48 is unsupported."
+    },
+    {
+      "name": "fdatasync02",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "fdatasync02 fdatasync02",
+      "source": "testcases/kernel/syscalls/fdatasync/fdatasync02.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "fdatasync(-1) returns EBADF",
+        "opening /dev/null succeeds and fdatasync on the special file returns EINVAL",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Source has two narrow negative cases and no file creation: invalid fd and a special-file fd. The kernel dispatches fdatasync through the fsync implementation. Run it to confirm the guest's /dev/null and errno behavior; do not count it as passing until its result and exit status are observed."
+    },
+    {
+      "name": "set_robust_list01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "set_robust_list01 set_robust_list01",
+      "source": "testcases/kernel/syscalls/set_robust_list/set_robust_list01.c",
+      "requires": [
+        "legacy LTP test.h harness without tst_sig setup",
+        "set_robust_list(273) rejects a non-24-byte head length with EINVAL",
+        "set_robust_list accepts the current ABI's 24-byte robust-list head length",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "The existing kernel dispatch has a dedicated implementation for the exact size check and stores the user pointer without dereferencing it. This test avoids both the newer framework IPC setup and the legacy signal-48 probe, making it a promising case-level scoring candidate; retain only the observed result."
+    },
+    {
+      "name": "getuid01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "getuid01 getuid01",
+      "source": "testcases/kernel/syscalls/getuid/getuid01.c",
+      "requires": [
+        "LTP framework IPC setup; runner creates /dev/shm to avoid its /tmp fallback",
+        "chmod on the LTP IPC file (currently returns ENOSYS on the root filesystem)",
+        "sched_getaffinity(123) probe; current ENOSYS is logged but setup continues",
+        "getuid returns a positive uid"
+      ],
+      "selection_reason": "Smallest identity probe. The runner provisions /dev/shm so setup_ipc avoids tst_tmpdir/fchownat; current runs log nonfatal sched_getaffinity(123) and then stop at root-filesystem fchmodat(53) before the getuid assertion."
+    }
+  ],
+  "deferred": [
+    {
+      "name": "wait01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "wait01 wait01",
+      "source": "testcases/kernel/syscalls/wait/wait01.c",
+      "additional_requirements": [
+        "LTP new test.h harness",
+        "wait4(260) reports ECHILD when called without children",
+        "fchmodat(53) for mandatory framework IPC initialization"
+      ],
+      "reason": "The framework invokes setup_ipc() before test dispatch; current getuid01 run already proves this blocks on fchmodat(53), so running another modern-framework case cannot reach its assertion until the public VFS syscall is implemented."
+    },
+    {
+      "name": "getpid01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "getpid01 getpid01",
+      "source": "testcases/kernel/syscalls/getpid/getpid01.c",
+      "additional_requirements": [
+        "/proc/sys/kernel/pid_max readable",
+        "100 fork/wait iterations"
+      ],
+      "reason": "The test setup reads /proc/sys/kernel/pid_max before checking child PIDs."
+    },
+    {
+      "name": "getppid01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "getppid01 getppid01",
+      "source": "testcases/kernel/syscalls/getppid/getppid01.c",
+      "additional_requirements": [
+        "/proc/sys/kernel/pid_max readable"
+      ],
+      "reason": "The test setup reads /proc/sys/kernel/pid_max before checking getppid."
+    },
+    {
+      "name": "getgid01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "getgid01 getgid01",
+      "source": "testcases/kernel/syscalls/getgid/getgid01.c",
+      "additional_requirements": [
+        "getpwnam(\"nobody\") account data",
+        "setgid to the nobody group"
+      ],
+      "reason": "This is not a read-only getgid probe: setup looks up nobody and calls setgid."
+    },
+    {
+      "name": "get_robust_list01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "get_robust_list01 get_robust_list01",
+      "source": "testcases/kernel/syscalls/get_robust_list/get_robust_list01.c",
+      "additional_requirements": [
+        "get_robust_list(100) error and output semantics",
+        "setuid(1) credential transition for the final EPERM case"
+      ],
+      "reason": "The source first probes invalid pointers and current-task lookup, then SAFE_SETUID(cleanup, 1) before checking cross-task EPERM. WHU-OS has no setuid syscall dispatch/credential transition, so this source will stop during setup and cannot earn a valid PASS; the narrower set_robust_list01 remains selected."
+    }
+  ],
+  "result_tokens": ["TPASS", "TFAIL", "TBROK", "TCONF", "TWARN"]
+}

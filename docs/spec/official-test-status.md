@@ -2,7 +2,7 @@
 
 > 2026-11-24：NET1公共网络接线完成规定验收，400项源的完整平台libctest为800/868；8个原socket身份新增通过，原身份和评分断言零回退。NET2原iperf仍保留启动竞态，见[网络计划](../plans/loopback-network-public-integration.md)。
 
-维护日期：2026-11-26（Asia/Shanghai）。本轮默认入口已接入 iperf、netperf，新整机组合未运行。
+维护日期：2026-11-27（Asia/Shanghai）。本轮默认入口已接入 iperf、netperf，新整机组合未运行。
 以下六套件数据仍绑定 LM4 已验源码快照，网络成绩也沿用各自试测版本。
 libctest 800/868，原评分重放 1460/1544，相对 LM3 的 1252 个原身份及评分断言逐项零新增回退。
 [LM4 默认回归](../plans/lmbench-original-workload.md#lm4-default-regression)
@@ -16,7 +16,7 @@ libctest 800/868，原评分重放 1460/1544，相对 LM3 的 1252 个原身份�
 
 线上对照使用 NET4 七套件候选，候选的本地 libctest 为 800/868、iperf 为 24/24。
 用户确认服务器与本地使用相同测试集；环境、源码绑定和原评分器仍需分别核对。
-**最新线上回执为 1309.029130934226 分。iperf 实际运行 24/24，线上计 16 分。**
+**最新线上回执（2026-11-26，用户提供）为 1332.1401782965274 分；其中 LTP 为 0，Netperf 为 22.5517095635，iPerf 为 16。该回执未附提交 SHA，暂不能绑定到本地合并或当前代码。**
 原PR #3已在P2基线上修复并合入`xv6-test`，交付提交`aa26609`。
 此前NET1完整平台：libctest800/868、68个真实FAIL保留；iozone四组合各7项输出完成、1项原向量模式不支持；
 相对已验收NET0快照，1252个原身份及1544个原评分断言均零回退、8增益。每项原5秒预算保持，未拼接窄测成绩。
@@ -1050,3 +1050,58 @@ musl真实调用103尚未实现，glibc安装alarm handler返回EINVAL；LA musl
 2026-11-19 的 RISC-V 快照在 GCC、Clang MO 关闭和 Clang MO 开启三种配置下通过单核与四核回归。
 Clang 的两种配置各通过 64/64 项 basic。开启 MO 后 LOAD 减少 4 KiB，文件组合负载与 Sstc 计时出现回退信号。
 默认构建仍使用 GCC。E79 按独立实验记录，最新官方成绩以对应平台快照为准。[实验输入与结果](../plans/llvm-mo-feasibility.md)
+
+**2026-11-27 LTP 全盘本地扫描（合并前源码快照，非官方计分）。** 运行 `SUBMISSION_QEMU_VOLUME=whu-qemu-9-2-1 LTP_CASE_TIMEOUT=120 PLUS_TIMEOUT=7200 scripts/docker-run-plus.sh both ltp-full`，按盘内清单顺序遍历两架构、两 libc 的 11,320 个普通文件。四组合均完整扫描；逐项超时由宿主结束 QEMU 并重启客体，共重启 46 次。每组合的扫描数、退出码、TPASS token 和严格通过数如下：
+
+| 组合 | 普通文件 | 退出码 0 | TPASS token | 严格通过 | 客体重启 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RISC-V musl | 2,820 | 62 | 126 | 13 | 14 |
+| RISC-V glibc | 2,840 | 68 | 142 | 16 | 16 |
+| LoongArch musl | 2,820 | 69 | 133 | 16 | 14 |
+| LoongArch glibc | 2,840 | 8 | 6 | 0 | 2 |
+| 合计 | 11,320 | 207 | 407 | 45 | 46 |
+
+严格通过表示至少有一条 TPASS、无 TFAIL/TBROK/TCONF/TWARN 且退出码为 0。官方脚本直接对普通文件无参数调用；其中包含辅助程序和要求参数的二进制。抽查 LoongArch glibc 的 `nfs_flock` 时，程序打印需要四个参数的用法并退出 2，因此不能把每个非零退出都解释为内核失败。退出码 0 数只与本地包装脚本的判据相近，不能换算成官方 LTP 分；当前线上 LTP 回执仍为 0。
+
+该全盘运行的源码归档 SHA-256 为 `30460a38e6ae4d74277ba32d2faf3f2c3655bc7ec22272f88ee78e5bd028d994`，基于合并前的 `dec08c5` 和当时未提交的 B runner 改动。随后合并的 `origin/xv6-test` 九个新提交未做全盘复测。合并后用相同 28 项 smoke 清单复测，证据 `logs/run/docker-plus-QBPxDgXj/`；四组合均为 202 个 TPASS token、21 个退出码 0、18 项严格通过，与合并前相同清单结果一致。全盘逐项记录见 `logs/run/docker-plus-MR1N9LTD/`。
+
+全盘日志中的“未实现 syscall”诊断按普通文件身份计数如下（全盘结果基于合并前快照）：
+
+| 组合 | 输出含 syscall 53 未实现的文件运行 | 输出含 syscall 54 未实现的文件运行 |
+| --- | ---: | ---: |
+| RISC-V musl | 1,169 | 71 |
+| RISC-V glibc | 1,179 | 63 |
+| LoongArch musl | 1,169 | 52 |
+| LoongArch glibc | 234 | 15 |
+
+这些是日志诊断命中数，不是独立有效测例数、失败数或可得分数；有些运行在初始化早期就中止，也有些 syscall 只是非致命探测。短回归确认 syscall 53/54 分别对应 LTP 初始化里 `chmod` / `chown` 的阻塞路径；实现公共接口后必须重跑清单并依据原断言重新计数。
+
+**2026-11-27 LTP 临时目录清理复核（本地运行器修正，非官方计分）。** `ltp-full` 在每个二进制前清理 `/tmp/LTP_*` 与 `/dev/shm/ltp_*`，并支持 `LTP_CASE_FILTER` 短范围复现。全盘基线 LoongArch musl 的 `linkat02` 因 `mkdtemp()` ENOSPC 无法建立测试目录；清理后四组合的 `linkat02`、`fallocate02` 均不再报 ENOSPC，而是在 LTP 建临时目录时被 `chown(...,-1,0)` syscall 54 ENOSYS 阻断；`chmod01`、`chown05` 在 `/dev/shm` chmod syscall 53 ENOSYS 阻断。记录：四组合 `logs/run/docker-plus-Vit3pswl/`，最终独立清理实现的 LoongArch 双 libc 复核 `logs/run/docker-plus-McBpu4I6/`。这是运行环境修正和 A 侧 syscall 缺口定位，不是测试通过。
+
+随后 LTP 单项、批处理和全盘 runner 都改为把辅助盘 p3 ext4 挂载到 `/tmp`，沿用 lmbench 已使用的可写临时卷。合并后 28 项批处理四组合仍为 404 TPASS token、36 项严格通过，与 p3 挂载前相同；记录 `logs/run/docker-plus-UciqoZ6Z/`。这说明挂载准备成功且没有回归，但当前清单没有新增通过。随后已在 p3 `/tmp` 环境完成合并后全盘扫描，见本节末尾记录；合并前分类不能作为合并后结果。清理循环与用例合并执行的实验在 `logs/run/docker-plus-cU4jGptH/` 超时，已经撤回，不用于结论。线上 LTP 回执仍为 0。
+
+**LTP `/dev/shm` 布局定向复核（2026-11-27，本地诊断）。** 曾将 `/dev/shm` 软链接到 p3 ext4 `/tmp`，双架构批处理没有新增通过，`getuid01` 仍在 syscall 53 `ENOSYS` 中止（`logs/run/docker-plus-1JjgeUWU/`）；由于 ext4 不等价于 tmpfs，软链接已撤回。正式布局下的双架构双 libc 四项复测（`linkat02,fallocate02,chmod01,chown05`）见 `logs/run/docker-plus-lsptcEHo/`：四组合均 TBROK，前两项因 chown syscall 54、后两项因 chmod syscall 53 返回 ENOSYS；没有新增 PASS。公共 syscall 接线属 A 待实现项，B 后端 host 专项通过不等于 guest 路径完成。线上 LTP 仍为 0。
+
+**2026-11-27 GitLab 合并后的 LTP 全盘扫描（完整，本地诊断）。** 2026-11-27 使用 `SUBMISSION_QEMU_VOLUME=whu-qemu-9-2-1 LTP_CASE_TIMEOUT=120 PLUS_TIMEOUT=7200 scripts/docker-run-plus.sh both ltp-full`。源码快照基于本地 merge commit `9381dd7`，含未提交 B 改动；`source.tar` SHA-256 为 `8f83b727f873010feaef90513cf6419e30ed17c301f22746ea93f4b72c9ca6de`。运行目录 `logs/run/docker-plus-0JHYtdaV/`。四组合完整执行 11,320 个普通文件，runner 最终返回 1，表示 LTP 用例失败，不是扫描中断。
+
+| 组合 | 文件 | 退出码 0 | TPASS token | 严格通过 | 客体重启 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RISC-V musl | 2,820 | 65 | 128 | 15 | 13 |
+| RISC-V glibc | 2,840 | 68 | 142 | 16 | 16 |
+| LoongArch musl | 2,820 | 72 | 134 | 18 | 14 |
+| LoongArch glibc | 2,840 | 68 | 141 | 16 | 16 |
+| 合计 | 11,320 | 273 | 545 | 65 | 59 |
+
+退出码 0 是本地包装脚本 PASS 判据代理；严格通过要求有 TPASS、无 TFAIL/TBROK/TCONF/TWARN 且退出码为 0。TPASS token 是测试断言数，不能直接折算为官方点数。全盘日志中 4,696 个普通文件运行报告 syscall 53 未实现，600 个报告 syscall 54 未实现；大量用例在主体开始前被阻断。线上最新 LTP 回执仍为 0，未绑定本轮源码 SHA。完整逐项结果见各架构的 `ltp-full/{musl,glibc}/`、`ltp-pass-counts.json` 和 `summary.json`。
+本轮源码快照基于本地 merge commit `9381dd7`，工作树包含未提交 B 改动，结果不能绑定到纯 Git commit。线上 LTP 回执仍为 0，尚无提交此源码快照后的官方成绩。
+
+| 组合 | 文件 | 退出码 0 | TPASS token | 严格通过 | 客体重启 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RISC-V musl | 2,820 | 65 | 128 | 15 | 13 |
+| RISC-V glibc | 2,840 | 68 | 142 | 16 | 16 |
+| LoongArch musl | 2,820 | 72 | 134 | 18 | 14 |
+| LoongArch glibc | 2,840 | 68 | 141 | 16 | 16 |
+| 合计 | 11,320 | 273 | 545 | 65 | 59 |
+
+退出码 0 是本地包装脚本 PASS 判据代理；严格通过要求有 TPASS、无 TFAIL/TBROK/TCONF/TWARN 且退出码为 0。TPASS token 是测试断言数，不能直接折算为官方点数。全盘日志中 4,696 个普通文件运行报告 syscall 53 未实现，600 个报告 syscall 54 未实现；大量用例在主体开始前被阻断。线上最新 LTP 回执仍为 0，未绑定本轮源码 SHA。完整逐项结果见各架构的 `ltp-full/{musl,glibc}/`、`ltp-pass-counts.json` 和 `summary.json`。
+本轮源码快照基于本地 merge commit `9381dd7`，工作树包含未提交 B 改动，扫描结果不能绑定到纯 Git commit。线上 LTP 回执仍为 0，尚无提交此源码快照后的官方成绩。

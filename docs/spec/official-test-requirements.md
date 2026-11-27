@@ -62,6 +62,8 @@ LTP 的普通文件包括测试和辅助程序，有的需要参数、设备或�
 直接当作有效测例数或通过率分母。两架构的目录计数相同，也不能推导两套 libc 的所有
 文件身份相同。项目已有的 `inventory-image-cases.sh` 只枚举部分套件，不能作为 12 组总体分母。
 
+**入口核对：** 该固定测试环境的独立 `scripts/ltp/ltp_testcode.sh` 会遍历这些普通文件；但 `source/scripts/test_all.sh` 第 23–24 行把打印提示和 `./ltp_testcode.sh` 调用都注释掉了。因此，若某个上层评测只启动 `test_all.sh`，LTP 组不会执行；若平台另行调用 LTP 入口，则仍按二进制返回码计分。当前本地仓库没有线上调度器日志，不能仅凭线上 0 分判断这两条路径中的哪一条发生。
+
 ## 2. 测试如何作用于内核，以及怎样安排优先级
 
 ### 2.1 一条测试命令要经过什么
@@ -392,10 +394,15 @@ mlockall 就将它列为这些命令的确定前提。
 其他 futex、IPC、namespace、proc/sys、压力与特殊文件系统项目应按各自源码 / 元数据
 建立清单，不能从目录总数直接推出“实现多少 syscall 就能全过”。
 
-**判定陷阱：** 当前 `ltp_testcode.sh` 在每个程序结束后无条件打印
-`FAIL LTP CASE <name> : <ret>`，所以不能 grep `FAIL` 统计失败数。应综合测试自身
-输出及状态：`TPASS`、`TFAIL`、`TBROK`、`TCONF`、`TWARN` 等；`TCONF` 表示条件不足，
-不能算 PASS；helper 或未执行主体也不能算 PASS。参考源码的返回标志还可能按位组合。
+**计分口径：** `ltp_testcode.sh` 对每个普通文件单独运行并保存 `$?`，随后无条件打印
+`FAIL LTP CASE <name> : <ret>`；这个固定前缀不能用于 grep 失败，实际观测量是每个二进制的退出码。
+测试源码的 `tst_exit()` 会把 `TFAIL`、`TBROK`、`TWARN`、`TCONF` 标志按位累积后作为退出码，
+所以即使串口有多个 `TPASS`，只要最终退出码非零，这个二进制仍不能记作 PASS。
+官方 testsuits 仓库维护者在 [issue #54](https://github.com/oscomp/testsuits-for-oskernel/issues/54)
+确认按每个测例的 PASS 统计。扩展 runner 因此同时记录 `TPASS` token（诊断用）和退出码为 0 的
+用例数（与本地包装脚本的 PASS 判据一致）；后者仍只是本地代理，不代替线上评分回执，也不能推导每项的官方权重。
+
+**当前 B 侧 smoke 清单：** `scripts/boot/ltp-cases.json` 固定所选 LTP 版本、`runtest/syscalls` 命令及用例前提，当前选 28 个二进制。`ltp` 为每个用例冷启动，`ltp-batch` 在每个架构/libc 的单个客体里顺序运行同一清单；双架构对照结果相同，差异和边界见状态表。最新 28 项双架构四组合运行目录为 `logs/run/docker-plus-wincghEk/`（单客体批处理，含逐项断言支撑与严格通过统计）。每架构有 21 个退出码为 0 的运行（musl 11、glibc 10），共 42 次；其中 `fork05` 虽退出 0，但只有 TINFO、没有结果行，故不能当作功能断言通过。`string01`、`sigaction01/02`、`kill12`、`connect01`、`listen01`、`send01`、`sendto01`、`set_robust_list01` 四组合均为零退出；musl `sysconf01` 也两架构零退出，glibc `sysconf01` 因 `_SC_CHILD_MAX` 的 TFAIL 非零退出。新增 `fdatasync02` 在四组合都产生两条 TPASS，但旧框架 signal 48 的 TWARN 令退出码为 4，不能记候选级通过。新增 `set_robust_list01` 四组合均为 2 TPASS，`sigaction01` 四组合各 4 TPASS；两者均退出码 0、无 TWARN。`recv01`、`recvfrom01` 四组合均报告 errno 语义失败，详见状态表。全批 404 个 TPASS token 是断言数；42 次零退出中，38 次至少有一个 TPASS，36 次满足本地严格通过分类（无 TFAIL/TBROK/TCONF/TWARN 且退出 0）。这些本地数不代替官方回执。扩展 runner 同时记录这两个指标；退出码计数只是和本地包装脚本一致的代理，不代替官方回执。`getuid01` 仍在公共 `fchmodat(53)` 处 TBROK；该测试通过创建 `/dev/shm` 避开 `tst_tmpdir/fchownat(54)`，但当前根文件系统 chmod 缺口仍在。`wait01` 因同一框架 IPC 初始化列为 deferred。`getpid01`/`getppid01` 还需要 `/proc/sys/kernel/pid_max`，`getgid01` 会查询 `nobody` 并调用 `setgid`；未纳入的 `get_robust_list01` 在检查跨进程权限前会调用当前未支持的 `setuid(1)`，已列为 deferred。此清单仅服务 B 侧本地候选复核，不改变正式提交入口。
 
 ## 7. 对照当前内核时要核对什么
 

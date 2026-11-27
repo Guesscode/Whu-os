@@ -838,6 +838,18 @@ whu_lwext4_chown(struct whu_lwext4_volume *volume, const char *path,
   if (error) return error;
   error = enter(volume);
   if (error) return error;
+  /* Linux chown uses (uid_t)-1 and (gid_t)-1 to leave an owner field
+   * unchanged. lwext4's ext4_owner_set() stores both arguments verbatim. */
+  if (uid == UINT32_MAX || gid == UINT32_MAX) {
+    uint32_t old_uid, old_gid;
+    error = whu_lwext4_to_linux_errno(ext4_owner_get(path, &old_uid, &old_gid));
+    if (error) {
+      leave(volume);
+      return error;
+    }
+    if (uid == UINT32_MAX) uid = old_uid;
+    if (gid == UINT32_MAX) gid = old_gid;
+  }
   error = whu_lwext4_to_linux_errno(ext4_owner_set(path, uid, gid));
   leave(volume);
   return error;

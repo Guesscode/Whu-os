@@ -198,6 +198,23 @@ whu_lwext4_volume_sync(struct whu_lwext4_volume *volume)
 }
 
 int
+whu_lwext4_volume_busy(struct whu_lwext4_volume *volume)
+{
+  int busy;
+  if (!volume || !volume->sleep_locks || !volume->sleep_locks->lock ||
+      !volume->sleep_locks->unlock)
+    return -22;
+  volume->sleep_locks->lock(volume->lock_context);
+  if (volume->state != WHU_LWEXT4_VOLUME_MOUNTED) {
+    volume->sleep_locks->unlock(volume->lock_context);
+    return -22;
+  }
+  busy = (volume->open_handles || volume->live_objects) ? 1 : 0;
+  volume->sleep_locks->unlock(volume->lock_context);
+  return busy;
+}
+
+int
 whu_lwext4_volume_unmount(struct whu_lwext4_volume *volume)
 {
   int error;

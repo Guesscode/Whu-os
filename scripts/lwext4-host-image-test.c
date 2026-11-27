@@ -17,6 +17,7 @@
 #include "kernel/lwext4/backend/fileops.h"
 #include "kernel/lwext4/backend/object.h"
 #include "kernel/lwext4/backend/namespace.h"
+#include "kernel/lwext4/backend/recursive_lock.h"
 #include "kernel/lwext4/backend/timestamp.h"
 #include "kernel/lwext4/backend/volume.h"
 
@@ -35,6 +36,8 @@ struct disk_context {
 
 static pthread_mutex_t mount_mutex;
 static pthread_once_t mount_mutex_once = PTHREAD_ONCE_INIT;
+static struct whu_lwext4_recursive_lock mount_recursive;
+static const struct whu_lwext4_sleep_lock_ops *mount_lock_ops;
 static int failures;
 static int rename_fault_mode;
 static int fail_next_unregister;
@@ -97,16 +100,31 @@ int whu_lwext4_test_rename_fault(const char *old_path, const char *new_path)
   return 0;
 }
 
+static uint64_t host_owner_cookie(void)
+{
+  return (uint64_t)(uintptr_t)pthread_self();
+}
+
+static void mount_lock_cb(void *context);
+static void mount_unlock_cb(void *context);
+
+static const struct whu_lwext4_sleep_lock_ops host_base_lock_ops = {
+  .lock = mount_lock_cb, .unlock = mount_unlock_cb
+};
+
 static void init_mount_mutex(void)
 {
-  pthread_mutexattr_t attr;
-  if (pthread_mutexattr_init(&attr) != 0 ||
-      pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE) != 0 ||
-      pthread_mutex_init(&mount_mutex, &attr) != 0) {
-    fprintf(stderr, "cannot initialize recursive mount mutex\n");
+  /* Intentionally non-recursive: the adapter must supply re-entry. */
+  if (pthread_mutex_init(&mount_mutex, 0) != 0) {
+    fprintf(stderr, "cannot initialize non-recursive mount mutex\n");
     abort();
   }
-  pthread_mutexattr_destroy(&attr);
+  if (whu_lwext4_recursive_lock_init(&mount_recursive, &host_base_lock_ops,
+                                       &mount_mutex, host_owner_cookie) != 0) {
+    fprintf(stderr, "cannot initialize recursive mount lock adapter\n");
+    abort();
+  }
+  mount_lock_ops = whu_lwext4_recursive_lock_ops();
 }
 
 void initlock(struct spinlock *lock, char *name)
@@ -219,10 +237,36 @@ int disk_flush(uint minor)
 { return minor == 7 && kernel_disk ? disk_sector_flush(kernel_disk) : -22; }
 
 static void mount_lock_cb(void *context)
-{ (void)pthread_once(&mount_mutex_once, init_mount_mutex); (void)pthread_mutex_lock(context); }
+{ (void)pthread_mutex_lock(context); }
 
 static void mount_unlock_cb(void *context)
 { (void)pthread_mutex_unlock(context); }
+
+static int nested_recursive_lock_test(void)
+{
+  const struct whu_lwext4_sleep_lock_ops *ops = mount_lock_ops;
+  if (!ops || whu_lwext4_recursive_lock_init(
+                  &mount_recursive, &host_base_lock_ops, &mount_mutex,
+                  host_owner_cookie) != 0)
+    return EIO;
+  ops->lock(&mount_recursive);
+  ops->lock(&mount_recursive);
+  if (mount_recursive.depth != 2 ||
+      mount_recursive.owner != host_owner_cookie()) {
+    ops->unlock(&mount_recursive);
+    ops->unlock(&mount_recursive);
+    return EIO;
+  }
+  ops->unlock(&mount_recursive);
+  if (mount_recursive.depth != 1) {
+    ops->unlock(&mount_recursive);
+    return EIO;
+  }
+  ops->unlock(&mount_recursive);
+  if (mount_recursive.depth != 0 || mount_recursive.owner != 0)
+    return EIO;
+  return 0;
+}
 
 static uint8_t pattern_byte(uint32_t seed, uint64_t offset)
 {
@@ -649,6 +693,18 @@ static int workload(struct whu_lwext4_volume *volume)
               (unsigned long long)file_stat.size,
               (unsigned long long)file_stat.blocks, file_stat.nlink,
               file_stat.valid); return EIO; }
+  if (whu_lwext4_chown(volume, "/whu/file-4m", UINT32_MAX, 1003) != 0 ||
+      whu_lwext4_stat_path(volume, "/whu/file-4m", &file_stat) != 0 ||
+      file_stat.uid != 1001 || file_stat.gid != 1003 ||
+      whu_lwext4_chown(volume, "/whu/file-4m", 1004, UINT32_MAX) != 0 ||
+      whu_lwext4_stat_path(volume, "/whu/file-4m", &file_stat) != 0 ||
+      file_stat.uid != 1004 || file_stat.gid != 1003 ||
+      whu_lwext4_chown(volume, "/whu/file-4m", UINT32_MAX, UINT32_MAX) != 0 ||
+      whu_lwext4_stat_path(volume, "/whu/file-4m", &file_stat) != 0 ||
+      file_stat.uid != 1004 || file_stat.gid != 1003 ||
+      whu_lwext4_chown(volume, "/whu/file-4m", 1001, 1002) != 0)
+    { fprintf(stderr, "chown -1 sentinel did not preserve owner field\n");
+      return EIO; }
   if (whu_lwext4_set_times(volume, "/whu/file-4m",
                            1, 1000000000U, 2, 0, 3, 0) != -22 ||
       whu_lwext4_set_times(volume, "/whu/file-4m",
@@ -1500,8 +1556,7 @@ static int short_read_and_object_key(struct whu_lwext4_volume *volume)
 /* Imitate a process that died after committing a hidden keep-alive name.
  * The public API refuses these names, so the setup uses the upstream rename
  * calls directly. The next mount must delete both the file and the directory. */
-static int recover_stale_orphans(struct whu_lwext4_volume *volume,
-                                 const struct whu_lwext4_sleep_lock_ops *locks)
+static int recover_stale_orphans(struct whu_lwext4_volume *volume)
 {
   uint32_t inode, mode;
   int error;
@@ -1517,7 +1572,7 @@ static int recover_stale_orphans(struct whu_lwext4_volume *volume,
       whu_lwext4_volume_unmount(volume) != 0)
     return EIO;
   error = whu_lwext4_volume_mount_disk(volume, 7, "hostdisk", "/whu/",
-                                       locks, &mount_mutex);
+                                       mount_lock_ops, &mount_recursive);
   if (error) return error;
   if (raw_internal_entries_exist("/whu/") ||
       whu_lwext4_lookup(volume, "/whu/kept", &inode, &mode) != 0 ||
@@ -1530,9 +1585,6 @@ static int recover_stale_orphans(struct whu_lwext4_volume *volume,
 
 int main(int argc, char **argv)
 {
-  const struct whu_lwext4_sleep_lock_ops lock_ops = {
-    .lock = mount_lock_cb, .unlock = mount_unlock_cb
-  };
   struct whu_lwext4_volume volume = {0};
   struct whu_lwext4_open *busy_open = 0;
   struct disk_context disk;
@@ -1554,6 +1606,8 @@ int main(int argc, char **argv)
     return 2;
   }
   (void)pthread_once(&mount_mutex_once, init_mount_mutex);
+  check(nested_recursive_lock_test() == 0,
+        "non-recursive mutex nests through recursive_lock adapter");
   disk.fd = open(image_path, O_RDWR);
   if (disk.fd < 0 || fstat(disk.fd, &st) != 0) return 2;
   disk.bytes = (uint64_t)st.st_size;
@@ -1567,11 +1621,11 @@ int main(int argc, char **argv)
         "ext4 timestamp epoch and nanosecond decoding");
 
   error = whu_lwext4_volume_mount_disk(&volume, 7, "hostdisk", "/whu/",
-                                        &lock_ops, &mount_mutex);
+                                        mount_lock_ops, &mount_recursive);
   if (error) fprintf(stderr, "volume_mount_disk returned %d\n", error);
   check(error == 0, "mount admitted private image");
   if (!error && !check_time_fixture && !check_time_reject) {
-    error = recover_stale_orphans(&volume, &lock_ops);
+    error = recover_stale_orphans(&volume);
     if (error) fprintf(stderr, "stale orphan recovery returned %d\n", error);
     check(error == 0, "stale orphan names are removed on the next mount");
   }
@@ -1594,6 +1648,8 @@ int main(int argc, char **argv)
     return failures ? 1 : 0;
   }
   if (!error) {
+    check(whu_lwext4_volume_busy(&volume) == 0,
+          "fresh mount reports not busy");
     error = workload(&volume);
     if (error) fprintf(stderr, "workload returned %d\n", error);
     check(error == 0, "create write rename link symlink readdir sync");
@@ -1604,10 +1660,14 @@ int main(int argc, char **argv)
                             &busy_open) == 0,
             "open handle acquired before busy-unmount check");
       if (busy_open) {
+        check(whu_lwext4_volume_busy(&volume) == 1,
+              "volume_busy reports open handle");
         check(whu_lwext4_volume_unmount(&volume) == -16,
               "volume unmount refuses live open handle");
         check(whu_lwext4_open_put(busy_open) == 0,
               "live open handle released");
+        check(whu_lwext4_volume_busy(&volume) == 0,
+              "volume_busy clears after last open put");
       }
       fail_next_unregister = 1;
       error = whu_lwext4_volume_unmount(&volume);
@@ -1618,7 +1678,7 @@ int main(int argc, char **argv)
                 volume.state == WHU_LWEXT4_VOLUME_EMPTY,
             "retry unregister releases the volume registration");
       check(whu_lwext4_volume_mount_disk(&volume, 7, "hostdisk", "/whu/",
-          &lock_ops, &mount_mutex) == 0,
+          mount_lock_ops, &mount_recursive) == 0,
           "remount same image");
       check(verify_after_remount(&volume) == 0,
             "verify contents after close and remount");
