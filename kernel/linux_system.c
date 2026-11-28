@@ -605,8 +605,16 @@ sys_linux_prlimit64(void)
   struct proc *p = myproc();
   // Self-only: no cross-task credential/capability model. Stack limits belong
   // to the process group; they affect subsequent exec, not existing mappings.
-  if ((pid && pid != proc_tgid(p)) || (resource != 3 && resource != 7)) return -95;
+  if (pid && pid != proc_tgid(p)) return -95;
   struct linux_rlimit64 limit;
+  if (resource==2) {
+    // There is no user-configured RLIMIT_DATA. The region and RAM bounds
+    // in the VM implementation remain independent allocation limits.
+    if (newaddr) return -95;
+    limit=(struct linux_rlimit64){~0UL,~0UL};
+    return oldaddr && copyout(p->mm->root,p->mm->sz,oldaddr,(char *)&limit,sizeof(limit))<0 ? -14 : 0;
+  }
+  if (resource!=3 && resource!=7) return -95;
   if(resource==3) {
     struct linux_rlimit64 next;
     if(newaddr && copyin(p->mm->root,p->mm->sz,(char *)&next,newaddr,sizeof(next))<0)return -14;
