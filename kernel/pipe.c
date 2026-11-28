@@ -116,6 +116,14 @@ pipevector(struct pipe *pi, struct file_iovec **pages, int count, int total,
     struct file_iovec *v = file_iov_at(pages, index);
     uint64 len = v->len < (uint)(total - done) ? v->len : total - done;
     if (!position && v->base > ~0UL - len) { error = -14; break; }
+    uint64 available = v->len - position;
+    uint chunk = total - done;
+    if (chunk > available) chunk = available;
+    uint64 addr = v->base + position;
+    uint page_left = PGSIZE - (addr % PGSIZE);
+    if (chunk > page_left) chunk = page_left;
+    uint ring_offset;
+    uint occupied = pi->nwrite - pi->nread;
 
     if (writing) {
       if (!pi->readopen) { broken = 1; error = -32; break; }
@@ -124,7 +132,7 @@ pipevector(struct pipe *pi, struct file_iovec **pages, int count, int total,
         error = -LINUX_ERESTARTSYS;
         break;
       }
-      uint free = PIPESIZE - (pi->nwrite - pi->nread);
+      uint free = PIPESIZE - occupied;
       // A small write (including all its iovecs) waits for room for the whole
       // request, then copies without releasing the pipe lock. Large writes
       // may return a prefix or sleep between chunks, as before.
@@ -141,12 +149,8 @@ pipevector(struct pipe *pi, struct file_iovec **pages, int count, int total,
         acquire(&pi->lock);
         continue;
       }
-      char ch;
-      if (copyin(pr->mm->root, pr->mm->sz, &ch, v->base + position, 1) < 0) {
-        error = -14;
-        break;
-      }
-      pi->data[pi->nwrite++ % PIPESIZE] = ch;
+      if (chunk > free) chunk = free;
+      ring_offset = pi->nwrite % PIPESIZE;
     } else {
       if (pi->nread == pi->nwrite) {
         if (done || !pi->writeopen) break;
@@ -161,15 +165,21 @@ pipevector(struct pipe *pi, struct file_iovec **pages, int count, int total,
         acquire(&pi->lock);
         continue;
       }
-      char ch = pi->data[pi->nread % PIPESIZE];
-      if (copyout(pr->mm->root, pr->mm->sz, v->base + position, &ch, 1) < 0) {
-        error = -14;
-        break;
-      }
-      pi->nread++;
+      if (chunk > occupied) chunk = occupied;
+      ring_offset = pi->nread % PIPESIZE;
     }
-    done++;
-    position++;
+
+    // A chunk stays within one iovec, one user page and one ring span.
+    // A fault on a later page therefore preserves the transferred prefix.
+    if (chunk > PIPESIZE - ring_offset) chunk = PIPESIZE - ring_offset;
+    char *span = pi->data + ring_offset;
+    int rc = writing ? copyin(pr->mm->root, pr->mm->sz, span, addr, chunk)
+                     : copyout(pr->mm->root, pr->mm->sz, addr, span, chunk);
+    if (rc < 0) { error = -14; break; }
+    if (writing) pi->nwrite += chunk;
+    else pi->nread += chunk;
+    done += chunk;
+    position += chunk;
   }
   // Even an interrupted/partial operation must publish its progress to peers.
   if (done) wakeup(writing ? &pi->nread : &pi->nwrite);
