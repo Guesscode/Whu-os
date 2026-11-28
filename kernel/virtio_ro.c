@@ -10,6 +10,7 @@
 #include "platform/virtio_transport.h"
 #include "boot/boot.h"
 #include "irq.h"
+#include "page.h"
 
 // 独立于 xv6 原生盘：单队列、单请求，只提交读请求；不依赖设备宣告 RO。
 #define RO_SECTOR_SIZE           512U
@@ -32,7 +33,9 @@ static struct {
 
 // Bounded read-through cache for this permanently read-only disk.
 // ro.lock serializes lookup, page allocation, fill, and publication.
-#define RO_CACHE_BLOCKS 64
+#define RO_CACHE_WAYS 8
+#define RO_CACHE_SETS 128
+#define RO_CACHE_BLOCKS (RO_CACHE_WAYS * RO_CACHE_SETS)
 struct ro_cache_entry {
   char *data;
   uint64 block, touched;
@@ -40,6 +43,9 @@ struct ro_cache_entry {
 };
 static struct ro_cache_entry ro_cache[RO_CACHE_BLOCKS];
 static uint64 ro_cache_clock;
+// Retain the original 64-page floor on small guests. Larger guests can
+// use at most 1/128 of managed pages, capped at 4 MiB.
+static uint ro_cache_sets = 64 / RO_CACHE_WAYS;
 static uint ro_cached_pages;
 
 uint
@@ -67,6 +73,11 @@ virtio_ro_init(void)
   initsleeplock(&ro.lock,"virtio_ro");
   if(vt_open(&ro.transport,VT_TEST_DISK,1))return;
   ro.present = 1;
+  struct page_stats memory;
+  page_get_stats(&memory);
+  while (ro_cache_sets < RO_CACHE_SETS &&
+         2 * ro_cache_sets * RO_CACHE_WAYS * 128 <= memory.managed_pages)
+    ro_cache_sets *= 2;
   memset(ro_queue,0,sizeof(ro_queue));
   ro.desc=(void *)ro_queue;
   ro.avail=(void *)(ro_queue+NUM*sizeof(struct virtq_desc));
@@ -175,7 +186,8 @@ static int
 ro_cache_block(uint64 block, char **data)
 {
   struct ro_cache_entry *victim = 0;
-  for (uint i = 0; i < RO_CACHE_BLOCKS; i++) {
+  uint first = (block & (ro_cache_sets - 1)) * RO_CACHE_WAYS;
+  for (uint i = first; i < first + RO_CACHE_WAYS; i++) {
     struct ro_cache_entry *entry = &ro_cache[i];
     if (entry->valid && entry->block == block) {
       entry->touched = ++ro_cache_clock;
