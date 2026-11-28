@@ -1,5 +1,6 @@
 // Real guest coverage for the writable auxiliary partition, on a private disk.
 #include "syscall_arch.h"
+#include "kernel/syscall.h"
 typedef unsigned long word;
 #define PAGE 4096UL
 #define POINT "/rwtest"
@@ -51,6 +52,260 @@ static unsigned char pattern(word at){return (at*13+7)&255;}
 static struct space64 space(long fd)
 {struct space64 s;CHECK(call(44,fd,(word)&s,0,0,0,0)==0);return s;}
 static void statfile(long fd,struct stat64 *s){CHECK(call(80,fd,(word)s,0,0,0,0)==0);}
+
+static long setmask(word mask)
+{
+  return call(LINUX_SYS_umask, mask, 0, 0, 0, 0, 0);
+}
+
+static void mask_mode(const char *path, unsigned expected)
+{
+  struct stat64 st;
+  EXPECT(call(LINUX_SYS_newfstatat,-100,(word)path,(word)&st,0x100,0,0),0);
+  EXPECT(st.mode,expected);
+}
+
+static void mask_creation(void)
+{
+  const char *file=POINT "/file", *dir=POINT "/dir", *link=POINT "/link";
+  EXPECT(setmask(0027),0022);
+  long fd=openfile(file,0xc2);
+  CHECK(fd>=0);
+  closefile(fd);
+  EXPECT(call(LINUX_SYS_mkdirat,-100,(word)dir,0777,0,0,0),0);
+  mask_mode(file,0100640);
+  mask_mode(dir,0040750);
+  EXPECT(setmask(~0UL),0027);
+  fd=openfile(file,0x42); // O_CREAT on an existing inode retains its mode.
+  CHECK(fd>=0);
+  closefile(fd);
+  mask_mode(file,0100640);
+  EXPECT(openfile(file,0xc2),-17);
+  EXPECT(makelink("file",link),0);
+  mask_mode(link,0120777);
+  EXPECT(removefile(file,0),0);
+  fd=openfile(file,0xc2);
+  CHECK(fd>=0);
+  closefile(fd);
+  mask_mode(file,0100000);
+  EXPECT(removefile(link,0),0);
+  EXPECT(removefile(file,0),0);
+  EXPECT(removefile(dir,1),0);
+  EXPECT(setmask(0022),0777);
+}
+
+static void mask_inheritance(int share)
+{
+  EXPECT(setmask(0063),0022);
+  long pid=call(LINUX_SYS_clone,17|(share?0x200:0),0,0,0,0,0);
+  CHECK(pid>=0);
+  if(!pid){
+    EXPECT(setmask(0077),0063);
+    char *args[]={"/linux_ext4test","umask-exec",0},*env[]={0};
+    call(LINUX_SYS_execve,(word)args[0],(word)args,(word)env,0,0,0);
+    quit(127);
+  }
+  int status=-1;
+  EXPECT(call(LINUX_SYS_wait4,pid,(word)&status,0,0,0,0),pid);
+  EXPECT(status,0);
+  EXPECT(setmask(0022),share?0077:0063);
+}
+
+static void umask_tests(void)
+{
+  EXPECT(setmask(0022),0022);
+  mask_inheritance(0);
+  mask_inheritance(1);
+  EXPECT(call(LINUX_SYS_mkdirat,-100,(word)POINT,0700,0,0,0),0);
+  mask_creation();
+  EXPECT(mount(),0);
+  mask_creation();
+  EXPECT(unmount(),0);
+  EXPECT(removefile(POINT,1),0);
+  print("linux_ext4test: PASS umask native p3 fork CLONE_FS exec\n");
+}
+#define OWNER_UID 0xfedcba98U
+#define OWNER_GID 0x87654321U
+#define OWNER_NOFOLLOW 0x100
+#define OWNER_EMPTY 0x1000
+
+static long owner_change(long dir, const char *name, unsigned uid, unsigned gid, int flags)
+{
+  return call(LINUX_SYS_fchownat, dir, (word)name, uid, gid, flags, 0);
+}
+
+static void owner_check(long dir, const char *name, int flags, unsigned uid, unsigned gid)
+{
+  struct stat64 st;
+  struct {
+    unsigned mask, blksize;
+    word attributes;
+    unsigned nlink, uid, gid;
+    unsigned char rest[228];
+  } sx;
+  _Static_assert(sizeof(sx)==256, "Linux statx layout");
+  EXPECT(call(LINUX_SYS_newfstatat, dir, (word)name, (word)&st, flags, 0, 0), 0);
+  EXPECT(st.uid, uid);
+  EXPECT(st.gid, gid);
+  EXPECT(call(LINUX_SYS_statx, dir, (word)name, flags, 0x18, (word)&sx, 0), 0);
+  EXPECT(sx.mask & 0x18, 0x18);
+  EXPECT(sx.uid, uid);
+  EXPECT(sx.gid, gid);
+  if(flags & OWNER_EMPTY){
+    statfile(dir, &st);
+    EXPECT(st.uid, uid);
+    EXPECT(st.gid, gid);
+  }
+}
+
+static long change_mode(long dir, const char *name, word mode)
+{
+  // asm-generic syscall 53 has three arguments. A caller's unused a3 is arbitrary.
+  return call(LINUX_SYS_fchmodat, dir, (word)name, mode, 0xbad0100, 0, 0);
+}
+
+static void owner_mode(long dir, const char *name, int flags, unsigned expected)
+{
+  struct stat64 st;
+  EXPECT(call(LINUX_SYS_newfstatat, dir, (word)name, (word)&st, flags, 0, 0), 0);
+  EXPECT(st.mode, expected);
+}
+
+static void mode_namespace(long dir, long fd)
+{
+  struct stat64 before, after;
+  statfile(fd, &before);
+  long delay[2]={0, 30000000};
+  EXPECT(call(LINUX_SYS_nanosleep, (word)delay, 0, 0, 0, 0, 0), 0);
+  EXPECT(setmask(0777), 0022);
+  // File-type bits above the low twelve are ignored. The symlink stays 0777.
+  EXPECT(change_mode(dir, "owner.link", 0040000 | 07751), 0);
+  EXPECT(setmask(0022), 0777);
+  owner_mode(dir, "owned", 0, 0107751);
+  owner_mode(dir, "owner.link", OWNER_NOFOLLOW, 0120777);
+  owner_check(fd, "", OWNER_EMPTY, OWNER_UID, OWNER_GID);
+  statfile(fd, &after);
+  EXPECT(before.mtime, after.mtime);
+  EXPECT(before.mtime_ns, after.mtime_ns);
+  CHECK(after.ctime>before.ctime ||
+        (after.ctime==before.ctime && after.ctime_ns>before.ctime_ns));
+  // Ownership changes clear setuid and executable setgid, retaining sticky.
+  EXPECT(owner_change(fd, "", -1, OWNER_GID, OWNER_EMPTY), 0);
+  owner_mode(dir, "owned", 0, 0101751);
+  EXPECT(change_mode(dir, "owned", 06640), 0);
+  EXPECT(owner_change(dir, "owned", OWNER_UID, -1, 0), 0);
+  owner_mode(dir, "owned", 0, 0102640); // non-group-executable setgid survives.
+
+  EXPECT(call(LINUX_SYS_mkdirat, dir, (word)"mode.dir", 0700, 0, 0, 0), 0);
+  EXPECT(change_mode(dir, "mode.dir", 06771), 0);
+  EXPECT(owner_change(dir, "mode.dir", 123456, OWNER_GID, 0), 0);
+  owner_mode(dir, "mode.dir", 0, 0046771);
+  EXPECT(call(LINUX_SYS_unlinkat, dir, (word)"mode.dir", 0x200, 0, 0, 0), 0);
+  EXPECT(change_mode(-1, "owned", 0700), -9);
+  EXPECT(change_mode(fd, "child", 0700), -20);
+  EXPECT(change_mode(dir, "missing.mode", 0700), -2);
+  EXPECT(change_mode(dir, "", 0700), -2);
+  EXPECT(change_mode(dir, (char *)TOP, 0700), -14);
+  EXPECT(call(LINUX_SYS_symlinkat, (word)"missing.mode", dir, (word)"dangling.mode", 0, 0, 0), 0);
+  EXPECT(change_mode(dir, "dangling.mode", 0700), -2);
+  EXPECT(call(LINUX_SYS_unlinkat, dir, (word)"dangling.mode", 0, 0, 0, 0), 0);
+}
+
+static void owner_namespace(long dir)
+{
+  long fd=call(LINUX_SYS_openat, dir, (word)"owned", 0xc2, 0600, 0, 0);
+  CHECK(fd>=0);
+  EXPECT(owner_change(dir, "owned", OWNER_UID, OWNER_GID, 0), 0);
+  owner_check(dir, "owned", 0, OWNER_UID, OWNER_GID);
+  owner_check(fd, "", OWNER_EMPTY, OWNER_UID, OWNER_GID);
+  EXPECT(call(LINUX_SYS_symlinkat, (word)"owned", dir, (word)"owner.link", 0, 0, 0), 0);
+  mode_namespace(dir, fd);
+  EXPECT(owner_change(dir, "owner.link", 67890, 123456, OWNER_NOFOLLOW), 0);
+  owner_check(dir, "owner.link", OWNER_NOFOLLOW, 67890, 123456);
+  EXPECT(owner_change(dir, "owner.link", -1, 123457, 0), 0);
+  owner_check(fd, "", OWNER_EMPTY, OWNER_UID, 123457);
+  EXPECT(owner_change(dir, "owned", 87654, -1, 0), 0);
+  EXPECT(owner_change(dir, "owned", -1, -1, 0), 0);
+  owner_check(dir, "owner.link", 0, 87654, 123457);
+  owner_check(dir, "owner.link", OWNER_NOFOLLOW, 67890, 123456);
+
+  EXPECT(call(LINUX_SYS_renameat, dir, (word)"owned", dir, (word)"owner.renamed", 0, 0), 0);
+  EXPECT(owner_change(dir, "owner.link", 1, 1, 0), -2);
+  EXPECT(owner_change(dir, "owner.link", -1, 654321, OWNER_NOFOLLOW), 0);
+  owner_check(dir, "owner.link", OWNER_NOFOLLOW, 67890, 654321);
+  long replacement=call(LINUX_SYS_openat, dir, (word)"owned", 0xc2, 0600, 0, 0);
+  CHECK(replacement>=0);
+  EXPECT(owner_change(fd, "", OWNER_UID, -1, OWNER_EMPTY), 0);
+  owner_check(dir, "owner.renamed", 0, OWNER_UID, 123457);
+  EXPECT(call(LINUX_SYS_unlinkat, dir, (word)"owner.renamed", 0, 0, 0, 0), 0);
+  EXPECT(owner_change(fd, "", -1, OWNER_GID, OWNER_EMPTY), 0);
+  owner_check(fd, "", OWNER_EMPTY, OWNER_UID, OWNER_GID);
+  owner_check(replacement, "", OWNER_EMPTY, 0, 0);
+  EXPECT(owner_change(dir, "owner.renamed", 1, 1, 0), -2);
+  EXPECT(owner_change(dir, "owned", 1, 1, 0x4000), -22);
+  EXPECT(owner_change(fd, "", 1, 1, 0), -2);
+  EXPECT(owner_change(-1, "", 1, 1, OWNER_EMPTY), -9);
+  EXPECT(owner_change(replacement, "child", 1, 1, 0), -20);
+  EXPECT(owner_change(dir, (char *)TOP, 1, 1, 0), -14);
+  owner_check(dir, "owned", 0, 0, 0);
+  closefile(replacement);
+  closefile(fd);
+  EXPECT(call(LINUX_SYS_unlinkat, dir, (word)"owner.link", 0, 0, 0, 0), 0);
+  EXPECT(call(LINUX_SYS_unlinkat, dir, (word)"owned", 0, 0, 0, 0), 0);
+}
+
+static void owner_filesystem(int writing)
+{
+  long dir=openfile(POINT, 0x10000);
+  CHECK(dir>=0);
+  if(writing){
+    owner_namespace(dir);
+    long fd=call(LINUX_SYS_openat, dir, (word)"owner.keep", 0xc2, 0600, 0, 0);
+    CHECK(fd>=0);
+    EXPECT(owner_change(fd, "", OWNER_UID, OWNER_GID, OWNER_EMPTY), 0);
+    owner_check(fd, "", OWNER_EMPTY, OWNER_UID, OWNER_GID);
+    closefile(fd);
+  }
+  if(writing) EXPECT(change_mode(dir, "owner.keep", 06754), 0);
+  owner_mode(dir, "owner.keep", 0, 0106754);
+  owner_check(dir, "owner.keep", 0, OWNER_UID, OWNER_GID);
+  if(!writing)
+    EXPECT(call(LINUX_SYS_unlinkat, dir, (word)"owner.keep", 0, 0, 0, 0), 0);
+  closefile(dir);
+}
+
+static void owner_tests(int writing)
+{
+  long old=openfile("/legacyowner", 0);
+  CHECK(old>=0);
+  if(writing){
+    // This executable and data inode were packed by the previous native v3 mkfs.
+    owner_check(old, "", OWNER_EMPTY, 0, 0);
+    EXPECT(owner_change(-100, "/legacyowner", OWNER_UID, OWNER_GID, 0), 0);
+    EXPECT(call(LINUX_SYS_mkdirat, -100, (word)POINT, 0700, 0, 0, 0), 0);
+    long ro=openfile("/musl/date.lua", 0);
+    CHECK(ro>=0);
+    EXPECT(change_mode(-100, "/musl/date.lua", 0600), -30);
+    EXPECT(owner_change(-100, "/musl/date.lua", 1, 2, 0), -30);
+    EXPECT(owner_change(ro, "", 1, 2, OWNER_EMPTY), -30);
+    closefile(ro);
+  }
+  owner_check(old, "", OWNER_EMPTY, OWNER_UID, OWNER_GID);
+  closefile(old);
+  owner_filesystem(writing);
+  EXPECT(mount(), 0);
+  owner_filesystem(writing);
+  EXPECT(call(LINUX_SYS_sync, 0, 0, 0, 0, 0, 0), 0);
+  EXPECT(unmount(), 0);
+  if(!writing){
+    EXPECT(owner_change(-100, "/legacyowner", 0, 0, 0), 0);
+    EXPECT(removefile(POINT, 1), 0);
+  }
+  EXPECT(call(LINUX_SYS_sync, 0, 0, 0, 0, 0, 0), 0);
+  print(writing ? "linux_ext4test: PASS chown write native-v3 p3\n" :
+                  "linux_ext4test: PASS chown reboot native-v3 p3\n");
+}
+
 static void fill(word offset,word n){for(word i=0;i<n;i++)data[i]=pattern(offset+i);}
 static void verify(long fd,word offset,word n)
 {
@@ -134,6 +389,65 @@ static void namespace_tests(void)
   closefile(dir);closefile(fd);
   CHECK(removefile(POINT "/renamed/data",0)==0);
   CHECK(removefile(POINT "/renamed",1)==0);
+}
+static void removed_cwd(int shared)
+{
+  const char *dir=POINT "/oldcwd";
+  EXPECT(call(LINUX_SYS_mkdirat,-100,(word)dir,0700,0,0,0),0);
+  EXPECT(call(LINUX_SYS_chdir,(word)dir,0,0,0,0,0),0);
+  long pid=call(LINUX_SYS_clone,17|(shared?0x200:0),0,0,0,0,0);
+  CHECK(pid>=0);
+  if(!pid){
+    EXPECT(removefile(dir,1),0);
+    EXPECT(call(LINUX_SYS_mkdirat,-100,(word)dir,0700,0,0,0),0);
+    EXPECT(call(LINUX_SYS_getcwd,(word)buffer,sizeof(buffer),0,0,0,0),-2);
+    EXPECT(openfile("child",0xc2),-2);
+    quit(0);
+  }
+  int status=-1;
+  EXPECT(call(LINUX_SYS_wait4,pid,(word)&status,0,0,0,0),pid);
+  EXPECT(status,0);
+  EXPECT(call(LINUX_SYS_getcwd,(word)buffer,sizeof(buffer),0,0,0,0),-2);
+  EXPECT(openfile("parent",0xc2),-2);
+  EXPECT(openfile(POINT "/oldcwd/child",0),-2);
+  EXPECT(openfile(POINT "/oldcwd/parent",0),-2);
+  EXPECT(unmount(),-16);
+  EXPECT(call(LINUX_SYS_chdir,(word)"/",0,0,0,0,0),0);
+  EXPECT(removefile(dir,1),0);
+}
+
+static void cwd_rmdir_tests(void)
+{
+  const char *src=POINT "/src", *dst=POINT "/dst", *child=POINT "/dst/child";
+  EXPECT(call(LINUX_SYS_mkdirat,-100,(word)POINT,0700,0,0,0),0);
+  EXPECT(mount(),0);
+  EXPECT(removefile(POINT,1),-16);
+  removed_cwd(0);
+  removed_cwd(1);
+  EXPECT(call(LINUX_SYS_mkdirat,-100,(word)src,0700,0,0,0),0);
+  EXPECT(call(LINUX_SYS_mkdirat,-100,(word)dst,0700,0,0,0),0);
+  EXPECT(call(LINUX_SYS_chdir,(word)dst,0,0,0,0,0),0);
+  long fd=openfile(dst,0x10000);CHECK(fd>=0);
+  EXPECT(removefile(dst,1),-16);
+  EXPECT(call(LINUX_SYS_renameat,-100,(word)src,-100,(word)dst,0,0),0);
+  EXPECT(call(LINUX_SYS_getcwd,(word)buffer,sizeof(buffer),0,0,0,0),-2);
+  EXPECT(openfile("wrong",0xc2),-2);
+  EXPECT(call(LINUX_SYS_openat,fd,(word)"wrong",0xc2,0600,0,0),-2);
+  EXPECT(openfile(POINT "/dst/wrong",0),-2);
+  CHECK(call(LINUX_SYS_getdents64,fd,(word)buffer,sizeof(buffer),0,0,0)>0);
+  closefile(fd);
+  EXPECT(call(LINUX_SYS_chdir,(word)dst,0,0,0,0,0),0);
+  fd=openfile("child",0xc2);CHECK(fd>=0);closefile(fd);
+  EXPECT(removefile(dst,1),-39);
+  CHECK(call(LINUX_SYS_getcwd,(word)buffer,sizeof(buffer),0,0,0,0)>0 &&
+        same((char *)buffer,dst));
+  EXPECT(removefile(child,0),0);
+  EXPECT(call(LINUX_SYS_chdir,(word)"/",0,0,0,0,0),0);
+  EXPECT(removefile(dst,1),0);
+  EXPECT(call(LINUX_SYS_sync,0,0,0,0,0,0),0);
+  EXPECT(unmount(),0);
+  EXPECT(removefile(POINT,1),0);
+  print("linux_ext4test: PASS p3 cwd rmdir, replacement and mount lifetime\n");
 }
 static void writable_links(void)
 {
@@ -220,10 +534,109 @@ static void exhaustion(void)
   while((n=call(64,fd,(word)data,sizeof(data),0,0,0))>0){total+=n;CHECK(total<=before.blocks*before.bsize);}
   CHECK(n==-28 && total>5000000);
   CHECK(call(64,fd,(word)data,1,0,0,0)==-28);
+  // Only the existing last page can be overwritten on the full volume.
+  EXPECT(seek(fd,total-PAGE,0),(long)(total-PAGE));
+  data[0]^=0xff;
+  EXPECT(call(64,fd,(word)data,2*PAGE,0,0,0),PAGE);
+  EXPECT(seek(fd,0,1),(long)total);
+  EXPECT(call(64,fd,(word)data,PAGE,0,0,0),-28);
+  EXPECT(call(67,fd,(word)buffer,PAGE,total-PAGE,0,0),PAGE);
+  for(word i=0;i<PAGE;i++)CHECK(buffer[i]==data[i]);
+  print("linux_ext4test: full p3 write=4096/8192 retry=-28 prefix verified\n");
   struct space64 full=space(fd);CHECK(full.bfree<before.bfree);
   CHECK(call(46,fd,0,0,0,0,0)==0);
   struct space64 after=space(fd);CHECK(after.bfree==before.bfree);
   CHECK(seek(fd,0,0)==0 && call(64,fd,(word)"ok",2,0,0,0)==2);closefile(fd);CHECK(removefile(POINT "/fill",0)==0);
+}
+
+static void print_count(word value)
+{
+  char number[24];
+  char *p=number+sizeof(number);
+  *--p=0;
+  do{*--p='0'+value%10;value/=10;}while(value);
+  print(p);
+}
+
+static struct space64 fstime_space(const char *stage)
+{
+  long root=openfile(POINT,0x10000);
+  CHECK(root>=0);
+  struct space64 s=space(root);
+  closefile(root);
+  CHECK(s.type==0xef53 && s.bsize==PAGE);
+  print("fstime-resources: ");print(stage);
+  print(" blocks=");print_count(s.blocks);print(" free=");print_count(s.bfree);
+  print(" inodes=");print_count(s.files);print(" ifree=");print_count(s.ffree);
+  print("\n");
+  return s;
+}
+
+// fstime's -m counts KiB. Both files are relative to cwd, and the copy
+// workload can grow each to 2,000 full 4 KiB buffers before rewinding.
+#define FSTIME_BLOCKS 2000
+#define FSTIME_DIR POINT "/unixbench-u0"
+static void fstime_file(const char *path,unsigned tag,int writing)
+{
+  long fd=openfile(path,writing?0xc2:0);
+  CHECK(fd>=0);
+  struct space64 s=space(fd);
+  CHECK(s.type==0xef53 && s.bsize==PAGE);
+  for(unsigned block=0;block<FSTIME_BLOCKS;block++){
+    for(unsigned n=0;n<PAGE;n++)
+      data[n]=(unsigned char)((block>>8)+block*17+n*13+tag);
+    data[0]=(unsigned char)block;
+    data[1]=(unsigned char)(block>>8);
+    data[2]=(unsigned char)tag;
+    if(writing){
+      EXPECT(call(64,fd,(word)data,PAGE,0,0,0),PAGE);
+    }else{
+      EXPECT(call(63,fd,(word)buffer,PAGE,0,0,0),PAGE);
+      for(unsigned n=0;n<PAGE;n++)CHECK(buffer[n]==data[n]);
+    }
+  }
+  if(writing)EXPECT(call(82,fd,0,0,0,0,0),0);
+  else EXPECT(call(63,fd,(word)buffer,1,0,0,0),0);
+  struct stat64 st;
+  statfile(fd,&st);
+  CHECK(st.size==FSTIME_BLOCKS*PAGE);
+  closefile(fd);
+}
+
+static void fstime_resources(void)
+{
+  EXPECT(call(34,-100,(word)POINT,0700,0,0,0),0);
+  EXPECT(mount(),0);
+  struct space64 initial=fstime_space("before");
+  CHECK(initial.blocks==32768); // The private 128 MiB submission p3.
+  EXPECT(call(34,-100,(word)FSTIME_DIR,0700,0,0,0),0);
+  EXPECT(call(49,(word)FSTIME_DIR,0,0,0,0,0),0);
+  fstime_file("dummy0",0,1);
+  fstime_file("dummy1",101,1);
+  struct space64 peak=fstime_space("coexisting");
+  CHECK(initial.bfree>=peak.bfree+2*FSTIME_BLOCKS && initial.ffree==peak.ffree+3);
+  EXPECT(call(81,0,0,0,0,0,0),0);
+  EXPECT(call(49,(word)"/",0,0,0,0,0),0);
+  EXPECT(unmount(),0);
+  EXPECT(mount(),0);
+  EXPECT(call(49,(word)FSTIME_DIR,0,0,0,0,0),0);
+  fstime_file("dummy0",0,0);
+  fstime_file("dummy1",101,0);
+  print("fstime-resources: two 8192000-byte files verified after sync/remount\n");
+  exhaustion();
+  EXPECT(removefile("dummy0",0),0);
+  EXPECT(removefile("dummy1",0),0);
+  EXPECT(call(49,(word)"/",0,0,0,0,0),0);
+  EXPECT(removefile(FSTIME_DIR,1),0);
+  EXPECT(call(81,0,0,0,0,0,0),0);
+  EXPECT(unmount(),0);
+  EXPECT(mount(),0);
+  struct space64 final=fstime_space("clean");
+  CHECK(final.bfree==initial.bfree && final.ffree==initial.ffree);
+  EXPECT(openfile(FSTIME_DIR,0),-2);
+  EXPECT(unmount(),0);
+  EXPECT(removefile(POINT,1),0);
+  print("linux_ext4test: PASS fstime_resources\n");
 }
 static void exec_tests(void)
 {
@@ -390,6 +803,26 @@ static void shared_write_tests(void)
 }
 void entry(word *stack)
 {
+  if(stack[0]==2 && same((char*)stack[2],"cwd-rmdir")){
+    cwd_rmdir_tests();
+    quit(0);
+  }
+  if(stack[0]==2 && (same((char*)stack[2],"chown-write") || same((char*)stack[2],"chown-reboot"))){
+    owner_tests(same((char*)stack[2],"chown-write"));
+    quit(0);
+  }
+  if(stack[0]==2 && same((char*)stack[2],"umask-exec")){
+    EXPECT(setmask(0077),0077);
+    quit(0);
+  }
+  if(stack[0]==2 && same((char*)stack[2],"umask")){
+    umask_tests();
+    quit(0);
+  }
+  if(stack[0]==2 && same((char*)stack[2],"fstime_resources")){
+    fstime_resources();
+    quit(0);
+  }
   if(stack[0]==2 && same((char*)stack[2],"exec-pin")) {
     CHECK(openfile(POINT "/executable",2)==-26);
     long fd=openfile("/proc/self/exe",0);CHECK(fd>=0);
