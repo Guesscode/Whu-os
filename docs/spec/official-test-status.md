@@ -38,7 +38,9 @@
 
 线上对照使用 NET4 七套件候选，候选的本地 libctest 为 800/868、iperf 为 24/24。
 用户确认服务器与本地使用相同测试集；环境、源码绑定和原评分器仍需分别核对。
-**最新线上回执为 1309.029130934226 分。iperf 实际运行 24/24，线上计 16 分。**
+2026-11-25 的线上回执为 1309.029130934226 分，iperf 实际运行 24/24，线上计 16 分。
+2026-11-28 的最新截图显示平台总分为 **1560.829862900718**，LTP 原始明细合计 **1546 分**。
+分组结果、折算和源码绑定边界见[最新 LTP 候选回执](#ltp-online-20261128)。
 原PR #3已在P2基线上修复并合入`xv6-test`，交付提交`aa26609`。
 此前NET1完整平台：libctest800/868、68个真实FAIL保留；iozone四组合各7项输出完成、1项原向量模式不支持；
 相对已验收NET0快照，1252个原身份及1544个原评分断言均零回退、8增益。每项原5秒预算保持，未拼接窄测成绩。
@@ -111,6 +113,7 @@ RV=RISC-V，LA=LoongArch。每个组合为一架构×一libc，各套件单位�
 | iperf、netperf / 默认联合入口 | 6/6、5/5 | 6/6、5/5 | 6/6、5/5 | 6/6、5/5 | 已复核四组合真实输出、退出与回收。线上回执待取证。[阶段 1](#eight-suite-f40c781) · [组合候选](#integrated-eight-20261128) |
 | cyclictest / 4 场景和 hackbench | 单核候选的 4 场均有有效采样 | 同左 | 4 场均在调度参数查询时退出 1 | 4 场均有有效采样 | 原一秒启动间隔处于 worker 创建期，四组均已补充回收。[原启动间隔](#cyclictest-pid-cleanup-20261128) · [独立满员压力](#cyclictest-ready-pressure-20261128) |
 | LTP / 选定 14 个原程序 | 14 已运行，8 退出 0 且有 TPASS | 同左 | 同左 | 同左 | 共 520 TPASS、12 TWARN、12 TFAIL、8 TBROK。56 次均完成 p3 回收。[扩展选测](#ltp-selected-20261128) · [前期六项](#ltp-pgid-cwd) |
+| LTP / GitLab `cbbec0a` 的 169 项正式清单 | 402 分 | 405 分 | 408 分 | 389 分 | 四组各记录 169 个退出状态，按原 `Summary:` 本地重放累计 1604 分。[候选与线上分数](#ltp-online-20261128) |
 
 **2026-11-23 环境切换抽查（整合前历史）。** 内核 `2d69ea4` 在 QEMU 9.2.1 上用两张官方原盘启动（1 CPU、1 GiB）。RV、LA 各自的 musl、glibc 都执行了 lmbench 的第一条 `lat_syscall -P 1 null`，均退出 0，串口均缺少 `Simple syscall` 计时行。LTP 的 `getpid01` 在准备可写 `/tmp`、对应库路径及 musl 解释器后，四组合均在初始化时打印 `TBROK: chown(...) failed: ENOSYS (38)`，退出 2，用例主体尚未执行。公共 Linux `fchownat`（54）及其权限、属主语义接入后，需要用同一原盘复测。该抽查当时未定位 lmbench 缺计时原因，只抽查两个程序，整组记录及线上成绩沿用当时完整回执。串口和命令在 `testsuits/current/evidence/2026-11-23-kernel-2d69ea4/`，环境版本见[测试资源清单](test-inventory.md)。
 
@@ -180,7 +183,7 @@ iperf 的 24 场和 netperf 的 20 场均保留直接退出 0、真实输出、�
 根目录一致，六次只读文件系统检查均退出 0。每架构交接后至关机的 p3 字节散列相同。
 两份官方盘覆盖层的写入范围均为 0 字节。实际命令、各组和盘证据见同批的
 `reuse.json`、`comparison.json` 与 `overlay-evidence/p3-recovery.json`。本轮八套件线上回执待取证，
-iperf 线上 16 分和 RV glibc 动态超时仍绑定[七套件试测](#最新线上回执)。
+iperf 线上 16 分和 RV glibc 动态超时仍绑定[七套件试测](#seven-suite-online-20261125)。
 
 <a id="eight-suite-owner-mode"></a>
 
@@ -227,7 +230,7 @@ libctest 为 800/868，四组合静态、动态的 `setvbuf_unget` 全部在原 
 | LA glibc | 315 / 344 | 2.57 / 54.43 | 3760.84 / 3206.41 / 1208.24 |
 
 四组合均取得 iperf 六场、netperf 五场原输出。八套件线上回执待取证。
-线上的两类单路 TCP 零分和 RV glibc 动态超时仍绑定[11 月 25 日七套件回执](#最新线上回执)。
+线上的两类单路 TCP 零分和 RV glibc 动态超时仍绑定[11 月 25 日七套件回执](#seven-suite-online-20261125)。
 
 与属主及权限候选逐项比较，basic 128、BusyBox 220、Lua 36、libctest 868、libcbench 108、
 iozone 32、iperf 24 和 netperf 20 个原身份均无判定变化。1544 条参考断言重放仍为 1460 通过，
@@ -265,7 +268,7 @@ basic 128、BusyBox 220、Lua 36、libctest 868、libcbench 108、iozone 32、ip
 和各架构 `qemu-runtime.json`，专项与发布产物的对应关系见 `libctest-locale-release-4fsod55i/verification.json`。
 
 八套件尚无线上海试回执。线上两种单路 TCP 零分与 RV glibc 动态 `setvbuf_unget` 超时仍绑定
-11 月 25 日的七套件候选。[七套件回执](#最新线上回执) · [本轮源码与复现](../plans/team-validation-roadmap.md#eight-suite-locale-repro)
+11 月 25 日的七套件候选。[七套件回执](#seven-suite-online-20261125) · [本轮源码与复现](../plans/team-validation-roadmap.md#eight-suite-locale-repro)
 
 <a id="unixbench-u0-f40c781"></a>
 
@@ -1660,8 +1663,55 @@ S默认原生已重新通过，未延长官方libctest的5秒预算。完整LA�
 
 ## 最新线上回执
 
-本轮用户确认默认八套件暂无线上海试回执。下表为七套件的历史试测。
-待有八套件的试测版本或产物标识、原始串口和评分明细后，再核对两类单路 TCP 和 netperf 五场。
+<a id="ltp-online-20261128"></a>
+
+### 2026-11-28 LTP 候选的本地验收与线上回执
+
+比赛 GitLab 的 `ltp-169-submit-20261128` 候选为 `cbbec0a1b2f5384ce6bdc8ff6a94ca616dc3cd1a`。
+PR #19 记录其 416 个构建输入与候选提交一致。用同一对官方盘、规定比赛镜像和 QEMU 9.2.1 启动，
+四组各记录 169 个退出状态，两架构正常关机。最新线上截图提供四组分数，缺少平台构建 SHA、产物散列和原始串口。
+GitHub `xv6-test` 的默认八套件及显式 lmbench 联合轮仍待取得可绑定的独立线上回执。
+[PR #19 验收记录](https://github.com/sevailen/Whu-os/pull/19) · [比赛候选源码](https://gitlab.eduxiji.net/T2026104869912830/Whu-os/-/tree/cbbec0a1b2f5384ce6bdc8ff6a94ca616dc3cd1a)
+
+| LTP 明细 | RV musl | RV glibc | LA musl | LA glibc | 原始合计 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 32 项基线 | 103 | 103 | 103 | 103 | 412 |
+| 169 项本地候选 | 402 | 405 | 408 | 389 | 1604 |
+| 最新线上截图 | 401 | 391 | 407 | 347 | 1546 |
+
+本地两份清单重合的 32 项逐项得分一致，新增 137 项贡献 1192 分。两组 glibc 各两项超时，
+超时项计 0 分并回收。两组 musl 无超时。`linkat02` 四组因临时卷容量不足退出，得 0 分。
+本地与线上相差 58 个原始分，待原始串口确定具体用例。libctest 的线上范围为 RV musl 和 LA musl，
+LTP 的四个架构/libc 组合均参与计分。[原始调查与评分证据](../../LTP%20调查报告.md)
+
+| 最新线上截图 | RV musl | RV glibc | LA musl | LA glibc | 明细合计 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| basic | 102 | 102 | 102 | 102 | 408 |
+| BusyBox | 54 | 54 | 54 | 54 | 216 |
+| Lua | 9 | 9 | 9 | 9 | 36 |
+| libctest | 217 | — | 217 | — | 434 |
+| libcbench | 27.4325 | 29.5744 | 29.4274 | 32.9683 | 119.4027 |
+| iozone | 20 | 20 | 20 | 20 | 80 |
+| iperf | 4 | 4 | 4 | 4 | 16 |
+| netperf | 5.4260 | 5.4379 | 5.5804 | 5.7088 | 22.1531 |
+| lmbench | 0 | 0 | 0 | 0 | 0 |
+| cyclictest | 0 | 0 | 0 | 0 | 0 |
+| LTP | 401 | 391 | 407 | 347 | 1546 |
+
+官方聚合器 `d1bb3a3` 先将相同 libc 的双架构 LTP 原始分相加，再分别应用
+`500 × log10(1 + 9 × raw / 10000)`，其中 `raw` 限于 0 到 10000。glibc 的 738 分和 musl 的
+808 分合计折算为 229.274073500089，加上其他套件的 1331.555789400628，得到截图总分
+**1560.829862900718**。当日 08:30 回执的原始 412 分折算为 73.8649，平台总分为 1405.3819026244967。
+最新截图的 LTP 原始明细较该次回执增加 1134 分。[官方总分聚合代码](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/postwork.py#L221-L256)
+
+同日下午的较早回执为 430 分，四组 basic 各 102，两个 musl BusyBox 组各 11。公开评分器按
+`dmesg`、`du`、`expr` 截断本地串口时依次给出 10、11、12 分。重新构建的双架构短测均越过
+`du` 和 `expr`，BusyBox 四组各 54 分。较早回执缺少原始串口，实际中断位置待核实。
+[PR #19 回执说明](https://github.com/sevailen/Whu-os/pull/19)
+
+<a id="seven-suite-online-20261125"></a>
+
+### 2026-11-25 七套件试测
 
 2026-11-25 14:48–15:45 的 GitLab `whu-os` 七套件试测回执为 **1309.029130934226** 分。
 发布提交为 `ddf8622`。线上下载日志显示双架构 1 CPU/1 GiB、完整七套件和关机记录，

@@ -9,7 +9,9 @@
 - 当前源码的默认入口依次执行 basic、BusyBox、Lua、libctest、libcbench、iozone、iperf 和 netperf。
   组合候选已完成双架构默认入口的本地复验。四组合 iperf 共 24/24、netperf 共 20/20，
   1436 个原身份和 1544 条参考断言无新增回退。[本轮结果](../spec/official-test-status.md#integrated-eight-20261128)
-  八套件线上计分待取证。七套件候选的 iperf 线上实际运行 24/24、计 16 分。
+  11 月 28 日 LTP 候选的最新线上截图为 1560.829862900718 分，LTP 原始明细 1546 分，含 netperf 22.1531 分。
+  截图未附平台构建 SHA 或原始串口，当前 `xv6-test` 交付版本的联合线上回执仍待绑定。
+  七套件候选的 iperf 线上实际运行 24/24、计 16 分。[LTP 候选与线上回执](../spec/official-test-status.md#ltp-online-20261128)
   [网络接线和候选证据](loopback-network-public-integration.md#net4-default-network)
 - BusyBox 四组合的盘内第 23 条已在本地和七套件线上回执通过。旧评分器另列 `kill 10`，
   该清单与官方盘的版本差异已用原始串口重放定位。[评分修正与验证](../spec/official-test-status.md#busybox-kill-identity)
@@ -847,6 +849,10 @@ A 维护公共语义，B 维护文件后端与挂载资源。每批先证实前�
 `semget01`、UNIX socket、挂载设备准备和 `/proc/self/status` 的实际限制分类写入状态表。
 输入清单、各轮原启动、串口及首次阻塞见 `logs/run/roadmap-closeout-AXaVnyiy/ltp-results/` 和
 `ltp-verified.json`。[LTP 四组合原判定](../spec/official-test-status.md#ltp-selected-20261128)
+
+比赛 GitLab 的独立 `cbbec0a` 候选每组采用 169 项正式清单，双架构本地重放共 1604 原始分。
+PR #19 记录的最新线上截图为 1546 原始分，两组 glibc 和两组 musl 均有计分。
+[运行版本、原始分与折算](../spec/official-test-status.md#ltp-online-20261128)
 
 ## 4．量化优化与最终发布
 
