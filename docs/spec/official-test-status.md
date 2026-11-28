@@ -2,7 +2,7 @@
 
 > 2026-11-24：NET1公共网络接线完成规定验收，400项源的完整平台libctest为800/868；8个原socket身份新增通过，原身份和评分断言零回退。NET2原iperf仍保留启动竞态，见[网络计划](../plans/loopback-network-public-integration.md)。
 
-维护日期：2026-11-28（Asia/Shanghai）。最新本地组合候选的默认八套件已在双架构自然关机。
+维护日期：2026-11-29（Asia/Shanghai）。最新本地组合候选的默认八套件已在双架构自然关机。
 与只读缓存基线相比，1436 个原身份和 1544 条参考评分断言逐项无变化。[完整记录](#integrated-eight-20261128)
 此前 UTF-8 候选使 libctest 从 800/868 提高到 809/868，RV glibc 新增 4 项，LA glibc 新增 5 项。八套件线上回执待测。
 团队已确认线上 libctest 只计 RV musl 和 LA musl，本地各通过 217/217。RV glibc 和 LA glibc
@@ -933,6 +933,43 @@ p3 空闲块、inode 和目录恢复，完成同步和卸载。驱动和 QEMU �
 官方盘和辅助底图的散列前后一致。原串口、输入、退出和散列见 `rt-20261128-clone-slice-rv/`。
 [对照命令与范围](../plans/team-validation-roadmap.md#cyclictest-stage-3)
 
+<a id="cyclictest-rv-return-20261129"></a>
+
+**RV 满员原调用的只读跟踪（2026-11-29）。** 复用 11 月 28 日的单核候选内核、监督器和同一辅助底图，
+在 QEMU 9.2.1 启用只读 syscall 插件。两组无压力 P1/P8 和满员 P1 有完整采样且退出 0，
+两组满员 P8 超时并以原始 wait 状态 9 回收。八次 `clone` 在两个主线程上均返回成功，
+单次从系统调用进入到返回约 1–2 毫秒。下列耗时是含睡眠、再次派发和跟踪开销的墙钟时间。
+
+| 满员 P8 | 线程创建 | 退出前的观测 |
+| --- | --- | --- |
+| RV musl | 从主线程首个可见调用计，第八次 `clone` 在 15.46 秒返回 | 最后一条完整的 `nanosleep` 用时 3.450 秒。原统计尚未出现 |
+| RV glibc | 从主线程首个可见调用计，第八次 `clone` 在 7.27 秒返回 | 连续两次 `clock_nanosleep` 用时 2.017、3.883 秒。随后串口 `write` 用时 8.048 秒，仅返回 175 字节并留下两条完整统计 |
+
+两组 hackbench 经原 SIGINT 退出 0，400 个 worker 分别全部回收。p3 恢复至 30711 个空闲块、
+32757 个空闲 inode 及原目录，成功同步和卸载。QEMU 259.514 秒自然关机，双盘底图散列前后一致。
+原始跟踪、盘散列及 QEMU 命令见 `logs/run/rt-closeout-20261129/rt-20261129-rv-trace/`。
+
+**期限唤醒派发对照。** 同一 RV 专项源码上，期限到达的普通任务与同步块 I/O 已唤醒任务共享一次提前派发机会。
+原 FIFO 队列优先，普通派发恢复下一次机会，记账 tick 和观察窗沿用基线。两组无压力 P1/P8 和满员 P1 均退出 0，
+满员 P1 有 1000、999 个样本。两组满员 P8 均超时，wait 为 9，串口没有完整统计行。
+两组经 SIGINT 回收 400 个 worker，p3 恢复、同步并卸载。QEMU 226.216 秒自然关机，双盘底图散列保持。
+构建和运行记录见 `rt-20261129-rv-deadline-wake/` 及 `rt-20261129-rv-deadline-wake-verified.json`。
+
+**串口就绪对照。** 在期限唤醒候选上改为按 UART 的 LSR 发送就绪位决定何时阻塞，保留传输中断与原输出路径。
+两组无压力 P1/P8 均通过。musl 满员 P1 有 1000 个样本，退出 0。
+musl 满员 P8 的八个线程均有采样（153–999），进程最终退出 0，仍超过原观察窗。
+glibc 满员 P1 超时，解除压力后以原始 wait 状态 9 回收，P8 留为未运行。
+两组原 hackbench 均通过 SIGINT 回收 400 个 worker。p3 完成同步和卸载，空闲块、inode 与目录恢复，
+双盘散列保持，QEMU 162.587 秒自然关机。证据见 `rt-20261129-rv-uart-ready/` 及对应的 `-verified.json`。
+
+**25 毫秒调度时间片对照。** 在串口就绪候选上单独加入 25 毫秒调度期限，保留原 100 毫秒记账 tick。
+两组无压力 P1/P8 均通过。musl 满员 P1 取得 998 个样本并退出 0，P8 超时且 wait 为 9。
+glibc 满员 P1 超时，解除压力后以 wait 9 回收，P8 未运行。
+两组 hackbench 均经原 SIGINT 退出 0，各回收全部 400 个 worker。p3 恢复，完成同步与卸载，
+QEMU 571.103 秒自然关机。候选内核、官方盘及辅助底图散列均已核对。
+证据见 `rt-20261129-rv-uart-quantum/` 及对应的 `-verified.json`。
+[对照复现](../plans/team-validation-roadmap.md#cyclictest-stage-3)
+
 <a id="ltp-selected-20261128"></a>
 
 **LTP 扩展选测（2026-11-28）。** `ccc6115a…` 加 `ltp-policy.patch`，使用双架构 QEMU 9.2.1、
@@ -1797,9 +1834,10 @@ LTP 的四个架构/libc 组合均参与计分。[原始调查与评分证据](.
   分别为 313–325 Kbits/sec 和 343 Kbits/sec，与本地接近。其余四场景每组合各计 1 分。
   `PARALLEL_TCP` 的 RV musl 五路各约 324 Kbits/sec，合计 1.62 Mbits/sec，对应回执基准
   1310.72 Mbits/sec，仍取得 1 分。两类单路 TCP 的回执基准分别为 796、792 Mbits/sec。
-  并行汇总和单路显示使用不同单位，回执未提供已解析的实测值，现有资料无法确认单位识别、
-  分数下限或其他评分条件。当前源码 TCP 默认窗口为 4 KiB，`pselect6` 和 `ppoll` 的
+  并行汇总和单路显示使用不同单位，回执未提供已解析的实测值。11 月 29 日使用公开评分器和原分组正文
+  重现这一判定。当前源码 TCP 默认窗口为 4 KiB，`pselect6` 和 `ppoll` 的
   就绪重扫间隔由 100 毫秒 tick 决定。每 tick 传一个满窗口约为 0.328 Mbit/s，与线上单路量级吻合。
+  [公开评分器重放](#public-score-replay-20261129)
 - libcbench 每组合均有 27 条真实输出。iozone 每组合仍为 7 次支持输出和 1 次向量模式不支持，
   串口保留 `Selected test not available on the version.`。线上表虽有对应的性能分数，向量模式支持状态沿用串口判定。
   lmbench、LTP、netperf 和 cyclictest 未进入此次提交入口，回执均为 0。
@@ -1808,6 +1846,31 @@ LTP 的四个架构/libc 组合均参与计分。[原始调查与评分证据](.
 
 原评分回执、两架构串口哈希、逐项差异和重放结果归档在 `logs/run/iperf-online-nOm0APyZ/`，
 见 `comparison.json` 与 `reference-comparison.json`。
+
+<a id="public-score-replay-20261129"></a>
+
+### 2026-11-29 公开评分器重放
+
+使用公开仓库提交 `d1bb3a3c4b27274e196a2648518525c1a304e339` 的评分分发函数及原网络、lmbench 评分器。
+输入分别为 11 月 25 日七套件线上串口和两套本地正式归档的原串口。
+原分发函数与独立截取 START/END 之间正文的重放结果逐字段相同。
+[公开分组函数](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/run.py#L221-L279)
+
+| 原串口来源 | iperf 重放 | netperf 重放 | lmbench 重放 |
+| --- | ---: | ---: | ---: |
+| 11 月 25 日七套件线上 | 16，四组各 4 | 未运行 | 未运行 |
+| `yp0nmax0` 默认八套件 | 16，四组各 4 | 26.6286，20/20 场有正分 | 未运行 |
+| `sdwxhnu8` 八套件加 lmbench | 16，四组各 4 | 26.7952，20/20 场有正分 | 169.3416，四组各 36 项实测字段均被读入 |
+
+公开 iperf 评分器只匹配接收端的 Mbits/sec 和 Gbits/sec。三个批次的四组 `BASIC_TCP` 与
+`REVERSE_TCP` 均以 Kbits/sec 输出真实速率，原评分器对缺失值给 0，其余四场解析出的正值低于基准，各给 1 分。
+对离线输入副本做等值单位换算后，每组从 4 分变为 6 分。超过基准的吞吐才会在该公开公式中高于 1 分。
+另将组外服务端诊断一并送入评分脚本，解析器会把并行 TCP 的汇总错读为反向 TCP，得到每组 5 分。
+原分发函数按组边界结束输入，重放应使用组内正文。[公开 iperf 评分器](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge/judge_iperf-musl.py)
+
+本表记录固定公开版本的离线读数。11 月 25 日的重放分数与回执一致，八套件及显式 lmbench 仍待
+对应版本的希冀回执确认。原串口与评分源散列、脚本、逐案读数和发布归档审计位于
+`logs/run/roadmap-closeout-20261129/`。[本地收口判定](../plans/team-validation-roadmap.md#validation-closeout-20261129)
 
 <a id="iperf-window-20261128"></a>
 

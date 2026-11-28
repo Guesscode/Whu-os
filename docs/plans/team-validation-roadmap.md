@@ -1,6 +1,6 @@
 # WHU-OS 后续开发与 A/B 协作路线图
 
-更新于 2026-11-28，协作分支为 `xv6-test`。目标是在 RISC-V 和 LoongArch 上维护一条可复现的评测发布线，
+更新于 2026-11-29，协作分支为 `xv6-test`。目标是在 RISC-V 和 LoongArch 上维护一条可复现的评测发布线，
 逐步扩大真实 Linux 程序的功能覆盖，再把最影响得分、整机耗时或稳定性的内核开销降下来。
 路线图及 A/B 分工已于 2026-11-26 批准。UnixBench 的三条首测是功能扩展的第一批任务。
 
@@ -50,11 +50,26 @@
 先以同一冻结版本跑受影响专项，再将通过的改动纳入下一次整机验收。阶段 3 可提前核对 cyclictest 原参数和依赖，
 正式接入以时钟、线程和压力路径的实测为前提。各阶段可积累性能基线，阶段 4 的优化以稳定工作量及热点测量为准入条件。
 
-PR #19 已合入 GitHub `xv6-test` 的 `090ca67fb8237689e09f19d4b8f14186545eb37f`。
-该提交更新 LTP 取证，默认八套件和显式 lmbench 的运行输入沿用之前核验的 `4d59274`。
-阶段 1 的本地联合验收和阶段 2 的原命令取证已完成。阶段 3 的实时改动仍是专项候选。
-阶段 4 的最终交付仍缺同源平台回执和演示分享链接。
+<a id="validation-closeout-20261129"></a>
+
+### 2026-11-29 收口判定
+
+本地发布基线固定为 `4d59274` 的构建及验收输入。GitHub `xv6-test` 的 `090ca67` 合入了 PR #19 的
+独立 LTP 回执。主工作区 `5ab8217`、远端和两套已验发布归档的 433 项运行输入逐项一致。
 [发布输入](../spec/official-test-status.md#github-delivery-20261128) · [独立 LTP 回执](../spec/official-test-status.md#ltp-online-20261128)
+
+| 阶段 | 本轮收口判定 | 待验收条件 |
+| --- | --- | --- |
+| 1．稳定发布基线 | 本地通过。默认八套件及显式 lmbench 两种入口均完成双架构回归。公开网络评分器复现了七套件回执的 iperf 判定，并读出联合轮的 netperf 和 lmbench 字段。 | 以当前发行输入取得平台回执、构建标识和原始串口，绑定实际评分版本。 |
+| 2．扩大功能覆盖 | 本地通过。UnixBench 四组合 108/108，36 条 `fstime` 有读回与清理证据。选定的 56 次 LTP 有原判定和缺口归属。 | LTP 后续能力扩展沿用实际失败和资源条件。 |
+| 3．实时与压力 | 专项取证完成，实时接入未通过。LA glibc 满员 P8 已复现通过，RV 满员原期限未稳定通过，LA musl 的原库查询失败已在 Linux 参考复现。实时改动保留在专项快照。 | RV 两组在原参数和时限内获得完整采样、退出与回收。LA musl 需要支持调度参数查询的官方运行时，再复验原场景。 |
+| 4．量化优化与发布 | 本地冻结通过。管道批量复制已随发布源码交付，网络唤醒对照保留在专项快照。两套产物与演示视频校验完成。 | 最终参赛交付待同源希冀回执和百度网盘分享链接。 |
+
+在主工作区执行 `python3 -I -B logs/run/roadmap-closeout-20261129/replay-network.py` 和
+`python3 -I -B logs/run/roadmap-closeout-20261129/audit-release.py`。复核四份原串口的组序、退出、预算与 p3，
+重算两套归档各四个产物的 SHA-256，并对账 UnixBench、LTP 和公开评分结果。宿主脚本的 25 项检查再次通过。
+明细见同目录的 `release-audit.json` 与 `network-score-replay.json`。
+[公开评分重放](../spec/official-test-status.md#public-score-replay-20261129) · [内存与内核性能计划（待审阅）](kernel-memory-performance-roadmap.md)
 
 ## 1．稳定发布基线
 
@@ -872,6 +887,20 @@ RV 两组的满员单线程通过，八线程分别出现输出中断和线程�
 该对照未达到验收条件。阶段 3 仍待解决 RV 满员 P8 的启动和结束时延，以及 LA musl 的原库调度查询限制。
 [共享文件准备与退出证据](../spec/official-test-status.md#cyclictest-shm-startup-20261128)
 
+2026-11-29 在同一 Docker 验证容器和锁下运行 `python3 -u rt-20261129-rv-trace.py`，
+沿用 `rt-20261128-clone-confirm` 的 RV 单核 QEMU 命令、ELF、20 秒客体观察窗和独立写盘快照。
+两组满员 P8 均成功创建八个线程，最终退出仍超时。主线程存在数秒的期限等待，glibc 的原统计输出
+还出现长时间串口写入。跟踪轮两组 hackbench 回收、p3 同步卸载及自然关机均有证据。
+用同一底图持锁执行 `python3 -u rt-20261129-rv-deadline-wake.py`，给期限唤醒的普通任务提供与块 I/O
+相同的提前派发机会，同时保留 FIFO 优先级和记账节拍。原满员八线程两组仍超时，任务与 p3 都完成回收。
+在该候选上持锁执行 `python3 -u rt-20261129-rv-uart-ready.py --uart-ready`，改用实际 UART 发送就绪位判断阻塞。
+musl 满员 P8 取得八条完整统计且最终退出 0，仍超过原观察窗。glibc 满员 P1 超时并在解除压力后回收，
+原监督器留 glibc P8 为未运行。两组压力 worker 和 p3 均完成回收。
+持锁执行 `python3 -u rt-20261129-rv-uart-quantum.py --uart-quantum`，在同一串口候选上只增加
+25 毫秒调度期限，保留原 100 毫秒记账。musl 满员 P8 与 glibc 满员 P1 仍超时。两组均回收全部 worker，
+p3 恢复并自然关机。保留上述专项快照及原判定，阶段 3 仍受 RV 满员超时和 LA musl 原库调度查询限制。
+[按 syscall 的 RV 取证](../spec/official-test-status.md#cyclictest-rv-return-20261129)
+
 LTP 从阶段 2 的短用例扩大到信号、线程/futex、IPC、socket、挂载以及身份权限等选定能力族。
 A 维护公共语义，B 维护文件后端与挂载资源。每批先证实前置条件和可复现失败，再决定接口范围及验证组合。
 优先覆盖多场景共享能力和高风险错误路径，完整 LTP 的覆盖目标由盘内清单、现有范围及实际取证逐批确定。
@@ -956,6 +985,10 @@ PR #19 合并后用 `git ls-remote https://github.com/sevailen/Whu-os.git refs/h
 客体组顺序、原 iperf 与 netperf 输出、回收和关机。45 秒 H.264 文件及源串口、产物散列见
 `logs/run/roadmap-closeout-AXaVnyiy/whu-os-demo.mp4` 和 `demo-binding.json`。
 当前提交的希冀平台试测回执待取得，演示视频待取得百度网盘分享链接后补写至根目录 `README`。
+2026-11-29 重新读取 GitHub 分支，远端仍为 `090ca67`，主工作区的 `5ab8217` 增加验收记录和待审阅计划。
+两者的内核与构建输入仍绑定 `4d59274`。从两套归档分别解出四个构建产物并复算 SHA-256，
+逐项与验收清单匹配。演示 MP4 的 SHA-256 仍与 `demo-binding.json` 一致。
+尝试以 `curl --head --max-time 18 https://gitlab.eduxiji.net/` 连接希冀 GitLab，连接超时。
 [演示使用的默认入口证据](../spec/official-test-status.md#integrated-eight-20261128)
 
 ## 代码边界、验证与交接
