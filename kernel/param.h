@@ -1,3 +1,4 @@
+#define LINUX_PID_MAX 2147483647 // Non-recycled Linux-visible task IDs.
 #define NPROC       128               // maximum number of tasks
 #ifndef NCPU
 #define NCPU        8                 // profile may override the CPU capacity

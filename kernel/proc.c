@@ -609,7 +609,7 @@ alloc_identity(struct proc *p)
   // Zero denotes no owner. Exhaustion must not reuse a stable identity.
   if (!next_task_cookie) panic("task cookie exhausted");
   p->pid = nextpid;
-  nextpid = nextpid == 0x7fffffff ? 0 : nextpid + 1;
+  nextpid = nextpid == LINUX_PID_MAX ? 0 : nextpid + 1;
   p->task_cookie = next_task_cookie++;
   release(&pid_lock);
   return 0;

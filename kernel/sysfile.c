@@ -1392,7 +1392,7 @@ linux_chdir_impl(void)
     backend=2;
   } else if(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/')) {
     int kind,pid;rc=linux_proc_lookup(path,&kind,&pid);if(rc)return rc;
-    if(kind!=1&&kind!=2)return -20;
+    if(!linux_proc_is_dir(kind))return -20;
     backend=1;
   }
   if(backend) {
@@ -1561,7 +1561,7 @@ linux_openat_impl(void)
       return fd;
     }
     if (mode || trunc) return -30;
-    if ((flags&0x10000) && kind!=1 && kind!=2) return -20;
+    if ((flags&0x10000) && !linux_proc_is_dir(kind)) return -20;
     f=filealloc();if(!f)return -23;
     rc=linux_proc_open(f,kind,pid);
     if(rc){fileclose(f);return rc;}

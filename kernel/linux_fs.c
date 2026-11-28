@@ -44,7 +44,7 @@ lookup_raw(const char *path, int *type, char *target)
   if (!strncmp(path,"/proc",5) && (!path[5] || path[5]=='/')) {
     int kind,pid,rc=linux_proc_lookup(path,&kind,&pid);
     if(rc)return rc;
-    *type=(kind==PROC_ROOT || kind==PROC_PID)?T_DIR:
+    *type=linux_proc_is_dir(kind)?T_DIR:
           (kind==PROC_SELF || kind==PROC_EXE)?T_SYMLINK:T_FILE;
     if (target && kind == PROC_SELF) {
       rc = linux_proc_readlink(kind, pid, target, MAXPATH - 1);
