@@ -1,13 +1,27 @@
 #include "types.h"
 
+// Character operations may alias any object. Use aligned word accesses
+// when possible without changing the byte ranges that the caller supplied.
+typedef uint64 string_word __attribute__((__may_alias__));
+#define WORD_MASK (sizeof(string_word) - 1)
+
 void *
 memset(void *dst, int c, uint n)
 {
-  char *cdst = (char *)dst;
-  int i;
-  for (i = 0; i < n; i++) {
-    cdst[i] = c;
+  uchar *d = dst;
+  uchar byte = c;
+  while (n && ((uint64)d & WORD_MASK)) {
+    *d++ = byte;
+    n--;
   }
+  string_word word = (string_word)byte * 0x0101010101010101UL;
+  while (n >= sizeof(word)) {
+    *(string_word *)d = word;
+    d += sizeof(word);
+    n -= sizeof(word);
+  }
+  while (n--)
+    *d++ = byte;
   return dst;
 }
 
@@ -30,23 +44,44 @@ memcmp(const void *v1, const void *v2, uint n)
 void *
 memmove(void *dst, const void *src, uint n)
 {
-  const char *s;
-  char *d;
-
-  if (n == 0)
+  const uchar *s = src;
+  uchar *d = dst;
+  if (!n || d == s)
     return dst;
-
-  s = src;
-  d = dst;
-  if (s < d && s + n > d) {
+  int can_align = (((uint64)d ^ (uint64)s) & WORD_MASK) == 0;
+  if ((uint64)d > (uint64)s && (uint64)d - (uint64)s < n) {
     s += n;
     d += n;
-    while (n-- > 0)
+    if (can_align) {
+      while (n && ((uint64)d & WORD_MASK)) {
+        *--d = *--s;
+        n--;
+      }
+      while (n >= sizeof(string_word)) {
+        d -= sizeof(string_word);
+        s -= sizeof(string_word);
+        *(string_word *)d = *(const string_word *)s;
+        n -= sizeof(string_word);
+      }
+    }
+    while (n--)
       *--d = *--s;
-  } else
-    while (n-- > 0)
+  } else {
+    if (can_align) {
+      while (n && ((uint64)d & WORD_MASK)) {
+        *d++ = *s++;
+        n--;
+      }
+      while (n >= sizeof(string_word)) {
+        *(string_word *)d = *(const string_word *)s;
+        d += sizeof(string_word);
+        s += sizeof(string_word);
+        n -= sizeof(string_word);
+      }
+    }
+    while (n--)
       *d++ = *s++;
-
+  }
   return dst;
 }
 
