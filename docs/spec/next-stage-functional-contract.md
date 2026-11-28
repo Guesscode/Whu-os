@@ -335,9 +335,14 @@ functional/socket 程序取证后写入其独立规格。
   每次后端读取至多256字节、逐页复制、错误保留已完成前缀并擦除临时输出；readv可逐段累计。278的flags与错误政策保持。
   `/dev/urandom`只读，readv可由多个片段读取；Linux stat报告null 1:3、urandom 1:9，
   不改变原生设备表槽号，不新增熵池或随机syscall。
-- `task_group`的PGID/SID受关系锁保护。普通fork继承、线程共享、exec保留；
-  setsid(157)拒绝现有组长，否则以真实TGID建立新身份，`/proc/PID/stat`字段5/6报告该值。
-  尚无setpgid、组等待/组kill、控制终端或完整job control，不以会话字段推定它们已具备。
+- `task_group` 的 PGID/SID 受关系锁保护。fork 在发布子进程时继承，线程共享，exec 保留。
+  `setpgid(154)` 可操作自身或同一会话内尚未成功 exec 的直接子进程。零 pid 使用调用者
+  TGID，零 pgid 使用目标 TGID。显式指定非组长 TID 或归一化后 pgid 为负返回 EINVAL，
+  找不到目标或目标无上述亲子关系返回 ESRCH。子进程完成 exec 后父进程再设置返回 EACCES。
+  会话首进程改组、跨会话改组、加入不存在且不等于目标 TGID 的组均返回 EPERM。
+  `setsid(157)` 检查该 TGID 是否仍被现存进程组占用，即使原组长已经移出也返回 EPERM。
+  成功后以自身 TGID 建立新会话和组。`/proc/PID/stat` 的字段 5、6 分别返回 PGID、SID。
+  按组等待、按组投递信号和控制终端仍待实现。
 
 `linux_socktest`、`linux_devtest`、`linux_randomtest`、`linux_systemtest`与私有exec矩阵验证上述边界。
 原iperf使用独立私有guest、原盘只读、明确1CPU/1GiB画像；运行器不接默认提交入口。

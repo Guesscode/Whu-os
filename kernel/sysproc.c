@@ -144,6 +144,15 @@ sys_linux_gettid(void)
 }
 
 uint64
+sys_linux_setpgid(void)
+{
+  int pid, pgid;
+  argint(0, &pid);
+  argint(1, &pgid);
+  return proc_setpgid(pid, pgid);
+}
+
+uint64
 sys_linux_setsid(void)
 {
   return proc_new_session();

@@ -165,15 +165,71 @@ int proc_parent_tgid(struct proc *p)
 {
   acquire(&wait_lock);int id=parent_tgid_locked(p);release(&wait_lock);return id;
 }
+// Published groups retain their identity until reaped. The caller holds
+// wait_lock; a proc lock also excludes slots still being allocated.
+static struct task_group *
+pgid_member_locked(int pgid)
+{
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    struct task_group *g = p->group;
+    int member = p->state != UNUSED && p->state != USED &&
+                 g->anchor == p && g->pgid == pgid;
+    release(&p->lock);
+    if (member) return g;
+  }
+  return 0;
+}
+
+static int
+setpgid_locked(struct task_group *caller, int pid, int pgid)
+{
+  struct task_group *target = caller;
+  if (pid != caller->tgid) {
+    target = 0;
+    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->state != UNUSED && p->state != USED && p->pid == pid)
+        target = p->group;
+      release(&p->lock);
+      if (target) break;
+    }
+    if (!target) return -3;                 // ESRCH
+    if (target->tgid != pid) return -22;    // EINVAL: explicit non-leader TID
+    if (target->parent != caller) return -3;
+    if (target->sid != caller->sid) return -1;
+    if (target->did_exec) return -13;       // EACCES
+  }
+  if (target->sid == pid) return -1;        // EPERM: session leader
+  if (pgid != pid && pgid != target->pgid) {
+    struct task_group *member = pgid_member_locked(pgid);
+    if (!member || member->sid != caller->sid) return -1;
+  }
+  target->pgid = pgid;
+  return 0;
+}
+
+int
+proc_setpgid(int pid, int pgid)
+{
+  struct task_group *caller = myproc()->group;
+  if (!pid) pid = caller->tgid;
+  if (!pgid) pgid = pid;
+  if (pgid < 0) return -22;
+  acquire(&wait_lock);
+  int result = setpgid_locked(caller, pid, pgid);
+  release(&wait_lock);
+  return result;
+}
+
 int
 proc_new_session(void)
 {
   struct task_group *g = myproc()->group;
   acquire(&wait_lock);
-  // No setpgid or PID reuse: every created PGID equals its leader TGID.
-  // Thus another live process group cannot have this task group's TGID.
-  int result = -1; // EPERM for an existing process-group leader.
-  if (g->pgid != g->tgid) {
+  // The original group leader may have moved while other members remain.
+  int result = -1;
+  if (g->sid != g->tgid && !pgid_member_locked(g->tgid)) {
     result = g->tgid;
     g->pgid = g->sid = result;
   }
@@ -343,6 +399,7 @@ proc_group_exec_commit(struct proc *p)
     release(&wait_lock);return -4;
   }
   g->phase=GROUP_EXEC_COMMIT;g->epoch++;
+  g->did_exec=1;
   for(struct proc *q=proc;q<proc+NPROC;q++) {
     acquire(&q->lock);
     if(q!=p && q->group==g && q->state!=UNUSED && q->state!=ZOMBIE) {
@@ -854,7 +911,6 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
   if(flags&LINUX_CLONE_THREAD) {
     group_put(np->group);np->group=src;group_get(src);
   } else {
-    np->group->pgid=src->pgid;np->group->sid=src->sid;
     np->group->stack_cur=src->stack_cur;np->group->stack_max=src->stack_max;
     np->group->preparing++;
   }
@@ -922,7 +978,10 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
     release(&np->lock);release(&wait_lock);error=-11;goto fail;
   }
   int id=proc_tid(np);
-  if(np->group!=src)np->group->parent=src;
+  if(np->group!=src) {
+    np->group->parent=src;
+    np->group->pgid=src->pgid;np->group->sid=src->sid;
+  }
   clone_unregister_locked(np);np->group->live++;
   if(flags&LINUX_CLONE_PARENT_SETTID)
     copyout(p->mm->root,p->mm->sz,parent_tid,(char *)&id,sizeof(id));

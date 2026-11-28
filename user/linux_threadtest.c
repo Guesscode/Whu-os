@@ -1116,9 +1116,179 @@ static void stack_limit_tests(void)
   sendword(jobs[1].gate[1],1);wait_child(child);
   // The blocked thread and mapped user stacks retire with the real group exit.
 }
+// Read pgrp and session from the Linux /proc/PID/stat record for that process.
+static void group_ids(long process, long pgrp, long session)
+{
+  char path[48]="/proc/", text[512];
+  decimal(path+6,process);
+  char *tail=path+length(path);
+  const char suffix[]="/stat";
+  for(unsigned i=0;i<sizeof(suffix);i++) tail[i]=suffix[i];
+  long fd=call(56,-100,(word)path,0,0,0,0);
+  CHECK(fd>=0);
+  long n=call(63,fd,(word)text,sizeof(text)-1,0,0,0);
+  closefd(fd);
+  CHECK(n>0);
+  text[n]=0;
+  char *right=0;
+  for(char *c=text;*c;c++) if(*c==')') right=c;
+  CHECK(right && right[1]==' ' && right[2] && right[3]==' ');
+  char *c=right+4;
+  for(int field=4;field<=6;field++){
+    long value=0;
+    CHECK(*c>='0' && *c<='9');
+    while(*c>='0' && *c<='9') value=value*10+*c++-'0';
+    CHECK(*c++==' ');
+    if(field==5) CHECK(value==pgrp);
+    if(field==6) CHECK(value==session);
+  }
+}
+
+static long set_group(long process,long pgrp)
+{
+  return call(154,process,pgrp,0,0,0,0);
+}
+
+static void pgid_thread(word ready_fd)
+{
+  CHECK(pid()!=tid());
+  CHECK(set_group(tid(),0)==-22);
+  CHECK(set_group(0,0)==0);
+  group_ids(pid(),pid(),ppid());
+  sendword(ready_fd,1);
+  task_exit(0);
+}
+
+struct pgid_pipes { int request[2],reply[2]; };
+
+static void pgid_anchor(struct pgid_pipes *io,long parent)
+{
+  long own=pid();
+  group_ids(own,parent,parent);
+  CHECK(set_group(parent,0)==-3);
+  int ready[2];
+  CHECK(call(59,(word)ready,0,0,0,0,0)==0);
+  word stack=map(4);
+  CHECK(start(VM|SIGHAND|THREAD,stack+4*PAGE,pgid_thread,ready[1],0,0,0)>0);
+  CHECK(receive(ready[0])==1);
+  closefd(ready[0]);closefd(ready[1]);
+  group_ids(own,own,parent); // the sibling thread changed our shared TGID's PGID
+  CHECK(call(157,0,0,0,0,0,0)==-1);
+  sendword(io->reply[1],1);
+  CHECK(receive(io->request[0])==1);
+  group_ids(own,parent,parent);
+  CHECK(call(157,0,0,0,0,0,0)==-1); // another process still has PGID == own
+  sendword(io->reply[1],2);
+  CHECK(receive(io->request[0])==2);
+  CHECK(call(157,0,0,0,0,0,0)==own);
+  group_ids(own,own,own);
+  long nested=call(220,17,0,0,0,0,0);
+  CHECK(nested>=0);
+  if(!nested){
+    group_ids(pid(),own,own);
+    CHECK(set_group(0,parent)==-1); // existing group belongs to our parent's old session
+    CHECK(set_group(0,0)==0);
+    group_ids(pid(),pid(),own);
+    finish(0);
+  }
+  wait_child(nested);
+  sendword(io->reply[1],3);
+  CHECK(receive(io->request[0])==3);
+  finish(0);
+}
+
+static void pgid_exec_child(struct pgid_pipes *io,long parent,long anchor)
+{
+  char *missing[]={"/missing-pgid-executable",0}, *env[]={0};
+  CHECK(call(221,(word)missing[0],(word)missing,(word)env,0,0,0)==-2);
+  sendword(io->reply[1],1);
+  CHECK(receive(io->request[0])==1);
+  group_ids(pid(),anchor,parent);
+  char group_arg[24],session_arg[24],request_arg[24],reply_arg[24];
+  decimal(group_arg,anchor);decimal(session_arg,parent);
+  decimal(request_arg,io->request[0]);decimal(reply_arg,io->reply[1]);
+  char *args[]={self,"pgid-exec",group_arg,session_arg,request_arg,reply_arg,0};
+  call(221,(word)self,(word)args,(word)env,0,0,0);
+  finish(127);
+}
+
+static void pgid_after_exec(const char **argv)
+{
+  long anchor=parse(argv[2]),parent=parse(argv[3]);
+  long request=parse(argv[4]),reply=parse(argv[5]);
+  group_ids(pid(),anchor,parent);
+  sendword(reply,2);
+  CHECK(receive(request)==2);
+  CHECK(set_group(0,parent)==0); // the process itself can change its PGID after exec
+  group_ids(pid(),parent,parent);
+  sendword(reply,3);
+  CHECK(receive(request)==3);
+  finish(0);
+}
+
+static long pgid_fork(struct pgid_pipes *io,long parent,long anchor)
+{
+  CHECK(call(59,(word)io->request,0,0,0,0,0)==0);
+  CHECK(call(59,(word)io->reply,0,0,0,0,0)==0);
+  long child=call(220,17,0,0,0,0,0);
+  CHECK(child>=0);
+  if(!child){
+    closefd(io->request[1]);closefd(io->reply[0]);
+    if(!anchor) pgid_anchor(io,parent);
+    else pgid_exec_child(io,parent,anchor);
+    finish(125);
+  }
+  closefd(io->request[0]);closefd(io->reply[1]);
+  CHECK(receive(io->reply[0])==1);
+  return child;
+}
+
+static void pgid_tests(void)
+{
+  phase="pgid";
+  long parent=pid();
+  CHECK(call(157,0,0,0,0,0,0)==parent);
+  CHECK(set_group(0,0)==-1); // session leader
+  CHECK(set_group(0,-1)==-22);
+  CHECK(set_group(-1,0)==-22 && set_group(-1,1)==-3);
+  CHECK(set_group(0x70000000,-1)==-22);
+  CHECK(set_group(0x70000000,0)==-3);
+  group_ids(parent,parent,parent);
+  struct pgid_pipes a,b;
+  long anchor=pgid_fork(&a,parent,0);
+  long other=pgid_fork(&b,parent,anchor);
+  CHECK(set_group(other,0x70000000)==-1);
+  CHECK(set_group(other,0)==0); // failed exec did not close the parent's window
+  group_ids(other,other,parent);
+  CHECK(set_group(other,anchor)==0);
+  group_ids(other,anchor,parent);
+  CHECK(set_group(anchor,parent)==0);
+  sendword(a.request[1],1);CHECK(receive(a.reply[0])==2);
+  sendword(b.request[1],1);CHECK(receive(b.reply[0])==2);
+  CHECK(set_group(other,parent)==-13);
+  group_ids(other,anchor,parent);
+  CHECK(call(129,other,0,0,0,0,0)==0);
+  int status=-1;
+  CHECK(call(260,other,(word)&status,1,0,0,0)==0);
+  CHECK(call(129,-anchor,0,0,0,0,0)==-38);
+  CHECK(call(260,-anchor,(word)&status,1,0,0,0)==-38);
+  CHECK(call(129,other,19,0,0,0,0)==0);
+  CHECK(signal_wait(other,2)==((19<<8)|0x7f));
+  CHECK(call(129,other,18,0,0,0,0)==0 && signal_wait(other,8)==0xffff);
+  sendword(b.request[1],2);CHECK(receive(b.reply[0])==3);
+  sendword(a.request[1],2);CHECK(receive(a.reply[0])==3);
+  CHECK(set_group(anchor,parent)==-1); // our child has created a different session
+  group_ids(anchor,anchor,anchor);
+  closefd(a.reply[0]);closefd(b.reply[0]);
+  sendword(a.request[1],3);closefd(a.request[1]);wait_child(anchor);
+  sendword(b.request[1],3);closefd(b.request[1]);wait_child(other);
+  CHECK(call(260,-1,(word)&status,1,0,0,0)==-10);
+}
+
 void __attribute__((noreturn)) threadtest_entry(word *stack)
 {
   const char **argv=(void *)(stack+1);
+  if(stack[0]==6 && same(argv[1],"pgid-exec")){phase="pgid-exec";pgid_after_exec(argv);}
   if(stack[0]==6 && same(argv[1],"after-exec")) {
     phase="after-exec";word expected=parse(argv[2]),old_tid=parse(argv[3]),parent=parse(argv[4]);
     CHECK(pid()==expected && tid()==expected && old_tid!=expected && ppid()==parent);
@@ -1140,6 +1310,7 @@ void __attribute__((noreturn)) threadtest_entry(word *stack)
   else if(same(mode,"signal-discard"))discard_tests();
   else if(same(mode,"parallel"))parallel_test();
   else if(same(mode,"rlimit"))stack_limit_tests();
+  else if(same(mode,"pgid"))pgid_tests();
   else CHECK(0);
   print("linux_threadtest: PASS ");print(mode);print("\n");finish(0);
 }

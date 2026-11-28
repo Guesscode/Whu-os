@@ -80,6 +80,7 @@
 #define LINUX_SYS_rt_sigtimedwait 137
 #define LINUX_SYS_rt_sigreturn 139
 #define LINUX_SYS_times       153
+#define LINUX_SYS_setpgid     154
 #define LINUX_SYS_uname       160
 #define LINUX_SYS_umask       166
 #define LINUX_SYS_gettimeofday 169

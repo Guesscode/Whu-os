@@ -139,6 +139,7 @@ extern uint64 sys_linux_getdents64(void);
 extern uint64 sys_linux_brk(void);
 extern uint64 sys_linux_getppid(void);
 extern uint64 sys_linux_setsid(void);
+extern uint64 sys_linux_setpgid(void);
 extern uint64 sys_linux_sched_yield(void);
 extern uint64 sys_linux_uname(void);
 extern uint64 sys_linux_mmap(void);
@@ -281,6 +282,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_getpid] = sys_linux_getpid,
   [LINUX_SYS_getppid] = sys_linux_getppid,
   [LINUX_SYS_setsid] = sys_linux_setsid,
+  [LINUX_SYS_setpgid] = sys_linux_setpgid,
   [LINUX_SYS_gettid] = sys_linux_gettid,
   [LINUX_SYS_nanosleep] = sys_linux_nanosleep,
   [LINUX_SYS_setitimer] = sys_linux_setitimer,
