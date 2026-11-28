@@ -16,7 +16,8 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 ## Linux 已分派接口
 
-分派表共 **99个入口**（NET3新增setitimer103，NET1/NET2新增13个socket入口和setsid157；iozone后为84）（iozone新增pselect6(72)、sync81与SysV194—197）（P3新增robust99/100；PR #8新增futex98，PR #4新增madvise233；P2新增普通信号tkill/tgkill，PR #3接入truncate/ftruncate、fsync/fdatasync及定位写68；阶段10为67、阶段8为62、A+B为61、
+分派表共 **104 个入口**。UnixBench 与 LTP 本地候选先后接入 `umask`（166）、`fchownat`（54）、`fchmodat`（53）和 `setpgid`（154），此前 LM2 已接入 `msync`（227）。
+NET3 时为 99 个入口（新增setitimer103，NET1/NET2新增13个socket入口和setsid157；iozone后为84）（iozone新增pselect6(72)、sync81与SysV194—197）（P3新增robust99/100；PR #8新增futex98，PR #4新增madvise233；P2新增普通信号tkill/tgkill，PR #3接入truncate/ftruncate、fsync/fdatasync及定位写68；阶段10为67、阶段8为62、A+B为61、
 137轮为60、阶段6G为59、阶段5B为32）。阶段10还在既有mmap/mprotect/prlimit等入口
 补真实语义，不因扩展能力重复计算syscall数量；
 历史小集合和最新全量结果分别见[当前状态](official-test-status.md)。P2线程组已完成约定验收（E69）；本节描述接口，不能代替当前快照的guest及官方测试证据。
@@ -26,11 +27,12 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 17 | `getcwd` | 返回维护的 Linux 绝对工作目录，检查缓冲区长度 |
 | 23、24、25 | `dup`、`dup3`、`fcntl` | 共享文件引用 / 偏移，描述符 CLOEXEC 独立；dup3 支持 O_CLOEXEC，拒绝同一 fd；fcntl 支持 DUPFD / GETFD / SETFD / DUPFD_CLOEXEC / GETFL / SETFL；未实现文件锁 |
 | 34、35 | `mkdirat`、`unlinkat` | 在可写 xv6 层操作，支持已声明的 dirfd / 路径解析；只读 ext4 不可删除，无完整权限及 whiteout 语义 |
-| 49 | `chdir` | 验证native/proc/FAT目录并维护对应cwd身份和引用；原生深路径不受Linux缓存长度反向限制 |
+| 49 | `chdir` | 验证原生、proc、FAT 或 p3 目录并维护 cwd。可写 p3 记录真实目录 inode。原生深路径可超出 Linux 路径缓存。 |
 | 56 | `openat` | 支持读 / 写模式、`O_CREAT`、`O_EXCL`、`O_TRUNC`、`O_DIRECTORY`、`O_CLOEXEC`；64 位 ABI 接受 O_LARGEFILE 且不扩大后端文件大小上限；支持 APPEND / NONBLOCK / NOFOLLOW；无通用 copy-up 及完整 flags |
 | 29 | `ioctl` | 真实字符设备RTC_RD_TIME，console/tty未知请求ENOTTY；cmd取低32位，详见设备契约 |
 | 39、40、43、44 | `umount2`、`mount`、`statfs`、`fstatfs` | 真实辅助盘FAT16及挂载引用/统计，见[资源与挂载](mount-resources.md) |
 | 45、46 | `truncate`、`ftruncate` | native与FAT regular file按真实后端截断；拒绝活跃映射，native扩展为稀疏零区；路径截断遵守只读ext4边界 |
+| 53、54 | `fchmodat`、`fchownat` | 原生卷和可写 p3 的权限位、属主、属组及 ctime。53 取三个参数并跟随末分量链接，54 支持 `AT_SYMLINK_NOFOLLOW` 及 `AT_EMPTY_PATH`。 |
 | 57 | `close` | 释放 fd 持有的文件引用 |
 | 59 | `pipe2` | 建立管道，支持 flags=0 / O_CLOEXEC；坏用户数组、fd 耗尽、全局文件对象 / 页分配失败分别保留 EFAULT / EMFILE / ENFILE / ENOMEM，失败回收全部端点 |
 | 61 | `getdents64` | 将已有目录视图转成 Linux 目录记录，受当前文件后端与路径模型限制 |
@@ -45,7 +47,8 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 81 | `sync` | 写回原生共享页、等待日志提交、同步活跃可写ext4缓存及辅助设备FLUSH；真实分配/I/O/能力错误继续返回，不影响原生sys_sync合同 |
 | 72 | `pselect6` | LP64 read/write/except集合、真实就绪位总数、期限/临时mask/EINTR和内部暂停；负nfds为EINVAL，按NOFILE已分配表容量裁剪，已选坏fd为EBADF。LM1-A已完成规定验收，详见下节 |
 | 82、83 | `fsync`、`fdatasync` | native先写回共享映射缓存、等待日志提交，再发送virtio FLUSH；FAT在挂载锁内FLUSH；可写ext4同步真实后端缓存和设备；未协商能力返回EOPNOTSUPP，管道返回EINVAL |
-| 157 | `setsid` | 以真实TGID创建PGID/SID，现有组长EPERM；fork继承、exec保留，尚无完整作业控制，见功能合同 |
+| 154 | `setpgid` | 修改调用进程或同一会话内尚未 exec 的直接子进程的 PGID。可用目标 TGID 建组，或加入会话内已有组。零 pid 指调用者 TGID，零 pgid 指目标 TGID。 |
+| 157 | `setsid` | 以调用者 TGID 创建 PGID/SID。当该数值仍被任何进程组占用时返回 EPERM。fork 继承，exec 保留。 |
 | 198、200—210、242 | `socket`、`bind`至`shutdown`、`accept4` | 有界IPv4本机UDP/TCP，fd/OFD、标量/向量IO、poll与stat接线；非外部网络，见[公共合同](next-stage-functional-contract.md#loopback-network-contract) |
 | 93、94 | `exit`、`exit_group` | raw exit只退当前task；exit_group固定一次组退出原因并终止全部成员，普通状态取低8位 |
 | 96、178 | `set_tid_address`、`gettid` | 登记4字节退出清零目标并返回task TID；旧mm有其他live使用者时真实清零并唤醒一个非PRIVATE futex等待者 |
@@ -60,6 +63,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 137 | `rt_sigtimedwait` | 普通1—31同步pending消费、128B info、单调超时及EINTR；高32—64等待集合EOPNOTSUPP，详细顺序见下节 |
 | 153 | `times` | 累计组内存活/已退出成员及任意成员回收的子组tick，转换为Linux时钟单位；精度受调度tick限制 |
 | 160 | `uname` | 返回当前架构及兼容 ABI 标识，不表示内核源自所报 Linux 版本 |
+| 166 | `umask` | 原子替换文件创建掩码的低九位并返回旧值。初值 0022，fork 复制，`CLONE_FS` 共享，exec 保留。 |
 | 172、173 | `getpid`、`getppid` | 读取当前组TGID及父组TGID；gettid可与TGID不同，组身份独立于mm |
 | 174—177 | `getuid`、`geteuid`、`getgid`、`getegid` | 暴露既有单用户模型的真实固定root身份0；无身份setter、set-id exec或能力切换，不宣称多用户凭据 |
 | 194—197 | `shmget`、`shmctl`、`shmat`、`shmdt` | 最小IPC_PRIVATE、IPC_RMID、自动附接与READONLY；64段/每段32MiB，真实fork共享及exec/退出引用；具体错误/限制见[映射合同](linux-memory-mapping.md#iozone公共接线) |
@@ -72,7 +76,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 227 | `msync` | 校验地址、范围和 flags，支持同页一致性的 MS_INVALIDATE / 异步提示及 p3 SHARED 的 MS_SYNC 范围写回；见[p3 映射契约](linux-memory-mapping.md#p3-shared-mapping) |
 | 233 | `madvise` | 仅匿名PRIVATE的DONTNEED(4)：真实回收数据页/RSS，保留VMA与权限，后续合法访问补零；其他advice及文件范围EINVAL，空洞ENOMEM；见[映射契约](linux-memory-mapping.md) |
 | 260 | `wait4` | 支持正pid/-1、WNOHANG/WUNTRACED/WCONTINUED、真实signal/stop/continue状态；不支持进程组或非空rusage |
-| 261 | `prlimit64` | 当前组STACK soft/hard查询/设置（默认512KiB，后续exec生效）及真实NOFILE查询/设置；他PID及其他资源仍不支持 |
+| 261 | `prlimit64` | 当前组 STACK 和 NOFILE 查询与设置，DATA 当前限额只读查询；跨组操作返回 EOPNOTSUPP |
 | 278 | `getrandom` | 真实DTB种子/ChaCha20独立public域，支持flags0/1，单次最多256字节，按页返回真实copyout前缀；不含熵池/重播种，详见下节 |
 
 非PI robust99/100已在P3接入，登记、查询及退出清理边界见下文。
@@ -153,8 +157,10 @@ cookie/state/mm重查；不再等待共享mm的ticket。睡眠锁以cookie识别
 ### 有界栈上限（P4）
 
 `prlimit64(pid, resource, new, old)`支持pid=0/self；resource=3为RLIMIT_STACK，
-resource=7的描述符限制见下一节。pid取低32位有符号值，resource取低32位无符号值；
-编号不在0—15或负PID先EINVAL，其他资源/跨组PID返回EOPNOTSUPP，不读取用户指针。
+resource=7的描述符限制见下一节。resource=2 查询 RLIMIT_DATA，当前 soft/hard 均为
+`RLIM_INFINITY`，分配仍受现有虚拟地址区间和物理页容量约束，提供 `new` 时返回 EOPNOTSUPP。
+pid取低32位有符号值，resource取低32位无符号值；编号不在0—15或负PID先EINVAL，
+其余资源及跨组PID返回EOPNOTSUPP。
 
 STACK soft/hard初值均为`LINUX_USERSTACK * PGSIZE`（512KiB），存在线程组并受wait_lock保护。
 THREAD共享；普通fork及非THREAD clone复制，包括CLONE_VM但不同组的情况；exec保留限制。
@@ -361,11 +367,21 @@ namespace休眠锁串行创建、unlink、rename、chdir及fork的cwd发布，�
 cwd在rename成功后按完整分量前缀更新。被覆盖/删除的目录fd及cwd不重定向到同名新inode：
 相对解析返回ENOENT；这不是完整的deleted-directory inode-based路径能力。原生cwd与Linux
 绝对cwd同步。下层同名条目的删除 / 移动拒绝，不提供whiteout，跨后端rename返回EXDEV。
+在可写 p3 上，空目录作为 cwd 时可由 `rmdir` 删除。删除或被 rename 覆盖后，同一目录的
+cwd 仍占用挂载，`getcwd` 和以该 cwd 为基准的相对路径返回 ENOENT，绝对 `chdir` 可恢复。
+打开的 p3 目录句柄仍使 `rmdir` 返回 EBUSY。rename 覆盖目录后，旧句柄可继续遍历原目录，
+以其为基准的相对查找返回 ENOENT。[客体与盘面验证](../plans/team-validation-roadmap.md#ltp-pgid-cwd)
 下层目录materialize逐层短事务，rename的名称变更和父`..`/nlink在一个原生日志事务完成；
 空间不足时在清源之前失败。O_EXCL在父inode锁内检查并创建，已有文件mode不变。
 
 原生FS v3持久mode、时间有效位及atime/mtime/ctime秒与纳秒；详见
-[原生格式契约](native-filenames.md)。固定root单用户，创建采用默认umask022，链接权限0777。
+[原生格式契约](native-filenames.md)。固定 root 单用户。原生可写层与 p3 新建文件、目录时按调用者的
+文件系统上下文应用掩码，符号链接权限为 0777。重新打开已有文件保留 mode。FAT 使用挂载后端的合成权限。
+`fchownat` 在 namespace 锁内解析目标。普通路径跟随末分量链接，空路径可指定已打开的文件。
+UID 和 GID 各以 32 位保存，传入 `(uid_t)-1` 或 `(gid_t)-1` 保留对应字段。
+非目录清除 set-user-ID 位，组执行位已设置时也清除 set-group-ID 位。`fchmodat` 设置 mode 的低 12 位，
+保留文件类型、属主和属组，并更新 ctime。原生和 p3 的
+`fstat`、`newfstatat`、`statx` 可读回更新。官方只读 ext4 返回 EROFS，可写 FAT 返回 EOPNOTSUPP。
 raw faccessat为三参旧接口，不读取未定义的第四寄存器；root可绕过R/W DAC，但普通文件X仍
 要求任一执行位。只读ext4写检查及utimens返回EROFS。读取noatime；显式utimens支持NOW/OMIT，
 完整预检后再写，两个OMIT按Linux不查路径立即成功。stat/statx保留真实mode、分配块和时间有效位。
@@ -484,6 +500,8 @@ native越EOF定位写仍拒绝稀疏洞；短写、坏指针及错误均保留�
 ## 系统观察与设备
 
 proc提供root/PID目录、PID/stat(字段1–24)、meminfo、mounts，以及当前self/exe链接。
+`/proc/sys/kernel/pid_max` 是只读文本，由任务 ID 分配器使用的 `LINUX_PID_MAX` 生成。
+`sys`、`kernel` 目录和该文件可以枚举，PID 分配耗尽时仍沿用上文返回值。
 普通文本/目录每open一页
 稳定快照，dup/fork共享偏移，最后close释放；cmdline未实现，用户程序以真实comm回退。
 PID/PPID/state来自组/任务表，VM/RSS由共享mm统一发布；观察者pin mm后读取同一对

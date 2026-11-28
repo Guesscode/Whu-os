@@ -40,6 +40,12 @@
 该资源只提供GCC C展开/personality接口，不宣称完整算术libgcc或C++运行库；来源与许可见
 [固定源码清单](../../user/runtime/gcc-unwind/SOURCE.json)。本轮新资源的最终实测仍查状态表。
 
+包含 `linux_libctest` 的构建还使用规定镜像中的 `localedef`，从随仓库发布的 locale 文本与
+UTF-8 字符映射离线生成标准小端 `C.UTF-8` 归档。构建校验来源及归档内容，将 gzip 包安装到
+辅助盘 p1 的 `/locale.gz`。提交入口在 glibc 整套运行前创建专用目录，挂载辅助 p3，由盘内
+BusyBox 解包到 RV 的 `/usr/lib/locale/locale-archive` 或 LA 的 `/usr/lib64/locale/locale-archive`。
+已有挂载目录或同名归档会使准备失败。后代关闭后按对象身份清理归档并卸载 p3，再交给后续套件。
+[数据来源与离线构建](../../user/runtime/glibc-locale/README.md) · [双架构原用例对照](official-test-status.md#libctest-identity-locale)
 
 LA 辅助盘名称按用户提供的平台示例使用 `disk-la.img`。重新提交时应在实际 QEMU
 日志确认平台收集了第二块盘；不能只上传内核而遗漏构建生成的辅助盘。
@@ -166,7 +172,8 @@ glibc 盘内原脚本。构建在各架构的 `run.conf`
 输出覆盖、独立诊断验证的工作量和平台实际得分分别记录。
 `qemu-runtime.json` 记录 QEMU 墙钟时间和退出状态。每架构本地验收仍为 4200 秒，
 候选最多另观察 7200 秒以保存完整证据。超出验收窗口，即使自然关机也返回失败。
-正式启用的条件和实测状态见[阶段计划](../plans/lmbench-original-workload.md#lm4-entry-candidate)。
+正式启用的条件见[阶段计划](../plans/lmbench-original-workload.md#lm4-entry-candidate)。
+默认八套件后的双架构本地预算与字段覆盖见[同源码联合轮](official-test-status.md#integrated-lmbench-20261128)。
 
 ### 提交模式的 syscall 诊断
 
