@@ -1,0 +1,21 @@
+{
+  "package": "locales\t2.39-0ubuntu8.12",
+  "inputs": {
+    "charmaps/UTF-8.gz": "1104351c3f552b2b29327fcef4517b1d17334486e83c0c7903cfed924b44e89d",
+    "locales/C": "7c6bb259437cd28eb89287206c06fa86b5f68d48688d4d12725859d2dc2eeb24",
+    "locales/i18n_ctype": "aa64e08cbc16d9dd52942552657d8b433fce5c692b267f5777cec4702944b9bc",
+    "locales/translit_circle": "36791cfdcdf1cedf640fc3968bcc04ab5276d1ee8b3c5e7f07bf0b68c31eb352",
+    "locales/translit_cjk_compat": "57577b58e1248991c5ac130963ccdb01a485c9ed75a67804354e39a421631751",
+    "locales/translit_combining": "92960626d1de00e6faea4ccd254f082f549f759738d80273bd61f56b3d500786",
+    "locales/translit_compat": "a1191a7b46d0b32675fdec6e94a554c13ad8cbbf6c9827778ddaab80bf906be1",
+    "locales/translit_emojis": "a95717f5f3d957519f3b9a37baf5554bf35564b31d41a33e413306b513d6116e",
+    "locales/translit_font": "07036efd063230c3384ab7dc8c7c00a381b465f4f4bfa523d9af4ea48f4133a3",
+    "locales/translit_fraction": "1d58e4281d79cc82f5b86a4335d4323c6e43f1d8a03a667cd526d50802041ffa",
+    "locales/translit_narrow": "184b98b706b7c10b9d4888e445d3a9aca065d76c2c085de2616d8cf09943e327",
+    "locales/translit_neutral": "5307a822fbb3bfbfc90ed2b54e8ef8da6ff83a4f8e3d1bc21897d4e94fcbabeb",
+    "locales/translit_small": "cb1a339c7d70ed8e3f147fb5391c3953c9f7710396f91faf472e4d8158be7960",
+    "locales/translit_wide": "98b36082ed8aed818a43a708e80829525d445f6ab3f794e9133c3cfc367b1e87"
+  },
+  "archive_bytes": 470080,
+  "archive_sha256": "5939dec3d9f664bbe64eeb9ba55d418331224991451452d5bdf91711c181e0c9"
+}

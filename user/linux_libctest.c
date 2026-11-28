@@ -207,11 +207,13 @@ static int remove_owned(struct object *obj,const char *path,int directory,const 
   // atomic defense against another writer renaming the object before unlink.
   if(!obj->verified || identity(path,&st)<0 || st.dev!=obj->dev ||
      st.ino!=obj->ino || (st.mode&0170000)!=obj->type ||
-     (!directory && !link_matches(path,target))) {error("cleanup-identity",-17);return -1;}
+     (obj->type==0120000 && (!target || !link_matches(path,target)))) {error("cleanup-identity",-17);return -1;}
   long rc=call(35,-100,(word)path,directory?0x200:0,0,0);
   if(rc<0) {error("cleanup-remove",rc);return -1;}
   obj->owned=0;return 0;
 }
+
+#include "linux_libctest_locale.h"
 
 static int unwind_cleanup(struct alias_state *state)
 {
@@ -393,12 +395,14 @@ run_suite(void)
   char *argv[]={"busybox","ash","./libctest_testcode.sh",0};
   char *env[]={musl?"PATH=/musl/bin:/musl":"PATH=/glibc/bin:/glibc",
                "LC_ALL=C",musl?"LD_LIBRARY_PATH=/musl/lib":"LD_LIBRARY_PATH=/glibc/lib",0};
+  struct locale_resources locale;clear(&locale,sizeof(locale));
   struct alias_state state,shell;clear(&state,sizeof(state));clear(&shell,sizeof(shell));
   record("suite-begin");field("script","libctest_testcode.sh");
   field("path",env[0]+5);field("library_path",env[2]+16);
   field("alias",musl?ALIAS_PATH:"none");
   field("dispatcher",busybox);field("applet","ash");emit();
   int failed=resources_prepare(&state)<0;
+  if(!failed && !musl && locale_prepare(&locale,env)<0) failed=1;
   if(!failed && musl && alias_prepare(&state)<0) failed=1;
   prepared(&state,!failed,musl);
   if(!failed && shell_prepare(&shell,busybox)<0) failed=1;
@@ -430,7 +434,8 @@ run_suite(void)
   const char *cleanup="deferred";
   if(closed) {
     int shell_failed=shell_cleanup(&shell,busybox)<0;
-    cleanup=alias_cleanup(&state)<0 || shell_failed?"failed":"ok";
+    int locale_failed=locale_cleanup(&locale)<0;
+    cleanup=alias_cleanup(&state)<0 || locale_failed || shell_failed?"failed":"ok";
   }
   if(!equal(cleanup,"ok")) failed=1;
   record("suite-cleanup");field("status",cleanup);emit();

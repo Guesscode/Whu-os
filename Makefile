@@ -151,10 +151,12 @@ USER_INPUTS := $(filter-out user/usys.S,$(wildcard user/*.c user/*.h user/*.S us
 # Keep it outside NAMES/UPROGS: native-program rules rewrite the ELF OSABI.
 UNWIND_FILES :=
 UNWIND_KEY :=
+LOCALE_KEY :=
+LOCALE_FILE :=
 ifneq ($(filter linux_libctest,$(NAMES)),)
 UNWIND_BUILDER := user/runtime/build-unwind.py
 UNWIND_SOURCE_ROOT := user/runtime/gcc-unwind
-UNWIND_INPUTS := $(shell find user/runtime -type f ! -path '*/__pycache__/*' ! -name '*.pyc' | LC_ALL=C sort)
+UNWIND_INPUTS := $(UNWIND_BUILDER) $(shell find $(UNWIND_SOURCE_ROOT) -type f ! -path '*/__pycache__/*' ! -name '*.pyc' | LC_ALL=C sort)
 UNWIND_TOOL_ID := $(shell python3 $(UNWIND_BUILDER) --tool-id --profile $(PROFILE) | python3 -c 'import re,sys; value=sys.stdin.read().strip(); print(value if re.fullmatch("[0-9a-f]{64}",value) else "")')
 ifeq ($(UNWIND_TOOL_ID),)
 $(error 无法识别展开库构建工具，请在规定 Docker 环境核对 Linux GCC 和 user/runtime 源码)
@@ -170,8 +172,23 @@ unwind-runtime-check:
 	python3 $(UNWIND_BUILDER) --source-root $(UNWIND_SOURCE_ROOT) --profile $(PROFILE) --output $(UNWIND_OUTPUT)
 $(UNWIND_FILES): | unwind-runtime-check
 	@test -f $@ && test -f $(UNWIND_OUTPUT)/success.json
+# Both target glibcs consume the same little-endian archive. Include its source
+# and the prescribed generation tool in the image key, just like the unwind DSO.
+LOCALE_DIR := user/runtime/glibc-locale
+LOCALE_INPUTS := $(shell find $(LOCALE_DIR)/localedata -type f | LC_ALL=C sort) $(LOCALE_DIR)/sources.json $(LOCALE_DIR)/build.py
+LOCALE_TOOL := $(shell command -v localedef)
+ifeq ($(LOCALE_TOOL),)
+$(error 缺少离线 locale 构建工具 localedef，请使用规定 Docker 镜像)
 endif
-FS_KEY := $(shell { printf '%s\n' '$(CC)' '$(DYN_LD)' '$(UFLAGS)' '$(LDFLAGS)' '$(NAMES)' '$(UNWIND_KEY)'; $(CC) -dumpfullversion; python3 scripts/mkaux.py --tool-id; sha256sum $(USER_INPUTS) $(KERNEL_HEADERS) Makefile README mkfs/mkfs.c scripts/mkaux.py mk/platform/$(PROFILE).mk; } | sha256sum | cut -c1-12)
+LOCALE_KEY := $(shell sha256sum $(LOCALE_TOOL) $(LOCALE_INPUTS) | sha256sum | cut -d' ' -f1)
+LOCALE_FILE := $(B)/runtime/locale-$(LOCALE_KEY)/locale.gz
+.PHONY: locale-runtime-check
+locale-runtime-check:
+	python3 $(LOCALE_DIR)/build.py $(LOCALE_FILE)
+$(LOCALE_FILE): | locale-runtime-check
+	@test -f $@
+endif
+FS_KEY := $(shell { printf '%s\n' '$(CC)' '$(DYN_LD)' '$(UFLAGS)' '$(LDFLAGS)' '$(NAMES)' '$(UNWIND_KEY)' '$(LOCALE_KEY)'; $(CC) -dumpfullversion; python3 scripts/mkaux.py --tool-id; sha256sum $(USER_INPUTS) $(KERNEL_HEADERS) Makefile README mkfs/mkfs.c scripts/mkaux.py mk/platform/$(PROFILE).mk; } | sha256sum | cut -c1-12)
 NATIVE_FS_IMAGE := $(B)/native-fs-$(FS_KEY).img
 FS_IMAGE ?= $(B)/fs-$(FS_KEY).img
 # FS_IMAGE 在目标声明前展开；build 依赖在此补入。
@@ -239,6 +256,7 @@ $(B)/user/_linux_clocktest: user/linux_clocktest.c $(B)/user-config.stamp
 $(B)/user/_linux_devtest $(B)/user/_linux_mounttest $(B)/user/_linux_systemtest $(B)/user/_linux_sigwaittest $(B)/user/_linux_itimertest $(B)/user/_linux_timedwaittest $(B)/user/_linux_rlimittest $(B)/user/_linux_randomtest $(B)/user/_linux_libctest $(B)/user/_linux_libcbench $(B)/user/_linux_lua $(B)/user/_linux_execerrtest $(B)/user/_linux_exetest $(B)/user/_linux_preadtest $(B)/user/_linux_threadtest $(B)/user/_linux_synctest $(B)/user/_linux_execmat $(B)/user/_linux_futextest $(B)/user/_linux_futexex $(B)/user/_linux_ext4test $(B)/user/_linux_shmtest $(B)/user/_linux_iozone $(B)/user/_linux_iozonecheck $(B)/user/_linux_socktest $(B)/user/_linux_netbench $(B)/user/_linux_lmbench $(B)/user/_lmbench_hello: $(B)/user/_%: user/%.c $(B)/user-config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
+$(B)/user/_linux_libctest: user/linux_libctest_locale.h
 # Preserve native ABI and LOAD bytes; omit unneeded symbol/debug sections in this
 # new wrapper to retain space for the existing writebig regression.
 $(B)/user/_linux_entry: $(B)/user/linux_entry.o $(ULIB) user/user.ld
@@ -264,9 +282,9 @@ $(B)/user/_dyninterp: $(B)/user/dyninterp.o user/dyninterp.ld
 $(B)/host/mkfs: mkfs/mkfs.c kernel/fs.h kernel/param.h
 	@mkdir -p $(@D)
 	gcc -Wno-unknown-attributes -I. -o $@ $<
-$(NATIVE_FS_IMAGE): $(B)/host/mkfs README $(UPROGS) $(UNWIND_FILES)
+$(NATIVE_FS_IMAGE): $(B)/host/mkfs README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE)
 	@mkdir -p $(@D)
-	@test -e $@ || $(B)/host/mkfs $@ README $(UPROGS) $(UNWIND_FILES)
+	@test -e $@ || $(B)/host/mkfs $@ README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE)
 $(FS_IMAGE): $(NATIVE_FS_IMAGE) scripts/mkaux.py
 	@mkdir -p $(@D)
 ifeq ($(origin FS_IMAGE),file)
