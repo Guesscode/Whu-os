@@ -383,13 +383,15 @@ static int path_is_descendant(const char *parent, const char *candidate)
 
 int
 whu_lwext4_rename2(struct whu_lwext4_volume *volume, const char *old_path,
-                   const char *new_path, unsigned flags)
+                   const char *new_path, unsigned flags,
+                   struct whu_lwext4_rename_result *result)
 {
   struct whu_lwext4_object *target_object = 0;
   uint32_t source_inode, target_inode;
   uint8_t source_type, target_type;
   char orphan_path[WHU_LWEXT4_ORPHAN_PATH_MAX];
   int source_is_dir, target_is_dir, error, rollback_error;
+  if (result) *result = (struct whu_lwext4_rename_result){0};
   if (flags & ~WHU_LWEXT4_RENAME_NOREPLACE) return -22;
   error = whu_lwext4_path_validate(volume, old_path);
   if (error) return error;
@@ -407,6 +409,7 @@ whu_lwext4_rename2(struct whu_lwext4_volume *volume, const char *old_path,
       goto out;
     }
     error = rename_one(old_path, new_path, source_is_dir);
+    if (!error && result) result->moved = 1;
     goto out;
   }
   if (error) goto out;
@@ -443,6 +446,7 @@ whu_lwext4_rename2(struct whu_lwext4_volume *volume, const char *old_path,
     error = whu_lwext4_to_linux_errno(ext4_fremove(new_path));
     if (error) goto put_target;
     error = rename_one(old_path, new_path, source_is_dir);
+    if (!error && result) result->moved = 1;
     if (error) {
       rollback_error = whu_lwext4_to_linux_errno(
           ext4_flink(orphan_path, new_path));
@@ -477,9 +481,20 @@ whu_lwext4_rename2(struct whu_lwext4_volume *volume, const char *old_path,
     }
     (void)whu_lwext4_object_set_orphan_restore(target_object, new_path);
     error = whu_lwext4_object_put(target_object);
+    if (target_is_dir && result) {
+      uint32_t visible_inode;
+      uint8_t visible_type;
+      if (path_entry(new_path, &visible_inode, &visible_type) ||
+          visible_inode != target_inode)
+        result->removed_dir = target_inode;
+    }
     target_object = 0;
     if (!error) error = rollback_error;
     goto out;
+  }
+  if (result) {
+    result->moved = 1;
+    if (target_is_dir) result->removed_dir = target_inode;
   }
   error = 0;
 put_target:
@@ -496,7 +511,7 @@ int
 whu_lwext4_rename(struct whu_lwext4_volume *volume, const char *old_path,
                   const char *new_path)
 {
-  return whu_lwext4_rename2(volume, old_path, new_path, 0);
+  return whu_lwext4_rename2(volume, old_path, new_path, 0, NULL);
 }
 
 int

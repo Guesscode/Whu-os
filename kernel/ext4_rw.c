@@ -549,11 +549,11 @@ int ext4_rw_unlink(const char *path,int directory)
 {
   char internal[MAXPATH+5];lock(0);int rc=path_locked(path,internal);
   if(!rc && !strncmp(path,rw.path,MAXPATH))rc=-16;
-  if(!rc && directory && linux_cwd_under(path))rc=-16;
   uint32_t inode,mode;
   if(!rc)rc=lookup_locked(internal,&inode,&mode);
   if(!rc && directory && (mode&0170000)!=0040000)rc=-20;
   if(!rc)rc=directory?whu_lwext4_rmdir(&rw.volume,internal):whu_lwext4_unlink(&rw.volume,internal);
+  if(!rc && directory)linux_cwd_ext4_removed(inode,rw.path);
   unlock(0);return rc;
 }
 int ext4_rw_rename(const char *old,const char *new,uint flags)
@@ -565,8 +565,10 @@ int ext4_rw_rename(const char *old,const char *new,uint flags)
     if(!rc && (!strncmp(old,rw.path,MAXPATH)||!strncmp(new,rw.path,MAXPATH)))rc=-16;
     if(!rc)rc=linux_cwd_rebase(old,new,0);
     if(!rc)rc=filerebasepaths(old,new,0);
-    if(!rc)rc=whu_lwext4_rename2(&rw.volume,a,b,flags);
-    if(!rc){linux_cwd_rebase(old,new,1);filerebasepaths(old,new,1);}
+    struct whu_lwext4_rename_result result={0};
+    if(!rc)rc=whu_lwext4_rename2(&rw.volume,a,b,flags,&result);
+    if(result.removed_dir)linux_cwd_ext4_removed(result.removed_dir,rw.path);
+    if(result.moved){linux_cwd_rebase(old,new,1);filerebasepaths(old,new,1);}
   }
   unlock(0);return rc;
 }

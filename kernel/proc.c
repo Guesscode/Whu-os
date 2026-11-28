@@ -947,6 +947,7 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
     safestrcpy(np->fs->linux_cwd,p->fs->linux_cwd,sizeof(np->fs->linux_cwd));
     np->fs->linux_cwd_valid=p->fs->linux_cwd_valid;
     np->fs->linux_cwd_backend=p->fs->linux_cwd_backend;
+    np->fs->cwd_ext4_ino=p->fs->cwd_ext4_ino;
     np->fs->cwd_mount=p->fs->cwd_mount;np->fs->cwd_fat_entry=p->fs->cwd_fat_entry;
     if(np->fs->cwd_mount)linux_mount_get(np->fs->cwd_mount);
     np->fs->cwd=idup(p->fs->cwd);
@@ -1009,7 +1010,9 @@ linux_cwd_rebase(const char *old, const char *new, int apply)
     acquire(&p->lock);
     if (!p->fs) { release(&p->lock); continue; }
     acquire(&p->fs->lock);
-    if (p->state != UNUSED && p->fs && p->fs->linux_cwd_valid && !strncmp(p->fs->linux_cwd, old, a) &&
+    if (p->state != UNUSED && p->fs->linux_cwd_valid &&
+        (p->fs->linux_cwd_backend != 3 || p->fs->cwd_ext4_ino) &&
+        !strncmp(p->fs->linux_cwd, old, a) &&
         (!p->fs->linux_cwd[a] || p->fs->linux_cwd[a] == '/')) {
       int tail = strlen(p->fs->linux_cwd + a);
       if (b + tail >= MAXPATH) {
@@ -1822,15 +1825,35 @@ int linux_mount_cwd_busy(struct linux_mount *m,const struct fat16_node *node)
   }
   return found;
 }
+// The namespace lock spans the directory operation and publication to every
+// cwd, including a child copied by clone but not yet runnable.
+void linux_cwd_ext4_removed(uint ino, const char *mountpoint)
+{
+  for(struct proc *p=proc;p<proc+NPROC;p++) {
+    acquire(&p->lock);
+    if(p->state!=UNUSED && p->fs) {
+      acquire(&p->fs->lock);
+      if(p->fs->linux_cwd_backend==3 && p->fs->cwd_ext4_ino==ino) {
+        p->fs->cwd_ext4_ino=0;
+        // A detached cwd retains only its mount for the busy check.
+        safestrcpy(p->fs->linux_cwd,mountpoint,sizeof(p->fs->linux_cwd));
+      }
+      release(&p->fs->lock);
+    }
+    release(&p->lock);
+  }
+}
+
 int linux_cwd_under(const char *path)
 {
   uint n=strlen(path);int busy=0;
   for(struct proc *p=proc;p<proc+NPROC;p++) {
     acquire(&p->lock);
-    if(p->state!=UNUSED && p->state!=USED && p->fs) {
+    if(p->state!=UNUSED && p->fs) {
       acquire(&p->fs->lock);
-      busy=!p->fs->linux_cwd_valid || (!strncmp(p->fs->linux_cwd,path,n) &&
-            (!p->fs->linux_cwd[n] || p->fs->linux_cwd[n]=='/'));
+      busy=(p->state!=USED || p->fs->linux_cwd_backend==3) &&
+           (!p->fs->linux_cwd_valid || (!strncmp(p->fs->linux_cwd,path,n) &&
+            (!p->fs->linux_cwd[n] || p->fs->linux_cwd[n]=='/')));
       release(&p->fs->lock);
     }
     release(&p->lock);if(busy)break;

@@ -100,6 +100,7 @@ void            linux_namespace_unlock(void);
 int             filegetpath(struct file*, char*);
 int             filerebasepaths(const char*, const char*, int);
 int             linux_cwd_rebase(const char*, const char*, int);
+void            linux_cwd_ext4_removed(uint, const char*);
 int             linux_overlay_compatible(const char*);
 int             linux_ext4_open(const char*, struct ext4_ro_volume*, struct ext4_ro_inode*);
 

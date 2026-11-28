@@ -195,9 +195,9 @@ linux_resolve_at_flags(int dirfd, const char *input, char *out, int follow_final
     cwd_ip=idup(p->fs->cwd);
     backend=p->fs->linux_cwd_backend;
     valid=p->fs->linux_cwd_valid;
+    int removed=backend==3 && !p->fs->cwd_ext4_ino;
     safestrcpy(cwd, p->fs->linux_cwd, sizeof(cwd));
     release(&p->fs->lock);
-    int removed=0;
     if(!backend){ilock(cwd_ip);removed=!cwd_ip->nlink;iunlock(cwd_ip);}
     begin_op(); iput(cwd_ip); end_op();
     if (removed) return -2;
@@ -214,7 +214,14 @@ linux_resolve_at_flags(int dirfd, const char *input, char *out, int follow_final
       removed = !f->ip->nlink;
       iunlock(f->ip);
     } else if(f->type==FD_FAT) directory=!!(f->fat_node.attr&FAT16_ATTR_DIRECTORY);
-    else if (f->type == FD_EXT4_RW) directory=(f->rw_stat.mode&0170000)==0040000;
+    else if (f->type == FD_EXT4_RW) {
+      directory=(f->rw_stat.mode&0170000)==0040000;
+      if(directory) {
+        struct ext4_rw_stat s;
+        int error=ext4_rw_stat(f,&s);
+        if(error){fileclose(f);return error==-116?-2:error;}
+      }
+    }
     else if (f->type == FD_PROC) directory = f->special_kind==1 || f->special_kind==2;
     else if (f->type == FD_EXT4) directory = (f->ext4_inode.mode & 0170000) == 0040000;
     fileclose(f);

@@ -89,6 +89,8 @@ struct fs_context {
   struct inode *cwd;
   char linux_cwd[MAXPATH];
   int linux_cwd_valid, linux_cwd_backend;
+  // A zero inode while backend 3 is selected means the p3 cwd lost its name.
+  uint cwd_ext4_ino;
   struct linux_mount *cwd_mount;
   uint64 cwd_fat_entry;
 };

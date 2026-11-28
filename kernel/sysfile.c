@@ -1381,6 +1381,7 @@ linux_chdir_impl(void)
     struct proc *p=myproc();acquire(&p->fs->lock);
     struct linux_mount *old=p->fs->cwd_mount;p->fs->cwd_mount=0;p->fs->cwd_fat_entry=0;
     p->fs->linux_cwd_backend=3;p->fs->linux_cwd_valid=1;safestrcpy(p->fs->linux_cwd,path,MAXPATH);
+    p->fs->cwd_ext4_ino=metadata.rw_stat.ino;
     release(&p->fs->lock);linux_mount_put(old);ext4_rw_put(&metadata);return 0;
   }
   struct linux_mount *mount=0;struct fat16_node node;
@@ -1477,8 +1478,8 @@ sys_linux_getcwd(void)
   int backend=p->fs->linux_cwd_backend;
   safestrcpy(path, p->fs->linux_cwd, sizeof(path));
   int representable = p->fs->linux_cwd_valid;
+  int removed=backend==3 && !p->fs->cwd_ext4_ino;
   release(&p->fs->lock);
-  int removed=0;
   if(!backend){ilock(cwd);removed=!cwd->nlink;iunlock(cwd);}
   begin_op(); iput(cwd); end_op();
   linux_namespace_unlock();

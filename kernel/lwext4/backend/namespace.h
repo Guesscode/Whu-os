@@ -13,6 +13,12 @@ struct whu_lwext4_dirent {
 };
 struct whu_lwext4_dir;
 
+/* Namespace changes already made, even if final orphan cleanup returns an error. */
+struct whu_lwext4_rename_result {
+  int moved;
+  uint32_t removed_dir;
+};
+
 #define WHU_LWEXT4_RENAME_NOREPLACE 1U
 
 /* Validates that path stays below the mounted root and within lwext4's
@@ -60,7 +66,8 @@ int whu_lwext4_rmdir(struct whu_lwext4_volume *volume, const char *path);
 int whu_lwext4_rename(struct whu_lwext4_volume *volume, const char *old_path,
                       const char *new_path);
 int whu_lwext4_rename2(struct whu_lwext4_volume *volume, const char *old_path,
-                       const char *new_path, unsigned flags);
+                       const char *new_path, unsigned flags,
+                       struct whu_lwext4_rename_result *result);
 int whu_lwext4_link(struct whu_lwext4_volume *volume, const char *old_path,
                     const char *new_path);
 int whu_lwext4_symlink(struct whu_lwext4_volume *volume, const char *target,

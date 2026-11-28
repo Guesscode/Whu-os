@@ -109,14 +109,32 @@ sizes are rejected before mount.
   `block_size` is bytes per filesystem block. File and free-file counts are
   inode counts. The public layer computes byte totals with checked arithmetic
   and maps these backend fields to its own statfs ABI.
-- `namespace.stat_path()` decodes ext4 `*_time_extra` fields when the inode's
+- `namespace.chown_inode()` takes the inode number from the locked namespace
+  lookup or the pinned open object. It writes 32-bit Linux UID/GID, mode and
+  ctime through one dirty inode reference under the volume lock. Each
+  `UINT32_MAX` ID preserves the corresponding field. On non-directories the
+  operation clears SUID and clears SGID when group execute is set. Inodes with
+  no extra ctime field retain whole-second precision through 2038.
+- `namespace.chmod_inode()` uses the same locked inode and ctime update, accepts
+  mode bits 00000–07777, and preserves the inode type, UID, and GID. Mode bits
+  outside this mask return `EINVAL` before touching the inode.
+- A real open directory handle still prevents `rmdir` with `EBUSY`. A cwd by
+  itself allows removal of an empty directory. The public namespace records the
+  removed inode in all affected cwd contexts, including a directory displaced by
+  rename. Relative lookup and getcwd return `ENOENT` until an absolute chdir.
+  The detached cwd keeps the mount busy. A replaced directory descriptor
+  still enumerates its open inode and rejects relative lookup of the replacement.
+- `namespace.stat_path()` and `stat_open()` decode ext4 `*_time_extra` fields when the inode's
   `extra_isize` covers each field. `namespace.set_times()` uses the local
   `ext4_times_set_full()` extension, which validates all six values before
-  acquiring an inode reference, writes low seconds plus the two-bit epoch and
-  30-bit nanoseconds under the upstream mount lock and inode transaction, and
+  acquiring an inode reference. It writes signed low seconds and a little-endian
+  extra word `(nsec << 2) | epoch` under the mount lock and inode transaction, and
   returns `ENOTSUP` if the inode does not reserve all three extra words.
-  Seconds above `(1<<34)-1` and nanoseconds at or above 1,000,000,000 return
-  `EINVAL` without modifying the inode. This is not a journal guarantee.
+  Supported Unix seconds range from −2,147,483,648 to 15,032,385,535
+  inclusive. Out-of-range seconds or nanoseconds at or above 1,000,000,000
+  return `EINVAL` before the write. The original private time fixtures used
+  the reverse bit layout. Those images have no format marker distinguishing
+  that layout from valid ext4 data. This change performs no disk migration.
 - The WHU sector adapter exposes a device flush callback. lwext4's upstream
   block-device interface has no flush hook, so the backend must call
   `ext4_cache_flush(mount_path)` first and then the WHU flush callback. `fsync`

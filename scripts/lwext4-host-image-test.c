@@ -932,10 +932,10 @@ static int workload(struct whu_lwext4_volume *volume)
                           &replace_old);
   if (error) { fprintf(stderr, "open old rename target: %d\n", error); return EIO; }
   error = whu_lwext4_rename2(volume, "/whu/rename-source", "/whu/rename-target",
-                             WHU_LWEXT4_RENAME_NOREPLACE);
+                             WHU_LWEXT4_RENAME_NOREPLACE, NULL);
   if (error != -17) { fprintf(stderr, "rename no-replace: %d\n", error); return EIO; }
   error = whu_lwext4_rename2(volume, "/whu/rename-source", "/whu/rename-target",
-                             2);
+                             2, NULL);
   if (error != -22) { fprintf(stderr, "rename unsupported flags: %d\n", error); return EIO; }
   error = whu_lwext4_rename(volume, "/whu/rename-source", "/whu/rename-target");
   if (error) { fprintf(stderr, "replace file rename: %d\n", error); return EIO; }
@@ -992,11 +992,15 @@ static int workload(struct whu_lwext4_volume *volume)
   error = whu_lwext4_dir_open(volume, "/whu/dir-target",
                               &replaced_directory_handle);
   if (error) { fprintf(stderr, "open old rename dir: %d\n", error); return EIO; }
+  struct whu_lwext4_rename_result rename_result;
   error = whu_lwext4_rename2(volume, "/whu/dir-source", "/whu/dir-target",
-                             WHU_LWEXT4_RENAME_NOREPLACE);
-  if (error != -17) { fprintf(stderr, "directory no-replace: %d\n", error); return EIO; }
-  error = whu_lwext4_rename(volume, "/whu/dir-source", "/whu/dir-target");
-  if (error) { fprintf(stderr, "replace directory rename: %d\n", error); return EIO; }
+                             WHU_LWEXT4_RENAME_NOREPLACE, &rename_result);
+  if (error != -17 || rename_result.moved || rename_result.removed_dir)
+    { fprintf(stderr, "directory no-replace: %d\n", error); return EIO; }
+  error = whu_lwext4_rename2(volume, "/whu/dir-source", "/whu/dir-target",
+                             0, &rename_result);
+  if (error || !rename_result.moved || rename_result.removed_dir != old_directory_inode)
+    { fprintf(stderr, "replace directory rename: %d\n", error); return EIO; }
   error = whu_lwext4_lookup(volume, "/whu/dir-target", &new_directory_inode,
                             &lookup_mode);
   if (error || old_directory_inode == new_directory_inode ||
