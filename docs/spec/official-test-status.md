@@ -877,6 +877,62 @@ P1 在压力下仍未关闭，监督器结束本轮压力以回收任务，P8 �
 `Time: 84.117` 后退出 0，worker 全部回收。p3 留有一个 `/dev/shm/cyclictest406` 条目，空闲 inode
 降为 32756。驱动退出 1 后关机。记录见 `stage3-ready-la-drain/` 及对应的 `-verified.json`。
 
+<a id="cyclictest-shm-startup-20261128"></a>
+
+**LA glibc 满员启动链路取证（2026-11-28）。** 在同一专项内核及独立写盘快照上，用只读 QEMU 9.2.1
+插件记录原 P1/P8 的系统调用边界。两次均成功完成调度查询和策略设置，随后在创建计时线程之前准备
+`/dev/shm/cyclictest<PID>`。对应的 `openat` 从进入到返回分别经过 13.301 秒和 14.647 秒，包含睡眠和
+再次被调度的时间。原程序在 20 秒观察窗内未获得计时结果，SIGKILL 后各留下一个共享文件。
+hackbench 通过原 SIGINT 回收 400 个 worker，输出 `Time: 107.875`。p3 空闲 inode 为 32755，驱动退出 1。
+
+RV 的私有对照将调度时间片单独设为 2 毫秒，保留原 100 毫秒记账 tick。musl 无压力 P1/P8 退出 0，
+满员 P1/P8 均超时。Docker 服务中断，RV 该轮缺少最终关机和 p3 验收记录。
+LA glibc 对照继续在 QEMU 9.2.1 单核、1 GiB 客体上运行。各轮都用原 ELF、只读官方盘、独立写盘快照和原 20 秒观察窗。
+
+| 对照 | 原 `cyclictest` P1/P8 | 原 hackbench 与资源 | 关机 |
+| --- | --- | --- | --- |
+| 2 毫秒调度时间片，p3 ext4 | 无压力均退出 0，耗时 1310/1319 ms。满员均超时，原始 wait 状态均为 9 | SIGINT 回收 400 个 worker，`Time: 247.126`。p3 余 30710 块、32756 inode，留有 `cyclictest417` | 驱动退出 1，QEMU 退出 0，253.745 秒 |
+| 100 毫秒原 tick，原生卷 `/dev/shm` | 本轮执行满员 P1/P8，均超时，原始 wait 状态均为 9 | SIGINT 回收 400 个 worker，`Time: 74.974`。原生卷由 1887 块、183 inode 变为 1886 块、180 inode，两个共享文件导致目录删除返回 ENOTEMPTY | 驱动退出 1，QEMU 退出 0，85.050 秒 |
+| 100 毫秒原 tick，p3 VirtIO 完成定向唤醒 | 无压力 P1/P8 均有原统计且退出 0，耗时 1307/1220 ms。满员 P1 取得 1000 个样本且退出 0，P8 仍超时，原始 wait 状态 9 | SIGINT 回收 400 个 worker，`Time: 63.916`。p3 仍为 30711 块、32757 inode，目录恢复，成功同步和卸载 | 驱动退出 0，QEMU 退出 0，70.155 秒 |
+
+同一产物的只读跟踪复验得到相同的 P1/P8 判定。P8 的共享文件 `openat` 用时约 15 毫秒，
+`ftruncate` 用时约 1.907 秒，`unlinkat` 成功。超时前只返回七次成功的 `clone`，
+其中六次从进入到返回历时 1.81 至 2.09 秒，期间包括可能的让出和重新调度时间。
+复验同样完成任务回收、p3 恢复和自然关机，QEMU 耗时 55.774 秒。表中 `Time:` 为原压力程序通过 SIGINT 结束时打印的耗时。
+官方盘和辅助底图的 SHA-256 前后相同。原始跟踪、配置、退出状态和盘面证据在
+`logs/run/rt-closeout-20261128/` 的 `rt-20261128-trace/`、`rt-20261128-slice/`、
+`rt-20261128-slice-la/`、`rt-20261128-native-shm/`、`rt-20261128-disk-wake/`、`rt-20261128-disk-trace/`。
+
+**LA glibc 线程创建对照。** 在同一块 I/O 定向唤醒候选上只移除 `kclone` 发布线程后的主动让出。
+无压力 P1/P8 分别耗时 1308/1320 毫秒，均退出 0。满员 P1 取得 999 个样本，
+满员 P8 的八个线程各有 208 至 996 个样本，均为优先级 99，两次原程序皆退出 0。
+两次观察前后均有 400 个 worker，25 个共同 PID 的 CPU tick 分别增加 50、80。
+hackbench 经 SIGINT 等待退出 0，输出 `Time: 37.686`，未使用补充信号。
+p3 空闲块、inode 和目录恢复，完成同步和卸载。驱动和 QEMU 均退出 0，43.554 秒自然关机。
+源码差分、原输出、双盘散列和逐线程验证见 `rt-20261128-clone-dispatch/` 和对应的 `-verified.json`。
+
+**双架构同源码复核。** 仍用官方 ELF 和 20 秒观察窗，客体内按 musl、glibc 顺序执行。
+
+| 组合 | 无压力 P1/P8 | 400-worker 满员 P1 | 400-worker 满员 P8 |
+| --- | --- | --- | --- |
+| RV musl | 均退出 0，各线程有采样 | 999 样本，退出 0 | 只输出两条完整统计，随后 SIGKILL，原始 wait 状态 9 |
+| RV glibc | 均退出 0，各线程有采样 | 1000 样本，退出 0 | 超过观察窗，wait 最终为 0。八条统计中一个线程零采样 |
+| LA musl | 原 libc 调度参数查询退出 1 | 同一处退出 1 | 同一处退出 1 |
+| LA glibc | 均退出 0，各线程有采样 | 999 样本，退出 0 | 八个线程各取得 196 至 998 个样本，退出 0 |
+
+四组均观察到满员和共同 PID 的 CPU tick 增长，原 hackbench 收到 SIGINT 后退出 0，全部 worker 回收。
+两架构 p3 均恢复至 30711 个空闲块、32757 个空闲 inode，根目录一致，完成同步和卸载。
+驱动和 QEMU 均退出 0，RV、LA 分别在 246.024 秒、87.214 秒自然关机。
+原程序保留 `/dev/cpu_dma_latency` 缺失和 `mlock` 未实现的提示。
+源码、构建及 QEMU 命令、盘散列、原串口和逐场判定见 `rt-20261128-clone-confirm/` 和对应的 `-verified.json`。
+
+**RV 短时间片补充对照。** 同一候选和客体监督器，独立将调度时间片设为 2 毫秒，保留记账 tick。
+两组无压力 P1/P8 均取得完整采样并退出 0。musl 满员 P1/P8 和 glibc 满员 P1 均超出 20 秒观察窗，
+原始 wait 状态均为 9。musl 的原 SIGINT 回收 400 个 worker，`Time: 406.608`。
+宿主在 600.149 秒结束 QEMU，glibc P8 尚未运行，glibc worker 的最终回收和 p3 恢复未取得。
+官方盘和辅助底图的散列前后一致。原串口、输入、退出和散列见 `rt-20261128-clone-slice-rv/`。
+[对照命令与范围](../plans/team-validation-roadmap.md#cyclictest-stage-3)
+
 <a id="ltp-selected-20261128"></a>
 
 **LTP 扩展选测（2026-11-28）。** `ccc6115a…` 加 `ltp-policy.patch`，使用双架构 QEMU 9.2.1、
@@ -997,6 +1053,8 @@ netperf 20/20 和两组 musl libctest 各 217/217。原盘与辅助底图的散�
 从 Git 提交重新导出后，在规定 Docker 镜像中用 `WHU_SUBMISSION_LMBENCH=0` 和 `=1` 各执行一次 `make -j4 all`，
 均生成双架构 ELF 和辅助盘。`scripts/test-submission.py` 的 16 项、`scripts/test-lmbench.py` 的 9 项及
 `scripts/test-lwext4-host-image.sh` 均通过。客体实测时间沿用上表对应的同输入联合批次。
+PR #19 合入 `090ca67` 后再次从 Git 导出，两个联合批次各 433 项文件的内容及模式均保持一致，
+两套宿主脚本的 25 项检查均重新通过。
 
 | 产物 | 默认八套件 `yp0nmax0` | 追加 lmbench `sdwxhnu8` |
 | --- | --- | --- |

@@ -50,6 +50,12 @@
 先以同一冻结版本跑受影响专项，再将通过的改动纳入下一次整机验收。阶段 3 可提前核对 cyclictest 原参数和依赖，
 正式接入以时钟、线程和压力路径的实测为前提。各阶段可积累性能基线，阶段 4 的优化以稳定工作量及热点测量为准入条件。
 
+PR #19 已合入 GitHub `xv6-test` 的 `090ca67fb8237689e09f19d4b8f14186545eb37f`。
+该提交更新 LTP 取证，默认八套件和显式 lmbench 的运行输入沿用之前核验的 `4d59274`。
+阶段 1 的本地联合验收和阶段 2 的原命令取证已完成。阶段 3 的实时改动仍是专项候选。
+阶段 4 的最终交付仍缺同源平台回执和演示分享链接。
+[发布输入](../spec/official-test-status.md#github-delivery-20261128) · [独立 LTP 回执](../spec/official-test-status.md#ltp-online-20261128)
+
 ## 1．稳定发布基线
 
 - A 固定源码与产物，用同一候选核对默认八套件四组合逐项回归、组顺序、退出和自然关机。
@@ -838,6 +844,34 @@ RV 两组及 LA glibc 的无压力和压力启动期均取得 1/8 个线程的�
 这一批定位了满员压力下的超时和清理限制，实时候选仍在独立验证范围内。
 [独立满员压力结果](../spec/official-test-status.md#cyclictest-ready-pressure-20261128)
 
+同一验证锁下执行 `python3 -u rt-20261128-trace.py`，在原 LA glibc 满员轮复用已核验内核和辅助底图，
+按原参数跟踪 `cyclictest` 的系统调用。跟踪定位到 `pthread_create` 之前的共享统计文件准备。
+对照 F7LY 的调度与 `/dev/shm` 实现，在同一容器目录持锁串行运行时间片及文件后端对照。
+`python3 -u rt-20261128-slice.py` 的 RV 轮在 Docker 中断前完成 musl P1/P8 的无压力和满员观察，
+缺少最终资源及关机记录。`python3 -u rt-20261128-slice-la.py` 对 LA glibc 完成了对应四次原调用。
+两轮均保留 100 毫秒记账 tick，将调度时间片设为 2 毫秒。随后 `python3 -u rt-20261128-native-shm.py`
+复用原 100 毫秒专项内核，改在独立原生文件系统快照上为 LA glibc 建立共享目录。
+LA glibc 的两种对照下，满员 P1/P8 都超时，hackbench 的原 SIGINT 均回收 400 个 worker。
+两台 QEMU 都正常结束，资源断言均令客体驱动退出 1。
+随后持锁执行 `python3 -u rt-20261128-disk-wake.py`。在原 100 毫秒专项内核上，
+VirtIO 辅助盘完成时定向唤醒同步请求任务，单核调度为刚唤醒的请求任务提供提前派发机会，
+FIFO 优先级和记账 tick 沿用原专项行为。使用与 LA 时间片对照相同的客体监督器。
+无压力 P1/P8 及满员 P1 有完整统计和正常退出，满员 P8 仍超时。任务均回收，p3 恢复，底图散列一致。
+持锁执行 `python3 -u rt-20261128-disk-trace.py`，复用同一内核和底图，重复得到满员 P1 通过、P8 超时。
+P8 已完成共享文件创建和取消目录链接，超时前只完成七次线程创建。
+持锁运行 `python3 -u rt-20261128-clone-dispatch.py --no-clone-yield`。在块 I/O 定向唤醒候选上去掉
+`kclone` 发布新线程后的强制让出，复用相同的客体监督器和原调用。LA glibc 本轮无压力和满员 P1/P8
+均取得原统计并退出 0，400 个 worker 和 p3 均完成回收。强制让出涉及既有线程负载，候选保留在专项验证范围。
+随后用 `flock -w 900 /tmp/whu-validation.lock python3 -u rt-20261128-clone-confirm.py --confirm-both`
+复核双架构。每架构单核、1 GiB，客体先 musl 后 glibc。LA glibc 的满员八线程再次通过，
+RV 两组的满员单线程通过，八线程分别出现输出中断和线程零采样。LA musl 报告原 libc 调度查询失败。
+四组 hackbench 原 SIGINT 回收全部 worker，两架构 p3 前后恢复并自然关机。
+最后持锁执行 `python3 -u rt-20261128-clone-slice-rv.py --short-slice-rv`，沿用 RISC-V 客体监督器，
+在同一候选上将调度时间片改为 2 毫秒。无压力场景仍有完整输出，满员 P1 的两组均超时。
+整机达到专项原定 600 秒观察上限时，glibc P8 尚未启动，缺少最终 p3 及自然关机证据。
+该对照未达到验收条件。阶段 3 仍待解决 RV 满员 P8 的启动和结束时延，以及 LA musl 的原库调度查询限制。
+[共享文件准备与退出证据](../spec/official-test-status.md#cyclictest-shm-startup-20261128)
+
 LTP 从阶段 2 的短用例扩大到信号、线程/futex、IPC、socket、挂载以及身份权限等选定能力族。
 A 维护公共语义，B 维护文件后端与挂载资源。每批先证实前置条件和可复现失败，再决定接口范围及验证组合。
 优先覆盖多场景共享能力和高风险错误路径，完整 LTP 的覆盖目标由盘内清单、现有范围及实际取证逐批确定。
@@ -883,7 +917,7 @@ TCP_CRR 的中位数仍下降 5.3%–12.9%，两项网络补丁均保留于私�
 
 <a id="integrated-candidate-20261128"></a>
 
-2026-11-28 用 `git ls-remote origin refs/heads/xv6-test` 复核 GitHub，远端与主工作区 HEAD 均为
+2026-11-28 冻结组合候选时，用 `git ls-remote origin refs/heads/xv6-test` 复核 GitHub，远端与主工作区 HEAD 均为
 `f40c7817b2b36979a874eb2a84af35053a1f3765`。以下结果绑定冻结的工作区输入和各轮产物。
 在 `f40c7817` 上的 `ccc6115a…` 本地冻结输入叠加对齐复制、管道批量复制、pid_max 与 DATA 查询。
 组合源码归档为 `cff999ee086237bda5e2b57703fa9e92099a951d3b9b6bcb1a54ff5cc89498a3`。
@@ -901,6 +935,10 @@ RV 用时 1226.808 秒、LA 1018.106 秒，两架构各按原顺序完成 16 组
 本轮 Git 源码绑定为 `4d59274b45273fa34df688b5ba8aa25364ff143f`，目标分支为 `xv6-test`。
 从该提交导出的 433 项构建及验收输入，其内容和文件模式均与默认八套件和显式 lmbench 的冻结输入一致。
 UnixBench 验收入口随源码提供，实时和网络性能对照的限制继续按各自快照记录。
+PR #19 合并后用 `git ls-remote https://github.com/sevailen/Whu-os.git refs/heads/xv6-test` 复核分支，
+再次以 `git -c tar.umask=022 archive HEAD Makefile README kernel user mk mkfs scripts` 核对两个产物批次，
+433 项文件的 SHA-256 与模式仍逐项相同。重新执行 `python3 scripts/test-submission.py` 和
+`python3 scripts/test-lmbench.py`，分别通过 16 项和 9 项。
 [两个提交模式的产物散列](../spec/official-test-status.md#github-delivery-20261128)
 
 - A 优先测量影响整机余量或线上超时的装载、逐字符 stdio、进程和线程开销，再按实测占比考虑 Pipe、通用唤醒和调度候选。
@@ -917,7 +955,7 @@ UnixBench 验收入口随源码提供，实时和网络性能对照的限制继�
 本地演示从默认八套件正式批次 `submission-docker-yp0nmax0` 的串口摘录，展示双架构构建、
 客体组顺序、原 iperf 与 netperf 输出、回收和关机。45 秒 H.264 文件及源串口、产物散列见
 `logs/run/roadmap-closeout-AXaVnyiy/whu-os-demo.mp4` 和 `demo-binding.json`。
-希冀平台试测回执须绑定实际提交版本，演示视频的 README 链接须绑定已上传的百度网盘分享链接。
+当前提交的希冀平台试测回执待取得，演示视频待取得百度网盘分享链接后补写至根目录 `README`。
 [演示使用的默认入口证据](../spec/official-test-status.md#integrated-eight-20261128)
 
 ## 代码边界、验证与交接
