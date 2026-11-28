@@ -97,6 +97,9 @@ void ext4_inode_set_size(struct ext4_inode *inode, uint64_t size);
  */
 uint32_t ext4_inode_get_access_time(struct ext4_inode *inode);
 
+/* Encode i_*time_extra in disk byte order; low seconds are (uint32_t)sec. */
+int ext4_inode_encode_time_extra(int64_t sec, uint32_t nsec, uint32_t *extra);
+
 /**@brief Set time, when i-node was last accessed.
  * @param inode I-node
  * @param time  Time of the last access (POSIX)

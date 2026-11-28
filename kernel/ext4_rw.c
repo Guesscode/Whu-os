@@ -123,6 +123,23 @@ int ext4_rw_lookup(const char *path,int *type,char *target)
   }
   unlock(0);return rc;
 }
+int
+ext4_rw_setattr(struct file *metadata, int mode, uint uid, uint gid, uint64 now_ns)
+{
+  if (!metadata || metadata->type != FD_EXT4_RW) return -9;
+  lock(0);
+  // Namespace callers keep the lookup locked; an OFD pins its own inode.
+  uint64 ino = metadata->rw_handle ? metadata->rw_handle->stat.ino : metadata->rw_stat.ino;
+  int rc = -116;
+  if (rw.active && rw.leased && ino && ino <= UINT32_MAX) {
+    if (mode >= 0)
+      rc = whu_lwext4_chmod_inode(&rw.volume, ino, mode, now_ns);
+    else
+      rc = whu_lwext4_chown_inode(&rw.volume, ino, uid, gid, now_ns);
+  }
+  unlock(0);
+  return rc;
+}
 int ext4_rw_open_path(const char *path,int flags,uint permissions,struct file *f)
 {
   char internal[MAXPATH+5];struct whu_lwext4_stat s;
@@ -149,7 +166,7 @@ int ext4_rw_open_path(const char *path,int flags,uint permissions,struct file *f
   else rc=whu_lwext4_open(&rw.volume,internal,((flags&3)==1?(flags&~3)|2:flags)&0x6c3,&h->file);
   if(rc){kfree(h);goto done;}
   if(missing) {
-    rc=whu_lwext4_chmod(&rw.volume,internal,(permissions&0777)&~022U);
+    rc=whu_lwext4_chmod(&rw.volume,internal,permissions);
     if(!rc)rc=whu_lwext4_stat_open(h->file,&s);
     if(rc){int e=whu_lwext4_open_put(h->file);kfree(h);if(e)rc=e;goto done;}
   }
@@ -525,7 +542,7 @@ int ext4_rw_mkdir(const char *path,uint mode)
 {
   char internal[MAXPATH+5];lock(0);int rc=path_locked(path,internal);
   if(!rc)rc=whu_lwext4_mkdir(&rw.volume,internal);
-  if(!rc)rc=whu_lwext4_chmod(&rw.volume,internal,(mode&0777)&~022U);
+  if(!rc)rc=whu_lwext4_chmod(&rw.volume,internal,mode);
   unlock(0);return rc;
 }
 int ext4_rw_unlink(const char *path,int directory)

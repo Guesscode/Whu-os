@@ -55,10 +55,16 @@ if [ -z "$inode" ]; then
     "$inode_info" >&2
   exit 1
 fi
+# Independently inspect the on-disk encodings produced by lwext4 before
+# debugfs writes a second fixture with different epochs.
+for word in 'atime: 0x6553f101:1d6f3455' 'mtime: 0x6553f102:eb79a2c6' \
+            'ctime: 0x6553f103:000000ab'; do
+  printf '%s\n' "$inode_info" | grep -F "$word"
+done
 debugfs -w -R "set_inode_field <$inode> extra_isize 32" "$tmp/private.img" >/dev/null 2>&1
-debugfs -w -R "set_inode_field <$inode> atime_extra 2270940437" "$tmp/private.img" >/dev/null 2>&1
-debugfs -w -R "set_inode_field <$inode> mtime_extra 2061396145" "$tmp/private.img" >/dev/null 2>&1
-debugfs -w -R "set_inode_field <$inode> ctime_extra 3221225514" "$tmp/private.img" >/dev/null 2>&1
+debugfs -w -R "set_inode_field <$inode> atime_extra $(((123456789 << 2) | 2))" "$tmp/private.img" >/dev/null 2>&1
+debugfs -w -R "set_inode_field <$inode> mtime_extra $(((987654321 << 2) | 1))" "$tmp/private.img" >/dev/null 2>&1
+debugfs -w -R "set_inode_field <$inode> ctime_extra $(((42 << 2) | 3))" "$tmp/private.img" >/dev/null 2>&1
 debugfs -R "stat <$inode>" "$tmp/private.img" 2>&1 | grep -E 'ctime:|atime:|mtime:'
 "$tmp/host-test" --check-time-fixture "$tmp/private.img"
 debugfs -w -R "set_inode_field <$inode> extra_isize 0" "$tmp/private.img" >/dev/null 2>&1

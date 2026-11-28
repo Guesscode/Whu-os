@@ -38,7 +38,7 @@ struct whu_lwext4_stat {
   uint64_t blocks;
   uint32_t mode, uid, gid;
   uint32_t nlink;
-  uint64_t atime, mtime, ctime;
+  int64_t atime, mtime, ctime;
   uint32_t atime_nsec, mtime_nsec, ctime_nsec;
   uint32_t valid;
 };
@@ -83,9 +83,14 @@ int whu_lwext4_chmod(struct whu_lwext4_volume *volume, const char *path,
                      uint32_t mode);
 int whu_lwext4_chown(struct whu_lwext4_volume *volume, const char *path,
                      uint32_t uid, uint32_t gid);
+/* Caller pins this inode or serializes its lookup with namespace mutation. */
+int whu_lwext4_chown_inode(struct whu_lwext4_volume *volume, uint32_t ino,
+                           uint32_t uid, uint32_t gid, uint64_t now_ns);
+int whu_lwext4_chmod_inode(struct whu_lwext4_volume *volume, uint32_t ino,
+                           uint32_t mode, uint64_t now_ns);
 int whu_lwext4_set_times(struct whu_lwext4_volume *volume, const char *path,
-                         uint64_t atime, uint32_t atime_nsec,
-                         uint64_t mtime, uint32_t mtime_nsec,
-                         uint64_t ctime, uint32_t ctime_nsec);
+                         int64_t atime, uint32_t atime_nsec,
+                         int64_t mtime, uint32_t mtime_nsec,
+                         int64_t ctime, uint32_t ctime_nsec);
 
 #endif

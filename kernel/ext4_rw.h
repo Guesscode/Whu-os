@@ -13,6 +13,8 @@ struct ext4_rw_dirent { uint64 ino,next;uint type;char name[256]; };
 void ext4_rw_init(void);
 // Namespace methods return 1 only if no writable mount covers the path.
 int ext4_rw_metadata(const char *,struct file *);
+// A nonnegative mode changes permissions. -1 selects an ownership update.
+int ext4_rw_setattr(struct file *, int mode, uint uid, uint gid, uint64 now_ns);
 int ext4_rw_lookup(const char *,int *,char *);
 int ext4_rw_open_path(const char *,int,uint,struct file *);
 int ext4_rw_mkdir(const char *,uint);

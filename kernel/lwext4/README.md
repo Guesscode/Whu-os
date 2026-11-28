@@ -12,7 +12,8 @@ P4公共层已在`kernel/ext4_rw.c`、Makefile和p3接线，并完成本批guest
 - 上游：<https://github.com/gkostka/lwext4>
 - 固定提交：`58bcf89a121b72d4fb66334f1693d3b30e4cb9c5`。
 - 导入 `src/`、`include/`、`LICENSE`、`README.md`，共52个文件，其中21个 C 文件；其余内容保留上游版本。
-- 仅对 `include/ext4.h` 与 `src/ext4.c` 做可审查的 WHU 扩展：`ext4_times_set_full()` 以 inode 引用事务持久写入 ext4 epoch/nanosecond 字段；`ext4_raw_inode_fill_file()` 从现有打开句柄身份读取 raw inode，支持 open-unlink 后的 fstat 且不按可能已替换的路径重开。
+- `include/ext4.h` 与 `src/ext4.c` 提供 `ext4_times_set_full()` 和 `ext4_raw_inode_fill_file()`。前者在一个 inode 引用事务中写入三组时间，后者从打开的文件读取 raw inode，支持 open-unlink 后的 fstat。
+- `include/ext4_inode.h` 和 `src/ext4_inode.c` 共享标准 ext4 时间编码器，属主 getter/setter 组合 Linux inode 的两个 16 位字段以保留完整 UID/GID。
 - [upstream.json](upstream.json)记录每个文件 SHA-256、明确的本地修改原因和编译清单。
   不导入上游 Git 数据、工具链、测试盘、预编译产物或示例块设备。
 - `src/ext4.c` 还确保长软链接目标写入失败时释放写回缓存层次，后端随后移除失败的目录项。
@@ -83,8 +84,8 @@ python3 scripts/lwext4-build.py --arch loongarch --output /tmp/lwext4-la
 limited writable admission helper、512-byte sector block adapter、有界分配器和 private-volume
 生命周期及 fileops 已实现。namespace 提供 create-file/lookup、mkdir/rmdir/unlink/rename replacement/link/symlink/readlink、
 稳定目录 open/read/close、readdir、stat/statfs/chmod/chown/set-times；`stat_path` 可读取文件和目录，`stat_open` 按打开 inode 身份读取 metadata（包括 unlink 后），用 inode 副本填真实
-nlink 与 512-byte blocks，时间按 ext4 extra 字段读写 34-bit 秒和纳秒。时间写入使用上游目录中记录的本地扩展，要求 inode 预留 16 extra bytes；
-超出 ext4 34-bit 秒或纳秒范围的输入在取得 inode 前拒绝。目录 handle 在目录 rename 后仍按原 inode 遍历；handle 存活时拒绝 rmdir。
+nlink 与 512-byte blocks。秒值由带符号低 32 位加上两位 epoch × 2³² 构成，extra 字的低 2 位存 epoch，高 30 位存纳秒。
+`set_times` 要求 inode 至少预留 16 字节 extra 区，在取得 inode 前校验三组秒和纳秒。目录 handle 在目录 rename 后仍按原 inode 遍历，handle 存活时拒绝 rmdir。
 对象表提供 open-unlink、exec pin/deny-write 和 mapping range 引用/截断范围检查。fileops 提供
 mapping page read：验证 mapping pin、读 EOF 内数据并将最后一页尾部清零，EOF 外页起点返回 `-ENXIO`；
 shared page writeback 验证 shared-writable pin 与可写 handle，只写回文件 EOF 内的字节且不改 OFD offset。
@@ -192,8 +193,16 @@ host 与边界测试日志、双架构 build outputs 位于 `logs/run/lwext4-b3b
 123456789/987654321/42，卸载重挂后精确读回；epoch 3 下最大纳秒也精确读回；非法纳秒保持原 inode 时间；`extra_isize=0` 返回 `-ENOTSUP`
 且不改三组时间；超过 34-bit 秒上限也返回 `-EINVAL` 且不改时间。admission、sector adapter/slice、allocator、host image、只读 `e2fsck -fn`、RV/LA 21 个源文件
 及 backend 编译均通过。日志在 `logs/run/lwext4-b3b4-20261118/time-set-full-boundary/` 和
-`logs/run/lwext4-b3b4-20261118/time-set-final/`。该扩展依赖 inode extra 区至少 16 字节，秒最大值为
-`(1<<34)-1`；使用上游 inode transaction/cache，不提供 journal 或掉电原子性，也未链接产品内核。
+`logs/run/lwext4-b3b4-20261118/time-set-final/`。这两次历史测试使用同一套私有位布局读写，只覆盖旧实现的自洽性。
+
+2026-11-27 的私有镜像验收用 `bash scripts/test-lwext4-host-image.sh` 检查标准 ext4 位布局。后端写入的
+三组秒、纳秒经 debugfs 独立核对，debugfs 写入的第二组 epoch 也由后端重挂读回，覆盖 1901 年下界、
+2038 年交界和 2446 年上界。readdir、数据回读、sync、卸载及 `e2fsck -fn` 同批通过。
+属主专项覆盖高位 UID/GID、两个独立保留字段、set-ID、打开后 rename/unlink、失效 inode 与只读拒绝。
+日志和源码归档位于 `logs/run/lwext4-owner-IH13slj4/`。
+同日 `logs/run/lwext4-mode-PGrH769r/` 用同一脚本复验按 inode 更新权限和属主。
+目录改为 0777 后保留类型和两组高位属主，打开并删除的文件可设为 07777，同名替代文件仍为 0600。
+非法 mode、只读卷和已回收 inode 返回相应错误，时间互操作和卸载后文件系统检查通过。
 
 同日补齐目录 `stat_path`：文件 open 返回 `ENOENT`/`EISDIR` 时用目录 handle读取 inode/size，nlink 和 blocks
 来自 raw inode 副本，mode、uid/gid、时间通过 lwext4 path getters 读取。host assertion 对目录 inode、类型及

@@ -4,6 +4,7 @@
 #include "object.h"
 #include "timestamp.h"
 #include <ext4_errno.h>
+#include <ext4_fs.h>
 #include <ext4_inode.h>
 #include <ext4_misc.h>
 #include <ext4_oflags.h>
@@ -843,11 +844,83 @@ whu_lwext4_chown(struct whu_lwext4_volume *volume, const char *path,
   return error;
 }
 
+/* permissions == -1 selects the Linux ownership change and its set-ID rules. */
+static int
+update_inode_attributes(struct whu_lwext4_volume *volume, uint32_t ino,
+                        int permissions, uint32_t uid, uint32_t gid, uint64_t now_ns)
+{
+  struct ext4_inode_ref ref;
+  uint32_t ctime_extra;
+  int64_t sec = now_ns / 1000000000U;
+  int error = ext4_inode_encode_time_extra(sec, now_ns % 1000000000U, &ctime_extra);
+  if (error) return whu_lwext4_to_linux_errno(error);
+  int result = enter(volume);
+  if (result) return result;
+  struct ext4_fs *fs = volume->blockdev.device.fs;
+  if (!fs || !ino || ino > ext4_get32(&fs->sb, inodes_count)) {
+    result = -116;
+    goto out;
+  }
+  if (fs->read_only) {
+    result = -30;
+    goto out;
+  }
+  error = ext4_fs_get_inode_ref(fs, ino, &ref);
+  if (error) {
+    result = whu_lwext4_to_linux_errno(error);
+    goto out;
+  }
+  struct ext4_inode *inode = ref.inode;
+  uint32_t mode = ext4_inode_get_mode(&fs->sb, inode);
+  bool has_extra = ext4_inode_get_extra_isize(&fs->sb, inode) >=
+      offsetof(struct ext4_inode, ctime_extra) + sizeof(inode->ctime_extra) - 128U;
+  if (!mode || !ext4_inode_get_links_cnt(inode)) {
+    result = -116;
+  } else if (!has_extra && sec > INT32_MAX) {
+    result = -75;
+  } else {
+    if (permissions >= 0) {
+      ext4_inode_set_mode(&fs->sb, inode, (mode & ~07777U) | (uint32_t)permissions);
+    } else {
+      if (uid != UINT32_MAX) ext4_inode_set_uid(inode, uid);
+      if (gid != UINT32_MAX) ext4_inode_set_gid(inode, gid);
+      if (!ext4_inode_is_type(&fs->sb, inode, EXT4_INODE_MODE_DIRECTORY)) {
+        mode &= ~04000U;
+        if (mode & 0010U) mode &= ~02000U;
+        ext4_inode_set_mode(&fs->sb, inode, mode);
+      }
+    }
+    ext4_inode_set_change_inode_time(inode, (uint32_t)sec);
+    if (has_extra) inode->ctime_extra = ctime_extra;
+    ref.dirty = true;
+  }
+  error = ext4_fs_put_inode_ref(&ref);
+  if (error) result = whu_lwext4_to_linux_errno(error);
+out:
+  leave(volume);
+  return result;
+}
+
+int
+whu_lwext4_chown_inode(struct whu_lwext4_volume *volume, uint32_t ino,
+                       uint32_t uid, uint32_t gid, uint64_t now_ns)
+{
+  return update_inode_attributes(volume, ino, -1, uid, gid, now_ns);
+}
+
+int
+whu_lwext4_chmod_inode(struct whu_lwext4_volume *volume, uint32_t ino,
+                       uint32_t mode, uint64_t now_ns)
+{
+  if (mode & ~07777U) return -22;
+  return update_inode_attributes(volume, ino, (int)mode, UINT32_MAX, UINT32_MAX, now_ns);
+}
+
 int
 whu_lwext4_set_times(struct whu_lwext4_volume *volume, const char *path,
-                     uint64_t atime, uint32_t atime_nsec,
-                     uint64_t mtime, uint32_t mtime_nsec,
-                     uint64_t ctime, uint32_t ctime_nsec)
+                     int64_t atime, uint32_t atime_nsec,
+                     int64_t mtime, uint32_t mtime_nsec,
+                     int64_t ctime, uint32_t ctime_nsec)
 {
   int error;
   error = whu_lwext4_path_validate(volume, path);

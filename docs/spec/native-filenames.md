@@ -26,9 +26,12 @@
 ## 阶段6D持久属性格式
 
 目录项仍64字节；dinode从v2的64字节升级为128字节。mode/time_valid在8/10偏移，size在12，
-atime/mtime/ctime秒在16/24/32、纳秒在40/44/48，13个block指针从52开始；布局由fs.h静态断言固定。
+atime/mtime/ctime 秒在 16/24/32，纳秒在 40/44/48，13 个块指针从 52 开始。
+32 位 UID 和 GID 分别占偏移 104 和 108 的四个字节。这两处在旧 v3 的 `mkfs` 和
+inode 分配器中均清零，因此旧 v3 文件初始读作 root:root。磁盘 magic、inode 尺寸和块指针位置沿用 v3，
+布局由 `fs.h` 的静态断言固定。
 FSMAGIC_V1=0x10203040、V2=0x10203041在日志恢复前拒绝，禁止按v3解释或原地转换。
-mkfs采用确定性的mode0777、有效Epoch0，不借用宿主mtime；运行创建按Linux mode/umask022，
+mkfs 采用确定性的 mode 0777、有效 Epoch 0。Linux 创建普通文件和目录时应用当前 `umask`（初值 0022），
 写入/截断更新真实mtime/ctime，显式utimens持久更新，读取noatime。RTC缺失不伪造时间。
 
 FSSIZE仍2000个1024字节块、inode数200，inode区增加13块。专项`linux_filetest`验证OFD、

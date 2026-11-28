@@ -474,13 +474,13 @@ int ext4_mtime_set(const char *path, uint32_t mtime);
 int ext4_ctime_set(const char *path, uint32_t ctime);
 
 /**@brief Set access, modification and change times with ext4 epoch/nsec fields.
- * Seconds are unsigned Unix seconds and must fit the ext4 34-bit encoding.
+ * Seconds must fit a signed 32-bit value extended by a two-bit epoch.
  * Nanoseconds must be below 1,000,000,000. The inode must reserve all three
  * extra-time words; otherwise ENOTSUP is returned without changing it.
  */
-int ext4_times_set_full(const char *path, uint64_t atime_sec,
-			uint32_t atime_nsec, uint64_t mtime_sec,
-			uint32_t mtime_nsec, uint64_t ctime_sec,
+int ext4_times_set_full(const char *path, int64_t atime_sec,
+			uint32_t atime_nsec, int64_t mtime_sec,
+			uint32_t mtime_nsec, int64_t ctime_sec,
 			uint32_t ctime_nsec);
 
 /**@brief Get file/directory/link access time.

@@ -621,6 +621,7 @@ found:
   memset(p->fs, 0, sizeof(*p->fs));
   initlock(&p->fs->lock, "fsctx");
   p->fs->ref = 1;
+  p->fs->umask = 022;
   safestrcpy(p->fs->linux_cwd, "/", sizeof(p->fs->linux_cwd));
   p->fs->linux_cwd_valid = 1;
   p->fs->linux_cwd_backend = 0;p->fs->cwd_mount = 0;p->fs->cwd_fat_entry=0;
@@ -886,6 +887,7 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
     acquire(&np->lock);kfree(np->fs);np->fs=p->fs;release(&np->lock);
   } else {
     acquire(&p->fs->lock);acquire(&np->fs->lock);
+    np->fs->umask = p->fs->umask;
     safestrcpy(np->fs->linux_cwd,p->fs->linux_cwd,sizeof(np->fs->linux_cwd));
     np->fs->linux_cwd_valid=p->fs->linux_cwd_valid;
     np->fs->linux_cwd_backend=p->fs->linux_cwd_backend;

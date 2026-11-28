@@ -2369,12 +2369,12 @@ int ext4_ctime_set(const char *path, uint32_t ctime)
 	return r;
 }
 
-int ext4_times_set_full(const char *path, uint64_t atime_sec,
-			uint32_t atime_nsec, uint64_t mtime_sec,
-			uint32_t mtime_nsec, uint64_t ctime_sec,
+int ext4_times_set_full(const char *path, int64_t atime_sec,
+			uint32_t atime_nsec, int64_t mtime_sec,
+			uint32_t mtime_nsec, int64_t ctime_sec,
 			uint32_t ctime_nsec)
 {
-	const uint64_t max_seconds = (UINT64_C(1) << 34) - 1;
+	uint32_t atime_extra, mtime_extra, ctime_extra;
 	struct ext4_inode_ref inode_ref;
 	struct ext4_mountpoint *mp = ext4_get_mount(path);
 	uint16_t extra_isize;
@@ -2384,9 +2384,9 @@ int ext4_times_set_full(const char *path, uint64_t atime_sec,
 		return ENOENT;
 	if (mp->fs.read_only)
 		return EROFS;
-	if (atime_sec > max_seconds || mtime_sec > max_seconds ||
-	    ctime_sec > max_seconds || atime_nsec >= 1000000000U ||
-	    mtime_nsec >= 1000000000U || ctime_nsec >= 1000000000U)
+	if (ext4_inode_encode_time_extra(atime_sec, atime_nsec, &atime_extra) ||
+	    ext4_inode_encode_time_extra(mtime_sec, mtime_nsec, &mtime_extra) ||
+	    ext4_inode_encode_time_extra(ctime_sec, ctime_nsec, &ctime_extra))
 		return EINVAL;
 
 	EXT4_MP_LOCK(mp);
@@ -2403,14 +2403,11 @@ int ext4_times_set_full(const char *path, uint64_t atime_sec,
 	}
 
 	ext4_inode_set_access_time(inode_ref.inode, (uint32_t)atime_sec);
-	inode_ref.inode->atime_extra = to_le32(
-		(uint32_t)(atime_sec >> 32) << 30 | atime_nsec);
+	inode_ref.inode->atime_extra = atime_extra;
 	ext4_inode_set_modif_time(inode_ref.inode, (uint32_t)mtime_sec);
-	inode_ref.inode->mtime_extra = to_le32(
-		(uint32_t)(mtime_sec >> 32) << 30 | mtime_nsec);
+	inode_ref.inode->mtime_extra = mtime_extra;
 	ext4_inode_set_change_inode_time(inode_ref.inode, (uint32_t)ctime_sec);
-	inode_ref.inode->ctime_extra = to_le32(
-		(uint32_t)(ctime_sec >> 32) << 30 | ctime_nsec);
+	inode_ref.inode->ctime_extra = ctime_extra;
 	inode_ref.dirty = true;
 	r = ext4_trans_put_inode_ref(mp, &inode_ref);
 

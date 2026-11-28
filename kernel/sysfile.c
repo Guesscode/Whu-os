@@ -715,6 +715,7 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
   } else if (f->type == FD_INODE || f->type == FD_DEVICE) {
     ilock(f->ip);
     st->dev = f->ip->dev; st->ino = f->ip->inum; st->nlink = f->ip->nlink;
+    st->uid = f->ip->uid; st->gid = f->ip->gid;
     st->mode = (f->ip->type == T_DIR ? 0040000 :
                f->ip->type == T_DEVICE ? 0020000 :
                f->ip->type == T_BLOCK ? 0060000 : f->ip->type == T_SYMLINK ? 0120000 : 0100000) | f->ip->mode;
@@ -831,6 +832,79 @@ sys_linux_faccessat(void)
   if ((mode & 1) && (st.mode & 0170000) != 0040000 && !(st.mode & 0111)) return -13;
   if ((mode & 2) && readonly) return -30;
   return 0;
+}
+
+// A nonnegative mode selects chmod. chown takes two independently optional IDs.
+static int
+linux_setattr_at(int dirfd, int flags, int mode, uint uid, uint gid)
+{
+  char path[MAXPATH];
+  struct file metadata;
+  if (argstr(1, path, sizeof(path)) < 0)
+    return -14;
+
+  // A path-only p3 metadata reference pins the mount. Hold the namespace
+  // until the update completes so its inode number cannot be unlinked/reused.
+  linux_namespace_lock();
+  int rc = linux_metadata_at(dirfd, path, flags, &metadata);
+  if (!rc) {
+    if (metadata.type == FD_INODE || metadata.type == FD_DEVICE) {
+      struct inode *ip = metadata.ip;
+      begin_op();
+      ilock(ip);
+      if (mode >= 0) {
+        ip->mode = mode;
+      } else {
+        if (uid != (uint)-1) ip->uid = uid;
+        if (gid != (uint)-1) ip->gid = gid;
+        if (ip->type != T_DIR) {
+          ip->mode &= ~04000;
+          if (ip->mode & 0010) ip->mode &= ~02000;
+        }
+      }
+      iupdate(ip); // Also updates ctime when both IDs are unchanged.
+      iunlock(ip);
+      end_op();
+    } else if (metadata.type == FD_EXT4_RW) {
+      uint64 now;
+      rc = boot_realtime_ns(&now);
+      if (!rc) rc = ext4_rw_setattr(&metadata, mode, uid, gid, now);
+    } else if (metadata.type == FD_EXT4 || metadata.type == FD_PROC) {
+      rc = -30;
+    } else if (metadata.type == FD_FAT) {
+      linux_mount_lock(metadata.mount);
+      rc = linux_mount_volume(metadata.mount)->io.write ? -95 : -30;
+      linux_mount_unlock(metadata.mount);
+    } else {
+      rc = -95;
+    }
+    linux_metadata_put(&metadata);
+  }
+  linux_namespace_unlock();
+  return rc;
+}
+
+uint64
+sys_linux_fchmodat(void)
+{
+  int dirfd, mode;
+  argint(0, &dirfd);
+  argint(2, &mode);
+  // asm-generic syscall 53 takes three arguments and follows the final link.
+  return linux_setattr_at(dirfd, 0, mode & 07777, 0, 0);
+}
+
+uint64
+sys_linux_fchownat(void)
+{
+  int dirfd, uid, gid, flags;
+  argint(0, &dirfd);
+  argint(2, &uid);
+  argint(3, &gid);
+  argint(4, &flags);
+  if (flags & ~(LINUX_AT_EMPTY_PATH | LINUX_AT_SYMLINK_NOFOLLOW))
+    return -22;
+  return linux_setattr_at(dirfd, flags, -1, (uint)uid, (uint)gid);
 }
 
 struct linux_file_time { long sec, nsec; };
@@ -1218,8 +1292,30 @@ create_linux(char *path, short type, uint mode, int exclusive, int *error)
     *error = -2;
     return 0;
   }
-  return create_mode(path, type, 0, 0,
-                     type == T_SYMLINK ? 0777 : mode & ~022U, exclusive, error);
+  return create_mode(path, type, 0, 0, mode, exclusive, error);
+}
+
+uint64
+sys_linux_umask(void)
+{
+  int mask;
+  argint(0, &mask);
+  struct fs_context *fs = myproc()->fs;
+  acquire(&fs->lock);
+  uint old = fs->umask;
+  fs->umask = mask & 0777;
+  release(&fs->lock);
+  return old;
+}
+
+static uint
+linux_creation_mode(uint mode)
+{
+  struct fs_context *fs = myproc()->fs;
+  acquire(&fs->lock);
+  uint permissions = mode & 0777 & ~fs->umask;
+  release(&fs->lock);
+  return permissions;
 }
 
 // Materialise directory ancestors in the writable xv6 overlay, after the
@@ -1348,6 +1444,7 @@ linux_mkdirat_impl(void)
   if (argstr(1, input, sizeof(input)) < 0) return -14;
   int rc = linux_resolve_at_flags(dirfd, input, path, 0);
   if (rc) return rc;
+  mode = linux_creation_mode(mode);
   int rw=ext4_rw_mkdir(path,mode);if(rw!=1)return rw;
   struct linux_mount *mount;struct fat16_node node;
   int fat=linux_fat_create(path,1,1,&mount,&node);
@@ -1438,6 +1535,8 @@ linux_openat_impl(void)
       (flags & 3) == 3) return -22;
   int mode = flags & 3, create_flag = flags & 0x40;
   int exclusive = create_flag && (flags & 0x80), trunc = flags & 0x200;
+  if (create_flag)
+    permissions = linux_creation_mode(permissions);
   if (trunc && !mode) return -22;
   int rc = linux_resolve_at_flags(dirfd, input, path,
                                     !(exclusive || (flags & 0x20000)));
@@ -1509,8 +1608,14 @@ linux_openat_impl(void)
     if (linux_overlay_parent(path) < 0) return -28;
     begin_op();
     int error;
-    ip = create_linux(path, T_FILE, permissions, exclusive, &error);
+    // A writable truncation shadow represents an existing lower file.
+    ip = create_linux(path, T_FILE, ext_rc ? permissions : inode.mode, exclusive, &error);
     if (!ip) { end_op(); return error; }
+    if (!ext_rc) {
+      ip->uid = inode.uid;
+      ip->gid = inode.gid;
+      iupdate(ip);
+    }
   } else if (ip) ilock(ip);
   if ((ip && ip->type == T_SYMLINK) ||
       (!ip && (inode.mode & 0170000) == 0120000)) {
@@ -1618,7 +1723,7 @@ linux_symlinkat_impl(void)
     return linux_metadata_error(lower);
   if (linux_overlay_parent(path) < 0) return -28;
   begin_op();
-  struct inode *ip = create_linux(path, T_SYMLINK, 0777 | 022, 1, &error);
+  struct inode *ip = create_linux(path, T_SYMLINK, 0777, 1, &error);
   if (!ip) { end_op(); return error; }
   uint length = strlen(target);
   if (writei(ip, 0, (uint64)target, 0, length) != length) {

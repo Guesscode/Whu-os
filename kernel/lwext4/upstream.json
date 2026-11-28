@@ -9,12 +9,20 @@
     {
       "path": "src/ext4.c",
       "reason": "WHU full-precision timestamps and raw inode access through an open file identity; balance writeback depth after failed symlink data allocation or write"
+    },
+    {
+      "path": "include/ext4_inode.h",
+      "reason": "WHU standard ext4 extended timestamp encoder"
+    },
+    {
+      "path": "src/ext4_inode.c",
+      "reason": "Preserve 32-bit Linux UID and GID and encode signed Unix time in the ext4 extra field"
     }
   ],
   "files": {
     "LICENSE": "969e219ae4d0e45a1fc0ca55ebc8f09eae67a2ccdddc1932e7a655dae4181a50",
     "README.md": "34968120e87f3aa0f2678a402c5106aab1885db67954ed3b3ba26bf35b040d3f",
-    "include/ext4.h": "d79eb34e9bebd413bb33f9e6f3173022cd2bc92c492b2e0a2d7ce481a22cd257",
+    "include/ext4.h": "12f708478e88ad2697aafd58c34ef4b8bc23797743c4e7d5f41e1ebac2753961",
     "include/ext4_balloc.h": "3503f0b9411df125ec800172d0d83aa9a88ac2443077d874cee288b43bca8076",
     "include/ext4_bcache.h": "ace70ac745742c0489870352fadcd9e5632e21c08a6ed16ea02cc0bfb9d256c4",
     "include/ext4_bitmap.h": "a8fdb10d0a13bd8351b3b2b43bf00c307d0834b809c0a6c9b9dc9745b4f181cd",
@@ -30,7 +38,7 @@
     "include/ext4_fs.h": "e48e80332155d4d7d36954154f92ba7fb665cb362cb5226939122cd20963358f",
     "include/ext4_hash.h": "3a93d61d67a0096a317c9185fa5cf25e379be55666d76d1b976220614257cd35",
     "include/ext4_ialloc.h": "337c8409edbd350314017f9408cb08aebc716989980ede488d4ea7b06b48205f",
-    "include/ext4_inode.h": "599eb950cd31c2f32dbb765589047083cd7199e2f97c35ed6c4974567fa9c613",
+    "include/ext4_inode.h": "dadac4c7f3ab1ddbcca8890ba34e27dc803d25c2775fc64d2dcdd18b60efd5de",
     "include/ext4_journal.h": "e0eac70f99dc83f5888acc8c646386e45100e42a8000e0bce2ab28a6e9cb98d3",
     "include/ext4_mbr.h": "a14d65337524dba4bec8d22ffbd789abae91ab1866a789342b8f33a91b1cd57f",
     "include/ext4_misc.h": "1744165200a86918e9754c2f18fe0245db91555811d2015029eeac62bd435cda",
@@ -43,7 +51,7 @@
     "include/misc/queue.h": "cc8e16d9224059f90a21d099f583846e46ec8064768dfe0d6bf1816046bd6f89",
     "include/misc/tree.h": "624a1078f719dacbc82f0271a2b3d0b571a947e3b75f9ad0eac15dd262fd36d4",
     "src/CMakeLists.txt": "0193db18370fa5f98fe68c754a229ffd1b84540c94ac33cfda7419d443b55e44",
-    "src/ext4.c": "7ff1eb972c0e84960433a3f2607733f1686f88d548b2d900890837f8703703ee",
+    "src/ext4.c": "febac14378e5d2e36497f8678d2e9c5734892f648301dbb6a2169b043e8b4a0a",
     "src/ext4_balloc.c": "d588d8222b3ef94203ad5654023a88fca12c94576ad08082195d27c02248d425",
     "src/ext4_bcache.c": "98db84d8fd6523627883cd741cd3357a10f884583f106a3760a11ef6bcd740d7",
     "src/ext4_bitmap.c": "917c51fb9144a3a9af10922687ea47b771c362d00b19b150def0753e1d250c6a",
@@ -57,7 +65,7 @@
     "src/ext4_fs.c": "64895e42067c83d9d1b7f6c6c2122f1ee421c407f7009c985352c5db67949c7d",
     "src/ext4_hash.c": "c4997d3b979b200a1f06e7400618dd5067b7f67f10549ce0356be51ab0248304",
     "src/ext4_ialloc.c": "4a7873fd55f21ae1454effc2daa6ee8477e1b2754a6cd11106c39988827f612a",
-    "src/ext4_inode.c": "987cdb24c3ceff005f154cd2a68b2c8dffc558356567df48297a97a3aeb39eea",
+    "src/ext4_inode.c": "17ae2c34fc350e2a961b7706d71a6bbb7589266d50094c60e9dbc87728d6a7c4",
     "src/ext4_journal.c": "988696bddc4f854aa9cc2a60286aaff9540b19c60f4b64ef122cb5c07104b850",
     "src/ext4_mbr.c": "c8c3933ba5cfa330b1fdd6a29f2a049c4a3b5a329ef9f22c7d9883c5180bf8d0",
     "src/ext4_mkfs.c": "018c843f38f02a5fb36b1129deb1287fda30cccdf4163a2980b9026aa6ea1a33",

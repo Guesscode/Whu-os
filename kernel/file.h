@@ -60,6 +60,7 @@ struct inode {
   short minor;
   short nlink;
   ushort mode, time_valid;
+  uint uid, gid;
   uint size;
   uint64 atime, mtime, ctime;
   uint atime_ns, mtime_ns, ctime_ns;

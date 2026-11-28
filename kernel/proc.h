@@ -84,6 +84,7 @@ _Static_assert(sizeof(struct files_context) <= PGSIZE, "files context fits one p
 struct fs_context {
   struct spinlock lock;
   int ref;
+  uint umask; // Low nine creation-mask bits, shared with CLONE_FS.
   struct inode *cwd;
   char linux_cwd[MAXPATH];
   int linux_cwd_valid, linux_cwd_backend;

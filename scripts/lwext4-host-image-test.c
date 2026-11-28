@@ -11,6 +11,7 @@
 
 #include <ext4.h>
 #include <ext4_errno.h>
+#include <ext4_fs.h>
 #include "kernel/types.h"
 #include "kernel/spinlock.h"
 #include "kernel/lwext4/backend/alloc.h"
@@ -50,18 +51,18 @@ int whu_lwext4_test_unregister_fail(void)
 
 static int timestamp_decode_test(void)
 {
-  uint64_t seconds;
+  int64_t seconds;
   uint32_t nanoseconds;
-  uint32_t extra = (2U << 30) | 123456789U;
+  uint32_t extra = (123456789U << 2) | 2U;
   if (whu_lwext4_decode_ext4_timestamp(0xf1234567U, extra,
                                         &seconds, &nanoseconds) != EOK ||
-      seconds != (2ULL << 32 | 0xf1234567ULL) ||
+      seconds != (2LL << 32) + (int32_t)0xf1234567U ||
       nanoseconds != 123456789U)
     return EIO;
   if (whu_lwext4_decode_ext4_timestamp(41, 0, &seconds, &nanoseconds) != EOK ||
       seconds != 41 || nanoseconds != 0)
     return EIO;
-  if (whu_lwext4_decode_ext4_timestamp(41, 1000000000U,
+  if (whu_lwext4_decode_ext4_timestamp(41, 1000000000U << 2,
                                         &seconds, &nanoseconds) != EIO)
     return EIO;
   return 0;
@@ -572,6 +573,79 @@ fail:
 
 static int short_read_and_object_key(struct whu_lwext4_volume *volume);
 
+static int owner_and_mode_test(struct whu_lwext4_volume *volume)
+{
+  const char *file = "/whu/owner-file", *renamed = "/whu/owner-renamed";
+  const uint64_t now = UINT64_C(2147483648) * 1000000000U + 999999999U;
+  const uint32_t uid = 0xfedcba98, gid = 0x87654321;
+  struct whu_lwext4_open *open_file;
+  struct whu_lwext4_stat before, after;
+  if (whu_lwext4_create_file(volume, file, 06751) ||
+      whu_lwext4_set_times(volume, file, -1, 123, INT32_MIN, 456, 10, 42) ||
+      whu_lwext4_open(volume, file, O_RDONLY, &open_file))
+    return EIO;
+  int result = EIO;
+  if (whu_lwext4_stat_open(open_file, &before) ||
+      whu_lwext4_chown_inode(volume, before.inode, uid, gid, now) ||
+      whu_lwext4_stat_path(volume, file, &after) ||
+      after.uid != uid || after.gid != gid || (after.mode & 07777) != 0751 ||
+      after.ctime != (1LL << 31) || after.ctime_nsec != 999999999U ||
+      after.atime != -1 || after.atime_nsec != 123 ||
+      after.mtime != INT32_MIN || after.mtime_nsec != 456)
+    goto close;
+  if (whu_lwext4_rename(volume, file, renamed) ||
+      whu_lwext4_chmod(volume, renamed, 06701) ||
+      whu_lwext4_unlink(volume, renamed) ||
+      whu_lwext4_create_file(volume, file, 0600) ||
+      whu_lwext4_chown_inode(volume, before.inode, UINT32_MAX, 41, now - 1) ||
+      whu_lwext4_stat_open(open_file, &after) || after.uid != uid ||
+      after.gid != 41 || (after.mode & 07777) != 02701 || after.nlink ||
+      after.ctime_nsec != 999999998U ||
+      whu_lwext4_chown_inode(volume, before.inode, 42, UINT32_MAX, now - 2) ||
+      whu_lwext4_stat_open(open_file, &after) || after.uid != 42 || after.gid != 41 ||
+      whu_lwext4_stat_path(volume, file, &after) ||
+      after.inode == before.inode || after.uid || after.gid)
+    goto close;
+  if (whu_lwext4_chmod_inode(volume, before.inode, 07777, now - 3) ||
+      whu_lwext4_chmod_inode(volume, before.inode, 0100000, now - 4) != -22 ||
+      whu_lwext4_stat_open(open_file, &after) || after.mode != 0107777 ||
+      after.uid != 42 || after.gid != 41 || after.ctime_nsec != 999999996U ||
+      after.atime != -1 || after.mtime != INT32_MIN ||
+      whu_lwext4_stat_path(volume, file, &after) || after.mode != 0100600)
+    goto close;
+  if (whu_lwext4_chown_inode(volume, 0, 1, 2, now) != -116 ||
+      whu_lwext4_chown_inode(volume, UINT32_MAX, 1, 2, now) != -116)
+    goto close;
+  volume->blockdev.device.fs->read_only = true;
+  int ro_error = whu_lwext4_chown_inode(volume, before.inode, 1, 2, now);
+  int ro_mode = whu_lwext4_chmod_inode(volume, before.inode, 0, now);
+  volume->blockdev.device.fs->read_only = false;
+  if (ro_error != -30 || ro_mode != -30 || whu_lwext4_stat_open(open_file, &after) ||
+      after.uid != 42 || after.gid != 41 || after.ctime_nsec != 999999996U ||
+      after.mode != 0107777)
+    goto close;
+  result = 0;
+close:
+  if (whu_lwext4_open_put(open_file) || result) return EIO;
+  if (whu_lwext4_unlink(volume, file) ||
+      whu_lwext4_chown_inode(volume, before.inode, 1, 2, now) != -116 ||
+      whu_lwext4_chmod_inode(volume, before.inode, 0, now) != -116)
+    return EIO;
+  const char *dir = "/whu/owner-dir";
+  if (whu_lwext4_mkdir(volume, dir) || whu_lwext4_chmod(volume, dir, 06770) ||
+      whu_lwext4_stat_path(volume, dir, &before) ||
+      whu_lwext4_chown_inode(volume, before.inode, uid, gid, now) ||
+      whu_lwext4_chown_inode(volume, before.inode, UINT32_MAX, UINT32_MAX, now-1) ||
+      whu_lwext4_stat_path(volume, dir, &after) || (after.mode & 07777) != 06770 ||
+      after.uid != uid || after.gid != gid || after.ctime_nsec != 999999998U ||
+      whu_lwext4_chmod_inode(volume, before.inode, 0777, now - 2) ||
+      whu_lwext4_stat_path(volume, dir, &after) || after.mode != 0040777 ||
+      after.uid != uid || after.gid != gid || after.ctime_nsec != 999999997U ||
+      whu_lwext4_rmdir(volume, dir))
+    return EIO;
+  return 0;
+}
+
 static int workload(struct whu_lwext4_volume *volume)
 {
   static const unsigned char marker[] = {0x41, 0x00, 0x7f};
@@ -652,17 +726,20 @@ static int workload(struct whu_lwext4_volume *volume)
   if (whu_lwext4_set_times(volume, "/whu/file-4m",
                            1, 1000000000U, 2, 0, 3, 0) != -22 ||
       whu_lwext4_set_times(volume, "/whu/file-4m",
-                           1ULL << 34, 0, 2, 0, 3, 0) != -22 ||
+                           (3LL << 32) + INT32_MAX + 1, 0, 2, 0, 3, 0) != -22 ||
+      whu_lwext4_set_times(volume, "/whu/file-4m",
+                           (int64_t)INT32_MIN - 1, 0, 2, 0, 3, 0) != -22 ||
       whu_lwext4_stat_path(volume, "/whu/file-4m", &file_stat) != 0 ||
       file_stat.atime != ((1ULL << 32) | 1700000001ULL) ||
       file_stat.atime_nsec != 123456789U)
     { fprintf(stderr, "invalid nanoseconds changed inode timestamps\n");
       return EIO; }
   if (whu_lwext4_set_times(volume, "/whu/created",
-                           (3ULL << 32) | 1700000003ULL, 999999999U,
-                           1, 0, 1, 0) != 0 ||
+                           (3LL << 32) + INT32_MAX, 999999999U,
+                           INT32_MIN, 0, -1, 0) != 0 ||
       whu_lwext4_stat_path(volume, "/whu/created", &file_stat) != 0 ||
-      file_stat.atime != ((3ULL << 32) | 1700000003ULL) ||
+      file_stat.atime != (3LL << 32) + INT32_MAX ||
+      file_stat.mtime != INT32_MIN || file_stat.ctime != -1 ||
       file_stat.atime_nsec != 999999999U)
     { fprintf(stderr, "epoch-3 timestamp with maximum nanoseconds was not preserved\n");
       return EIO; }
@@ -1594,6 +1671,8 @@ int main(int argc, char **argv)
     return failures ? 1 : 0;
   }
   if (!error) {
+    check(owner_and_mode_test(&volume) == 0,
+          "inode chown/chmod, full IDs, set-ID, ctime, orphan and directory identity");
     error = workload(&volume);
     if (error) fprintf(stderr, "workload returned %d\n", error);
     check(error == 0, "create write rename link symlink readdir sync");

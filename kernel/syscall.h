@@ -37,6 +37,8 @@
 #define LINUX_SYS_renameat     38
 #define LINUX_SYS_faccessat    48
 #define LINUX_SYS_chdir       49
+#define LINUX_SYS_fchmodat    53
+#define LINUX_SYS_fchownat    54
 #define LINUX_SYS_openat      56
 #define LINUX_SYS_close       57
 #define LINUX_SYS_pipe2       59
@@ -79,6 +81,7 @@
 #define LINUX_SYS_rt_sigreturn 139
 #define LINUX_SYS_times       153
 #define LINUX_SYS_uname       160
+#define LINUX_SYS_umask       166
 #define LINUX_SYS_gettimeofday 169
 #define LINUX_SYS_getpid      172
 #define LINUX_SYS_getppid     173
