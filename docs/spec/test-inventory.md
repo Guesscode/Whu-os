@@ -25,15 +25,15 @@ bash scripts/boot/docker-submission.sh
 
 ## 一次运行线上回执中的 11 组
 
-在项目根目录运行 `scripts/docker-run-plus.sh`，默认依次启动 RISC-V 和 LoongArch，各测 glibc 与 musl。原有提交入口负责 basic、BusyBox、Lua、libctest、libcbench 和 iozone。扩展入口另外运行 iPerf、Netperf 的独立提交候选，以及原盘的 cyclictest 和 lmbench 脚本。LTP 按 `scripts/boot/ltp-cases.json` 明确选取 28 项：`exit01`、`sched_yield01`、`sysinfo01/02`、`sysconf01`、`string01`、`pipe04/05/09`、`mprotect01`、`munmap03`、`kill09/12`、`connect01`、`listen01`、`send01`、`sendto01`、`recv01`、`recvfrom01`、`fork05`、`pause02/03`、`sigaction01/02`、`sigprocmask01`、`fdatasync02`、`set_robust_list01` 和 `getuid01`。其中 `sigaction01` 四组合各有 4 个 TPASS、退出码为 0；`fdatasync02` 四组合有两条 TPASS，但因旧框架 TWARN 退出非零；`set_robust_list01` 四组合各有 2 个 TPASS 且退出码为 0；`getuid01` 用于定位新框架 IPC 初始化阻塞，`wait01` 因同样会在断言前调用 `setup_ipc()` 且公共文件 chmod 当前返回 ENOSYS，暂列 deferred；`get_robust_list01` 也暂缓，因为它在主体末尾前调用未实现的 `setuid(1)`。LTP smoke 输出 `ltp-pass-counts.json`，同时保留 TPASS token 和二进制退出码为 0 的数量；二者都是本地诊断指标，不等同于官方分数。
+在项目根目录运行 `scripts/docker-run-plus.sh`，默认依次启动 RISC-V 和 LoongArch，各测 glibc 与 musl。`platform` 只运行实际提交入口。默认的 `all` 还运行独立的 iPerf、Netperf 候选、LTP 诊断及原盘的 cyclictest 和 lmbench 脚本。LTP 诊断使用 `ltp-cases.json` 的 `selected` 清单。正式入口同时纳入 `submission_extra` 和 `submission_syscalls`，并核对盘内原始命令。诊断输出 `ltp-pass-counts.json`，保留 `TPASS` 条数和二进制退出码为 0 的数量。
 
 `ltp-full` 模式依据 `testsuits/current/source/scripts/ltp/ltp_testcode.sh` 从盘内清单取得普通文件名，并按 shell glob 顺序直接执行，四组合各使用一个客体；只有用例超时或客体异常时才重启客体。本地扩展 runner 会把辅助盘 p3 ext4 挂载到 `/tmp`，并在每项开始前清理 LTP 专属的 `/tmp/LTP_*` 与 `/dev/shm/ltp_*` 残留；原仓库 `ltp_testcode.sh` 本身不做这两项准备。`LTP_CASE_FILTER` 可用逗号分隔的文件名限定短范围，例如 `LTP_CASE_FILTER=linkat02,fallocate02`。每项默认等待 120 秒，可用 `LTP_CASE_TIMEOUT` 调整；到时由宿主结束 QEMU 并保存超时日志，不依赖客体信号机制。整组最长运行时间由 `PLUS_TIMEOUT` 控制，例如 `LTP_CASE_TIMEOUT=180 PLUS_TIMEOUT=7200 scripts/docker-run-plus.sh both ltp-full`。2026-11-27 合并前源码快照的全盘扫描已覆盖 11,320 个普通文件，207 次二进制退出码为 0、45 项严格通过、407 个 TPASS token；官方回执仍为 LTP 0。合并后 28 项 smoke 四组合各 202 个 TPASS token、21 次退出码为 0、18 项严格通过；增加 p3 `/tmp` 后 28 项统计仍相同。各次结果及源码绑定见[最新测试状态](official-test-status.md)。`ltp` 与 `ltp-batch` 仍用于快速回归候选清单。
 
-提供 `PLUS_JUDGES` 时，`ltp`、`ltp-batch` 和 `ltp-full` 将 `RUN LTP CASE`、原始串口和真实退出码交给公开评分器。终端逐组合显示参考分和计分覆盖情况。`ltp-reference-scores.json` 记录分数、用例范围、评分器散列和没有退出记录的用例。`Summary:` 和 `passed` 行来自测试框架。运行环境设置 `LTPROOT` 以便用例找到测试盘资源，`TMPDIR` 指向可写 `/tmp`。
+提供 `PLUS_JUDGES` 时，`all` 或 `platform` 从正式提交串口提取 LTP 组。运行目录保存提交清单及盘内的 `runtest/syscalls`，重放器先校验每项运行顺序、退出状态和组结束标记，再交给公开评分器。`scores.json` 保存逐组参考分、清单覆盖和评分器散列。`ltp`、`ltp-batch`、`ltp-full` 保存诊断串口、断言计数和退出状态。运行环境设置 `LTPROOT` 供用例查找盘内资源，`TMPDIR` 指向可写 `/tmp`。
 
 ```sh
 scripts/docker-run-plus.sh --help
-SUBMISSION_QEMU_VOLUME=whu-qemu-9-2-1 PLUS_JUDGES="$PWD/testsuits/current/judges" scripts/docker-run-plus.sh
+SUBMISSION_QEMU_VOLUME=whu-qemu-9-2-1 PLUS_JUDGES="$PWD/testsuits/current/judges" scripts/docker-run-plus.sh both platform
 scripts/docker-run-plus.sh riscv-qemu netperf
 SUBMISSION_QEMU_VOLUME=whu-qemu-9-2-1 scripts/docker-run-plus.sh both ltp-batch
 ```

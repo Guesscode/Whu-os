@@ -21,6 +21,7 @@ struct ltp_case {
   const char *words[9]; // runtest tag, executable, arguments, NULL
   int seconds;
 };
+#define LTP_DEFINE_CASES
 #include "ltp_runtest.h"
 #define CASE_COUNT (sizeof(ltp_cases) / sizeof(ltp_cases[0]))
 

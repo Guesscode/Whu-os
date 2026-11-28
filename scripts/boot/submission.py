@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(0, str(ROOT / 'scripts/boot'))
 from basic_validate import validate
-from ltp_runtest import GROUP_BUDGET as LTP_GROUP_BUDGET, expected_tags as ltp_expected_tags
+from ltp_runtest import GROUP_BUDGET as LTP_GROUP_BUDGET, MANIFEST as LTP_MANIFEST
+from ltp_runtest import expected_tags as ltp_expected_tags
 
 SCRIPT_SUITES = ('busybox', 'lua', 'libctest', 'libcbench', 'iozone')
 NETWORK_SUITES = ('iperf', 'netperf')
@@ -359,9 +360,11 @@ def parse_ltp_body(data, libc, tags):
         if not status or int(status[1]) > 255:
             break
         rows.append(dict(name=tag, exit=int(status[1]), timed_out=timed_out))
+    group_start = f'#### OS COMP TEST GROUP START ltp-{libc} ####\n'.encode()
     group_end = f'#### OS COMP TEST GROUP END ltp-{libc} ####\n'.encode()
     complete = (launcher_exit == 0 and len(rows) == len(tags) and
-                next(records, None) is None and body.endswith(group_end))
+                next(records, None) is None and body.count(group_start) == 1 and
+                body.count(group_end) == 1 and body.endswith(group_end))
     result = dict(libc=libc, status='completed-unscored' if complete else 'incomplete',
                   recorded_exits=len(rows), zero_exit=sum(row['exit'] == 0 for row in rows),
                   nonzero_exit=sum(row['exit'] != 0 for row in rows),
@@ -454,12 +457,14 @@ def run(profile, disk, out, timeout):
     manifest = subprocess.check_output(['bash', 'scripts/basic-image-inventory.sh', str(disk)])
     (out / 'manifest.tsv').write_bytes(manifest)
     rows = [line.split('\t') for line in manifest.decode().splitlines()[1:]]
+    ltp_manifest = out / 'ltp-cases.json'
+    ltp_manifest.write_bytes(LTP_MANIFEST.read_bytes())
     ltp_tags = {}
     for libc in LIBCS:
         listing = subprocess.check_output(['debugfs', '-R', f'cat /{libc}/ltp/runtest/syscalls', str(disk)],
                                           stderr=subprocess.DEVNULL)
         (out / f'ltp-{libc}-syscalls.txt').write_bytes(listing)
-        ltp_tags[libc] = ltp_expected_tags(listing.decode('ascii'))
+        ltp_tags[libc] = ltp_expected_tags(listing.decode('ascii'), ltp_manifest)
     # snapshot keeps source disks unchanged while exposing the platform's writable
     # VirtIO device features (readonly=on would hide that compatibility problem).
     qemu = os.environ.get('QEMU_RISCV' if rv else 'QEMU_LOONGARCH',

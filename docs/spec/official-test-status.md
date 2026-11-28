@@ -118,7 +118,45 @@ LTP 默认尝试创建 300 MiB 的测试设备镜像，`fallocate` 失败后改�
 
 `logs/run/docker-plus-DVbxOiDC/` 保存此次 `ltp-full` 过滤运行的四组原始串口与评分文件。
 源码归档 SHA-256 为 `07a4bc7f4ae77d98354064e6c83d28a3b19db33583e8fc153de6809ed67115b0`。
-本轮覆盖固定的 97 项，并保留 40 次超时。全盘复测与此源码的线上回执待更新。
+本轮覆盖固定的 97 项，并保留 40 次超时。
+
+**正式提交对照基线。** 2026-11-28 08:30 的线上回执四组各 103 分，合计 412 分。提交分支当时指向
+`cdb1295`。使用 `d1bb3a3` 重放 `logs/run/submission-docker-gSACs9KG/` 的正式入口串口，四组分数完全一致。
+每组均按盘内命令顺序结束 32 项，超时 0 项。重放前校验运行项和退出记录，诊断目录中的日志不进入正式参考分。
+在比赛 Docker 镜像和 QEMU 9.2.1 中保留原内核及 32 项清单重跑四组，分数和覆盖一致。
+复跑目录为 `logs/run/submission-docker-vSOSvNeP/`，逐项结果见 `ltp-replayed-scores.json`，两张测试盘的散列前后一致。
+[回执差异调查](../../LTP%20%E8%B0%83%E6%9F%A5%E6%8A%A5%E5%91%8A.md)
+
+**169 项候选第一次正式复测。** LoongArch musl、glibc 和 RISC-V musl 均按原顺序执行完 169 项，分别得到 406、399 和 400 分。
+RISC-V glibc 在第 83 项 `linkat02` 超时后未确认其后代进程退出，启动器中止。该组无分数，此次不产生四组合计。
+`linkat02` 原程序请求一张 300 MiB 的测试设备映像，临时卷只有 128 MiB。`gettimeofday02` 的原测试窗口为 10 秒，
+首次候选的外层 8 秒时限不足。原记录见 `logs/run/ltp-formal-candidate-BOSxGfCS/source/logs/run/submission-docker-aS8mC6sx/`。
+修正后使用原版用例定向复测 RISC-V 的两种 libc。`linkat02` 在设备准备阶段报告 `ENOSPC` 并退出 6，保留失败状态。
+`gettimeofday02` 执行完整的十秒检查，原生打印 `passed 1` 并退出 0。定向日志在 `logs/run/docker-plus-FR8HGPJW/`。
+第二次正式复测保留全部 169 项，运行目录为 `logs/run/submission-docker-heYWVbty/`。
+
+**第二次正式复测完成，LTP 从 412 分增至 1604 分。** 两架构均用比赛 Docker 镜像
+`zhouzhouyi/os-contest:20260510` 和 QEMU 9.2.1 从源码运行 `make all`，启动正式提交入口并主动关机。
+基线与候选使用同一对官方盘、相同的 QEMU 命令，以及公开评分器 `d1bb3a3`。两张源盘的散列在测试前后均一致。
+四组都按盘内命令顺序执行到末尾，逐组记录完整的 169 条退出状态。
+
+| 架构与 libc | 基线分 | 本轮分 | 增量 | 超时 |
+| --- | ---: | ---: | ---: | --- |
+| LoongArch glibc | 103 | 389 | 286 | `times03`、`write01` |
+| RISC-V glibc | 103 | 405 | 302 | `link05`、`write01` |
+| LoongArch musl | 103 | 408 | 305 | 0 |
+| RISC-V musl | 103 | 402 | 299 | 0 |
+| 合计 | 412 | 1604 | 1192 | 4 |
+
+基线的 32 项在四组中的原始参数、单项时限和逐项得分均保留，新增的 137 项贡献全部 1192 分。
+四次超时均回收成功并各计 0 分。`linkat02` 四组都因临时卷容量不足报告 `ENOSPC`，退出码为 6，各计 0 分。
+`gettimeofday02` 在四组均完成十秒检查，各得 1 分。
+
+逐项差异、盘散列和评分器散列见本轮目录的 `ltp-comparison.json`。源码清单 `source.sha256` 的
+SHA-256 为 `834cdce928f0f4ec113e2e7a65657c564343f25a9fe7d73f8681d0da1568ab7d`，工作区中
+19 个改动的非文档文件与该清单一致。两架构的 QEMU 均以 0 退出。提交复现脚本最终返回 1，
+两架构的验收报告均保留 glibc libctest 未全过及两套 libc 的 iozone 向量模式不支持。
+1604 是本地正式入口的 LTP 明细分，本轮候选尚无线上回执。
 
 原PR #3已在P2基线上修复并合入`xv6-test`，交付提交`aa26609`。
 此前NET1完整平台：libctest800/868、68个真实FAIL保留；iozone四组合各7项输出完成、1项原向量模式不支持；

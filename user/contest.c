@@ -1,5 +1,6 @@
 #include "kernel/types.h"
 #include "user/user.h"
+#include "ltp_runtest.h"
 
 // Order from pre-20250615 /{musl,glibc}/basic/run-all.sh. This reproduces
 // that script's invocations, not its results; each test is a real disk ELF.
@@ -214,7 +215,7 @@ main(void)
     strcpy(path+strlen(path),"/ltp_testcode.sh");
     int started=uptime();
     // Individual deadlines and descendant cleanup are owned by linux_ltp.
-    int result=run_case(path,"linux_ltp",libcs[libc],0,12000);
+    int result=run_case(path,"linux_ltp",libcs[libc],0,LTP_GROUP_SECONDS * 10);
     printf("contest: ltp %s ticks=%d\n",libcs[libc],uptime()-started);
     if(result) { printf("submission: aborted; remaining tests not run\n");exit(2); }
     ltp_groups++;

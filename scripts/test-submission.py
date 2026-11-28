@@ -13,6 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts' / 'boot'))
 import submission
+import plus_scores
 import libcbench_validate as bench
 import iozone_validate as iozone
 import lmbench_validate as lmbench
@@ -166,6 +167,38 @@ class FullSubmission(unittest.TestCase):
                       b'========== START entry-static.exe argv ==========\n',
                       b'linux-libctest: suite-end musl suite all status=0\n'):
             self.assertTrue(submission.suite_scope_errors(data+stray, spans))
+
+
+class LtpScoreReplay(unittest.TestCase):
+    def test_formal_ltp_log_is_required_and_matches_archived_case_order(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            formal = root / 'platform'
+            formal.mkdir()
+            (root / 'ltp' / 'musl').mkdir(parents=True)
+            manifest = dict(selected=[
+                dict(name=name, runtest_file='runtest/syscalls', runtest_command=f'{name} {name}')
+                for name in ('getpid01', 'wait01')], submission_extra=[])
+            (formal / 'ltp-cases.json').write_text(json.dumps(manifest))
+            (formal / 'ltp-musl-syscalls.txt').write_text('wait01 wait01\ngetpid01 getpid01\n')
+            log = (b'contest: start /musl/ltp_testcode.sh\n'
+                   b'#### OS COMP TEST GROUP START ltp-musl ####\n'
+                   b'RUN LTP CASE wait01\nFAIL LTP CASE wait01 : 0\n'
+                   b'RUN LTP CASE getpid01\nFAIL LTP CASE getpid01 : 0\n'
+                   b'#### OS COMP TEST GROUP END ltp-musl ####\n'
+                   b'contest: end /musl/ltp_testcode.sh exit=0\n')
+            output = dict(status='scored', points=101, cases=[
+                dict(name='wait01'), dict(name='getpid01')])
+            with patch.object(plus_scores, 'score_group', return_value=output) as score:
+                self.assertEqual(plus_scores.replay(root, root)['ltp']['musl']['status'], 'missing-group')
+                score.assert_not_called()
+                (formal / 'guest.log').write_bytes(log)
+                self.assertEqual(plus_scores.replay(root, root)['ltp']['musl']['points'], 101)
+                score.assert_called_once()
+                (formal / 'guest.log').write_bytes(log.replace(b'RUN LTP CASE wait01',
+                                                                b'RUN LTP CASE confstr01'))
+                self.assertEqual(plus_scores.replay(root, root)['ltp']['musl']['status'], 'incomplete-group')
+                score.assert_called_once()
 
 
 class LibcbenchProtocol(unittest.TestCase):

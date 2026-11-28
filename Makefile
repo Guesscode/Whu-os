@@ -244,6 +244,8 @@ $(B)/user/ltp_runtest.h: scripts/boot/ltp_runtest.py scripts/boot/ltp-cases.json
 	@mkdir -p $(@D)
 	python3 $< > $@.tmp
 	mv $@.tmp $@
+$(B)/user/contest.o: private UFLAGS += -I$(B)/user
+$(B)/user/contest.o: $(B)/user/ltp_runtest.h
 $(B)/user/_linux_ltp: user/linux_ltp.c $(B)/user/ltp_runtest.h $(B)/user-config.stamp
 	$(CC) $(UFLAGS) -I$(B)/user -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
 # Preserve native ABI and LOAD bytes; omit unneeded symbol/debug sections in this

@@ -309,36 +309,6 @@ def shell_ltp_full(profile, libc, timeout):
     return results
 
 
-def score_ltp_runs(suite, results, judges):
-    """Replay case output, preserving the guest exit code and native Summary."""
-    root = OUT / ('ltp-full' if suite == 'ltp-full' else 'ltp')
-    log_name = 'guest.log' if suite in ('ltp-batch', 'ltp-full') else 'case.log'
-    groups = {}
-    for libc in LIBCS:
-        prefix = f'ltp/{libc}/'
-        completed = []
-        missing = []
-        body = bytearray()
-        for key, row in results.items():
-            if not key.startswith(prefix):
-                continue
-            name = key[len(prefix):]
-            log = root / libc / name / log_name
-            if 'exit' not in row or not log.is_file():
-                missing.append(name)
-                continue
-            body.extend(f'RUN LTP CASE {name}\n'.encode())
-            body.extend(log.read_bytes().replace(b'\r\n', b'\n').rstrip(b'\n'))
-            body.extend(f'\nFAIL LTP CASE {name} : {row["exit"]}\n'.encode())
-            completed.append(name)
-        reference = (score_group(body, judges / f'judge_ltp-{libc}.py')
-                     if completed else dict(status='no-completed-cases'))
-        if reference['status'] == 'scored' and [row['name'] for row in reference['cases']] != completed:
-            reference.update(status='judge-output-mismatch', points=None)
-        groups[libc] = dict(reference, source=suite, unscored_cases=missing)
-    return groups
-
-
 def main(profile, suite, timeout):
     summary = {}
     ltp_manifest, ltp_selection = (ltp_cases() if suite in ('all', 'ltp', 'ltp-batch') else (None, []))
@@ -455,20 +425,16 @@ def main(profile, suite, timeout):
     if submission.digest(DISK) != before:
         raise RuntimeError('source image changed')
     judges = Path('/judges')
-    if judges.is_dir():
+    if judges.is_dir() and suite not in ('ltp', 'ltp-batch', 'ltp-full'):
         scores = replay(OUT, judges)
-        if suite in ('all', 'ltp', 'ltp-batch', 'ltp-full'):
-            ltp_scores = score_ltp_runs(suite, ltp_results, judges)
-            write(OUT / 'ltp-reference-scores.json', ltp_scores)
-            for libc, score in ltp_scores.items():
+        if suite in ('all', 'platform'):
+            for libc, score in scores['ltp'].items():
                 if score['status'] == 'scored':
-                    print(f'{profile} {libc} LTP 参考分 {score["points"]}，'
-                          f'已计分 {score["items"]} 项，未计分 {len(score["unscored_cases"])} 项',
+                    print(f'{profile} {libc} LTP 提交参考分 {score["points"]}，'
+                          f'{score["items"]} 项，超时 {score["timeouts"]} 项',
                           flush=True)
                 else:
-                    print(f'{profile} {libc} LTP 参考分不可用（{score["status"]}）', flush=True)
-            if suite != 'all':
-                scores['ltp'] = ltp_scores
+                    print(f'{profile} {libc} LTP 提交参考分不可用（{score["status"]}）', flush=True)
         write(OUT / 'scores.json', scores)
     return int(any(row['status'] != 'passed' for row in summary.values()))
 

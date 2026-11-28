@@ -4,9 +4,11 @@ import hashlib
 import json
 import math
 from pathlib import Path
-import re
 import subprocess
 import sys
+
+from ltp_runtest import MANIFEST as LTP_MANIFEST, expected_tags
+from submission import parse_ltp_body
 
 GROUPS = ('basic', 'busybox', 'cyclictest', 'iozone', 'iperf', 'libcbench',
           'libctest', 'lmbench', 'ltp', 'lua', 'netperf')
@@ -45,19 +47,45 @@ def score_group(body, judge):
     return result
 
 
+def score_submission_ltp(run, platform_data, judges, libc):
+    if not platform_data:
+        return {'status': 'missing-group'}
+    listing = run / f'ltp-{libc}-syscalls.txt'
+    if not listing.is_file():
+        return {'status': 'missing-ltp-runtest', 'source': 'submission'}
+    manifest = run / 'ltp-cases.json'
+    if not manifest.exists():
+        # Older submission archives can be replayed when their case order
+        # still matches the checked-out manifest.
+        manifest = LTP_MANIFEST
+    try:
+        tags = expected_tags(listing.read_text(encoding='ascii'), manifest)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return {'status': 'invalid-ltp-manifest', 'source': 'submission', 'detail': str(exc)}
+    result, body, _ = parse_ltp_body(platform_data, libc, tags)
+    if result['status'] != 'completed-unscored':
+        return {'status': 'incomplete-group', 'source': 'submission',
+                'expected_cases': len(tags), 'recorded_exits': result['recorded_exits']}
+    entry = score_group(body, judges / f'judge_ltp-{libc}.py')
+    if entry['status'] == 'scored' and [row['name'] for row in entry['cases']] != tags:
+        entry.update(status='judge-output-mismatch', points=None)
+    return dict(entry, source='submission', timeouts=result['timeouts'],
+                expected_cases=len(tags))
+
+
 def replay(run, judges):
     matrix = {}
     platform = run / 'platform' / 'guest.log'
     # Also accept the architecture directory from docker-submission.sh.
     if not platform.exists():
         platform = run / 'guest.log'
-    platform_data = platform.read_bytes() if platform.exists() else b''
+    platform_data = platform.read_bytes().replace(b'\r\n', b'\n') if platform.exists() else b''
     for suite in GROUPS:
         matrix[suite] = {}
         for libc in ('glibc', 'musl'):
             name = suite + '-' + libc
-            if suite == 'ltp' and (run / 'ltp' / libc).exists():
-                matrix[suite][libc] = {'status': 'subset-only'}
+            if suite == 'ltp':
+                matrix[suite][libc] = score_submission_ltp(platform.parent, platform_data, judges, libc)
                 continue
             data = platform_data
             source = 'submission'

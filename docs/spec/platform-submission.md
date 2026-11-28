@@ -151,15 +151,20 @@ QEMU GED，只允许 PID 1。默认依次运行 basic、BusyBox、Lua、libctest
 ### LTP
 
 `Makefile` 把 `linux_ltp` 装进辅助盘，并根据 `scripts/boot/ltp-cases.json` 内的审核清单生成程序输入。
-`contest.c` 在网络测试之后分别调度 musl 和 glibc，每组保留 1200 秒外层看门狗。
-`linux_ltp.c` 读取官方盘 `/<libc>/ltp/runtest/syscalls`，核对 32 条已审核命令的标签、程序名和参数。
+`contest.c` 在网络测试之后分别调度 musl 和 glibc，每组使用生成清单的 2500 秒外层看门狗。
+`linux_ltp.c` 读取官方盘 `/<libc>/ltp/runtest/syscalls`，核对 169 条已审核命令的标签、程序名和参数。
 核对通过后按盘上顺序运行，保留例如 `execve05 -i 5 -n 32` 的原始参数。清单变化或缺项使该组启动失败。
 辅助程序由对应测试启动。全盘目录扫描保留作本地诊断。
 
 启动器使用 `/dev/shm`，并把辅助盘 p3 ext4 挂载到 `/tmp`。musl 组准备对应架构的解释器链接。
-每条命令限时 30 秒，`pipe04` 保留 75 秒以覆盖其内部 60 秒 alarm。超时时记录 `TIMEOUT LTP CASE`，
+原有命令限时 30 秒，`pipe04` 保留 75 秒以覆盖其内部 60 秒 alarm。新增的 137 条普通 syscall
+命令按盘内原参数各运行一次，通常限时 8 秒。`gettimeofday02` 的原测试需要持续 10 秒，限时 18 秒。
+`link05` 检查千个硬链接，限时 30 秒。`write01` 的限时为 12 秒，每组逐项时限与回收上限相加为 2475 秒。
+需要专用块设备、只读测试挂载或跨文件系统遍历的新增候选仍需相应测试环境。超时时记录 `TIMEOUT LTP CASE`，
 向本项新增进程发送 `SIGKILL`，最多观察 2 秒确认后代资源关闭后继续。清理无法确认时中止。
-日志保留 `RUN LTP CASE`、`FAIL LTP CASE` 和真实退出状态。宿主按盘上顺序校验 32 条记录，并分别保存超时与退出状态。
+日志保留 `RUN LTP CASE`、`FAIL LTP CASE` 和真实退出状态。宿主按盘上顺序验证全部 169 条记录，并分别保存超时与退出状态。
+输出目录保存构建使用的 `ltp-cases.json` 与盘上 `ltp-*-syscalls.txt`。本地重放按该归档校验正式串口，
+逐项结果和总分由固定版本的公开评分器生成。
 卡点复现与尚缺的系统调用见[测试状态](official-test-status.md#2026-11-27-线上回执与-ltp-卡点复现)。
 
 ### lmbench 独立提交候选

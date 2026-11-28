@@ -6,7 +6,7 @@ usage() {
   echo "ltp 按 scripts/boot/ltp-cases.json 隔离冷启动；ltp-batch 在每个架构/libc 的单个客体中顺序运行同一清单。"
   echo "ltp-full 按官方 ltp_testcode.sh 规则遍历每个 libc 目录下的全部普通文件，单客体顺序执行。"
   echo "LTP_CASE_FILTER 可在 ltp-full 中用逗号分隔的文件名缩小诊断范围。"
-  echo "PLUS_JUDGES 可指定本机可信的公开评分脚本目录，逐组计算本地参考分。"
+  echo "PLUS_JUDGES 可指定本机可信的公开评分脚本目录。LTP 参考分仅用 all 或 platform 的正式提交串口计算。"
   echo "WHU_TESTSUITS_DIR 指定测试环境，PLUS_TIMEOUT 指定客体运行的总超时秒数（默认 600），LTP_CASE_TIMEOUT 指定 ltp-full 的单测上限（默认 120）。"
 }
 if [[ ${1:-} == --help ]]; then usage; exit; fi
