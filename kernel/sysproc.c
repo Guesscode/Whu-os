@@ -400,6 +400,19 @@ sys_linux_root_id(void)
 }
 
 uint64
+sys_linux_umask(void)
+{
+  int mask;
+  argint(0, &mask);
+  struct fs_context *fs = myproc()->fs;
+  acquire(&fs->lock);
+  uint previous = fs->umask;
+  fs->umask = mask & 0777;
+  release(&fs->lock);
+  return previous;
+}
+
+uint64
 sys_linux_wait4(void)
 {
   int pid, options;

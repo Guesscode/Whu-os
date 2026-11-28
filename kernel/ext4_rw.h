@@ -20,6 +20,7 @@ int ext4_rw_chmod_path(const char *, uint);
 int ext4_rw_chown_path(const char *, uint, uint);
 int ext4_rw_set_times_path(struct file *, const struct ext4_rw_stat *, uint);
 int ext4_rw_unlink(const char *,int);
+int ext4_rw_link(const char *,const char *);
 int ext4_rw_rename(const char *,const char *,uint);
 int ext4_rw_symlink(const char *,const char *);
 int ext4_rw_readlink(const char *,char *,uint);

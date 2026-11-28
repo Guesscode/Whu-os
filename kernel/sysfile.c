@@ -315,6 +315,41 @@ sys_linux_ftruncate(void)
 }
 
 uint64
+sys_linux_fallocate(void)
+{
+  int fd, mode;
+  uint64 offset, length;
+  argint(0, &fd);
+  argint(1, &mode);
+  argaddr(2, &offset);
+  argaddr(3, &length);
+  const uint64 sign_limit = 0x7fffffffffffffffUL;
+  if (offset > sign_limit || !length || length > sign_limit) return -22;
+  if (length > sign_limit - offset) return -27;
+  struct file *f = proc_fdget(myproc(), fd);
+  if (!f) return -9;
+
+  int rc = -95;
+  if (!f->writable) rc = -9;
+  else if (f->type == FD_PIPE) rc = -29;
+  else if (f->type == FD_EXT4_RW && (mode == 0 || mode == 1)) {
+    struct ext4_rw_space space;
+    rc = ext4_rw_space(&space);
+    if (!rc) {
+      // Even an empty filesystem cannot reserve more than its total
+      // block count. No on-disk allocation has been attempted here.
+      if (!space.block_size) rc = -5;
+      else {
+        uint64 minimum = length / space.block_size + !!(length % space.block_size);
+        rc = minimum > space.blocks ? -28 : -95;
+      }
+    }
+  }
+  fileclose(f);
+  return rc;
+}
+
+uint64
 sys_linux_fsync(void)
 {
   int fd;
@@ -547,6 +582,7 @@ _Static_assert(__builtin_offsetof(struct linux_stat, atime) == 72, "stat time of
 
 #define LINUX_AT_FDCWD (-100)
 #define LINUX_AT_SYMLINK_NOFOLLOW 0x100
+#define LINUX_AT_SYMLINK_FOLLOW 0x400
 #define LINUX_AT_EMPTY_PATH 0x1000
 #define LINUX_UTIME_NOW 1073741823L
 #define LINUX_UTIME_OMIT 1073741822L
@@ -947,67 +983,59 @@ static int native_path_hidden(const char *input)
 }
 
 // Create the path new as a link to the same inode as old.
-static uint64
-native_link_impl(void)
+static int
+native_link_paths(char *old, char *new)
 {
-  char name[DIRSIZ], new[MAXPATH], old[MAXPATH];
-  struct inode *dp, *ip;
-
-  if (argstr(0, old, MAXPATH) < 0 || argstr(1, new, MAXPATH) < 0)
-    return -1;
-
-  if(native_path_hidden(old)||native_path_hidden(new))return -1;
+  char name[DIRSIZ];
   begin_op();
-  if ((ip = namei(old)) == 0) {
+  struct inode *ip = namei(old);
+  if (!ip) {
     end_op();
-    return -1;
+    return -2;
   }
 
   ilock(ip);
-  if (ip->type == T_DIR) {
+  int rc = ip->type == T_DIR ? -1 : ip->nlink >= NLINK_MAX ? -31 : 0;
+  if (rc) {
     iunlockput(ip);
     end_op();
-    return -1;
-  }
-
-  if (ip->nlink >= NLINK_MAX) {
-    iunlockput(ip);
-    end_op();
-    return -1;
+    return rc;
   }
 
   ip->nlink++;
   iupdate(ip);
   iunlock(ip);
 
-  if ((dp = nameiparent(new, name)) == 0)
-    goto bad;
-  ilock(dp);
-  // dp may have been unlinked while we resolved it; linking into an
-  // orphaned directory leaks ip (itrunc discards the record without
-  // dropping ip->nlink).  create() has the same guard.
-  if (dp->nlink == 0) {
+  struct inode *dp = nameiparent(new, name);
+  if (!dp) rc = -2;
+  else {
+    ilock(dp);
+    struct inode *existing = 0;
+    if (!dp->nlink) rc = -2;
+    else if (dp->dev != ip->dev) rc = -18;
+    else if ((existing = dirlookup(dp, name, 0))) rc = -17;
+    else if (dirlink(dp, name, ip->inum) < 0) rc = -28;
     iunlockput(dp);
-    goto bad;
+    if (existing) iput(existing);
   }
-  if (dp->dev != ip->dev || dirlink(dp, name, ip->inum) < 0) {
-    iunlockput(dp);
-    goto bad;
+  if (rc) {
+    ilock(ip);
+    ip->nlink--;
+    iupdate(ip);
+    iunlock(ip);
   }
-  iunlockput(dp);
   iput(ip);
-
   end_op();
+  return rc;
+}
 
-  return 0;
-
-bad:
-  ilock(ip);
-  ip->nlink--;
-  iupdate(ip);
-  iunlockput(ip);
-  end_op();
-  return -1;
+static uint64
+native_link_impl(void)
+{
+  char new[MAXPATH], old[MAXPATH];
+  if (argstr(0, old, MAXPATH) < 0 || argstr(1, new, MAXPATH) < 0) return -1;
+  if (native_path_hidden(old) || native_path_hidden(new)) return -1;
+  return native_link_paths(old, new) ? -1 : 0;
 }
 
 // Is the directory dp empty except for "." and ".." ?
@@ -1232,8 +1260,17 @@ create_linux(char *path, short type, uint mode, int exclusive, int *error)
     *error = -2;
     return 0;
   }
-  return create_mode(path, type, 0, 0,
-                     type == T_SYMLINK ? 0777 : mode & ~022U, exclusive, error);
+  return create_mode(path, type, 0, 0, mode, exclusive, error);
+}
+
+static uint
+linux_creation_mode(uint mode)
+{
+  struct fs_context *fs = myproc()->fs;
+  acquire(&fs->lock);
+  uint effective = mode & 0777 & ~fs->umask;
+  release(&fs->lock);
+  return effective;
 }
 
 // Materialise directory ancestors in the writable xv6 overlay, after the
@@ -1362,6 +1399,7 @@ linux_mkdirat_impl(void)
   if (argstr(1, input, sizeof(input)) < 0) return -14;
   int rc = linux_resolve_at_flags(dirfd, input, path, 0);
   if (rc) return rc;
+  mode = linux_creation_mode(mode);
   int rw=ext4_rw_mkdir(path,mode);if(rw!=1)return rw;
   struct linux_mount *mount;struct fat16_node node;
   int fat=linux_fat_create(path,1,1,&mount,&node);
@@ -1456,6 +1494,7 @@ linux_openat_impl(void)
   int rc = linux_resolve_at_flags(dirfd, input, path,
                                     !(exclusive || (flags & 0x20000)));
   if (rc) return rc;
+  permissions = linux_creation_mode(permissions);
   if (!strncmp(path,"/proc",5) && (!path[5] || path[5]=='/')) {
     int kind,pid;
     rc = linux_proc_lookup(path,&kind,&pid);
@@ -1727,7 +1766,7 @@ linux_symlinkat_impl(void)
     return linux_metadata_error(lower);
   if (linux_overlay_parent(path) < 0) return -28;
   begin_op();
-  struct inode *ip = create_linux(path, T_SYMLINK, 0777 | 022, 1, &error);
+  struct inode *ip = create_linux(path, T_SYMLINK, 0777, 1, &error);
   if (!ip) { end_op(); return error; }
   uint length = strlen(target);
   if (writei(ip, 0, (uint64)target, 0, length) != length) {
@@ -1952,6 +1991,49 @@ linux_renameat_impl(int with_flags)
   if (!rc) rc = linux_resolve_at_flags(newfd, newinput, new, -1);
   if (!rc && (linux_final_dot(oldinput) || linux_final_dot(newinput))) return -16;
   return rc ? rc : rename_path(old, new, flags);
+}
+
+static int
+linux_linkat_impl(void)
+{
+  int oldfd, newfd, flags;
+  char oldinput[MAXPATH], newinput[MAXPATH], old[MAXPATH], new[MAXPATH];
+  argint(0, &oldfd); argint(2, &newfd); argint(4, &flags);
+  if (flags & ~(LINUX_AT_SYMLINK_FOLLOW | LINUX_AT_EMPTY_PATH)) return -22;
+  if (argstr(1, oldinput, sizeof(oldinput)) < 0 ||
+      argstr(3, newinput, sizeof(newinput)) < 0) return -14;
+  if (!oldinput[0] && (flags & LINUX_AT_EMPTY_PATH)) return -95;
+  int rc = linux_resolve_at_flags(oldfd, oldinput, old, !!(flags & LINUX_AT_SYMLINK_FOLLOW));
+  if (!rc) rc = linux_resolve_at_flags(newfd, newinput, new, -1);
+  if (rc) return rc;
+
+  struct file metadata;
+  rc = linux_metadata_at(LINUX_AT_FDCWD, old, LINUX_AT_SYMLINK_NOFOLLOW, &metadata);
+  if (rc) return rc;
+  int type = metadata.type;
+  linux_metadata_put(&metadata);
+
+  rc = linux_metadata_at(LINUX_AT_FDCWD, new, LINUX_AT_SYMLINK_NOFOLLOW, &metadata);
+  if (!rc) { linux_metadata_put(&metadata); return -17; }
+  if (rc != -2) return rc;
+  if (new[strlen(new)-1] == '/') return -2;
+
+  rc = ext4_rw_link(old, new);
+  if (rc != 1) return rc;
+  struct linux_mount *mount;
+  struct fat16_node node;
+  int fat = linux_fat_lookup(new, &mount, &node);
+  if (!fat) linux_mount_put(mount);
+  if (type == FD_FAT || fat != 1) return type == FD_FAT && fat != 1 ? -95 : -18;
+  if (type != FD_INODE && type != FD_DEVICE) return -18;
+  if (!linux_overlay_compatible(new)) return -36;
+  if (linux_overlay_parent(new) < 0) return -28;
+  return native_link_paths(old, new);
+}
+
+uint64 sys_linux_linkat(void) {
+  prepare_path(1);prepare_path(3);
+  linux_namespace_lock(); int rc = linux_linkat_impl(); linux_namespace_unlock(); return rc;
 }
 
 uint64 sys_linux_symlinkat(void) {

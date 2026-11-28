@@ -16,7 +16,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 ## Linux 已分派接口
 
-分派表共 **104 个入口**（LTP 新增 fchmodat、fchownat、setpgid、getpgid、getsid；NET3新增setitimer103，NET1/NET2新增13个socket入口和setsid157；iozone后为84）（iozone新增pselect6(72)、sync81与SysV194—197）（P3新增robust99/100；PR #8新增futex98，PR #4新增madvise233；P2新增普通信号tkill/tgkill，PR #3接入truncate/ftruncate、fsync/fdatasync及定位写68；阶段10为67、阶段8为62、A+B为61、
+分派表共 **108 个入口**（LTP 新增 fchmodat、fchownat、setpgid、getpgid、getsid、umask、linkat、fallocate；NET3新增setitimer103，NET1/NET2新增13个socket入口和setsid157；iozone后为84）（iozone新增pselect6(72)、sync81与SysV194—197）（P3新增robust99/100；PR #8新增futex98，PR #4新增madvise233；P2新增普通信号tkill/tgkill，PR #3接入truncate/ftruncate、fsync/fdatasync及定位写68；阶段10为67、阶段8为62、A+B为61、
 137轮为60、阶段6G为59、阶段5B为32）。阶段10还在既有mmap/mprotect/prlimit等入口
 补真实语义，不因扩展能力重复计算syscall数量；
 历史小集合和最新全量结果分别见[当前状态](official-test-status.md)。P2线程组已完成约定验收（E69）；本节描述接口，不能代替当前快照的guest及官方测试证据。
@@ -40,8 +40,11 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 | 67 | `pread64` | 真实位置读取，保持共享OFD位置；支持既有可seek后端，流为ESPIPE，边界与前缀见下节 |
 | 68 | `pwrite64` | OFD锁内定位写后恢复共享位置；native/FAT/可写ext4及可写块设备复用真实写路径，保留APPEND及后端边界 |
 | 36、38、78、276 | `symlinkat`、`renameat`、`readlinkat`、`renameat2` | 原生与p3可写ext4符号链接，rename遵守各后端合同；renameat2 仅 0 / NOREPLACE，跨后端 EXDEV、下层迁移不支持 |
+| 37 | `linkat` | 在原生或同一可写 ext4 挂载内为已有对象创建硬链接。支持两个相对目录 fd 和 `AT_SYMLINK_FOLLOW`，暂不支持空路径的 `AT_EMPTY_PATH` |
+| 47 | `fallocate` | 检查 fd 及有符号区间。对 mode 0 或 KEEP_SIZE，可写 ext4 确定容量不足时返回 ENOSPC。实际预分配尚未实现，其他文件预分配返回 EOPNOTSUPP |
 | 48、79、88 | `faccessat`、`newfstatat`、`utimensat` | raw faccessat 旧三参 ABI；root 单用户检查、持久 mode/time、NOFOLLOW / EMPTY_PATH，见下节 |
 | 53、54 | `fchmodat`、`fchownat` | 更新原生及可写 ext4 的真实权限、所有者；旧三参 `fchmodat` 跟随符号链接；`fchownat` 的 `-1` 保留字段 |
+| 166 | `umask` | 更新文件系统上下文的创建掩码并返回旧值，作用于原生和可写 ext4 的新文件和目录 |
 | 80、291 | `fstat`、`statx` | 转换原生 / ext4 元数据；`statx` 支持限定 path / fd / flags，不能外推完整身份、时间戳或文件系统能力 |
 | 81 | `sync` | 写回原生共享页、等待日志提交、同步活跃可写ext4缓存及辅助设备FLUSH；真实分配/I/O/能力错误继续返回，不影响原生sys_sync合同 |
 | 72 | `pselect6` | LP64 read/write/except集合、真实就绪位总数、期限/临时mask/EINTR和内部暂停；负nfds为EINVAL，按NOFILE已分配表容量裁剪，已选坏fd为EBADF。LM1-A已完成规定验收，详见下节 |
@@ -366,7 +369,9 @@ cwd在rename成功后按完整分量前缀更新。被覆盖/删除的目录fd�
 空间不足时在清源之前失败。O_EXCL在父inode锁内检查并创建，已有文件mode不变。
 
 原生FS v3持久 mode、UID/GID、时间有效位及atime/mtime/ctime秒与纳秒；详见
-[原生格式契约](native-filenames.md)。固定root单用户，创建采用默认umask022，链接权限0777。
+[原生格式契约](native-filenames.md)。固定 root 单用户。创建掩码初始为 `022`，`umask` 保留低九位，
+普通 fork 拷贝该掩码，`CLONE_FS` 共享，exec 保留。原生和可写 ext4 的 `openat` 与 `mkdirat`
+创建时应用掩码，既有文件权限保持原值。符号链接权限为 `0777`，FAT16 未提供逐文件 Unix 权限。
 raw faccessat为三参旧接口，不读取未定义的第四寄存器；root可绕过R/W DAC，但普通文件X仍
 要求任一执行位。只读ext4写检查及utimens返回EROFS。读取noatime；显式utimens支持NOW/OMIT，
 完整预检后再写，两个OMIT按Linux不查路径立即成功。stat/statx保留真实mode、分配块和时间有效位。

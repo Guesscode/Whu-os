@@ -33,7 +33,9 @@
 #define LINUX_SYS_unlinkat    35
 #define LINUX_SYS_truncate    45
 #define LINUX_SYS_ftruncate   46
+#define LINUX_SYS_fallocate   47
 #define LINUX_SYS_symlinkat    36
+#define LINUX_SYS_linkat       37
 #define LINUX_SYS_renameat     38
 #define LINUX_SYS_faccessat    48
 #define LINUX_SYS_chdir       49
@@ -84,6 +86,7 @@
 #define LINUX_SYS_getpgid     155
 #define LINUX_SYS_getsid      156
 #define LINUX_SYS_uname       160
+#define LINUX_SYS_umask       166
 #define LINUX_SYS_gettimeofday 169
 #define LINUX_SYS_getpid      172
 #define LINUX_SYS_getppid     173

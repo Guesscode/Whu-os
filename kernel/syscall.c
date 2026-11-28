@@ -151,6 +151,7 @@ extern uint64 sys_linux_wait4(void);
 extern uint64 sys_linux_set_tid_address(void);
 extern uint64 sys_linux_futex(void);
 extern uint64 sys_linux_root_id(void);
+extern uint64 sys_linux_umask(void);
 extern uint64 sys_linux_pread64(void);
 extern uint64 sys_linux_pwrite64(void);
 extern uint64 sys_linux_truncate(void);
@@ -164,10 +165,12 @@ extern uint64 sys_linux_times(void);
 extern uint64 sys_linux_rt_sigsuspend(void);
 
 extern uint64 sys_linux_symlinkat(void);
+extern uint64 sys_linux_linkat(void);
 extern uint64 sys_linux_renameat(void);
 extern uint64 sys_linux_renameat2(void);
 extern uint64 sys_linux_faccessat(void);
 extern uint64 sys_linux_fchmodat(void);
+extern uint64 sys_linux_fallocate(void);
 extern uint64 sys_linux_fchownat(void);
 extern uint64 sys_linux_readlinkat(void);
 extern uint64 sys_linux_newfstatat(void);
@@ -235,10 +238,12 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_accept4] = sys_linux_accept4,
 
   [LINUX_SYS_symlinkat] = sys_linux_symlinkat,
+  [LINUX_SYS_linkat] = sys_linux_linkat,
   [LINUX_SYS_renameat] = sys_linux_renameat,
   [LINUX_SYS_renameat2] = sys_linux_renameat2,
   [LINUX_SYS_faccessat] = sys_linux_faccessat,
   [LINUX_SYS_fchmodat] = sys_linux_fchmodat,
+  [LINUX_SYS_fallocate] = sys_linux_fallocate,
   [LINUX_SYS_fchownat] = sys_linux_fchownat,
   [LINUX_SYS_readlinkat] = sys_linux_readlinkat,
   [LINUX_SYS_newfstatat] = sys_linux_newfstatat,
@@ -302,6 +307,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_gettimeofday] = sys_linux_gettimeofday,
   [LINUX_SYS_times] = sys_linux_times,
   [LINUX_SYS_uname] = sys_linux_uname,
+  [LINUX_SYS_umask] = sys_linux_umask,
   [LINUX_SYS_getuid] = sys_linux_root_id,
   [LINUX_SYS_pread64] = sys_linux_pread64,
   [LINUX_SYS_pwrite64] = sys_linux_pwrite64,

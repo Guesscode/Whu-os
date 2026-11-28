@@ -149,7 +149,7 @@ int ext4_rw_open_path(const char *path,int flags,uint permissions,struct file *f
   else rc=whu_lwext4_open(&rw.volume,internal,((flags&3)==1?(flags&~3)|2:flags)&0x6c3,&h->file);
   if(rc){kfree(h);goto done;}
   if(missing) {
-    rc=whu_lwext4_chmod(&rw.volume,internal,(permissions&0777)&~022U);
+    rc=whu_lwext4_chmod(&rw.volume,internal,permissions&0777);
     if(!rc)rc=whu_lwext4_stat_open(h->file,&s);
     if(rc){int e=whu_lwext4_open_put(h->file);kfree(h);if(e)rc=e;goto done;}
   }
@@ -525,7 +525,7 @@ int ext4_rw_mkdir(const char *path,uint mode)
 {
   char internal[MAXPATH+5];lock(0);int rc=path_locked(path,internal);
   if(!rc)rc=whu_lwext4_mkdir(&rw.volume,internal);
-  if(!rc)rc=whu_lwext4_chmod(&rw.volume,internal,(mode&0777)&~022U);
+  if(!rc)rc=whu_lwext4_chmod(&rw.volume,internal,mode&0777);
   unlock(0);return rc;
 }
 
@@ -582,6 +582,24 @@ int ext4_rw_unlink(const char *path,int directory)
   if(!rc)rc=directory?whu_lwext4_rmdir(&rw.volume,internal):whu_lwext4_unlink(&rw.volume,internal);
   unlock(0);return rc;
 }
+
+int
+ext4_rw_link(const char *old, const char *new)
+{
+  char source[MAXPATH + 5], target[MAXPATH + 5];
+  lock(0);
+  int from = path_locked(old, source), to = path_locked(new, target);
+  int rc = from < 0 ? from : to < 0 ? to : from == to ? from : -18;
+  if (rc == 0) {
+    uint32_t inode, mode;
+    rc = lookup_locked(source, &inode, &mode);
+    if (!rc && (mode & 0170000) == 0040000) rc = -1;
+    if (!rc) rc = whu_lwext4_link(&rw.volume, source, target);
+  }
+  unlock(0);
+  return rc;
+}
+
 int ext4_rw_rename(const char *old,const char *new,uint flags)
 {
   char a[MAXPATH+5],b[MAXPATH+5];lock(0);

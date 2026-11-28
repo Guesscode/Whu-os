@@ -29,7 +29,7 @@
 atime/mtime/ctime秒在16/24/32、纳秒在40/44/48，13个block指针从52开始；布局由fs.h静态断言固定。
 UID/GID 使用原先清零的保留字，偏移为 104 和 108，旧 v3 镜像仍读取为所有者 0/0。
 FSMAGIC_V1=0x10203040、V2=0x10203041在日志恢复前拒绝，禁止按v3解释或原地转换。
-mkfs采用确定性的mode0777、有效Epoch0，不借用宿主mtime；运行创建按Linux mode/umask022，
+mkfs采用确定性的mode0777、有效Epoch0，不借用宿主mtime；Linux运行创建按请求mode和当前umask，默认022，
 写入/截断更新真实mtime/ctime，显式utimens持久更新，读取noatime。RTC缺失不伪造时间。
 
 FSSIZE仍2000个1024字节块、inode数200，inode区增加13块。专项`linux_filetest`验证OFD、
