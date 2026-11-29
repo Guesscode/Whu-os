@@ -549,29 +549,132 @@ uvm_cow_restore(struct mm_context *mm)
   mm_pt_unlock(mm);
 }
 
+static int
+writable_user_leaf(pte_t pte)
+{
+  return (pte&PTE_V) && pte_is_user(pte) && pte_is_leaf(pte) &&
+         !(pte&PTE_NONE) && pte_can_write(pte);
+}
+
+static uint64
+cow_writable(pte_t pte)
+{ return pte_reprotect(pte,(pte&(PTE_R|PTE_X))|PTE_W); }
+
+// The old mapping remains a live reference until the caller's shootdown.
+static void
+cow_install_copy(pte_t *pte,uint64 old,uint64 next)
+{
+  uint64 entry=cow_writable(*pte);
+  memmove((void *)next,(void *)old,PGSIZE);
+  if(entry&PTE_X)arch_icache_sync();
+  *pte=pte_leaf(kva_to_pa(next),PTE_FLAGS(entry));
+}
+
 // The PT lock stabilizes the leaf for callers doing an immediate kernel
 // write. Other address spaces can drop their references while we copy.
 uint64
 vm_write_page_locked(struct mm_context *mm,uint64 va,pte_t *pte)
 {
-  if(!pte || !(*pte&PTE_V) || !pte_is_user(*pte) || !pte_is_leaf(*pte) ||
-     (*pte&PTE_NONE) || !pte_can_write(*pte))return 0;
+  if(!pte || !writable_user_leaf(*pte))return 0;
   uint64 old=pa_to_kva(PTE2PA(*pte));
   if(!pte_is_cow(*pte))return old;
   if(!mm || !mm_pt_holding(mm))panic("COW write without PT lock");
-  uint64 entry=pte_reprotect(*pte,(*pte & (PTE_R | PTE_X)) | PTE_W);
   uint64 next=old;
   if(page_refs((void *)old)>1) {
     next=(uint64)kalloc();
     if(!next)return 0;
-    memmove((void *)next,(void *)old,PGSIZE);
-    if(entry&PTE_X)arch_icache_sync();
-    entry=pte_leaf(kva_to_pa(next),PTE_FLAGS(entry));
+    cow_install_copy(pte,old,next);
+  } else {
+    *pte=cow_writable(*pte);
   }
-  *pte=entry;
   tlb_flush_mm_users_locked(mm,PGROUNDDOWN(va),PGSIZE);
   if(next!=old)kfree((void *)old);
   return next;
+}
+
+enum { COW_BATCH_PAGES = 32, COW_BATCH_RESERVE = 1024 };
+
+static int
+cow_brk_page(struct mm_context *mm, uint64 va)
+{
+  return va >= mm->linux_brk_min && va < mm->linux_brk;
+}
+
+// Two preceding private writable leaves are a hint to look ahead, without
+// carrying a predictor across exec, brk changes or task reuse.
+static int
+cow_has_private_predecessors(struct mm_context *mm,uint64 va)
+{
+  if(mm->user_gate || __atomic_load_n(&mm->live,__ATOMIC_ACQUIRE)!=1 ||
+     va<mm->linux_brk_min+2*PGSIZE)return 0;
+  for(uint i=1;i<=2;i++) {
+    pte_t *pte=walk(mm->root,va-i*PGSIZE,0);
+    if(!pte || !writable_user_leaf(*pte) || pte_is_cow(*pte) ||
+       (*pte&PTE_X) || page_refs((void *)pa_to_kva(PTE2PA(*pte)))!=1)return 0;
+  }
+  return 1;
+}
+
+static int
+cow_batch_leaf(pte_t *pte)
+{
+  return pte && writable_user_leaf(*pte) && pte_is_cow(*pte) &&
+         !(*pte&PTE_X) && page_refs((void *)pa_to_kva(PTE2PA(*pte)))>1;
+}
+
+static uint
+cow_batch_count(struct mm_context *mm,uint64 va)
+{
+  if(!cow_has_private_predecessors(mm,va))return 0;
+  uint count=0;
+  while(count<COW_BATCH_PAGES && cow_brk_page(mm,va) &&
+        cow_batch_leaf(walk(mm->root,va,0))) {
+    count++;
+    va+=PGSIZE;
+  }
+  return count;
+}
+
+// Called exclusively by a user trap owning the PT lock. No PTE or source
+// reference survives the unlock for allocation. Re-read the first leaf and
+// each optional leaf under PT before changing it.
+static uint64
+cow_batch_write_fault(struct mm_context *mm,uint64 va,uint count)
+{
+  void *new_pages[COW_BATCH_PAGES],*retired[COW_BATCH_PAGES];
+  mm_pt_unlock(mm);
+  uint obtained=page_batch_alloc_above(new_pages,count,0,COW_BATCH_RESERVE);
+  mm_pt_lock(mm);
+
+  pte_t *first=cow_brk_page(mm,va)?walk(mm->root,va,0):0;
+  if(!obtained || !first || !writable_user_leaf(*first) || !pte_is_cow(*first) ||
+     page_refs((void *)pa_to_kva(PTE2PA(*first)))==1) {
+    if(obtained)page_batch_free(new_pages,obtained);
+    int shared=first && pte_is_cow(*first);
+    uint64 page=vm_write_page_locked(mm,va,first);
+    if(page && !shared)arch_tlb_flush_local_all();
+    return page;
+  }
+
+  // The first reserved page serves the current fault, even if a protection
+  // change makes this an executable leaf or prevents the optional copies.
+  retired[0]=(void *)pa_to_kva(PTE2PA(*first));
+  int lookahead=!(*first&PTE_X) && cow_has_private_predecessors(mm,va);
+  cow_install_copy(first,(uint64)retired[0],(uint64)new_pages[0]);
+  uint installed=1;
+  while(lookahead && installed<obtained) {
+    uint64 next=va+installed*PGSIZE;
+    if(!cow_brk_page(mm,next))break;
+    pte_t *pte=walk(mm->root,next,0);
+    if(!cow_batch_leaf(pte))break;
+    retired[installed]=(void *)pa_to_kva(PTE2PA(*pte));
+    cow_install_copy(pte,(uint64)retired[installed],(uint64)new_pages[installed]);
+    installed++;
+  }
+  tlb_flush_mm_users_locked(mm,va,installed*PGSIZE);
+  for(uint i=0;i<installed;i++)kfree(retired[i]);
+  if(installed<obtained)page_batch_free(new_pages+installed,obtained-installed);
+  return (uint64)new_pages[0];
 }
 
 // mark a PTE invalid for user access.
@@ -705,7 +808,7 @@ stack_fault_locked(struct mm_context *mm, uint64 va, pte_t *pte, uint access)
 // returns 0 if va is invalid or already mapped, or if
 // out of physical memory, and physical address if successful.
 static uint64
-vmfault_locked(pagetable_t pagetable, uint64 psz, uint64 va, uint access)
+vmfault_locked(pagetable_t pagetable, uint64 psz, uint64 va, uint access, int user_fault)
 {
   uint64 mem;
   // Only an explicit anonymous demand-zero VMA hole may fault in for Linux;
@@ -724,6 +827,11 @@ vmfault_locked(pagetable_t pagetable, uint64 psz, uint64 va, uint access)
        mm_has_cow_page(p->mm,PGROUNDDOWN(va))) {
       pte_t *pte=walk(pagetable,va,0);
       int shared=pte && pte_is_cow(*pte);
+      if(user_fault && shared) {
+        uint64 base=PGROUNDDOWN(va);
+        uint count=cow_batch_count(p->mm,base);
+        if(count>1)return cow_batch_write_fault(p->mm,base,count);
+      }
       uint64 page=vm_write_page_locked(p->mm,va,pte);
       if(page && !shared)arch_tlb_flush_local_all();
       return page;
@@ -756,7 +864,7 @@ uint64
 vmfault_access(pagetable_t root,uint64 psz,uint64 va,uint access)
 {
   struct mm_context *locked=pt_enter(root);
-  uint64 result=vmfault_locked(root,psz,va,access);
+  uint64 result=vmfault_locked(root,psz,va,access,0);
   pt_leave(locked);return result;
 }
 
@@ -767,7 +875,11 @@ vmfault(pagetable_t root,uint64 psz,uint64 va,int read)
 int
 vmfault_user(struct proc *p, uint64 address, uint access)
 {
-  if (vmfault_access(p->mm->root, p->mm->sz, address, access)) return 1;
+  struct mm_context *mm=p->mm;
+  mm_pt_lock(mm);
+  uint64 page=vmfault_locked(mm->root,mm->sz,address,access,1);
+  mm_pt_unlock(mm);
+  if (page) return 1;
   if (p->syscall_abi != ABI_LINUX) return 0;
   intr_on();
   return linux_mmap_file_fault(p, address, access);

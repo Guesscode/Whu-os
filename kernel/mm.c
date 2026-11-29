@@ -177,7 +177,8 @@ void tlb_flush_mm_users_locked(struct mm_context *mm,uint64 va,uint64 size)
   // Both trap entry and return switch roots and invalidate local translations.
   uint64 targets=__atomic_load_n(&mm->user_active,__ATOMIC_ACQUIRE);
   __atomic_add_fetch(&mm->generation,1,__ATOMIC_RELEASE);
-  arch_tlb_flush_mask(targets,va,size);
+  // Each CPU re-enters through a local flush after acquiring the PT lock.
+  if(targets)arch_tlb_flush_mask(targets,va,size);
 }
 void tlb_gather_begin(struct tlb_gather *g,pagetable_t root)
 { memset(g,0,sizeof(*g));g->root=root;g->first=~0UL; }
