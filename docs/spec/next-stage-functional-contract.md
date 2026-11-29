@@ -314,7 +314,7 @@ functional/socket 程序取证后写入其独立规格。
 <a id="b-的网络与文件后端待-a-接入项"></a>
 <a id="loopback-network-contract"></a>
 
-## IPv4回环公共接口（NET1/NET2验证中）
+## IPv4 回环公共接口
 
 当前接线来源为[网络后端PR #15](https://github.com/sevailen/Whu-os/pull/15)的
 `7a15359ba7c7433c272ae2329f13b9d527a7f027`；仅取网络后端、设备和必要消费者，
@@ -337,11 +337,10 @@ functional/socket 程序取证后写入其独立规格。
   不改变原生设备表槽号，不新增熵池或随机syscall。
 - `task_group`的PGID/SID受关系锁保护。普通fork继承、线程共享、exec保留；
   setsid(157)拒绝现有组长，否则以真实TGID建立新身份，`/proc/PID/stat`字段5/6报告该值。
-  尚无setpgid、组等待/组kill、控制终端或完整job control，不以会话字段推定它们已具备。
+  LTP 候选后续接通 setpgid、getpgid 和 getsid。组等待、按组发送信号和控制终端仍超出当前合同。
 
 `linux_socktest`、`linux_devtest`、`linux_randomtest`、`linux_systemtest`与私有exec矩阵验证上述边界。
-原iperf使用独立私有guest、原盘只读、明确1CPU/1GiB画像；运行器不接默认提交入口。
-NET3已实现ITIMER_REAL及SA_INTERRUPT兼容，计时、周期、错误和线程组生命周期见
-[系统调用契约](syscall-abi.md#itimer_real)。netperf仍用独立运行器，原脚本结果见测试表。
-NET4的默认入口仍待审。
-正式原身份和断言成绩统一维护在[测试表](official-test-status.md)，源码接通不等于验收完成。
+独立 iPerf 与 Netperf 测试保留私有客体和只读原盘。NET3 的 ITIMER_REAL 及 SA_INTERRUPT 见
+[系统调用契约](syscall-abi.md#itimer_real)。当前候选的默认提交入口已接入两套基准，
+`cbbec0a` 的完整本地复测记录了 iPerf 24 场和 Netperf 20 场通过。本地结果与线上回执见
+[提交契约](platform-submission.md#网络测试)及[测试表](official-test-status.md#ltp-新框架初始化回归)。
