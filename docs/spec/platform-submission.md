@@ -40,8 +40,9 @@
 该资源只提供GCC C展开/personality接口，不宣称完整算术libgcc或C++运行库；来源与许可见
 [固定源码清单](../../user/runtime/gcc-unwind/SOURCE.json)。本轮新资源的最终实测仍查状态表。
 
-包含 `linux_libctest` 的构建还使用规定镜像中的 `localedef`，从随仓库发布的 locale 文本与
-UTF-8 字符映射离线生成标准小端 `C.UTF-8` 归档。构建校验来源及归档内容，将 gzip 包安装到
+包含 `linux_libctest` 的构建使用 `localedef`，从随仓库发布的 locale 文本和 UTF-8 字符映射
+离线生成标准小端 `C.UTF-8` 归档。校验源码后，构建将 emoji 转写规则临时转换成 2.35 和 2.39
+均支持的 Unicode 符号写法，继续校验原定归档散列，再将 gzip 包安装到
 辅助盘 p1 的 `/locale.gz`。提交入口在 glibc 整套运行前创建专用目录，挂载辅助 p3，由盘内
 BusyBox 解包到 RV 的 `/usr/lib/locale/locale-archive` 或 LA 的 `/usr/lib64/locale/locale-archive`。
 已有挂载目录或同名归档会使准备失败。后代关闭后按对象身份清理归档并卸载 p3，再交给后续套件。
