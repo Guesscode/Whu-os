@@ -75,7 +75,8 @@ RV参数为flags/stack/parent_tid/tls/child_tid，LA为flags/stack/parent_tid/ch
 | 公共接口 | RISC-V 后端 | LoongArch 后端 | 范围与注意事项 |
 | --- | --- | --- | --- |
 | `arch_vm_activate(root)` | 本地全量失效，`csrw satp`，再次本地失效 | `csrwr` 配置 PWCL/PWCH、STLBPS、TLBREHI、ASID、TLBRENTRY、PGDL/PGDH，再本地失效 | 当前 CPU 的页表使用准备，不是单纯把两个寄存器改成同名 |
-| `arch_tlb_flush(root, va, size)` | 必要时按页 `sfence.vma va, zero` 或全量失效；共享内核根经 SBI RFENCE 请求远端同步 | 本地 `invtlb`；共享内核根经邮箱 / IPI 请求远端执行并等待确认 | 根据页表根判断是否需失效；负责所需的跨 CPU 同步 |
+| `arch_tlb_flush(root, va, size)` | 本地按范围执行 `sfence.vma`，通过 SBI RFENCE 确认其他在线 CPU | 本地 `invtlb`，通过邮箱和 IPI 确认其他在线 CPU | ASID 0 的通用同步，撤销和最终拆表均可使用 |
+| `arch_tlb_flush_mask(mask, va, size)` | 同一本地失效，SBI RFENCE 等待指定远端 | 同一本地失效，邮箱和 IPI 等待指定远端 | COW 写保护和拆页在页表锁内使用当前 mm 的 `user_active` 掩码。两架构在切换到内核页表时执行本地失效，再清除用户活跃位 |
 | `arch_icache_sync()` | 数据屏障、当前 CPU `fence.i`，通过 SBI RFENCE 同步其他在线 CPU | 数据屏障、当前 CPU `ibar 0`，通过邮箱 / IPI 同步其他在线 CPU | 指令修改发布与跨 CPU 确认 |
 | `arch_tlb_poll()` | 检查 `sip` 中的软件中断并处理 IPI | 检查 ESTAT 中的 IPI，并轮询同步请求 | 在等待路径协助完成同步，不是直接广播 TLB 失效 |
 
@@ -85,7 +86,7 @@ RV参数为flags/stack/parent_tid/tls/child_tid，LA为flags/stack/parent_tid/ch
 // 只处理当前 CPU，没有远端通知和确认。
 arch_tlb_flush_local_all();
 
-// 由页表根、范围及 CPU 使用情况决定同步动作。
+// 按虚拟地址范围失效，并等待其他在线 CPU。
 arch_tlb_flush(root, va, size);
 ```
 

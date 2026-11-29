@@ -69,7 +69,7 @@
 `python3 -I -B logs/run/roadmap-closeout-20261129/audit-release.py`。复核四份原串口的组序、退出、预算与 p3，
 重算两套归档各四个产物的 SHA-256，并对账 UnixBench、LTP 和公开评分结果。宿主脚本的 25 项检查再次通过。
 明细见同目录的 `release-audit.json` 与 `network-score-replay.json`。
-[公开评分重放](../spec/official-test-status.md#public-score-replay-20261129) · [内存与内核性能计划（待审阅）](kernel-memory-performance-roadmap.md)
+[公开评分重放](../spec/official-test-status.md#public-score-replay-20261129) · [内存与内核性能实施记录](kernel-memory-performance-roadmap.md#执行记录)
 
 ## 1．稳定发布基线
 

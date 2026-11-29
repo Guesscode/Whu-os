@@ -9,6 +9,7 @@
 | lmbench 原负载与剩余接口 | [lmbench 计划](lmbench-original-workload.md) |
 | libcbench、iozone 与可写 ext4 的已交付接口 | [iozone 和文件接线证据](iozone-public-integration.md) |
 | 公共 ABI、映射与构建验收 | [系统调用契约](../spec/syscall-abi.md)、[映射契约](../spec/linux-memory-mapping.md)、[提交契约](../spec/platform-submission.md) |
+| Linux ABI 候选性能 | [Linux 参照、F7LY 底线与阶段验收](linux-candidate-performance-roadmap.md) |
 | 功能之外的性能研究 | [讨论和待办](discussion-issues.md) |
 
 阶段 0–10、P1–P4 和旧的 B 线细化方案可在[历史目录](https://github.com/sevailen/Whu-os/blob/5bd0604392247698a649c4f132ba6460e9f3b70d/docs/plans/README.md)中追溯。
