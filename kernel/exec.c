@@ -16,15 +16,19 @@
 #include "linux_system.h"
 #include "futex.h"
 #include "page.h"
+#include "disk.h"
 
-// Each read-only ext4 executable handle owns a scratch page.
 struct execfile {
   struct inode *ip;
   struct file *rw;
   int native_op;
   struct ext4_ro_volume volume;
   struct ext4_ro_inode inode;
-  void *scratch;
+  union {
+    void *scratch;  // Owned by the read-only ext4 handle.
+    uchar *prefix;  // Borrowed while a writable-ext4 object is exec-pinned.
+  };
+  uint prefix_len;
   uint64 size;
   char path[MAXPATH]; // Display name only; native/EXT4 identity is held above.
 };
@@ -167,11 +171,12 @@ execclose(struct execfile *f)
 {
   if (f->ip) iunlockput(f->ip);
   if(f->native_op)end_op();
-  if(f->rw)fileclose(f->rw);
-  if (f->scratch) kfree(f->scratch);
+  if (f->rw) fileclose(f->rw);
+  else if (f->scratch) kfree(f->scratch);
   f->ip = 0;
   f->native_op=0;f->rw=0;
   f->scratch = 0;
+  f->prefix_len = 0;
 }
 
 static int
@@ -179,7 +184,24 @@ execread(struct execfile *f, uint64 dst, uint off, uint len)
 {
   unsigned int actual;
   if (f->ip) return readi(f->ip, 0, dst, off, len);
-  if(f->rw)return ext4_rw_read_at(f->rw,off,(void *)dst,len);
+  if (f->rw) {
+    if (f->prefix_len && off <= f->prefix_len && len <= f->prefix_len - off) {
+      memmove((void *)dst, f->prefix + off, len);
+      return len;
+    }
+    if (f->prefix && !off && !f->prefix_len && len &&
+        len <= DISK_SECTOR_SIZE && len <= f->size) {
+      uint fill = f->size < DISK_SECTOR_SIZE ? f->size : DISK_SECTOR_SIZE;
+      int received = ext4_rw_read_at(f->rw, 0, f->prefix, fill);
+      if (received < 0) return received;
+      uint copied = (uint)received < len ? (uint)received : len;
+      memmove((void *)dst, f->prefix, copied);
+      if ((uint)received == fill) f->prefix_len = fill;
+      else f->prefix = 0;
+      return copied;
+    }
+    return ext4_rw_read_at(f->rw, off, (void *)dst, len);
+  }
   if (ext4_ro_pread(&f->volume, &f->inode, off, (void *)dst, len,
                     f->scratch, &actual)) return -1;
   return actual;
@@ -187,7 +209,7 @@ execread(struct execfile *f, uint64 dst, uint off, uint len)
 
 static int load_segment(pagetable_t, struct execfile *, const struct proghdr *,
                         uint64 *, int);
-static int loadinterp(pagetable_t, char *, uint64 *, uint64 *, uint64 *);
+static int loadinterp(pagetable_t, char *, uint64 *, uint64 *, uint64 *, uchar *);
 
 #define EXEC_SCRIPT_LEVELS 4
 #define EXEC_SCRIPT_HEADER 256
@@ -271,7 +293,14 @@ kexec(char *path, char **argv, char **envp, char *execfn)
 {
   char *s, *last;
   int i, nclosing = 0;
-  uint64 argc, envc, sz = 0, sp, ustack[MAXARG], envstack[MAXARG];
+  uint64 argc, envc, sz = 0, sp;
+  // Executable reads, including the interpreter, finish before argv/envp.
+  union {
+    uchar prefix[DISK_SECTOR_SIZE];
+    struct {
+      uint64 argv[MAXARG], envp[MAXARG];
+    };
+  } work;
   uint64 stackbase, off, phdr = 0, bias = 0, interp_base = 0, entry, new_a1 = 0;
   uint64 load_end = 0;
   uint stack_pages = USERSTACK;
@@ -314,6 +343,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   }
 
   for (;;) {
+    if (file.rw) file.prefix = work.prefix;
     uint size = file.size < sizeof(elf) ? file.size : sizeof(elf);
     if (size && execread(&file, (uint64)&elf, 0, size) != size) {
       error = -5;
@@ -477,7 +507,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
     int rc = linux_abspath(interp_path, interp);
     if (!rc) rc = exec_backend_check(interp);
     if (rc) { linux_namespace_unlock(); error = rc; goto bad; }
-    rc = loadinterp(pagetable, interp, &sz, &interp_base, &entry);
+    rc = loadinterp(pagetable, interp, &sz, &interp_base, &entry, work.prefix);
     linux_namespace_unlock();
     if (rc < 0) {
       error = rc;
@@ -508,7 +538,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   stackbase = sp - stack_bytes;
 
   // Copy argument strings into new stack, remember their
-  // addresses in ustack[].
+  // addresses in work.argv[].
   error = -7;
   for (argc = 0; argv[argc]; argc++) {
     if (argc >= MAXARG - 1) goto bad;
@@ -520,9 +550,9 @@ kexec(char *path, char **argv, char **envp, char *execfn)
       if (linux_stack) error = -12;
       goto bad;
     }
-    ustack[argc] = sp;
+    work.argv[argc] = sp;
   }
-  ustack[argc] = 0;
+  work.argv[argc] = 0;
 
   if (linux_stack) {
     for (envc = 0; envp[envc]; envc++) {
@@ -534,7 +564,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
         error = -12;
         goto bad;
       }
-      envstack[envc] = sp;
+      work.envp[envc] = sp;
     }
     sp -= strlen(execfn) + 1;
     if (sp < stackbase) goto bad;
@@ -559,9 +589,9 @@ kexec(char *path, char **argv, char **envp, char *execfn)
     uint64 words[2 * MAXARG + 32];
     int n = 0;
     words[n++] = argc;
-    for (i = 0; i < argc; i++) words[n++] = ustack[i];
+    for (i = 0; i < argc; i++) words[n++] = work.argv[i];
     words[n++] = 0;
-    for (i = 0; i < envc; i++) words[n++] = envstack[i];
+    for (i = 0; i < envc; i++) words[n++] = work.envp[i];
     words[n++] = 0;
     // Only values backed by actual mappings and the firmware seed are supplied.
     words[n++] = 3; words[n++] = phdr;             // AT_PHDR
@@ -585,7 +615,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
     sp -= (argc + 1) * sizeof(uint64);
     sp -= sp % 16;
     if (sp < stackbase ||
-        copyout(pagetable, sz, sp, (char *)ustack, (argc + 1) * sizeof(uint64)) < 0)
+        copyout(pagetable, sz, sp, (char *)work.argv, (argc + 1) * sizeof(uint64)) < 0)
       goto bad;
     new_a1 = sp;
   }
@@ -717,7 +747,8 @@ bad:
 
 // 在主程序之后加载独立解释器；execfile管理所选后端的事务/pin。
 static int
-loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
+loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry,
+           uchar *prefix)
 {
   struct execfile file = {0};
   struct elfhdr elf;
@@ -726,6 +757,7 @@ loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
   uint64 load_end = *sz;
   int rc = execopen(&file, path);
   if (rc < 0) return rc;
+  if (file.rw) file.prefix = prefix;
   if (file.size < sizeof(elf)) goto out;
   if (execread(&file, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf)) {
     ok = -5;
