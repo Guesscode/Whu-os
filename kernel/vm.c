@@ -208,7 +208,7 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
   last = va + size - PGSIZE;
   for (;;) {
     if ((pte = walk(pagetable, a, 1)) == 0) { result=-1;break; }
-    if (*pte & PTE_V)
+    if ((*pte & PTE_V) || pte_is_stack_reservation(*pte))
       panic("mappages: remap");
     __atomic_store_n(pte,pte_leaf(kva_to_pa(pa),perm),__ATOMIC_RELEASE);
     if (a == last)
@@ -253,8 +253,10 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
   for (a = va; a < va + npages * PGSIZE; a = next) {
     if ((pte = walk_span(pagetable,a,&next)) == 0) // leaf page table entry allocated?
       continue;
-    if ((*pte & PTE_V) == 0) // has physical page been allocated?
+    if ((*pte & PTE_V) == 0) {
+      *pte = 0;
       continue;
+    }
     uint64 pa = PTE2PA(*pte);
     *pte = 0;
     tlb_gather_add(&gather,a,pa,do_free);
@@ -288,6 +290,45 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
     }
   }
   return newsz;
+}
+
+// Build the page-table hierarchy for the bounded exec stack. Reservation
+// leaves carry permissions until their data pages are first accessed.
+int
+uvm_stack_reserve(pagetable_t root, uint64 base, uint64 top)
+{
+  for (uint64 va = base; va < top; va += PGSIZE) {
+    pte_t *pte = walk(root, va, 1);
+    if (!pte) return -1;
+    if (*pte) panic("stack reservation overlaps leaf");
+    *pte = PTE_NONE | PTE_R | PTE_W;
+  }
+  return 0;
+}
+
+static uint64
+commit_stack_page(pte_t *pte)
+{
+  void *page;
+  if (page_alloc(0, PAGE_ZERO, &page)) return 0;
+  uint perm = *pte & (PTE_R | PTE_W | PTE_X);
+  if (perm & PTE_X) arch_icache_sync();
+  __atomic_store_n(pte, pte_leaf(kva_to_pa((uint64)page), PTE_U | perm),
+                   __ATOMIC_RELEASE);
+  return (uint64)page;
+}
+
+// For exec only. This root is private until its initial stack is complete.
+int
+uvm_stack_copyout(pagetable_t root, uint64 top, uint64 dst, char *data, uint64 size)
+{
+  if (dst > top || size > top - dst) return -1;
+  for (uint64 va = dst; va < dst + size; va = PGROUNDDOWN(va) + PGSIZE) {
+    pte_t *pte = walk(root, va, 0);
+    if (!pte || !(*pte & PTE_W)) return -1;
+    if (pte_is_stack_reservation(*pte) && !commit_stack_page(pte)) return -1;
+  }
+  return copyout(root, top, dst, data, size);
 }
 
 // Deallocate user pages to bring the process size from oldsz to
@@ -337,7 +378,10 @@ prune_empty_tables(pagetable_t table, void **retired)
   int empty = 1;
   for (int i = 0; i < 512; i++) {
     pte_t entry = table[i];
-    if (!(entry & PTE_V)) continue;
+    if (!(entry & PTE_V)) {
+      if (pte_is_stack_reservation(entry)) empty = 0;
+      continue;
+    }
     if (!pte_is_leaf(entry)) {
       pagetable_t child = (void *)pa_to_kva(PTE2PA(entry));
       if (prune_empty_tables(child, retired)) {
@@ -439,8 +483,23 @@ uvmcopy(struct mm_context *mm,pagetable_t new,uint64 sz,int share_private)
   for(;i<sz;i=next) {
     struct mm_context *locked=pt_enter(old);
     pte_t *pte=walk_span(old,i,&next);
-    if(!pte || !(*pte&PTE_V)) {pt_leave(locked);continue;}
+    if(!pte) {pt_leave(locked);continue;}
     uint64 entry=*pte;
+    if(pte_is_stack_reservation(entry)) {
+      pte_t *child=walk(new,i,1);
+      if(!child) {pt_leave(locked);error=-1;break;}
+      // Carry stack permissions without allocating data pages. Like COW
+      // inheritance, each group stays in this leaf table under the PT lock.
+      uint64 end=i+(32-(i/PGSIZE)%32)*PGSIZE;
+      for(next=i;next<end && next<sz;next+=PGSIZE,pte++,child++) {
+        if(!pte_is_stack_reservation(*pte))break;
+        if(*child)panic("stack child remap");
+        *child=*pte;
+      }
+      pt_leave(locked);
+      continue;
+    }
+    if(!(entry&PTE_V)) {pt_leave(locked);continue;}
     uint64 pa=PTE2PA(entry);
     if(share_private && share_ordinary_leaf(mm,i,entry)) {
       pte_t *child=walk(new,i,1);
@@ -611,6 +670,36 @@ copyinstr(pagetable_t root,uint64 psz,char *dst,uint64 src,uint64 max)
   return -1;
 }
 
+// First access to an exec stack reservation, with the mm PT lock held.
+static uint64
+stack_fault_locked(struct mm_context *mm, uint64 va, pte_t *pte, uint access)
+{
+  uint perm = ((access & 1) ? PTE_R : 0) | ((access & 2) ? PTE_W : 0) |
+              ((access & 4) ? PTE_X : 0);
+  if (!pte || !perm) return 0;
+  if (pte_is_stack_reservation(*pte)) {
+    if ((*pte & perm) != perm) return 0;
+    uint64 page = commit_stack_page(pte);
+    if (page) {
+      tlb_flush_mm_range(mm, va, PGSIZE);
+      mm->published_resident_pages++;
+    }
+    return page;
+  }
+  if (!(*pte & PTE_V) || !pte_is_leaf(*pte) || !pte_is_user(*pte) ||
+      (*pte & PTE_NONE)) return 0;
+  // Another CPU may have installed the requested leaf before we got PT.
+  if (access == 2) {
+    int shared = pte_is_cow(*pte);
+    uint64 page = vm_write_page_locked(mm, va, pte);
+    if (page && !shared) arch_tlb_flush_local_all();
+    return page;
+  }
+  if ((*pte & perm) != perm) return 0;
+  arch_tlb_flush_local_all();
+  return pa_to_kva(PTE2PA(*pte));
+}
+
 // allocate and map user memory if process is referencing a page
 // that was lazily allocated in sys_sbrk().
 // returns 0 if va is invalid or already mapped, or if
@@ -626,7 +715,10 @@ vmfault_locked(pagetable_t pagetable, uint64 psz, uint64 va, uint access)
   // sbrk shrink must not be undone by a later lazy fault using that old size.
   if (p && p->mm->root == pagetable) {
     psz=p->mm->sz;
-    // Ordinary ELF, stack and brk have page-granular permissions.
+    uint64 page_va=PGROUNDDOWN(va);
+    if(p->syscall_abi==ABI_LINUX && mm_has_stack_page(p->mm,page_va))
+      return stack_fault_locked(p->mm,page_va,walk(pagetable,page_va,0),access);
+    // Ordinary ELF and brk have page-granular permissions.
     // The write helper rejects nonresident pages, guards and true read-only leaves.
     if(p->syscall_abi==ABI_LINUX && access==2 &&
        mm_has_cow_page(p->mm,PGROUNDDOWN(va))) {
@@ -694,17 +786,23 @@ ismapped(pagetable_t pagetable, uint64 va)
 // The PT lock protects the tree scan against shared-mm mapping changes.
 // Observers read published counters, never another CPU's mutable PTEs.
 static uint64
-user_leaf_pages(pagetable_t table, int level, uint64 base, uint64 limit)
+user_leaf_pages(pagetable_t table, int level, uint64 base, uint64 limit,
+                uint64 *stack_holes)
 {
   uint64 pages = 0;
   for (uint i = 0; i < 512; i++) {
     pte_t entry = table[i];
     uint64 address = base + ((uint64)i << (PGSHIFT + 9*level));
-    if (!(entry & PTE_V) || address >= limit) continue;
+    if (!(entry & PTE_V)) {
+      if (!level && pte_is_stack_reservation(entry) && address < limit) (*stack_holes)++;
+      continue;
+    }
+    if (address >= limit) continue;
     if (pte_is_leaf(entry)) {
       if (pte_is_user(entry) || (entry & PTE_NONE)) pages += 1UL << (9*level);
     } else if (level) {
-      pages += user_leaf_pages((pagetable_t)pa_to_kva(PTE2PA(entry)), level-1, address, limit);
+      pages += user_leaf_pages((pagetable_t)pa_to_kva(PTE2PA(entry)), level-1,
+                               address, limit, stack_holes);
     }
   }
   return pages;
@@ -717,8 +815,9 @@ mm_publish_vm(struct mm_context *mm,int linux_abi)
 {
   mm_pt_lock(mm);
   uint64 limit=linux_abi?SIGTRAMP:TF_BANK_BASE;
-  uint64 pages=user_leaf_pages(mm->root,PTLEVELS-1,0,limit);
-  uint64 holes=linux_mmap_hole_pages(mm);
+  uint64 holes=0;
+  uint64 pages=user_leaf_pages(mm->root,PTLEVELS-1,0,limit,&holes);
+  holes+=linux_mmap_hole_pages(mm);
   mm->published_vm_bytes=linux_abi?(pages+holes)*PGSIZE:PGROUNDUP(mm->sz);
   mm->published_resident_pages=pages;
   mm_pt_unlock(mm);

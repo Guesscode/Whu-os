@@ -487,18 +487,23 @@ kexec(char *path, char **argv, char **envp, char *execfn)
 
   p = myproc();
 
-  // Allocate some pages at the next page boundary.
-  // Make the first inaccessible as a stack guard.
-  // Use the rest as the user stack.
+  // Both ABIs keep the original guard and virtual stack bounds. Linux
+  // commits only the pages used for argv, envp and auxv before publication.
   sz = PGROUNDUP(sz);
-  uint64 sz1;
-  if ((sz1 = uvmalloc(pagetable, sz, sz + (stack_pages + 1) * PGSIZE, PTE_W)) ==
-      0) {
+  uint64 stack_top = sz + (stack_pages + 1) * PGSIZE;
+  uint64 initial_top = linux_stack ? sz + PGSIZE : stack_top;
+  if (!uvmalloc(pagetable, sz, initial_top, PTE_W)) {
     error = -12;
     goto bad;
   }
-  sz = sz1;
-  uvmclear(pagetable, sz - (stack_pages + 1) * PGSIZE);
+  uvmclear(pagetable, sz);
+  sz = stack_top;
+  if (linux_stack && uvm_stack_reserve(pagetable, initial_top, stack_top)) {
+    error = -12;
+    goto bad;
+  }
+  int (*stack_copy)(pagetable_t, uint64, uint64, char *, uint64) =
+    linux_stack ? uvm_stack_copyout : copyout;
   sp = sz;
   stackbase = sp - stack_bytes;
 
@@ -511,8 +516,10 @@ kexec(char *path, char **argv, char **envp, char *execfn)
     sp -= sp % 16; // riscv sp must be 16-byte aligned
     if (sp < stackbase)
       goto bad;
-    if (copyout(pagetable, sz, sp, argv[argc], strlen(argv[argc]) + 1) < 0)
+    if (stack_copy(pagetable, sz, sp, argv[argc], strlen(argv[argc]) + 1) < 0) {
+      if (linux_stack) error = -12;
       goto bad;
+    }
     ustack[argc] = sp;
   }
   ustack[argc] = 0;
@@ -522,14 +529,19 @@ kexec(char *path, char **argv, char **envp, char *execfn)
       if (envc >= MAXARG - 1)
         goto bad;
       sp -= strlen(envp[envc]) + 1;
-      if (sp < stackbase ||
-          copyout(pagetable, sz, sp, envp[envc], strlen(envp[envc]) + 1) < 0)
+      if (sp < stackbase) goto bad;
+      if (uvm_stack_copyout(pagetable, sz, sp, envp[envc], strlen(envp[envc]) + 1) < 0) {
+        error = -12;
         goto bad;
+      }
       envstack[envc] = sp;
     }
     sp -= strlen(execfn) + 1;
-    if (sp < stackbase || copyout(pagetable, sz, sp, execfn, strlen(execfn) + 1) < 0)
+    if (sp < stackbase) goto bad;
+    if (uvm_stack_copyout(pagetable, sz, sp, execfn, strlen(execfn) + 1) < 0) {
+      error = -12;
       goto bad;
+    }
     uint64 execfn = sp;
     // The kernel boot seed never enters userspace. Each attempt consumes a
     // fresh block, even if later stack construction or old-map writeback fails.
@@ -537,10 +549,12 @@ kexec(char *path, char **argv, char **envp, char *execfn)
     sp = (sp - sizeof(random)) & ~15ULL;
     if (sp < stackbase) goto bad;
     if (exec_random(random) < 0) { error = -5; goto bad; }
-    int random_copy = copyout(pagetable, sz, sp, (char *)random, sizeof(random));
+    int random_copy = uvm_stack_copyout(pagetable, sz, sp, (char *)random, sizeof(random));
     for (uint j = 0; j < sizeof(random); j++) ((volatile uchar *)random)[j] = 0;
-    if (random_copy < 0)
+    if (random_copy < 0) {
+      error = -12;
       goto bad;
+    }
     uint64 random_addr = sp;
     uint64 words[2 * MAXARG + 32];
     int n = 0;
@@ -560,9 +574,11 @@ kexec(char *path, char **argv, char **envp, char *execfn)
     words[n++] = 31; words[n++] = execfn;          // AT_EXECFN
     words[n++] = 0; words[n++] = 0;                // AT_NULL
     sp = (sp - n * sizeof(uint64)) & ~15ULL;
-    if (sp < stackbase || copyout(pagetable, sz, sp, (char *)words,
-                                  n * sizeof(uint64)) < 0)
+    if (sp < stackbase) goto bad;
+    if (uvm_stack_copyout(pagetable, sz, sp, (char *)words, n * sizeof(uint64)) < 0) {
+      error = -12;
       goto bad;
+    }
     new_a1 = 0;
   } else {
     // xv6 和旧私有探针沿用 a0/a1 入口约定。

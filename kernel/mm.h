@@ -57,6 +57,12 @@ static inline uint64 mm_cow_start(struct mm_context *mm)
 }
 static inline int mm_has_cow_page(struct mm_context *mm, uint64 va)
 { return va>=mm_cow_start(mm) && va<mm->linux_brk; }
+static inline int mm_has_stack_page(struct mm_context *mm, uint64 va)
+{ return mm->linux_stack_min && va >= mm->linux_stack_min && va < mm->linux_brk_min; }
+// An invalid leaf can store stack permissions. PTE_NONE distinguishes a
+// reservation with PROT_NONE from an absent leaf and from the valid guard.
+static inline int pte_is_stack_reservation(pte_t pte)
+{ return (pte & (PTE_V | PTE_NONE)) == PTE_NONE; }
 void aspace_wait_turn(struct mm_context *);
 void aspace_cancel_turn(struct mm_context *);
 void aspace_enter_reserved(struct mm_context *,struct proc *);

@@ -291,9 +291,14 @@ capacity_tests(void)
   word warm=anon(SLOTS*PAGE,3);CHECK(valid(warm));
   word tail=anon(2*PAGE,3);CHECK(valid(tail));
   CHECK(unmap(warm,SLOTS*PAGE)==0 && unmap(tail,2*PAGE)==0);
+  word slots[SLOTS];
+  // Commit the test's own stack before comparing mapping and allocator counts.
+  // Touch the last word too when the array spans two partial endpoint pages.
+  volatile word *stack_slots = slots;
+  for(word i=0;i<SLOTS;i+=PAGE/sizeof(*stack_slots))stack_slots[i]=0;
+  stack_slots[SLOTS-1]=0;
   struct vm_snapshot baseline=vm_snapshot();
   for(int shared=0;shared<=1;shared++)for(int round=0;round<2;round++) {
-    word slots[SLOTS];
     if(shared) {
       fd=open_file(name,2);CHECK(fd>=0);
       slots[0]=file_map(fd,3*PAGE,3,1,0);close_file(fd);
