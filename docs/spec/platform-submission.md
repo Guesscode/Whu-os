@@ -19,6 +19,8 @@
 产物从 `build/submission/<profile>/` 导出；每次复制当前构建结果，不能靠旧同名文件。
 源码无需 `.git` 或其他隐藏目录，不提交预编译二进制。`make build` 继续输出
 `build/<profile>/` 的交互模式，进入 shell，保留已有开发测试入口。
+提交镜像的原生用户 ELF 在链接时省去 DWARF 调试段，为 p1 上的真实测例写入保留数据块。
+原生入口、可装载段及辅助盘分区几何沿用相同构建契约。
 
 安装`linux_libctest`时（包含`make all`）同时从`user/runtime/gcc-unwind/`固定上游源码
 离线构建真实C展开资源，作为独立mkfs输入放入原生p1的`/libgcc_s.so.1`。

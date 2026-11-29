@@ -47,6 +47,9 @@ ifeq ($(SUBMISSION_LMBENCH),1)
 UFLAGS += -DSUBMISSION_LMBENCH
 endif
 LDFLAGS := -z max-page-size=4096
+# Submission p1 also supplies writable workspace for the official scripts.
+# DWARF sections in its native executables are never loaded by the guest.
+NATIVE_USER_LDFLAGS := $(LDFLAGS) $(if $(filter 1,$(SUBMISSION)),--strip-debug)
 ifeq ($(PERF_DIAG),1)
 CFLAGS += -DPERF_DIAG
 endif
@@ -86,7 +89,7 @@ submission: build
 # 分离内核/用户配置，诊断开关不改写已有用户镜像。
 $(B)/kernel-config.stamp $(B)/user-config.stamp: config-force
 	@mkdir -p $(@D)
-	@printf '%s\n' '$(CC)' '$(LD)' '$(DYN_LD)' '$(LDFLAGS)' '$(if $(findstring kernel-config,$@),$(CFLAGS) $(ASFLAGS),$(UFLAGS))' > $@.tmp
+	@printf '%s\n' '$(CC)' '$(LD)' '$(DYN_LD)' '$(LDFLAGS)' '$(if $(findstring kernel-config,$@),$(CFLAGS) $(ASFLAGS),$(UFLAGS) $(NATIVE_USER_LDFLAGS))' > $@.tmp
 	@$(CC) -dumpfullversion >> $@.tmp
 	@sha256sum Makefile mk/platform/$(PROFILE).mk >> $@.tmp
 	@cmp -s $@ $@.tmp || mv $@.tmp $@
@@ -210,16 +213,16 @@ $(B)/user/usys.S: user/usys.pl
 $(B)/user/usys.o: $(B)/user/usys.S $(B)/user-config.stamp
 	$(CC) $(UFLAGS) -c -o $@ $<
 $(B)/user/_%: $(B)/user/%.o $(ULIB) user/user.ld
-	$(LD) $(LDFLAGS) -T user/user.ld -o $@ $< $(ULIB)
+	$(LD) $(NATIVE_USER_LDFLAGS) -T user/user.ld -o $@ $< $(ULIB)
 	perl -0777 -pi -e 'substr($$_,7,2)="\xff\x01"' $@
 $(B)/user/_bench: $(B)/user/bench.o user/user.ld
-	$(LD) $(LDFLAGS) -T user/user.ld -o $@ $<
+	$(LD) $(NATIVE_USER_LDFLAGS) -T user/user.ld -o $@ $<
 	perl -0777 -pi -e 'substr($$_,7,2)="\xff\x02"' $@
 $(B)/user/_fp_test: $(B)/user/fp_test.o $(B)/user/fpstate.o $(ULIB) user/user.ld
-	$(LD) $(LDFLAGS) -T user/user.ld -o $@ $(filter %.o,$^)
+	$(LD) $(NATIVE_USER_LDFLAGS) -T user/user.ld -o $@ $(filter %.o,$^)
 	perl -0777 -pi -e 'substr($$_,7,2)="\xff\x01"' $@
 $(B)/user/_linux_probe: $(B)/user/linux_probe.o $(ULIB) user/user.ld
-	$(LD) $(LDFLAGS) -T user/user.ld -o $@ $< $(ULIB)
+	$(LD) $(NATIVE_USER_LDFLAGS) -T user/user.ld -o $@ $< $(ULIB)
 	perl -0777 -pi -e 'substr($$_,7,2)="\xff\x02"' $@
 $(B)/user/_linux_elf: user/linux_elf.c $(B)/user-config.stamp
 	@mkdir -p $(@D)
