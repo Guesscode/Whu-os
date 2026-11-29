@@ -56,7 +56,7 @@ tar -C "$root" --exclude='.*' --exclude='__pycache__' --exclude='*.pyc' \
   "$docker" run --name "$name" --network none -i "${mounts[@]}" \
     -e RV_DISK="$rv_guest" -e LA_DISK="$la_guest" -e RV_SHA="$rv_sha" -e LA_SHA="$la_sha" \
     -e WHU_SUBMISSION_JOBS="${WHU_SUBMISSION_JOBS:-1}" \
-    -e WHU_SUBMISSION_LMBENCH="${WHU_SUBMISSION_LMBENCH:-0}" \
+    -e WHU_SUBMISSION_LMBENCH="${WHU_SUBMISSION_LMBENCH:-1}" \
     -e QEMU_RISCV="${QEMU_RISCV:-qemu-system-riscv64}" \
     -e QEMU_LOONGARCH="${QEMU_LOONGARCH:-qemu-system-loongarch64}" \
     "$image" sh -eu -c '

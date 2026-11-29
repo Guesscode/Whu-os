@@ -12,6 +12,7 @@ uint64 linux_socket_inode(struct linux_socket *);
 long linux_socket_vector(struct file *, struct file_iovec **, int, int, int);
 
 uint64 sys_linux_socket(void);
+uint64 sys_linux_socketpair(void);
 uint64 sys_linux_bind(void);
 uint64 sys_linux_listen(void);
 uint64 sys_linux_accept(void);

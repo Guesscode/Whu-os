@@ -133,8 +133,10 @@ host固定四组合原输入SHA、架构/PT_INTERP，逐行核对8个argv、阶�
 本地每架构4200秒外层窗口保持，原程序与libctest预算不变；服务器总时限仍无数值来源。
 
 init 在 runner 结束后 `sync()` 并调用原生 poweroff：RV 使用 SBI SRST，LA 使用
-QEMU GED，只允许 PID 1。默认依次运行 basic、BusyBox、Lua、libctest、libcbench、iozone、iperf 和 netperf。
-正常完成的汇总为`contest: complete basic=64 busybox-groups=2 lua-groups=2 libctest-groups=2 libcbench-groups=2 iozone-groups=2 iperf-groups=2 netperf-groups=2 nonzero=0`。
+QEMU GED，只允许 PID 1。GitLab `whu-os` 默认依次运行 basic、BusyBox、Lua、libctest、
+libcbench、iozone、iperf、netperf、LTP、lmbench 和 cyclictest，各组先 musl 后 glibc。
+结束汇总记录每个套件的实际组数，默认轮中的 LTP、lmbench 和 cyclictest 分别记录
+`ltp-groups=2 lmbench-groups=2 cyclictest-groups=2`。
 其中nonzero统计launcher/原生子程序退出，不表示全部libctest断言通过：原runtest在Pass
 时也exit1，原top脚本最后echo仍可返回0。host对全部217身份的START/END/Pass/FAIL、
 正文与控制记录严格判断，分别报告harness_status和functional_status；任一真实FAIL
@@ -155,17 +157,25 @@ QEMU GED，只允许 PID 1。默认依次运行 basic、BusyBox、Lua、libctest
 退出码和资源闭合。若启动、运行、清理或记录写入失败，runner 中止后续组，由 init 关机。
 旧候选与新整机状态见[NET4 默认网络入口](../plans/loopback-network-public-integration.md#net4-default-network)。
 
-### lmbench 独立提交候选
+### LTP 提交范围
 
-`make all WHU_SUBMISSION_LMBENCH=1` 生成相同四个导出文件。在辅助盘安装
-`linux_lmbench` 和源码构建的 `lmbench_hello`，在两组 netperf 后串行运行 musl、
-glibc 盘内原脚本。构建在各架构的 `run.conf`
+`linux_ltp` 按官方盘 `runtest/syscalls` 的顺序执行历史独立候选审核过的 169 条原命令。
+构建从源码清单生成启动器的参数和时限表。启动前逐条核对盘上的名称和参数，原 ELF 写入
+的断言和退出状态保留在串口。每次命令结束或超时后检查进程资源，两组均在辅助盘 p3
+提供独占的 `TMPDIR`。后代结束后按目录设备及 inode 核对身份，清理本组自建目录，
+再次核对 p3 根目录并卸载。回收状态无法确认时停止后续组，由 init 同步并关机。
+
+### lmbench 提交入口
+
+普通 `make all` 在辅助盘安装 `linux_lmbench` 和源码构建的 `lmbench_hello`，
+在 LTP 后串行运行 musl、glibc 盘内原脚本。独立诊断可用 `WHU_SUBMISSION_LMBENCH=0`
+关闭本组。构建在各架构的 `run.conf`
 写入生效的 `SUBMISSION_LMBENCH`，Docker 验收入口将同一开关传给构建和验收器。
 
 每个 launcher 有 3600 秒客体看门狗，超时或退出非零时停止后续组，由 init 同步并关机。
 每组重新取得 p3 和辅助路径，检查独占卷及清理回执，沿用
 [LM4 运行契约](workload-probes.md#lm4-optional-runner)。
-成功的 runner 汇总在 `netperf-groups=2` 后带有 `lmbench-groups=2`。
+正常 runner 汇总在 `ltp-groups=2` 后带有 `lmbench-groups=2`。
 
 使用相同 Docker/QEMU 配置运行 `WHU_SUBMISSION_LMBENCH=1 bash scripts/boot/docker-submission.sh`。
 验收记录原盘脚本、ELF 和 24 个 argv，逐组核对 24 条负载输出、36 个计分字段、
@@ -175,6 +185,13 @@ glibc 盘内原脚本。构建在各架构的 `run.conf`
 候选最多另观察 7200 秒以保存完整证据。超出验收窗口，即使自然关机也返回失败。
 正式启用的条件见[阶段计划](../plans/lmbench-original-workload.md#lm4-entry-candidate)。
 默认八套件后的双架构本地预算与字段覆盖见[同源码联合轮](official-test-status.md#integrated-lmbench-20261128)。
+
+### cyclictest 提交入口
+
+`linux_cyclictest` 在 lmbench 后执行官方盘原脚本，保留有压力和无压力的 1、8 线程场景、
+原亲和性和实时优先级、hackbench 启动时序和原 SIGINT。启动器独占使用 p3，下一组开始前确认
+进程及盘面回收。脚本退出和实际采样分开核对。可安全回收的测试失败保留原输出和退出状态，
+严格验收报告实际失败。回收无法确认时结束本轮并由 init 关机。
 
 ### 提交模式的 syscall 诊断
 

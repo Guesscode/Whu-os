@@ -13,8 +13,10 @@ struct mm_context {
   // Sleepable VM transaction lock, implemented with a separate wait guard.
   struct spinlock vm_guard;
   int vm_busy;
+  uint vm_waiters; // Prepared and sleeping VM waiters, guarded by vm_guard.
   uint64 vm_owner;
   uint user_gate; // Nested pauses by the VM transaction owner.
+  uint user_waiters; // Closed-gate waiters, guarded by pt_lock.
   uint64 active, user_active, generation, copy_seq;
   // Shared published process-info snapshot, protected by pt_lock.
   uint64 published_vm_bytes,published_resident_pages;

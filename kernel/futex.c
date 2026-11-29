@@ -300,13 +300,18 @@ static int futex_requeue(struct mm_context *mm, uint64 source, uint64 target,
 
   int different = !same_key(from, to);
   int credits = different ? (nr_requeue < NPROC ? nr_requeue : NPROC) : 0;
+  // All old pins share the source key kind. Keep references, rather than
+  // waiter pointers, since another CPU may retire a node once unlocked.
+  _Static_assert(NPROC * sizeof(void *) <= PGSIZE, "retired futex pins fit one page");
+  void **retired = credits ? kalloc() : 0;
+  if (credits && !retired) {
+    mm_vm_unlock(mm);
+    return -12;
+  }
   for (int i = 0; i < credits; i++) {
     if (target_file) filedup(target_file);
     else mm_get(mm);
   }
-  // Each task owns at most one waiter. Copy references, never waiter pointers,
-  // into this bounded release list: another CPU can free a node after unlock.
-  struct { struct file *file; struct mm_context *mm; } retired[NPROC];
   int retired_count = 0, woke = 0, moved = 0;
   struct futex_waiter *ready = 0;
   struct file *ignored_file;
@@ -339,8 +344,8 @@ static int futex_requeue(struct mm_context *mm, uint64 source, uint64 target,
       }
       if (different) {
         if (!credits || retired_count == NPROC) panic("futex requeue pins");
-        retired[retired_count].file = waiter->file_pin;
-        retired[retired_count++].mm = waiter->mm_pin;
+        retired[retired_count++] = from.kind == FUTEX_SHARED_INODE ?
+          (void *)waiter->file_pin : (void *)waiter->mm_pin;
         waiter->file_pin = target_file;
         waiter->mm_pin = target_file ? 0 : mm;
         waiter->key = to;
@@ -357,9 +362,10 @@ static int futex_requeue(struct mm_context *mm, uint64 source, uint64 target,
   release(&futex_lock);
   mm_vm_unlock(mm);
   for (int i = 0; i < retired_count; i++) {
-    if (retired[i].file) fileclose(retired[i].file);
-    if (retired[i].mm) mm_put(retired[i].mm);
+    if (from.kind == FUTEX_SHARED_INODE) fileclose(retired[i]);
+    else mm_put(retired[i]);
   }
+  if (retired) kfree(retired);
   for (; credits > 0; credits--) {
     if (target_file) fileclose(target_file);
     else mm_put(mm);

@@ -223,6 +223,33 @@ sys_linux_clock_gettime(void)
   return copyout(p->mm->root, p->mm->sz, addr, (char *)&ts, sizeof(ts)) < 0 ? -14 : 0;
 }
 
+uint64
+sys_linux_clock_getres(void)
+{
+  int clock;
+  uint64 addr;
+  argint(0, &clock);
+  argaddr(1, &addr);
+  if (clock != 0 && clock != 1 && clock != 5) return -22;
+  if (!addr) return 0;
+
+  uint64 hz = clock_frequency();
+  struct linux_time resolution = {0, (1000000000UL + hz - 1) / hz};
+  struct proc *p = myproc();
+  return copyout(p->mm->root, p->mm->sz, addr, (char *)&resolution, sizeof(resolution)) < 0 ? -14 : 0;
+}
+
+// Keep the timespec split to retain long waits beyond uint64 nanoseconds.
+static uint64
+sleep_deadline(uint64 base, uint64 sec, uint64 ns, uint64 hz)
+{
+  uint64 ticks=clock_ns_to_ticks(ns);
+  uint64 available=~0UL-base;
+  if (ticks>available || sec>(available-ticks)/hz)
+    return ~0UL;
+  return base+sec*hz+ticks;
+}
+
 static int
 linux_clock_sleep(int clock, int absolute, uint64 addr, uint64 rem)
 {
@@ -268,11 +295,17 @@ linux_clock_sleep(int clock, int absolute, uint64 addr, uint64 rem)
       }
       return -4; // Neither syscall is restarted by a handler's SA_RESTART.
     }
-    acquire(&tickslock);
-    int error = sleep_prepare_interruptible(&ticks);
-    release(&tickslock);
-    if (error == -LINUX_EQUIESCE) return error;
-    if (!error) sleep();
+    uint64 deadline;
+    if (!absolute || clock==1) {
+      deadline=sleep_deadline(absolute ? 0 : start,ts.sec,ts.subsec,hz);
+    } else {
+      uint64 seconds=(uint64)ts.sec-sec;
+      long nanos=ts.subsec-(long)ns;
+      if (nanos<0) { seconds--; nanos+=1000000000L; }
+      deadline=sleep_deadline(r_time(),seconds,nanos,hz);
+    }
+    if (boot_clock_sleep_until(deadline)==-LINUX_EQUIESCE)
+      return -LINUX_EQUIESCE;
   }
 }
 
@@ -329,10 +362,106 @@ sys_linux_uname(void)
   return 0;
 }
 
+// Policies supported by the guest scheduler.
+enum { SCHED_OTHER, SCHED_FIFO };
+
+uint64
+sys_linux_sched_setscheduler(void)
+{
+  int tid, policy, priority;
+  uint64 address;
+  argint(0,&tid);argint(1,&policy);argaddr(2,&address);
+  if (tid<0 || !address || (policy!=SCHED_OTHER && policy!=SCHED_FIFO))
+    return -22;
+  struct proc *p=myproc();
+  if (copyin(p->mm->root,p->mm->sz,(char *)&priority,address,sizeof(priority)) < 0)
+    return -14;
+  if ((policy==SCHED_OTHER && priority) || (policy==SCHED_FIFO && (priority<1 || priority>99)))
+    return -22;
+  return proc_sched_set_priority(tid,priority);
+}
+
+uint64
+sys_linux_sched_getscheduler(void)
+{
+  int tid;
+  argint(0,&tid);
+  int priority=proc_sched_priority(tid);
+  return priority<0 ? priority : priority ? SCHED_FIFO : SCHED_OTHER;
+}
+
+uint64
+sys_linux_sched_getparam(void)
+{
+  int tid;
+  uint64 address;
+  argint(0,&tid);argaddr(1,&address);
+  if (!address) return -22;
+  int priority=proc_sched_priority(tid);
+  if (priority<0) return priority;
+  struct proc *p=myproc();
+  return copyout(p->mm->root,p->mm->sz,address,(char *)&priority,sizeof(priority))<0 ? -14 : 0;
+}
+
+uint64
+sys_linux_sched_getaffinity(void)
+{
+  _Static_assert(NCPU <= 64,"one-word online CPU mask");
+  int tid, size;
+  uint64 address;
+  argint(0,&tid);argint(1,&size);argaddr(2,&address);
+  if ((uint)size<sizeof(uint64) || (uint)size%sizeof(uint64)) return -22;
+  int status=proc_sched_priority(tid);
+  if (status<0) return status==-22 ? -3 : status;
+  uint64 mask=__atomic_load_n(&boot_online_mask,__ATOMIC_ACQUIRE);
+  struct proc *p=myproc();
+  if (!address || copyout(p->mm->root,p->mm->sz,address,(char *)&mask,sizeof(mask))<0)
+    return -14;
+  return sizeof(mask);
+}
+
+uint64
+sys_linux_sched_setaffinity(void)
+{
+  int tid, size;
+  uint64 address, mask=0;
+  argint(0,&tid);argint(1,&size);argaddr(2,&address);
+  uint len=size;
+  if (len>sizeof(mask)) len=sizeof(mask);
+  struct proc *p=myproc();
+  if (!address || (len && copyin(p->mm->root,p->mm->sz,(char *)&mask,address,len)<0))
+    return -14;
+  int status=proc_sched_priority(tid);
+  if (status<0) return status==-22 ? -3 : status;
+  uint64 online=__atomic_load_n(&boot_online_mask,__ATOMIC_ACQUIRE);
+  if (!(mask&online)) return -22;
+  // Every online CPU is already eligible. A stricter SMP mask requires
+  // migration support and is diagnosed by a separate candidate.
+  return (mask&online)==online ? 0 : -95;
+}
+
+uint64
+sys_linux_sched_get_priority_max(void)
+{
+  int policy;
+  argint(0,&policy);
+  if (policy==SCHED_FIFO) return 99;
+  return policy==SCHED_OTHER ? 0 : -22;
+}
+
+uint64
+sys_linux_sched_get_priority_min(void)
+{
+  int policy;
+  argint(0,&policy);
+  if (policy==SCHED_FIFO) return 1;
+  return policy==SCHED_OTHER ? 0 : -22;
+}
+
 uint64
 sys_linux_sched_yield(void)
 {
-  yield();
+  proc_sched_rotate();
   return 0;
 }
 

@@ -1,5 +1,6 @@
 #include "kernel/types.h"
 #include "user/user.h"
+#include "ltp_runtest.h"
 
 // Order from pre-20250615 /{musl,glibc}/basic/run-all.sh. This reproduces
 // that script's invocations, not its results; each test is a real disk ELF.
@@ -16,7 +17,8 @@ static char *cases[] = {
 
 // 0: child exited zero; 1: child failed; 2: stop (timeout/harness error).
 static int
-run_case(char *path, char *program, char *argument, char *argument2, int timeout_ticks)
+run_case_with_exit(char *path, char *program, char *argument, char *argument2,
+                   int timeout_ticks, int *exit_code)
 {
   printf("contest: start %s\n", path);
   int gate[2];
@@ -90,7 +92,15 @@ run_case(char *path, char *program, char *argument, char *argument2, int timeout
     }
   }
   printf("contest: end %s exit=%d\n", path, child_status);
+  if (exit_code)
+    *exit_code = child_status;
   return child_status != 0;
+}
+
+static int
+run_case(char *path, char *program, char *argument, char *argument2, int timeout_ticks)
+{
+  return run_case_with_exit(path, program, argument, argument2, timeout_ticks, 0);
 }
 
 int
@@ -207,6 +217,22 @@ main(void)
       network_groups[suite]++;
     }
   }
+  int ltp_groups = 0;
+  for (uint libc = 0; libc < sizeof(libcs) / sizeof(libcs[0]); libc++) {
+    char path[128];
+    strcpy(path, "/");
+    strcpy(path + strlen(path), libcs[libc]);
+    strcpy(path + strlen(path), "/ltp_testcode.sh");
+    int started = uptime();
+    // linux_ltp enforces the original argument list and each case's deadline.
+    int result = run_case(path, "linux_ltp", libcs[libc], 0, LTP_GROUP_SECONDS * 10);
+    printf("contest: ltp %s ticks=%d\n", libcs[libc], uptime() - started);
+    if (result) {
+      printf("submission: aborted; remaining tests not run\n");
+      exit(2);
+    }
+    ltp_groups++;
+  }
 #ifdef SUBMISSION_LMBENCH
   int lmbench_groups=0;
   for(uint libc=0;libc<sizeof(libcs)/sizeof(libcs[0]);libc++) {
@@ -223,16 +249,34 @@ main(void)
     lmbench_groups++;
   }
 #endif
+  int cyclictest_groups = 0;
+  for (uint libc = 0; libc < sizeof(libcs) / sizeof(libcs[0]); libc++) {
+    char path[128];
+    strcpy(path, "/");
+    strcpy(path + strlen(path), libcs[libc]);
+    strcpy(path + strlen(path), "/cyclictest_testcode.sh");
+    int child_status = -1;
+    int result = run_case_with_exit(path, "linux_cyclictest", libcs[libc], 0,
+                                   2250, &child_status);
+    // The launcher reserves exit 1 for failures with verified recovery.
+    if (result == 2 || child_status < 0 || child_status > 1) {
+      printf("submission: aborted; remaining tests not run\n");
+      exit(2);
+    }
+    cyclictest_groups++;
+    failed += child_status;
+  }
   printf("contest: complete basic=%d busybox-groups=%d lua-groups=%d libctest-groups=%d libcbench-groups=%d iozone-groups=%d"
-         " iperf-groups=%d netperf-groups=%d"
+         " iperf-groups=%d netperf-groups=%d ltp-groups=%d"
 #ifdef SUBMISSION_LMBENCH
          " lmbench-groups=%d"
 #endif
-         " nonzero=%d\n", executed,busybox_groups,lua_groups,libctest_groups,libcbench_groups,iozone_groups,
-         network_groups[0],network_groups[1],
+         " cyclictest-groups=%d nonzero=%d\n",
+         executed,busybox_groups,lua_groups,libctest_groups,libcbench_groups,iozone_groups,
+         network_groups[0],network_groups[1],ltp_groups,
 #ifdef SUBMISSION_LMBENCH
          lmbench_groups,
 #endif
-         failed);
+         cyclictest_groups,failed);
   exit(failed != 0);
 }

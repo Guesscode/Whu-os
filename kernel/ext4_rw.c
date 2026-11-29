@@ -556,6 +556,25 @@ int ext4_rw_unlink(const char *path,int directory)
   if(!rc && directory)linux_cwd_ext4_removed(inode,rw.path);
   unlock(0);return rc;
 }
+int
+ext4_rw_link(const char *old, const char *new)
+{
+  char source[MAXPATH+5], target[MAXPATH+5];
+  lock(0);
+  int from = path_locked(old, source), to = path_locked(new, target);
+  int rc = from < 0 ? from : to < 0 ? to : from == to ? from : -18;
+  if (!rc) {
+    uint32_t inode, mode;
+    rc = lookup_locked(source, &inode, &mode);
+    if (!rc && (mode & 0170000) == 0040000)
+      rc = -1;
+    if (!rc)
+      rc = whu_lwext4_link(&rw.volume, source, target);
+  }
+  unlock(0);
+  return rc;
+}
+
 int ext4_rw_rename(const char *old,const char *new,uint flags)
 {
   char a[MAXPATH+5],b[MAXPATH+5];lock(0);

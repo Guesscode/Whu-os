@@ -1,10 +1,10 @@
 #define LINUX_PID_MAX 2147483647 // Non-recycled Linux-visible task IDs.
-#define NPROC       128               // maximum number of tasks
+#define NPROC       512               // maximum number of tasks
 #ifndef NCPU
 #define NCPU        8                 // profile may override the CPU capacity
 #endif
 #define NOFILE      256               // open file descriptors per process
-#define NFILE       256               // open file descriptions per system
+#define NFILE       512               // open file descriptions per system
 #define NINODE      50                // maximum number of active i-nodes
 #define NDEV        10                // maximum major device number
 #define ROOTDEV     1                 // device number of file system root disk

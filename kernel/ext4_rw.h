@@ -19,6 +19,7 @@ int ext4_rw_lookup(const char *,int *,char *);
 int ext4_rw_open_path(const char *,int,uint,struct file *);
 int ext4_rw_mkdir(const char *,uint);
 int ext4_rw_unlink(const char *,int);
+int ext4_rw_link(const char *,const char *);
 int ext4_rw_rename(const char *,const char *,uint);
 int ext4_rw_symlink(const char *,const char *);
 int ext4_rw_readlink(const char *,char *,uint);

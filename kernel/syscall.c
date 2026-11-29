@@ -141,6 +141,13 @@ extern uint64 sys_linux_getppid(void);
 extern uint64 sys_linux_setsid(void);
 extern uint64 sys_linux_setpgid(void);
 extern uint64 sys_linux_sched_yield(void);
+extern uint64 sys_linux_sched_setscheduler(void);
+extern uint64 sys_linux_sched_getscheduler(void);
+extern uint64 sys_linux_sched_getparam(void);
+extern uint64 sys_linux_sched_setaffinity(void);
+extern uint64 sys_linux_sched_getaffinity(void);
+extern uint64 sys_linux_sched_get_priority_max(void);
+extern uint64 sys_linux_sched_get_priority_min(void);
 extern uint64 sys_linux_uname(void);
 extern uint64 sys_linux_mmap(void);
 extern uint64 sys_linux_munmap(void);
@@ -156,15 +163,18 @@ extern uint64 sys_linux_pread64(void);
 extern uint64 sys_linux_pwrite64(void);
 extern uint64 sys_linux_truncate(void);
 extern uint64 sys_linux_ftruncate(void);
+extern uint64 sys_linux_fallocate(void);
 extern uint64 sys_linux_fsync(void);
 extern uint64 sys_linux_sync(void);
 extern uint64 sys_linux_gettimeofday(void);
 extern uint64 sys_linux_clock_gettime(void);
+extern uint64 sys_linux_clock_getres(void);
 extern uint64 sys_linux_nanosleep(void);
 extern uint64 sys_linux_times(void);
 extern uint64 sys_linux_rt_sigsuspend(void);
 
 extern uint64 sys_linux_symlinkat(void);
+extern uint64 sys_linux_linkat(void);
 extern uint64 sys_linux_renameat(void);
 extern uint64 sys_linux_renameat2(void);
 extern uint64 sys_linux_faccessat(void);
@@ -220,6 +230,7 @@ static uint64 (*syscalls[])(void) = {
 
 static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_socket] = sys_linux_socket,
+  [LINUX_SYS_socketpair] = sys_linux_socketpair,
   [LINUX_SYS_bind] = sys_linux_bind,
   [LINUX_SYS_listen] = sys_linux_listen,
   [LINUX_SYS_accept] = sys_linux_accept,
@@ -234,6 +245,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_accept4] = sys_linux_accept4,
 
   [LINUX_SYS_symlinkat] = sys_linux_symlinkat,
+  [LINUX_SYS_linkat] = sys_linux_linkat,
   [LINUX_SYS_renameat] = sys_linux_renameat,
   [LINUX_SYS_renameat2] = sys_linux_renameat2,
   [LINUX_SYS_faccessat] = sys_linux_faccessat,
@@ -259,6 +271,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_mkdirat] = sys_linux_mkdirat,
   [LINUX_SYS_fchmodat] = sys_linux_fchmodat,
   [LINUX_SYS_fchownat] = sys_linux_fchownat,
+  [LINUX_SYS_fallocate] = sys_linux_fallocate,
   [LINUX_SYS_umask] = sys_linux_umask,
   [LINUX_SYS_unlinkat] = sys_linux_unlinkat,
   [LINUX_SYS_chdir] = sys_linux_chdir,
@@ -287,7 +300,15 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_nanosleep] = sys_linux_nanosleep,
   [LINUX_SYS_setitimer] = sys_linux_setitimer,
   [LINUX_SYS_clock_gettime] = sys_linux_clock_gettime,
+  [LINUX_SYS_clock_getres] = sys_linux_clock_getres,
   [LINUX_SYS_sched_yield] = sys_linux_sched_yield,
+  [LINUX_SYS_sched_setscheduler] = sys_linux_sched_setscheduler,
+  [LINUX_SYS_sched_getscheduler] = sys_linux_sched_getscheduler,
+  [LINUX_SYS_sched_getparam] = sys_linux_sched_getparam,
+  [LINUX_SYS_sched_setaffinity] = sys_linux_sched_setaffinity,
+  [LINUX_SYS_sched_getaffinity] = sys_linux_sched_getaffinity,
+  [LINUX_SYS_sched_get_priority_max] = sys_linux_sched_get_priority_max,
+  [LINUX_SYS_sched_get_priority_min] = sys_linux_sched_get_priority_min,
   [LINUX_SYS_kill] = sys_linux_kill,
   [LINUX_SYS_tkill] = sys_linux_tkill,
   [LINUX_SYS_tgkill] = sys_linux_tgkill,

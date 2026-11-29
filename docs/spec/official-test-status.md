@@ -1756,6 +1756,22 @@ S默认原生已重新通过，未延长官方libctest的5秒预算。完整LA�
 实际PC停在NX页，沿用已有PNX限制，不计S的完整NX通过；本轮LA使用现有mapping范围。
 历史mapping初跑遗漏官方盘导致资源缺失，补挂只读盘后通过；S原生也挂只读官方盘重新通过。
 
+## GitLab 十一套件试测候选（2026-11-30）
+
+GitLab `whu-os` 的提交入口按 basic、BusyBox、Lua、libctest、libcbench、iozone、iperf、
+netperf、LTP、lmbench、cyclictest 执行。LTP 沿用已审核的 169 条官方盘命令。两种 libc
+均保留原工作负载，libctest 的 glibc 组仍按既有线上规则处理。
+[构建与运行契约](platform-submission.md#自动执行)
+
+独立 LTP 复核中，两架构、两种 libc 均记录 169 个退出状态。原 `linkat02` 的超容量
+预分配请求返回 ENOSPC，保留用例失败并继续后续命令。两组 glibc 的 `write01`
+仍有原时限超时。正式套件接力由 LTP 独占、回收 p3 后再交给 lmbench。
+
+独立 cyclictest 双架构的启动器均完成回收，底盘散列一致。LA musl 的原程序仍在库内
+调度参数查询失败。RV musl 有压力的 8 线程场景在整组时限内未完成，回收后继续运行 glibc。
+双架构 glibc 均有四场原采样，原压力程序未给出 `Time:`，由启动器补充回收，严格验收保留失败。
+证据在 `logs/run/online-cyclictest-20261130/integrated-target-aiY3qumF/`。
+
 ## 最新线上回执
 
 <a id="ltp-online-20261128"></a>

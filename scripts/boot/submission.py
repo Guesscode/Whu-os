@@ -22,7 +22,9 @@ SCRIPT_SUITES = ('busybox', 'lua', 'libctest', 'libcbench', 'iozone')
 NETWORK_SUITES = ('iperf', 'netperf')
 LIBCS = ('musl', 'glibc')
 LMBENCH_WATCHDOG_TICKS = 36000
+CYCLICTEST_WATCHDOG_TICKS = 2250
 TICKS_PER_SECOND = 10
+LTP_CASES = 169
 
 
 def submission_schedule(mode, proc=Path('/proc'), cgroups=Path('/sys/fs/cgroup')):
@@ -131,7 +133,7 @@ def suite_scope_errors(data, spans):
     """
     errors, valid = [], []
     for number, (suite, libc, start, end) in enumerate(spans, 1):
-        if suite not in (*SCRIPT_SUITES, *NETWORK_SUITES, 'lmbench') or libc not in LIBCS:
+        if suite not in (*SCRIPT_SUITES, *NETWORK_SUITES, 'ltp', 'lmbench', 'cyclictest') or libc not in LIBCS:
             errors.append(f'suite scope: unknown body type {number}: {suite}/{libc}')
             continue
         if not 0 <= start <= end <= len(data):
@@ -143,12 +145,20 @@ def suite_scope_errors(data, spans):
         valid.append((number, suite, libc, start, end))
     for token in re.finditer(rb'testcase |linux-suite: |linux-lua: |linux-libctest: |'
                              rb'linux-libcbench: |b_[a-z0-9_]+ \([^\n]*|  time: [^\n]*|'
-                             rb'linux-lmbench: |netbench: |====== (?:iperf|netperf) |'
+                             rb'linux-lmbench: |netbench: |====== (?:iperf|netperf|cyclictest) |'
+                             rb'linux-ltp: |linux-cyclictest: |'
+                             rb'^====== (?:start|kill) hackbench\b|'
                              rb'linux-iozone: |iozone (?:automatic|throughput|throughtput|test complete\.)|'
                              rb'Command line used: |Children see throughput for|Parent sees throughput for|'
                              rb'Selected test not available on the version\.|'
                              rb'========== (?:START|END) entry-(?:static|dynamic)\.exe |'
-                             rb'^Pass!$|^FAIL ', data, re.M):
+                             rb'^Pass!$|^(?:RUN|TIMEOUT|FAIL) LTP CASE [^\n]*|^FAIL ', data, re.M):
+        owners = [owner for owner in valid
+                  if owner[3] <= token.start() and token.end() <= owner[4]]
+        ltp_control = token[0].startswith(b'linux-ltp: ') or b' LTP CASE ' in token[0]
+        # LTP case output can contain terms used by other suites.
+        if len(owners) == 1 and owners[0][1] == 'ltp' and not ltp_control:
+            continue
         line = data.count(b'\n', 0, token.start()) + 1
         tail = data[token.end():]
         libc = None
@@ -173,6 +183,14 @@ def suite_scope_errors(data, spans):
             identity = True
             match = re.match(rb'identity=(iperf|netperf)-submit\b', tail)
             suite = match[1].decode() if match else 'netbench'
+        elif token[0].startswith((b'====== start hackbench', b'====== kill hackbench')):
+            suite, identity = 'cyclictest', True
+        elif token[0] == b'linux-cyclictest: ':
+            suite = 'cyclictest'
+            identity = re.match(rb'(musl|glibc) ', tail)
+            libc = identity[1].decode() if identity else None
+        elif ltp_control:
+            suite, identity = 'ltp', True
         elif token[0].startswith(b'====== '):
             identity = True
             suite = token[0].split()[1].decode()
@@ -191,8 +209,6 @@ def suite_scope_errors(data, spans):
                 libc = identity[1].decode() if identity else None
         if not identity:
             errors.append(f'suite scope: line {line} has unknown record type')
-        owners = [owner for owner in valid
-                  if owner[3] <= token.start() and token.end() <= owner[4]]
         if len(owners) != 1:
             errors.append(f'suite scope: line {line} token belongs to {len(owners)} bodies')
         else:
@@ -202,20 +218,25 @@ def suite_scope_errors(data, spans):
     return errors
 
 
-def contest_contract_errors(data, basic_paths, *, lmbench=False, network=False):
+def contest_contract_errors(data, basic_paths, *, lmbench=False, network=False, extra=False):
     """Check the complete platform order and exact successful runner summary."""
     errors = []
     suites = SCRIPT_SUITES
     if network:
         suites += NETWORK_SUITES
+    if extra:
+        suites += ('ltp',)
     if lmbench:
         suites += ('lmbench',)
+    if extra:
+        suites += ('cyclictest',)
     group_names = b'|'.join(suite.encode() for suite in ('basic', *suites))
     marker_forms = (
         (rb'#### OS COMP TEST GROUP',
          rb'#### OS COMP TEST GROUP (?:START|END) (?:' + group_names + rb')-(?:musl|glibc) ####\n'),
         (rb'contest: start\b', rb'contest: start \S+\n'),
         (rb'contest: end\b', rb'contest: end \S+ exit=-?\d+\n'),
+        (rb'contest: ltp\b', rb'contest: ltp (?:musl|glibc) ticks=[0-9]+\n' if extra else rb'(?!)'),
         (rb'contest: lmbench\b', rb'contest: lmbench (?:musl|glibc) ticks=[0-9]+\n' if lmbench else rb'(?!)'),
     )
     # Inspect every candidate before extracting valid lines. Otherwise an
@@ -246,30 +267,44 @@ def contest_contract_errors(data, basic_paths, *, lmbench=False, network=False):
                 b'libcbench-groups=2 iozone-groups=2')
     if network:
         complete += b' iperf-groups=2 netperf-groups=2'
+    if extra:
+        from ltp_runtest import GROUP_BUDGET
+        complete += b' ltp-groups=2'
+        errors.extend(watchdog_timing_errors(data, b'ltp', GROUP_BUDGET * TICKS_PER_SECOND))
     if lmbench:
         complete += b' lmbench-groups=2'
-        timings = list(re.finditer(rb'^contest: lmbench (musl|glibc) ticks=([0-9]+)\n', data, re.M))
-        exits = list(re.finditer(rb'^contest: end /(?:musl|glibc)/lmbench_testcode\.sh exit=0\n',
-                                 data, re.M))
-        if ([match[1].decode() for match in timings] != list(LIBCS) or len(exits) != len(LIBCS) or
-                any(timing.start() != end.end() or not 0 < int(timing[2]) <= LMBENCH_WATCHDOG_TICKS
-                    for timing, end in zip(timings, exits))):
-            errors.append('missing, misplaced or invalid lmbench watchdog timing')
-    complete += b' nonzero=0'
+        errors.extend(watchdog_timing_errors(data, b'lmbench', LMBENCH_WATCHDOG_TICKS))
+    nonzero = 0
+    if extra:
+        complete += b' cyclictest-groups=2'
+        nonzero = sum(match[3] is not None and int(match[3]) != 0 for match in boundaries)
+    complete += f' nonzero={nonzero}'.encode()
     summaries = list(re.finditer(rb'contest: complete[^\n]*', data))
     if (len(summaries) != 1 or summaries[0][0] != complete or
             (summaries[0].start() and data[summaries[0].start() - 1] != 10) or
             summaries[0].end() == len(data) or not boundaries or
             summaries[0].start() <= boundaries[-1].end()):
-        errors.append('runner did not complete with the exact successful summary')
-    if lmbench or network:
+        errors.append('runner did not complete with the exact group/exit summary')
+    if lmbench or network or extra:
         shutdowns = list(re.finditer(rb'submission: runner exit=[^\n]*', data))
-        if (len(shutdowns) != 1 or shutdowns[0][0] != b'submission: runner exit=0; powering off' or
+        shutdown = f'submission: runner exit={int(bool(nonzero))}; powering off'.encode()
+        if (len(shutdowns) != 1 or shutdowns[0][0] != shutdown or
                 shutdowns[0].start() == 0 or data[shutdowns[0].start() - 1] != 10 or
                 data[shutdowns[0].end():shutdowns[0].end() + 1] != b'\n' or
                 len(summaries) != 1 or shutdowns[0].start() <= summaries[0].end()):
-            errors.append('missing successful init shutdown after runner summary')
+            errors.append('missing matching init shutdown after runner summary')
     return errors
+
+
+def watchdog_timing_errors(data, suite, budget):
+    timings = list(re.finditer(rb'^contest: ' + suite + rb' (musl|glibc) ticks=([0-9]+)\n', data, re.M))
+    exits = list(re.finditer(rb'^contest: end /(musl|glibc)/' + suite + rb'_testcode\.sh exit=0\n',
+                             data, re.M))
+    if ([match[1].decode() for match in timings] != list(LIBCS) or len(exits) != len(LIBCS) or
+            any(timing[1] != end[1] or timing.start() != end.end() or not 0 < int(timing[2]) <= budget
+                for timing, end in zip(timings, exits))):
+        return [f'missing, misplaced or invalid {suite.decode()} watchdog timing']
+    return []
 
 
 def parse_suite_body(data, profile, suite, libc, manifest):
@@ -311,12 +346,131 @@ def parse_suite_body(data, profile, suite, libc, manifest):
     return result, body, spans
 
 
-def run_guest(cmd, out, budget, lmbench):
-    # Observe candidate output after the acceptance window, bounded by both
-    # extra launcher watchdogs. The acceptance budget remains independent.
+def extra_launcher_body(data, suite, libc):
+    """Retain the original serial body even if a launcher did not complete."""
+    path = re.escape(f'/{libc}/{suite}_testcode.sh'.encode())
+    starts = list(re.finditer(rb'^contest: start ' + path + rb'\n', data, re.M))
+    if len(starts) != 1:
+        return b'', [], None
+    start = starts[0].end()
+    boundary = re.search(rb'^contest: (?:start |end |timeout )|^submission: ', data[start:], re.M)
+    end = start + boundary.start() if boundary else len(data)
+    exit_record = re.match(rb'contest: end ' + path + rb' exit=(-?\d+)\n', data[end:])
+    return data[start:end], [(suite, libc, start, end)], int(exit_record[1]) if exit_record else None
+
+
+def parse_ltp_body(data, libc, tags):
+    body, spans, launcher_exit = extra_launcher_body(data, 'ltp', libc)
+    records = iter(re.findall(rb'^((?:RUN|TIMEOUT|FAIL) LTP CASE [^\n]*)$', body, re.M))
+    rows, interrupted = [], None
+    for tag in tags:
+        name = tag.encode()
+        if next(records, None) != b'RUN LTP CASE ' + name:
+            break
+        line = next(records, b'')
+        timed_out = line == b'TIMEOUT LTP CASE ' + name
+        if timed_out:
+            line = next(records, b'')
+        status = re.fullmatch(rb'FAIL LTP CASE ' + re.escape(name) + rb' : (\d{1,3})', line)
+        if not status or int(status[1]) > 255:
+            interrupted = dict(name=tag, exit=None, timed_out=timed_out)
+            break
+        rows.append(dict(name=tag, exit=int(status[1]), timed_out=timed_out))
+    group_start = f'#### OS COMP TEST GROUP START ltp-{libc} ####\n'.encode()
+    group_end = f'#### OS COMP TEST GROUP END ltp-{libc} ####\n'.encode()
+    complete = (launcher_exit == 0 and len(rows) == len(tags) and next(records, None) is None and
+                body.count(group_start) == 1 and body.count(group_end) == 1 and
+                body.startswith(group_start) and body.endswith(group_end))
+    result = dict(libc=libc, status='completed-unscored' if complete else 'incomplete',
+                  recorded_exits=len(rows), zero_exit=sum(row['exit'] == 0 for row in rows),
+                  nonzero_exit=sum(row['exit'] != 0 for row in rows),
+                  timeouts=sum(row['timed_out'] for row in rows) + bool(interrupted and interrupted['timed_out']),
+                  interrupted=interrupted, launcher_exit=launcher_exit,
+                  expected_cases=len(tags), cases=rows, official_score=None)
+    return result, body, spans
+
+
+CYCLICTEST_CASES = ('NO_STRESS_P1', 'NO_STRESS_P8', 'STRESS_P1', 'STRESS_P8')
+CYCLICTEST_THREAD = re.compile(
+    rb'^T:[ \t]*(\d+)[ \t]+\([ \t]*(\d+)\)[ \t]+P:[ \t]*(\d+)[ \t]+I:[ \t]*(\d+)'
+    rb'[ \t]+C:[ \t]*(\d+)[ \t]+Min:[ \t]*(\d+)[ \t]+Act:[ \t]*(\d+)'
+    rb'[ \t]+Avg:[ \t]*(\d+)[ \t]+Max:[ \t]*(\d+)[ \t]*$', re.M)
+CYCLICTEST_FIELDS = ('thread', 'tid', 'priority', 'interval_us', 'samples',
+                     'min_us', 'last_us', 'avg_us', 'max_us')
+
+
+def cyclictest_case(output, match, count):
+    samples = [dict(zip(CYCLICTEST_FIELDS, map(int, row))) for row in CYCLICTEST_THREAD.findall(output)]
+    valid = (len(samples) == count and {row['thread'] for row in samples} == set(range(count)) and
+             len({row['tid'] for row in samples}) == count and
+             all(row['tid'] > 0 and row['priority'] == 99 and row['samples'] > 0 and
+                 row['interval_us'] == 1000 + row['thread'] * 500 and
+                 row['min_us'] <= row['last_us'] <= row['max_us'] and
+                 row['min_us'] <= row['avg_us'] <= row['max_us'] for row in samples))
+    return dict(status=match[1].decode() if match else 'missing', valid_rows=valid, rows=samples)
+
+
+def parse_cyclictest_body(data, libc):
+    body, spans, launcher_exit = extra_launcher_body(data, 'cyclictest', libc)
+    group_start = f'#### OS COMP TEST GROUP START cyclictest-{libc} ####\n'.encode()
+    group_end = f'#### OS COMP TEST GROUP END cyclictest-{libc} ####\n'.encode()
+    complete_group = body.count(group_start) == body.count(group_end) == 1
+    _, _, enclosed = body.partition(group_start)
+    workload, end_marker, after = enclosed.partition(group_end)
+    complete_group = complete_group and bool(end_marker)
+    if not complete_group:
+        workload = enclosed if workload else body
+    controls = re.findall(rb'^====== (?:cyclictest |(?:start|kill) hackbench)[^\n]*$', workload, re.M)
+    expected, cases = [], {}
+    for index, name in enumerate(CYCLICTEST_CASES):
+        case = b'====== cyclictest ' + name.encode()
+        begin, end = case + b' begin ======', case + b' end: '
+        _, _, rest = workload.partition(begin + b'\n')
+        output, _, footer = rest.partition(end)
+        match = re.match(rb'(success|fail) ======\n', footer)
+        cases[name] = cyclictest_case(output, match, 1 if index % 2 == 0 else 8)
+        if index == 2:
+            expected.append(b'====== start hackbench ======')
+        expected.extend((begin, end + (match[1] if match else b'') + b' ======'))
+    stop = re.findall(rb'^====== kill hackbench: (success|fail, ignore STRESS result) ======$', workload, re.M)
+    if len(stop) == 1:
+        expected.append(b'====== kill hackbench: ' + stop[0] + b' ======')
+    ordered = len(stop) == 1 and controls == expected
+    hackbench_time = re.findall(rb'^Time:[ \t]+(\d+\.\d+)[ \t]*$', workload, re.M)
+    sigint = b'Signal 2 caught' in workload and len(hackbench_time) == 1 and float(hackbench_time[0]) > 0
+    lifecycle = re.findall(rb'^linux-cyclictest: ' + libc.encode() +
+                           rb' shell-raw=(-?\d+) timeout=([01]) script-drained=([01])'
+                           rb' recovered=([01]) cleanup=([01])$', after if complete_group else body, re.M)
+    fields = ('shell_raw', 'timeout', 'script_drained', 'recovered', 'cleanup')
+    cleanup = dict(zip(fields, map(int, lifecycle[0]))) if len(lifecycle) == 1 else {}
+    errors = []
+    if not complete_group or not ordered:
+        errors.append('missing, incomplete or out-of-order cyclictest group')
+    if (launcher_exit not in (0, 1) or cleanup.get('cleanup') != 0 or
+            body.count(b'linux-cyclictest: ') != 1):
+        errors.append('cyclictest launcher lifecycle or p3 cleanup unverified')
+    elif launcher_exit or cleanup != dict(shell_raw=0, timeout=0, script_drained=1, recovered=0, cleanup=0):
+        errors.append('cyclictest script needed recovery or did not exit cleanly')
+    if not sigint or stop != [b'success']:
+        errors.append('original hackbench completion after SIGINT unverified')
+    for name, row in cases.items():
+        if row['status'] != 'success' or not row['valid_rows']:
+            errors.append(f'{name}: cyclictest failed or lacked valid samples')
+    result = dict(libc=libc, status='failed' if errors else 'passed', errors=errors,
+                  launcher_exit=launcher_exit, complete_group=complete_group, order_ok=ordered,
+                  cases=cases, hackbench_sigint=sigint, cleanup=cleanup)
+    return result, body, spans
+
+
+def run_guest(cmd, out, budget, lmbench, extra=False):
+    # Preserve diagnostics beyond the acceptance window using the selected
+    # launcher watchdogs. The acceptance budget remains independent.
     limit = budget
     if lmbench:
         limit += len(LIBCS) * LMBENCH_WATCHDOG_TICKS // TICKS_PER_SECOND
+    if extra:
+        from ltp_runtest import GROUP_BUDGET
+        limit += len(LIBCS) * (GROUP_BUDGET + CYCLICTEST_WATCHDOG_TICKS // TICKS_PER_SECOND)
     report = dict(budget_seconds=budget, observation_limit_seconds=limit)
     errors = []
     with (out / 'guest.log').open('wb') as log, tempfile.TemporaryDirectory(
@@ -334,10 +488,49 @@ def run_guest(cmd, out, budget, lmbench):
             errors.append('QEMU did not shut down before timeout')
         elapsed = time.monotonic() - started
     report.update(wall_seconds=round(elapsed, 3), within_budget=elapsed <= budget)
-    if lmbench and not report['within_budget']:
+    if (lmbench or extra) and not report['within_budget']:
         errors.append(f'QEMU exceeded the {budget}s acceptance budget')
     (out / 'qemu-runtime.json').write_text(json.dumps(report, indent=2) + '\n')
     return errors
+
+
+def extra_inputs(profile, disk, out):
+    from ltp_runtest import MANIFEST, expected_tags
+    manifest = out / 'ltp-cases.json'
+    manifest.write_bytes(MANIFEST.read_bytes())
+    tags, cyclictest = {}, {}
+    elf_machine = 243 if profile == 'riscv-qemu' else 258
+    for libc in LIBCS:
+        listing = disk_file(disk, f'/{libc}/ltp/runtest/syscalls')
+        (out / f'ltp-{libc}-syscalls.txt').write_bytes(listing)
+        tags[libc] = expected_tags(listing.decode('ascii'), manifest)
+        if len(tags[libc]) != LTP_CASES:
+            raise ValueError(f'{libc}: expected {LTP_CASES} reviewed LTP cases')
+        files = {}
+        for name in ('cyclictest_testcode.sh', 'cyclictest', 'hackbench', 'busybox'):
+            contents = disk_file(disk, f'/{libc}/{name}')
+            if name.endswith('.sh'):
+                script = contents.decode('ascii')
+                (out / f'cyclictest-{libc}-script.sh').write_bytes(contents)
+            elif contents[:6] != b'\x7fELF\x02\x01' or int.from_bytes(contents[18:20], 'little') != elf_machine:
+                raise ValueError(f'{libc}: wrong cyclictest input ELF {name}')
+            files[name] = dict(sha256=hashlib.sha256(contents).hexdigest(), size=len(contents))
+        arguments = re.findall(r'^run_cyclictest ([A-Z0-9_]+) "([^"]+)"$', script, re.M)
+        expected = [(name, ['-a', '-i', '1000', '-t' + name[-1], '-p99', '-D', '1s', '-q'])
+                    for name in CYCLICTEST_CASES]
+        if ([(name, argv.split()) for name, argv in arguments] != expected or
+                script.splitlines().count('./hackbench -l 100000000 &') != 1 or
+                script.splitlines().count('sleep 1') != 2 or
+                script.splitlines().count('kill -2 $hackbench_pid') != 1):
+            raise ValueError(f'{libc}: unexpected original cyclictest commands')
+        cyclictest[libc] = dict(commands=dict(expected), files=files)
+    (out / 'cyclictest-inputs.json').write_text(json.dumps(cyclictest, indent=2) + '\n')
+    return tags
+
+
+def disk_file(disk, path):
+    return subprocess.check_output(['debugfs', '-R', f'cat {path}', str(disk)],
+                                   stderr=subprocess.DEVNULL)
 
 
 def run(profile, disk, out, timeout):
@@ -353,6 +546,10 @@ def run(profile, disk, out, timeout):
     if mode not in ('0', '1') or os.environ.get('WHU_SUBMISSION_LMBENCH', mode) != mode:
         raise ValueError('lmbench mode differs from the exported build configuration')
     lmbench = mode == '1'
+    extra_mode = config.get('SUBMISSION_EXTRA', '0')
+    if extra_mode not in ('0', '1'):
+        raise ValueError('invalid extra suite mode in the exported build configuration')
+    extra = extra_mode == '1'
     header = kernel.read_bytes()[:64]
     if (header[:6] != b'\x7fELF\x02\x01' or
             int.from_bytes(header[18:20], 'little') != (243 if rv else 258)):
@@ -390,6 +587,8 @@ def run(profile, disk, out, timeout):
         lmbench_inputs = extract_lmbench_inputs(profile, disk, out / 'lmbench-inputs',
                                                 LIBCS, before[str(disk)])
         (out / 'lmbench-inputs.json').write_text(json.dumps(lmbench_inputs, indent=2) + '\n')
+    if extra:
+        ltp_tags = extra_inputs(profile, disk, out)
     manifest = subprocess.check_output(['bash', 'scripts/basic-image-inventory.sh', str(disk)])
     (out / 'manifest.tsv').write_bytes(manifest)
     rows = [line.split('\t') for line in manifest.decode().splitlines()[1:]]
@@ -412,7 +611,7 @@ def run(profile, disk, out, timeout):
             '-netdev', 'user,id=net' if rv else 'user,id=net0', '-rtc', 'base=utc', '-snapshot']
     (out / 'command.json').write_text(json.dumps(cmd, indent=2) + '\n')
     (out / 'qemu-version.txt').write_bytes(subprocess.check_output([qemu, '--version']))
-    errors = run_guest(cmd, out, timeout, lmbench)
+    errors = run_guest(cmd, out, timeout, lmbench, extra)
     after = {str(p): digest(p) for p in (disk, native)}
     (out / 'images.after.json').write_text(json.dumps(after, indent=2) + '\n')
     if before != after:
@@ -420,7 +619,8 @@ def run(profile, disk, out, timeout):
     data = (out / 'guest.log').read_bytes().replace(b'\r\n', b'\n')
     if b'panic:' in data or b'BOOT-FAIL:' in data:
         errors.append('kernel boot/panic failure')
-    errors.extend(contest_contract_errors(data, [row[3] for row in rows], lmbench=lmbench, network=True))
+    errors.extend(contest_contract_errors(data, [row[3] for row in rows], lmbench=lmbench,
+                                          network=True, extra=extra))
     cases = []
     for libc, ordinal, name, path, sha, interpreter in rows:
         pattern = (rb'^contest: start ' + re.escape(path.encode()) + rb'\n(.*?)'
@@ -520,6 +720,16 @@ def run(profile, disk, out, timeout):
             (out / f'{suite}-{libc}.json').write_text(json.dumps(result, indent=2) + '\n')
             (out / f'{suite}-{libc}.log').write_bytes(body)
             suite_results[suite].append(result)
+    if extra:
+        suite_results['ltp'] = []
+        for libc in LIBCS:
+            result, body, spans = parse_ltp_body(data, libc, ltp_tags[libc])
+            suite_spans.extend(spans)
+            if result['status'] != 'completed-unscored':
+                errors.append(f'{libc}: incomplete LTP inventory or launcher cleanup')
+            (out / f'ltp-{libc}.json').write_text(json.dumps(result, indent=2) + '\n')
+            (out / f'ltp-{libc}.log').write_bytes(body)
+            suite_results['ltp'].append(result)
     if lmbench:
         suite_results['lmbench'] = []
         for libc in LIBCS:
@@ -537,6 +747,15 @@ def run(profile, disk, out, timeout):
                                                  score_fields=len(result['score_fields']),
                                                  runner_ticks=result['runner_ticks'],
                                                  launcher_exit=result['launcher_exit']))
+    if extra:
+        suite_results['cyclictest'] = []
+        for libc in LIBCS:
+            result, body, spans = parse_cyclictest_body(data, libc)
+            suite_spans.extend(spans)
+            errors.extend(f'{libc}: {problem}' for problem in result['errors'])
+            (out / f'cyclictest-{libc}.json').write_text(json.dumps(result, indent=2) + '\n')
+            (out / f'cyclictest-{libc}.log').write_bytes(body)
+            suite_results['cyclictest'].append(result)
     errors.extend(suite_scope_errors(data, suite_spans))
     summary = dict(profile=profile, status='failed' if errors else 'passed', errors=errors,
                    cases=dict(collections.Counter(case['status'] for case in cases)),

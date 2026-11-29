@@ -252,6 +252,8 @@ static int file_rw_io(struct file *f,uint64 address,int length,int writing)
   char *buffer=kalloc();if(!buffer)return -12;
   int done=0,error=0;
   while(done<length) {
+    // The completed prefix and shared offset survive a fatal signal.
+    if (killed(myproc())) { error = -4; break; }
     uint n=writing?PGSIZE:PGSIZE-(address+done)%PGSIZE;
     if(n>(uint)(length-done))n=length-done;
     int copied=n;
