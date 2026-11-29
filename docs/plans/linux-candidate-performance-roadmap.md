@@ -518,3 +518,173 @@ RV 批量继承快照的单核和四核只启动两次 WHU，取得 432 条有�
 切换时已运行的 LA 批量继承三轮对照自然完成，8 个优先格均达到 F7LY 门槛，3 格达到 Linux 目标。
 该证据绑定 `release-comparison/gate-7ynMqi4F/micro/loongarch-qemu/`。较早快照排队的 RV 第三轮在启动客体前退队，
 已完成的两轮收据保留。
+
+### 堆页 COW 审阅与双架构原负载筛查
+
+[GitHub PR #20](https://github.com/sevailen/Whu-os/pull/20) 提交堆页 COW、专项和性能路线图，基准分支为 `xv6-test`。
+从 `0e7585a` 归档构建输入，在规定 Docker 和 QEMU 9.2.1 中重新构建。RV 128 MiB、LA 256 MiB
+各单核和四核的 services 与 30 条堆页、栈限额、OOM 回填、fork 回滚、VM、futex 和线程命令通过。
+提交与 lmbench 的 25 项宿主检查通过，命令、源码及日志在 `logs/run/mm-heap-cow-pr-6hJTorWc/`。
+交互专项由宿主结束 QEMU，正式整机回归由阶段 3 验收。
+
+本轮开发入口改为每次从已校验的 `source.tar` 重新展开构建源。
+
+```sh
+release=logs/run/linux-candidate-20261129/release-comparison
+bash "$release/screen.sh" "$release/gate-7ynMqi4F" loongarch-qemu lat --rounds 1
+bash "$release/screen.sh" "$release/gate-7ynMqi4F" riscv-qemu lat --rounds 1
+```
+
+两台客体分别在 LA 137.360 秒、RV 86.627 秒自然关机，原 12 项真实等待、后代闭合、p3 恢复与
+底盘散列核验通过。LA 5/6 格领先固定 F7LY 中位数，musl `fork+execve` 为 5.199／5.107 ms
+（WHU／F7LY）。RV 六格均领先。收据分别在 `release-comparison/screen-loongarch-qemu-lat-w9Jk2XAk/`
+及 `release-comparison/screen-riscv-qemu-lat-FmqbfaWf/`。同源三轮正式配对继续待验。
+
+在同一 `gate-7ynMqi4F` 用 `screen.sh` 运行 `riscv-qemu micro --cpu 1 --rounds 2`。
+两次自然关机取得 432 条有效样本，9/9 格的汇总中位数与 P95 低于固定 F7LY。64 KiB 读和写的
+P95 分别为 0.877／1.017 ms、1.516／1.888 ms（WHU／F7LY）。前一轮高值保留，
+该轮写延迟最高的两个样本在写循环开始前已耗费 5.541 和 12.354 ms。
+复测收据在 `release-comparison/screen-riscv-qemu-micro-J8lo5OpK/`。
+
+### p3 首扇区复用的组合筛查
+
+将已独立验证的 p3 前缀读取移到批量继承快照，冻结 `release-comparison/gate-zZkczW2F`。
+逐文件比对只有 `kernel/exec.c` 变化，补丁 SHA-256 为
+`ae76f11a76e49da8e65e8c43d41fd6c9ddb4b259c1fd655ecfb7baa2b1e3e6c2`。
+使用上述 `screen.sh` 命令，将候选目录换为 `gate-zZkczW2F`，LA 在 23.027 秒自然关机，
+实际退出、后代闭合和 p3 恢复通过。固定 F7LY 对照 6/6 格领先，musl `fork+execve`
+为 3.572 ms，上一快照单轮 5.199 ms、固定 F7LY 5.107 ms。两个单轮的客体总运行时间不同，
+后续仍需同轮复测及最终快照的错误注入。收据在 `release-comparison/screen-loongarch-qemu-lat-8hFk53eu/`。
+RV 使用同一候选与原参数，在 37.762 秒自然关机，六项真实等待、资源回收及盘散列校验通过，
+6/6 格领先固定 F7LY。musl/glibc `fork+execve` 分别为 4.539／4.454 ms，上一快照单轮为
+6.060／6.029 ms。收据在 `release-comparison/screen-riscv-qemu-lat-FEf9brd9/`。
+
+### 32 页批量分裂的组合复验
+
+在 `gate-7ynMqi4F` 上重放零用户目标 TLB 路径、连续写分裂及 32 页上限三个补丁。
+归档位置为 `logs/run/linux-candidate-20261129/dense-cow-current-mvvPqPjQ/`，基线、原版和候选各有源码散列。
+`run.sh native riscv-qemu` 的单核、四核均通过 ELF 页隔离、栈保护和 OOM 专项。两个原 VM 测试在
+容量回收断言处退出 1。未改内核的组合基线也复现，虚拟字节数固定为 548864，RSS 增 15 页，
+空闲页减 15 页，来自取基线后首次写入的测试栈数组。将数组预触页放在取基线之前，保留原 8192 槽
+和全部精确回收断言。RV 单核、四核两臂的 VM、futex、线程 VM 均通过，两次四核客体的并发
+线程检查也通过。原失败和修订收据在 `native-riscv-qemu-4Kwtxobv/`、
+`vm-riscv-qemu-1cpu-iwNKqApE/` 和 `vm-riscv-qemu-4cpu-CdLS4XCA/`。
+`run.sh witness riscv-qemu` 的四核诊断构建完成 32 轮共享 mm 隔离检查，累积 196 次零目标和
+27 次非零远端目标的确认，保留在 `witness-riscv-qemu-LISIqMBt/`。
+
+使用 `run.sh dense riscv-qemu --cpus 1 --repeats 1` 和对应 LA 命令，按 WHU 原版、批量继承基线、
+32 页候选顺序，同一架构共用探针和只读底盘。六台客体自然关机，各 216 条样本，逐批页回收和输入散列通过。
+16 MiB 逐页写首轮结果如下，单位为毫秒。
+
+| 架构 | WHU 原版中位数／P95 | 组合基线中位数／P95 | 32 页候选中位数／P95 |
+| --- | ---: | ---: | ---: |
+| RV | 19.156／21.798 | 134.538／140.433 | 14.227／14.467 |
+| LA | 17.155／19.943 | 104.627／123.563 | 12.964／14.275 |
+
+相对组合基线的 16 MiB 观测峰值，RV 均为 4118 页、LA 均为 4120 页。收据在
+`dense-riscv-qemu-5gebmHYu/` 和 `dense-loongarch-qemu-loX4A7GB/`，正式回归按同源多轮核验。
+
+`run.sh sparse riscv-qemu --cpus 1 --repeats 1` 的三臂各有 216 条样本，均自然关机并通过精确回收。
+16 MiB 每 16 页写一页的中位数／P95 为 18.869／20.290、10.775／12.695、10.362／11.172 ms，
+顺序同上。组合基线与候选峰值均为 278 页。候选相对组合基线的 64 KiB 稀疏写 P95 从
+1.055 升至 1.249 ms，16 MiB 只读 P95 从 1.953 升至 9.141 ms。16 MiB 只读的三个最大样本
+主要耗在开始读之后的工作区间，原因需同源重复与宿主调度观察。保留 `sparse-riscv-qemu-rXOU0oJt/`
+的原样本。两项优化分别保持私有候选，下一轮复核短负载和长尾，再验证组合快照及三轮发布门槛。
+
+### 稀疏复测与组合快照
+
+同一稀疏探针以 `run.sh sparse riscv-qemu --cpus 1 --repeats 3` 轮换三臂顺序。
+9 次冷启动均自然关机，共 1944 条有效样本，逐批页回收和盘散列通过。和同轮 WHU 原版相比，
+短负载和写入均未触发持续 5% 回退标记。16 MiB 只读的候选 P95 为 3.152 ms，基线 2.394 ms，
+此前单轮的 9.141 ms 未重现。候选在其中两轮的 P95 低于组合基线，第三轮为 3.941／2.036 ms
+（候选／基线），保留长尾样本，暂未归因到内核或宿主调度。64 KiB 稀疏写的 P95 为
+1.414 ms，组合基线和原版分别为 1.084、2.301 ms。归档为 `sparse-riscv-qemu-ysXxz4vZ/`。
+LA 同一稀疏探针首轮三臂各 216 条有效样本，逐批回收和自然关机通过。16 MiB 稀疏写的中位数／P95
+从组合基线的 12.788／13.828 ms 降至 8.287／9.139 ms，两臂峰值均为 280 页。
+该轮的九格中位数和 P95 均比组合基线低。归档为 `sparse-loongarch-qemu-6JUfV9Uf/`。
+同一个 32 页候选另用 `run-native-warm.sh loongarch-qemu` 在 LA 256 MiB 运行单核、四核共 8 次
+原生启动，19 条命令全部通过。两种 CPU 数均保留 8192 VMA、页回收、保护、OOM 和回滚检查，
+四核并行和共享 mm 回归通过。收据在 `native-warm-loongarch-qemu-GUCFq2Yq/`。
+
+组合快照冻结在 `release-comparison/gate-xzBedXgd`。在 p3 前缀快照上增加重基的 32 页分裂补丁和
+`linux_vmtest` 的预触页修正，只有四个内核文件与一个测试文件变化。源码归档 SHA-256 为
+`b131109f0e8b7ce5261d7ed3b56ff05eebab848a96de4eea8b574d010785b731`。
+使用 `stage3-run.sh <候选目录> pressure-capacity` 对该归档执行静态预检，128 个槽无法容纳
+400 个压力 worker。单独的 `gate-ElOg5YMs` 加入 512 槽及 AF_UNIX `socketpair` 压力前置，
+通过槽数静态预检。两份预检分别在 `stage3-pressure-capacity-44F6eSdz/` 和
+`stage3-pressure-capacity-lrILityq/`，阶段 2 性能仍绑定原组合快照。
+
+组合快照执行 `stage3-run.sh <候选目录> host`，提交和 lmbench 的 25 项宿主检查通过。
+同源 `linux_execerrtest errno/script/oom` 与 `linux_ext4test interfaces` 在 RV、LA 四次独立启动的
+八项实际退出均为 0，p3 原用例的两次预期 SIGBUS、执行引用释放和清理均核对。交互客体由宿主结束。
+收据分别在 `release-comparison/stage3-host-l1i8W54O/` 及 `logs/run/private/p3-combined-smoke/run-etCa7COP/`。
+组合源码的受控设备读错仍待专项取证。
+
+原 `lat_proc` 用 `screen.sh <候选目录> loongarch-qemu lat --rounds 1` 筛查，LA 六格均领先固定
+F7LY。musl/glibc 的 `fork+execve` 分别为 3.584／3.525 ms，实际等待、后代闭合及 p3 恢复通过，
+在 252.965 秒自然关机。收据在 `release-comparison/screen-loongarch-qemu-lat-IPtLOUaS/`。
+RV 同参数六格均领先固定 F7LY，musl/glibc `fork+execve` 为 5.335／4.289 ms。
+真实等待、p3 恢复和散列核验通过，80.790 秒自然关机。收据在
+`release-comparison/screen-riscv-qemu-lat-A6p2r0Ts/`。
+
+同一组合用 `screen.sh` 分别运行两架构的 `micro --cpu 1 --cpu 4 --rounds 1`。
+四台均自然关机，各取 216 条样本。LA 18/18 格领先固定 F7LY，八个优先格均领先。
+RV 16/18 格领先，八个优先格中有七格领先。四核 64 KiB 只读中位数为 0.888／0.805 ms，
+四核 4 MiB 只读 P95 为 3.931／2.804 ms（均为 WHU／F7LY）。后者两项最高样本的读工作区间
+分别为 2.905、3.894 ms，其中一项还有 6.542 ms 的 clone 区间。
+首轮收据在 `screen-loongarch-qemu-micro-vdFMeDeB/` 和 `screen-riscv-qemu-micro-utnn0Kbp/`。
+追加 `screen.sh <候选目录> riscv-qemu micro --cpu 4 --rounds 2`，两个客体自然关机，432 条
+有效样本的 9/9 格均领先固定 F7LY。4 MiB 只读的两轮 P95 为 1.035、1.380 ms，汇总 1.219 ms。
+先前首轮也纳入汇总时，三次四核启动合计 P95 为 1.580 ms。64 KiB 只读复测中位数为
+0.803 ms。收据在 `screen-riscv-qemu-micro-B2OvQbWQ/`。双架构开发数据已覆盖全部 16 个优先格，
+同一发布候选的正式三轮配对仍待验收。
+
+### 400-worker 压力前置验证
+
+`gate-ElOg5YMs` 的源码归档 SHA-256 为
+`68104af7bbd9462fe44e0f6232d778db25bb0134e93b5d61ff76fb5bd242cf59`。
+在规定 Docker 和 QEMU 9.2.1 中，使用 `pressure-capacity-socketpair-EE8OI6Wt/run-hackbench.sh`
+先执行 `riscv-qemu`，再执行 `loongarch-qemu`。每台单核 1 GiB 客体按 musl、glibc 顺序启动原盘
+`hackbench -l 100000000`，等待 400 个真实 worker 后检查抽样任务的 CPU tick，再发送原 SIGINT。
+四组均核对活跃 worker、正 tick 增量、原 `Time:`、父进程原始等待状态 0 及后代回收。
+
+| 组合 | 达到 400 worker（秒） | 原 `Time:`（秒） | 25 个共同 PID 的 tick 增量 |
+| --- | ---: | ---: | ---: |
+| RV musl | 7.905 | 70.383 | 120 |
+| RV glibc | 15.646 | 52.737 | 120 |
+| LA musl | 1.165 | 16.238 | 30 |
+| LA glibc | 11.025 | 18.190 | 10 |
+
+两架构 p3 均回到 30711 空闲块、32757 空闲 inode 和原目录。同步、卸载、前后盘散列及
+自然关机通过，客体耗时分别为 RV 158.639 秒、LA 63.691 秒。归档为
+`pressure-capacity-socketpair-EE8OI6Wt/standalone-riscv-qemu-B8EioEK6/` 和
+`pressure-capacity-socketpair-EE8OI6Wt/standalone-loongarch-qemu-tgXu6NU7/`。
+正式 cyclictest 脚本的一秒间隔、实时策略、线程采样和评分输出仍须在同一发布候选复验。
+
+在独立压力候选用 `screen.sh <候选目录> riscv-qemu micro --cpu 1 --rounds 1` 检查扩容影响。
+四格大堆优先场景领先固定 F7LY，64 KiB 的 exec、读、写均落后。对应中位数为
+5.503／1.861／1.841 ms，128 槽组合为 2.218／0.822／0.913 ms。64 KiB 只读的 clone
+区间中位数由 0.428 增至 1.080 ms，读工作区间由 0.032 增至 0.040 ms，后续按创建和派发路径归因。
+收据在 `screen-riscv-qemu-micro-IBYyFW8n/`。
+LA 同一压力候选的单核首轮 7/9 格领先，64 KiB 和 4 MiB 只读暂落后。其中 4 MiB 只读
+P95 为 1.678 ms，固定 F7LY 为 1.362 ms。收据在 `screen-loongarch-qemu-micro-OxEMi6Zr/`。
+两台均自然关机、底盘散列和页回收通过。当前压力候选保留独立快照，后续定位短负载开销及
+LA 4 MiB 只读差距，定稿后统一运行正式三轮配对。
+
+### GitLab 开发候选快照
+
+GitLab `whu-os` 的开发候选以 `fb39e52` 固定构建输入。内核文件逐字节匹配
+`gate-xzBedXgd`，同时保留堆页 COW 专项构建及 GitLab 扩展评测入口。400-worker 压力改动
+继续在独立快照验证。默认提交运行八套件，`WHU_SUBMISSION_LMBENCH=1` 在网络组之后追加 lmbench。
+
+在 `zhouzhouyi/os-contest:20260510` 的既有容器中使用 QEMU 9.2.1。
+通过 `WHU_SUBMISSION_JOBS=auto WHU_SUBMISSION_LMBENCH=<0或1> bash scripts/boot/docker-submission.sh "$RV_IMG" "$LA_IMG"`
+依次验证两种入口。默认轮同时运行 RV、LA，每台单核 1 GiB，官方盘只读且使用独立写盘快照。
+默认轮源码归档 SHA-256 为 `0c54137c2dd2533ee82fe2b26bf10fb8b7c6138e70eb5c98de54f6a77464c995`。
+
+上传时双架构的四份提交产物已导出，初次和增量构建的产物散列一致。
+`python3 -B scripts/test-submission.py` 及 `python3 -B scripts/test-lmbench.py` 共 25 项通过。
+默认轮已完成 basic、BusyBox、Lua 和 libctest，两架构 1252 个结果身份及状态均与既有验收一致。
+其余组、自然关机、末尾盘校验及显式 lmbench 的联合结果继续验收，原始收据在
+`logs/run/gitlab-publication-K2uSvEkC/` 和 `logs/run/submission-docker-uun_74p6/`。
+同候选 F7LY 三轮发布判定、受控设备 EIO、正式 cyclictest 及线上回执仍待取证。
