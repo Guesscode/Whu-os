@@ -169,8 +169,9 @@ THREAD共享；普通fork及非THREAD clone复制，包括CLONE_VM但不同组�
 输出旧值失败返回EFAULT并不提交新限制，跨页copyout可留下前缀。
 旧值快照、输出及发布在关系锁内串行；用户copy只持PT短锁，不等待VM事务或文件IO。
 
-设置不会撤掉已经映射的当前栈。后续标准Linux ELF exec采样soft，按页向上取整分配栈并保留
-真实guard，参数/环境/auxv按soft字节边界检查，soft=0返回E2BIG；失败不改变旧镜像或限制。
+设置不会撤掉已经映射的当前栈。后续标准 Linux ELF exec 采样 soft，按页向上取整预留栈并保留
+真实 guard。参数、环境及 auxv 按 soft 字节边界检查，其余预留页在首次合法访问时提交。
+soft 为 0 时返回 E2BIG，失败保留旧镜像及限制。
 不提供自动栈增长，不将限制当成当前SP余量，也不限制用户自行mmap的pthread栈。
 旧ff/2及native私有栈仍沿用一页合同，和标准Linux exec区分。跨组权限及其他rlimit未因此扩展。
 
@@ -465,10 +466,10 @@ version=2 的旧探针使用 Linux syscall 表但仍沿用 xv6 的 `a0/a1` 入�
 
 标准 ELF 接受受限 ET_EXEC，或带单一 PT_INTERP 的 ET_DYN。主程序 ET_DYN 固定
 bias=0x200000；解释器置于主程序之后的独立 2 MiB 对齐区域，进入解释器入口。
-无解释器 ET_DYN、需要解释器但缺失 PT_INTERP、无序 / 共享页 LOAD 等情况拒绝。
+无解释器 ET_DYN、需要解释器但缺失 PT_INTERP、LOAD 无序或虚拟页重叠等情况拒绝。
 装载细节与路径别名见[动态 ELF 契约](linux-dynamic-elf.md)。
 
-标准 Linux 使用 512 KiB 用户栈和 guard，初始 sp 16 字节对齐，依次为 argc、argv、
+标准 Linux 默认预留 512 KiB 用户栈并保留 guard，初始 sp 16 字节对齐，依次为 argc、argv、
 NULL、envp、NULL、auxv。当前提供 `AT_PHDR/PHENT/PHNUM/PAGESZ/BASE/ENTRY/RANDOM/EXECFN`
 及 `AT_NULL`。AT_RANDOM 指向新栈中 16 字节数据，源自实际 DTB seed 和每 exec 唯一的
 ChaCha20 block；缺失随机源时标准 Linux exec 失败。尚无完整身份和硬件能力项，
