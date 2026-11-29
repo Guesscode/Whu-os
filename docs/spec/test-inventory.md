@@ -33,19 +33,27 @@ bash scripts/boot/docker-submission.sh
 
 ```sh
 scripts/docker-run-plus.sh --help
-SUBMISSION_QEMU_VOLUME=whu-qemu-9-2-1 PLUS_JUDGES="$PWD/testsuits/current/judges" scripts/docker-run-plus.sh both platform
+judge_dir=/path/to/autotest-for-oskernel/kernel/judge
+SUBMISSION_QEMU_VOLUME=whu-qemu-9-2-1 PLUS_JUDGES="$judge_dir" scripts/docker-run-plus.sh both platform
 scripts/docker-run-plus.sh riscv-qemu netperf
 SUBMISSION_QEMU_VOLUME=whu-qemu-9-2-1 scripts/docker-run-plus.sh both ltp-batch
 ```
 
-`SUBMISSION_QEMU_VOLUME` 可指向已安装的 QEMU 卷，省略时使用 Docker 镜像内的 QEMU。`PLUS_JUDGES` 可指向可信的本地 `judge_*.py` 目录。本机核分使用 oscomp/autotest-for-oskernel 的 `a8583923` 版本；另一台机器可省略该变量，保留串口与场景判定。每次输出独立放在 `logs/run/docker-plus-*/`，内有源码快照摘要、各架构的 `summary.json` 和原始日志。指定评分器时同时生成 `scores.json`。缺组、缺评分器、非有限测量和 LTP 抽样分别标记。独立脚本的每次运行默认限时 600 秒，可用 `PLUS_TIMEOUT` 调整。出现失败、超时或未核分的 lmbench 会返回非零；查看报告可区分原因。`ltp` 为每个用例冷启动客体，便于隔离；`ltp-batch` 则每个架构/libc 仅启动一个客体，按 manifest 顺序运行并分别保存逐项日志，`PLUS_TIMEOUT` 按每个测试程序计时。批处理重用了客体状态，更适合快速筛查；官方成绩仍以正式入口实测为准。
+`SUBMISSION_QEMU_VOLUME` 指向已安装的 QEMU 卷，省略时使用 Docker 镜像内的 QEMU。`judge_dir` 请替换为可信评分器的实际目录。复算 11 月 28 日的 LTP 时，使用 [oscomp/autotest-for-oskernel 的固定版本](https://github.com/oscomp/autotest-for-oskernel/tree/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge)。
+目录需要同时包含 `judge_ltp-glibc.py` 和 `judge_ltp-musl.py`。较早保留的 `a8583923` 本地评分器目录缺少这两份脚本，会得到 `judge-missing`。省略 `PLUS_JUDGES` 时，运行器保留串口与场景判定。
+
+每次结果独立放在 `logs/run/docker-plus-*/`，包含源码快照摘要、`summary.json` 和原始日志。指定评分器时生成 `scores.json`，其中 LTP 分数是明细原始分。缺组、缺评分器和非有限测量分别标记。
+单项和批处理诊断的默认用例时限为 600 秒，可用 `PLUS_TIMEOUT` 调整。`ltp` 对每个用例冷启动，`ltp-batch` 在同一架构/libc 的客体内顺序执行。诊断生成的 `ltp-pass-counts.json` 记录退出和通过提示。独立 lmbench 失败、超时或缺少分数时，运行器返回非零。
 
 保留串口后，切换评分器版本无需再启动 QEMU。例如在项目根目录执行
-`python3 scripts/boot/plus_scores.py logs/run/<本轮目录>/riscv-qemu testsuits/current/judges`。
+`python3 scripts/boot/plus_scores.py "logs/run/<本轮目录>/riscv-qemu" "$judge_dir"`。
 输出包含每组的分数、各测试点的名称和得分，以及所用评分脚本的 SHA-256。
-同一入口也能读取 `docker-submission.sh` 生成的架构目录。
+同一入口也能读取 `docker-submission.sh` 生成的架构目录。重放需要该轮正式串口及关联清单。平台右下角总分的 LTP 折算见[第 23 讲](../lecture/23-ltp-execution-and-scoring.md#1546-明细分如何进入总分)。
 
-`all` 和 `ltp` 会把完整的盘内 LTP 文件名清单写入各架构的 `image-cases.tsv`，该表也收录 basic、libctest 和 BusyBox。当前两张盘各有 2,840 个 glibc LTP 文件和 2,820 个 musl LTP 文件。最新 28 项批处理 smoke 见 `logs/run/docker-plus-wincghEk/`：每架构/libc 一个客体顺序运行清单；每架构 19 次退出码为 0（musl 10、glibc 9），共 38 次零退出。这是按原测试脚本返回值计算的本地代理，不是官方分数回执；另记录每架构 202 个、合计 404 个 `TPASS` result token（断言计数，不是 PASS 个数）。新增 `fdatasync02` 每组合两条 TPASS，但 signal 48 的 TWARN 令该二进制退出 4；`set_robust_list01` 每组合两条 TPASS 且退出 0，增加了四次本地零退出代理。`pause02/03`、`sigaction02`、`sigprocmask01` 四组合都产生 TPASS；`sigaction02` 每组合 3 个 TPASS，其余每项 1 个 TPASS。`sysconf01` 每组合得到 musl 37 TPASS/19 TCONF，glibc 45 TPASS/10 TCONF/1 TFAIL；失败是 `_SC_CHILD_MAX` 返回 `EOPNOTSUPP(95)`。`getuid01` 四组合仍因公共 `fchmodat(53)` 返回 `ENOSYS` 而 TBROK；旧框架对信号 48、`sched_getaffinity(123)`、`umask(166)` 的不支持警告保留。`wait01` 因新框架在断言前必调 `setup_ipc()`，会遇到相同 chmod 缺口，暂列 deferred。逐项状态和 TPASS 统计在各架构目录的 `summary.json` 和 `ltp-pass-counts.json`。
+`all` 和 `ltp` 会把完整的盘内 LTP 文件名清单写入各架构的 `image-cases.tsv`，该表也收录 basic、libctest 和 BusyBox。当前两张盘各有 2,840 个 glibc LTP 文件和 2,820 个 musl LTP 文件。
+
+历史 28 项批处理 smoke 见 `logs/run/docker-plus-wincghEk/`：每架构/libc 一个客体顺序运行清单；每架构 19 次退出码为 0（musl 10、glibc 9），共 38 次零退出。这是按原测试脚本返回值计算的本地代理，不是官方分数回执；另记录每架构 202 个、合计 404 个 `TPASS` result token（断言计数，不是 PASS 个数）。新增 `fdatasync02` 每组合两条 TPASS，但 signal 48 的 TWARN 令该二进制退出 4；`set_robust_list01` 每组合两条 TPASS 且退出 0，增加了四次本地零退出代理。`pause02/03`、`sigaction02`、`sigprocmask01` 四组合都产生 TPASS；`sigaction02` 每组合 3 个 TPASS，其余每项 1 个 TPASS。`sysconf01` 每组合得到 musl 37 TPASS/19 TCONF，glibc 45 TPASS/10 TCONF/1 TFAIL；失败是 `_SC_CHILD_MAX` 返回 `EOPNOTSUPP(95)`。这轮历史诊断中的 `getuid01` 四组合因公共 `fchmodat(53)` 返回 `ENOSYS` 而 TBROK；旧框架对信号 48、`sched_getaffinity(123)`、`umask(166)` 的不支持警告保留。`wait01` 因新框架在断言前必调 `setup_ipc()`，当时遇到相同的 chmod 缺口，暂缓执行。逐项状态和 TPASS 统计在各架构目录的 `summary.json` 和 `ltp-pass-counts.json`。
+后续正式候选已运行这两例并取得原生汇总。32 项基线、169 项复测及剩余失败见[测试状态表](official-test-status.md#ltp-新框架初始化回归)。
 
 ## 清单工具
 

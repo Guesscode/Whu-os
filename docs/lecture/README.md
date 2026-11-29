@@ -6,6 +6,8 @@
 第 16—20 讲接续 Linux 兼容性阶段 0—10，结合历史问题与当前源码解释真实接口。
 第 21 讲串起文件同步、内存回收、线程组、futex、robust及取消的实际链路，
 并解释VMA与只读盘等待的收口；第16节接续P4资源、临时文件、lwext4公共接线及默认libcbench启动器，验收状态另查测试表。
+第 22、23 讲接续角色 B 的回环网络后端、文件资源与 LTP 测试。读完可以从一条基准命令追到
+实际内核后端，也可以从串口复算 LTP 明细和平台总分。
 早期讲义里的“尚未支持”应按该讲版本理解，最新能力和成绩查[状态表](../spec/official-test-status.md)。
 
 ## 先回答：到底改了什么
@@ -47,6 +49,8 @@
 | [19 Lua、exec 与测试证据](19-lua-exec-and-test-evidence.md) | 为什么单项能跑而原脚本失败？错误号、shebang 和真实时钟怎样影响结果？ |
 | [20 libctest、线上反馈与完整提交](20-libctest-and-online-feedback.md) | 信号/随机/映射/文件身份如何接通原runner？怎样测热点并如实解释完整成绩？ |
 | [21 libctest、futex 与 lwext4](21-libctest-futex-and-lwext4.md) | 各PR分别改了什么？robust、取消和退出次序怎样配合？为何线程与lwext4可以分线推进？ |
+| [22 回环网络、iPerf 与 Netperf](22-loopback-and-network-benchmarks.md) | 客户端如何等到服务端就绪？为什么场景跑完仍可能拿不到分？ |
+| [23 LTP 启动、文件资源与计分](23-ltp-execution-and-scoring.md) | 用例怎样从官方盘运行到原生汇总？为什么 1546 分只给总分增加 229.27 分？ |
 
 第一次阅读建议只顺着 01→04，弄明白“机器怎样走到 `kernel_main()`”；
 第二次读 05→09，理解“内核怎样安全地使用机器”；最后读用户态和测试。
@@ -60,6 +64,10 @@
 第20讲接续阶段8—10的普通信号等待、随机域、线上热点、glibc映射、真实exe和完整libctest；
 第21讲解释已合并PR、robust与取消的实际链路，再按已审阅分工说明libcbench诊断与可写文件系统的后续依赖；实测结果统一见测试表。
 例如第17讲最初拒绝NONE、第19讲阶段7缺proc exe都属于历史，当前实现及后果在第20讲说明。
+
+如果正在接手 B 的工作，可以从[第 21 讲的可写 ext4](21-libctest-futex-and-lwext4.md#从后端测试走到客体程序)开始，
+接着看第 22 讲的回环连接和第 23 讲的 LTP。第 12 讲提供运行入口与日志位置。具体分工、后端接口与公共接线分别见
+[协作路线图](../plans/team-validation-roadmap.md#代码边界验证与交接)。
 
 完成内容看[统一阶段总结](../plans/README.md)，
 当前成绩看[唯一状态表](../spec/official-test-status.md)，新功能范围看[下一步计划](../plans/team-validation-roadmap.md)。

@@ -183,9 +183,10 @@ WSL 如果默认 `docker` 不可用，要先按本机情况设置 `DOCKER_BIN`�
 官方 basic 还需要对应架构的测试盘，详细命令见下一讲。
 每个测试的结果应绑定实际源码和镜像 ID，不能凭“用了同一个 tag”认定版本没变。
 
-上述目录说明对应日常 `make build`。平台 `make all` 另用
-`build/submission/<profile>/`，其中init会自动运行basic→BusyBox→Lua→完整libctest后关机，不能混用
-日常磁盘顺序；具体要求见[平台提交契约](../spec/platform-submission.md)。
+上述目录说明对应日常 `make build`。平台 `make all` 使用独立的 `build/submission/<profile>/`。
+QEMU 先挂官方盘，再挂生成的辅助盘。当前候选分支的 `init` 通过 `contest` 顺序执行 basic、BusyBox、Lua、libctest、
+libcbench、iozone、iPerf、Netperf 和 LTP。启动器返回后，`init` 同步文件并关机。lmbench 需要显式构建开关
+`WHU_SUBMISSION_LMBENCH=1`，启用时排在 LTP 后面。[平台提交契约](../spec/platform-submission.md)
 
 ## 9. 脚本变化也要看语义
 
@@ -228,15 +229,21 @@ bash scripts/boot/docker-smoke.sh riscv-qemu --cpus 1 --memory 1G \
 
 `linux_run` 报告子进程退出状态。要判断 lmbench 是否产出了评分输入，还要在同一轮的 `guest/guest.log` 里找到带数值和单位的 `Simple syscall` 行。LTP 则应核对原程序的结果行，例如 `getpid01` 的 `TPASS`。只看到可执行文件，或者只看到退出码 0，都不足以记录一次通过。版本选择与归档位置见[测试资源清单](../spec/test-inventory.md)。
 
-在 `58befd5` 的八次独立启动中，两种架构、两种 libc 都复现了相同现象。读 lmbench 源码可以看到，`lat_syscall.c` 的 `null` 分支在测量后调用 `micro()`；`lib_timing.c` 的 `micro()` 遇到零耗时会直接返回，否则向计时输出流（默认 stderr）写一行。要定位本轮的缺行，仍需核对实际计时值和 stderr 去向。LTP 的串口给出了更明确的执行位置：测试框架创建临时目录后调用 `chown`，系统调用 54 返回 `ENOSYS`，框架随即以 `TBROK` 退出。此时 `getpid01` 还没执行到检查进程号的断言。
+在 `58befd5` 的八次历史独立启动中，两种架构、两种 libc 都出现过缺少计时行的情况。lmbench 的 `lat_syscall.c` 在测量后调用 `micro()`，零耗时时直接返回，否则向计时输出流（默认 stderr）写一行。要定位那次缺行，应核对计时值和 stderr 去向。同一阶段，LTP 串口出现过框架初始化时 `chown` 返回 `ENOSYS` 并触发 `TBROK`。后来正式日志已能看到测试自身输出的 `Summary:`，完整链路见[第 23 讲](23-ltp-execution-and-scoring.md)。
 
 ## 如何对照平台分数和本地场景数
 
 扩展入口为 lmbench 单独启动一个带快照的客体，将辅助盘的可写 ext4 分区 `/dev/vda3` 挂到 `/var/tmp`。原脚本会在这里写 1 MiB 文件并测试文件映射。直接在 xv6 原生文件系统上创建同名目录，单文件大小和可用块数都可能先限制测量。串口记录了挂载命令、退出码和每个已输出的测量值。
 
-运行 `scripts/docker-run-plus.sh` 后，先看本轮实际用的源码快照、镜像和运行入口，再读分数。例如四组 iPerf 各跑六个场景，本地可以完成 24 个场景，线上回执仍可能写成 16 分。前者数的是完成的场景，后者来自平台评分。对照时逐架构、逐 libc 把原始串口交给对应版本的评分器，保留没有匹配输出的指标。LTP 专项诊断单独记录通过提示和退出状态。正式参考分来自完整的提交入口串口，用该轮归档的命令清单核对每项开始和退出。使用方法见[测试资源清单](../spec/test-inventory.md)。
+运行 `scripts/docker-run-plus.sh` 后，先检查源码快照、镜像和实际入口，再读分数。`both platform` 执行双架构正式提交入口，
+`both all` 还会另外跑专项诊断。`both ltp-batch` 只执行诊断清单，保存通过提示、退出码和超时。
+绑定可信的官方评分目录后，`scores.json` 的 LTP 明细来自正式串口。评分目录需包含两份 `judge_ltp-*.py`；
+缺文件时结果会显示 `judge-missing`。[安装与复现命令](../spec/test-inventory.md#一次运行线上回执中的-11-组)
 
-正式提交的 LTP 路径分三步。`Makefile` 把启动器打包进辅助盘，`contest.c` 选择 libc、安排运行顺序和整组限时，`linux_ltp.c` 决定启动哪条命令。以 `execve05` 为例，盘上的 `runtest/syscalls` 写着 `execve05 execve05 -i 5 -n 32`。第一列是写入日志的测例标签，后面是程序名和原始参数。
+例如，iPerf 四组可完成 24 个场景，线上明细可计 16 分。应先查场景退出和流量，再比较评分器接受的输出单位。
+LTP 则要先看真实通过数，再按 libc 复算平台总分，两个步骤使用不同的官方评分代码。
+[网络场景与判分](22-loopback-and-network-benchmarks.md#从日志判断本机传输和平台得分)
+· [LTP 明细和总分](23-ltp-execution-and-scoring.md#1546-明细分如何进入总分)
 
 直接运行 `ltp/testcases/bin/` 下所有文件时，`cpuctl_fj_cpu-hog` 会一直等待父测试发来的 `SIGUSR1`。RISC-V 的两套 libc 都复现过这次等待。现在启动器调度审核过的 `runtest` 命令，并分别限制每项时间。超时后要确认这一项派生的进程已释放资源，下一项才能开始。完整规则见[提交契约](../spec/platform-submission.md#ltp)。
 
@@ -246,8 +253,5 @@ bash scripts/boot/docker-smoke.sh riscv-qemu --cpus 1 --memory 1G \
 
 固定清单回归中，四组 `getpid01` 都从内核读到上限，完成 100 次子进程检查并自行打印 `passed 100`。公开评分器从这四份汇总各读出 100 分。97 项对照的四组总分从 0 增至 1349，40 次没有退出记录的超时单独列出。逐组结果见[测试状态](../spec/official-test-status.md#ltp-新框架初始化回归)。
 
-11 月 28 日的线上提交执行了 32 条命令，其中新加入的 `getpid01`、`getppid01` 和 `wait01` 都产生了可计分输出。后续候选在保留这 32 条的基础上，加入 137 条盘内普通 syscall 命令。启动器仍按 `runtest/syscalls` 的顺序执行，并将真实退出码随测试输出写入串口。候选结果要从同一个正式入口核对。
-
-`linkat02` 会先请求 300 MiB 的测试设备映像。在 128 MiB 临时卷上，内核可以直接确认这次预分配不可能成功。RISC-V 定向复测中，两套 libc 都保留了原程序收到的 `ENOSPC` 和非零退出码。`gettimeofday02` 则有实际的十秒检查窗口，启动器需要给它充分的运行时间。两项的串口与分支状态见[测试状态](../spec/official-test-status.md#ltp-新框架初始化回归)。
-
-在同一对官方盘上复跑，32 项基线四组各得 103 分。正式清单扩到 169 项后，原有 32 项的分数逐项保持，新增 137 项合计贡献 1192 分，四组达到 1604 分。比如新增的 `chmod01` 每组打印 32 次通过，四组合计 128 分。四次单项超时均完成回收，后续用例继续跑到结束标记。对照两轮时，先逐项核验重合用例，再统计新增项，才能知道涨分来自哪里。[正式复测与逐组得分](../spec/official-test-status.md#ltp-新框架初始化回归)
+11 月 28 日的正式入口把每组从 32 项扩大到 169 项。两轮原有 32 项的得分逐项一致，新增 137 项合计贡献 1192 分。
+四次单项超时均完成回收，后续用例跑到了结束标记。选例、超时、清理和线上对照见[第 23 讲](23-ltp-execution-and-scoring.md)。

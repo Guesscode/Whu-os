@@ -16,10 +16,12 @@ flowchart TD
 “编译通过”“能看到 shell”“某项退出 0”“输出也通过验证”分别是不同证据。
 它们不能互相替代，更不能把其中一个概括成“全部官方评测通过”。
 
-## 2. 当前已有结果是什么
+## 2. 双架构入口阶段验证了什么
 
 以下是合并候选在 `zhouzhouyi/os-contest:20260510` 中的实际结果；镜像 ID、
 工具版本、日志和复现口径见[双架构验收记录](../spec/firmware-dual-entry-validation.md)。
+后续联机负载的场景验证、串口明细和平台汇总分别见[第 22 讲](22-loopback-and-network-benchmarks.md)
+和[第 23 讲](23-ltp-execution-and-scoring.md)。
 
 | 测试 | 结果 | 它说明什么 |
 | --- | --- | --- |
