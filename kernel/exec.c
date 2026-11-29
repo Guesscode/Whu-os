@@ -15,6 +15,7 @@
 #include "linux_mount.h"
 #include "linux_system.h"
 #include "futex.h"
+#include "page.h"
 
 // Each read-only ext4 executable handle owns a scratch page.
 struct execfile {
@@ -184,7 +185,8 @@ execread(struct execfile *f, uint64 dst, uint off, uint len)
   return actual;
 }
 
-static int loadseg(pde_t *, uint64, struct execfile *, uint, uint);
+static int load_segment(pagetable_t, struct execfile *, const struct proghdr *,
+                        uint64 *, int);
 static int loadinterp(pagetable_t, char *, uint64 *, uint64 *, uint64 *);
 
 #define EXEC_SCRIPT_LEVELS 4
@@ -447,17 +449,9 @@ kexec(char *path, char **argv, char **envp, char *execfn)
       if (!ph.memsz)
         continue;
     }
-    uint64 sz1;
-    // Only standard Linux ELF uses sparse LOADs; keep the native ABI layout.
-    uint64 first = linux_stack ? PGROUNDDOWN(ph.vaddr) : sz;
-    if ((sz1 = uvmalloc(pagetable, first, ph.vaddr + ph.memsz,
-                        flags2perm(ph.flags))) == 0) {
-      error = -12;
-      goto bad;
-    }
-    sz = sz1;
-    if (loadseg(pagetable, ph.vaddr, &file, (uint)ph.off, (uint)ph.filesz) < 0) {
-      error = -5;
+    int loaded = load_segment(pagetable, &file, &ph, &sz, linux_stack);
+    if (loaded < 0) {
+      error = loaded;
       goto bad;
     }
   }
@@ -762,15 +756,9 @@ loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
     load_end = ph.vaddr + ph.memsz;
     if (!ph.memsz)
       continue;
-    uint64 next = uvmalloc(pt, PGROUNDDOWN(ph.vaddr), ph.vaddr + ph.memsz,
-                          flags2perm(ph.flags));
-    if (!next) {
-      ok = -12;
-      goto out;
-    }
-    *sz = next;
-    if (loadseg(pt, ph.vaddr, &file, (uint)ph.off, (uint)ph.filesz) < 0) {
-      ok = -5;
+    int loaded = load_segment(pt, &file, &ph, sz, 1);
+    if (loaded < 0) {
+      ok = loaded;
       goto out;
     }
   }
@@ -779,6 +767,64 @@ loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
 out:
   execclose(&file);
   return ok;
+}
+
+// Read a segment into private, unpublished pages.
+static int loadseg(pagetable_t, uint64, struct execfile *, uint, uint);
+
+static int
+load_readonly_segment(pagetable_t root, struct execfile *file,
+                      const struct proghdr *ph, uint64 *sz, int perm)
+{
+  uint64 data_end = ph->vaddr + ph->filesz;
+  uint64 end = ph->vaddr + ph->memsz;
+  for (uint64 va = PGROUNDDOWN(ph->vaddr); va < end; va += PGSIZE) {
+    uint64 start = va < ph->vaddr ? ph->vaddr : va;
+    uint64 limit = va + PGSIZE < data_end ? va + PGSIZE : data_end;
+    uint64 bytes = limit > start ? limit - start : 0;
+    uint64 offset = ph->off + start - ph->vaddr;
+    void *page = 0;
+    if (bytes == PGSIZE) {
+      unsigned long long disk_offset;
+      int rc = ext4_ro_data_block(&file->volume, &file->inode, offset,
+                                   file->scratch, &disk_offset);
+      if (!rc) rc = virtio_ro_get_page(disk_offset, &page);
+      if (rc < 0) return -5;
+    }
+    if (!page) {
+      if (page_alloc(0, PAGE_ZERO, &page)) return -12;
+      if (bytes && execread(file, (uint64)page + start - va, offset, bytes) != bytes) {
+        kfree(page);
+        return -5;
+      }
+    }
+    if (mappages(root, va, PGSIZE, (uint64)page, PTE_R | PTE_U | perm)) {
+      kfree(page);
+      return -12;
+    }
+    // The caller can unwind the last mapped page even if the next read fails.
+    *sz = va + PGSIZE < end ? va + PGSIZE : end;
+  }
+  return 0;
+}
+
+static int
+load_segment(pagetable_t root, struct execfile *file, const struct proghdr *ph,
+             uint64 *sz, int linux_stack)
+{
+  int perm = flags2perm(ph->flags);
+  // Only standard Linux images have COW-capable LOAD leaves. The cache page
+  // stays immutable even if mprotect later grants this mapping private writes.
+  if (linux_stack && !(perm & PTE_W) && file->volume.read == virtio_ro_read) {
+    _Static_assert(PGSIZE == 4096, "ext4 cache blocks must match user pages");
+    return load_readonly_segment(root, file, ph, sz, perm);
+  }
+  // Only standard Linux ELF uses sparse LOADs; keep the native ABI layout.
+  uint64 first = linux_stack ? PGROUNDDOWN(ph->vaddr) : *sz;
+  uint64 next = uvmalloc(root, first, ph->vaddr + ph->memsz, perm);
+  if (!next) return -12;
+  *sz = next;
+  return loadseg(root, ph->vaddr, file, ph->off, ph->filesz) < 0 ? -5 : 0;
 }
 
 // 读取未必页对齐的文件段；目标页必须已经映射。

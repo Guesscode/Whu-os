@@ -12,6 +12,10 @@ unsigned long long virtio_ro_capacity(void);
 int virtio_ro_read(void *ctx, unsigned long long offset, void *data,
                    unsigned int length);
 
+// Borrow one full immutable cache page. The caller releases its reference
+// with kfree. Return 1 if the cache cannot supply a page or -1 on I/O error.
+int virtio_ro_get_page(unsigned long long offset, void **page);
+
 // Allocated read-only cache data pages; excludes the existing bounce page.
 unsigned int virtio_ro_cache_pages(void);
 

@@ -66,6 +66,11 @@ int ext4_ro_pread(const struct ext4_ro_volume *volume,
                   const struct ext4_ro_inode *inode, unsigned long long offset,
                   void *data, unsigned int length, void *scratch,
                   unsigned int *actual);
+// Resolve a complete file block to an on-disk byte offset. Return 1 for
+// a hole or an ineligible range, 0 for a data block, or an ext4 error.
+int ext4_ro_data_block(const struct ext4_ro_volume *, const struct ext4_ro_inode *,
+                        unsigned long long offset, void *scratch,
+                        unsigned long long *disk_offset);
 // open returns the final inode without following symlinks. readlink copies
 // at most length raw target bytes, sets actual, and never appends a NUL.
 // Supports bounded fast links and the existing extent format; pread remains

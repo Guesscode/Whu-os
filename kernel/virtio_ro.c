@@ -198,10 +198,14 @@ ro_cache_block(uint64 block, char **data)
         (entry->valid && victim->valid && entry->touched < victim->touched))
       victim = entry;
   }
-  if (!victim->data) {
-    victim->data = kalloc();
-    if (!victim->data) return 1;
-    __atomic_add_fetch(&ro_cached_pages, 1, __ATOMIC_RELEASE);
+  if (!victim->data || page_refs(victim->data) > 1) {
+    char *replacement = kalloc();
+    if (!replacement) return 1;
+    if (victim->data)
+      kfree(victim->data);
+    else
+      __atomic_add_fetch(&ro_cached_pages, 1, __ATOMIC_RELEASE);
+    victim->data = replacement;
   }
   victim->valid = 0;
   uint64 base = block * PGSIZE;
@@ -214,6 +218,23 @@ ro_cache_block(uint64 block, char **data)
   victim->valid = 1;
   *data = victim->data;
   return 0;
+}
+
+int
+virtio_ro_get_page(unsigned long long offset, void **page)
+{
+  if (!virtio_ro_available() || offset > ro.capacity ||
+      PGSIZE > ro.capacity - offset || offset % PGSIZE)
+    return -1;
+  acquiresleep(&ro.lock);
+  char *cached;
+  int rc = virtio_ro_available() ? ro_cache_block(offset / PGSIZE, &cached) : -1;
+  if (!rc) {
+    page_get(cached);
+    *page = cached;
+  }
+  releasesleep(&ro.lock);
+  return rc;
 }
 
 int
