@@ -1,6 +1,6 @@
 # LTP 调查报告
 
-WHU-OS 的线上 LTP 从 0 分提高到 **412 分**。两种架构、两套 libc 各得 103 分。用公开评分器重放本地的正式提交串口，四组分数与线上回执一致。本地诊断的 1349 分来自另一份 97 项清单，其中 937 分来自正式提交没有运行的用例。
+WHU-OS 的线上 LTP 明细先从 0 分提高到 412 分，扩大正式清单后又达到 **1546 分**。最新回执的 **1560.8299 总分**可用官方公开评分器精确复算。平台保留明细原始分，把 glibc 和 musl 的 LTP 分数分别做对数折算后计入总分。
 
 ## 正式提交的每组 103 分从哪里来
 
@@ -41,23 +41,29 @@ WHU-OS 的 `make all` 用 `ltp-cases.json` 生成头文件 `ltp_runtest.h`，编
 
 ## 提交分数应来自正式入口的串口
 
-现在 `score_ltp_runs()` 会给诊断串口补上评分器识别的逐项边界，并生成 `ltp-reference-scores.json`。LTP 专项模式还把该结果写入 `scores.json` 的 `ltp` 字段。另一个问题出现在 `all` 模式。有正式串口时，`plus_scores.py` 仍会因诊断目录 `ltp/<libc>` 存在而跳过正式 LTP 计分。用同一份完整正式串口复现了这条路径。[诊断计分代码](scripts/boot/run-plus.py#L312) · [正式结果被跳过的条件](scripts/boot/plus_scores.py#L48)
+在 32 项清单阶段，`score_ltp_runs()` 会给诊断串口补上评分器识别的逐项边界，并把诊断结果写入 `scores.json` 的 `ltp` 字段。此时 `all` 模式还会因诊断目录存在而跳过真实的正式串口。本地诊断的 1349 分来自 97 项清单，其中 937 分来自当时正式入口未调度的用例。
 
-本地提交参考分应只读取正式入口的串口。要做到这一点，需要移除诊断模式对评分器的调用、分数文件和终端分数输出，修正 `all` 模式的跳过逻辑。正式计分前，用同一版提交清单和官方盘核对每条命令、执行顺序、退出状态与组结束标记。诊断模式仍可保留原始输出、退出码和超时记录。这些计分改动尚未落地。[现有提交串口校验](scripts/boot/submission.py#L334)
+`cbbec0a` 把这条路径改成只从正式串口读取 LTP 参考分。重放前核对归档清单、盘上命令、执行顺序、退出状态和组结束标记。诊断模式保留原始输出、退出码和通过提示数。这个提交也把正式清单从 32 项扩大到 169 项，双架构本地完整重放得到 1604 明细分。[正式分数重放](scripts/boot/plus_scores.py#L50) · [双架构复测](docs/spec/official-test-status.md#ltp-新框架初始化回归)
 
-## 平台显示的总分少了 338.1351 分
+## 平台按 libc 折算 LTP，再与其他套件相加
 
-| 项目 | 11 月 27 日 | 11 月 28 日 | 增量 |
-| --- | ---: | ---: | ---: |
-| LTP 四组合计 | 0 | 412 | 412 |
-| 各套件明细相加 | 1331.0402 | 1743.5170 | 412.4768 |
-| 平台显示的总分 | 1331.0402 | 1405.3819 | 74.3417 |
+上游在 2026 年 6 月 5 日通过 `d0a208e` 加入折算。评测器先分别把 glibc 组和 musl 组的 LA、RV 原始分相加。每组用 `500 × log10(1 + 9 × raw / 10000)`，其中 `raw` 限定在 0 到 10000。每套 libc 折算后最多贡献 500 分。表格的套件行与架构小计保留原始分，右下角使用折算后的总分。[引入折算的提交](https://github.com/oscomp/autotest-for-oskernel/commit/d0a208e88634e03520f0a03a319733af6a71aad4) · [总分聚合代码](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/postwork.py#L221-L256) · [表格模板](https://raw.githubusercontent.com/oscomp/autotest-for-oskernel/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/templates/general.html)
 
-两次回执之间，`libcbench` 和 Netperf 共增加约 0.4768 分，其余非 LTP 套件分数相同。新回执的四列小计相加也得到 1743.5170。显示总分与明细之间的差额是 338.1351 分。目前缺少此次提交的后台总分计算记录，无法区分额外折算与汇总或显示异常。
+| 回执 | 非 LTP 合计 | LTP 原始分 | LTP 折算分 | 平台总分 |
+| --- | ---: | ---: | ---: | ---: |
+| 11 月 27 日 | 1331.0402 | 0 | 0 | 1331.0402 |
+| 11 月 28 日 08:30 | 1331.5170 | 412 | 73.8649 | 1405.3819 |
+| 11 月 28 日最新截图 | 1331.5558 | 1546 | 229.2741 | 1560.8299 |
+
+最新截图中，glibc 原始分 `347 + 391 = 738` 折算为 110.6028，musl 原始分 `407 + 401 = 808` 折算为 118.6713。明细原始合计是 2877.5558，差额 1316.7259 正好来自这一环。把两次正分回执的四列数据交给上游 `postwork.py`，复算的总分均与平台显示逐位一致。[上游 LTP 评分说明](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/LTP_SCORING.md)
+
+## 169 项启动方式与官方指南
+
+测试环境 README 写明“未被运行的测试点将不计分”，也要求替代启动方式沿用官方前后标记。原版 LTP 包装脚本逐个遍历 `testcases/bin`，WHU-OS 启动器逐条按盘内 `runtest/syscalls` 执行审核过的 169 项。它运行官方盘的 ELF 和原始参数，保留组起止、单项起止和真实退出状态。官方指南把顶层脚本称作测试点，现有资料未单独规定 LTP 组内最低覆盖量。这次差额可以用公开聚合公式完整解释，本轮脚本审查未发现会触发该差额的提交改动。[官方赛题评测指南](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/README.md#L16-L26) · [原版 LTP 脚本](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/scripts/ltp/ltp_testcode.sh) · [WHU-OS 启动器](user/linux_ltp.c#L285)
 
 ## 为什么每组可以累积到六千多分
 
-一个程序就能报告多条检查结果，几千分可以由大量用例的通过数累积而来。我们当前每组调度 32 项，其中只有 4 项产生正分。榜首每组六千多分，最合理的解释是其正式入口覆盖更多用例，内核也能让更多用例完成断言。我们没有拿到榜首的逐项串口和命令清单，具体覆盖量仍待核实。[比赛排行榜](https://course.educg.net/sv2/indexexp/contest/contest_rank.jsp?contestCID=0&contestID=z0ZUSt-KKQQ&my=true)
+一个程序就能报告多条检查结果，几千分可以由大量用例的通过数累积而来。32 项清单的每组 103 分仅由 4 项贡献。榜首每组六千多分可以与总分折算同时成立，因为四列显示的是原始分。具体覆盖量需要逐项串口和命令清单才能核实。[比赛排行榜](https://course.educg.net/sv2/indexexp/contest/contest_rank.jsp?contestCID=0&contestID=z0ZUSt-KKQQ&my=true)
 
 ## 复算所用的本机记录
 
