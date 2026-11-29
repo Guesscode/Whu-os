@@ -692,7 +692,7 @@ bad:
   }
   if (group_prepared) proc_group_exec_abort(p);
   if (pagetable)
-    proc_freepagetable(pagetable, sz);
+    uvmfree_final(pagetable, sz);
   if (newmm) { mm_live_put(newmm); mm_put(newmm); }
   linux_signal_exec_discard(new_sighand);
   execclose(&file);

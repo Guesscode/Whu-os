@@ -4,6 +4,37 @@ import argparse, json, os, re, selectors, subprocess, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def expected_linux_faults(profile, body):
+    """Match each test-reaped SIGSEGV to the corresponding kernel trap."""
+    body = body.replace(b'\r\n', b'\n')
+    reported = re.findall(rb'^EXPECTED-USER-FAULT ([0-9]+) (r|w) ([0-9a-f]+)$', body, re.M)
+    expected = {(int(pid), int(address, 16)): access for pid, access, address in reported}
+    if len(expected) != len(reported) or len(reported) != body.count(b'EXPECTED-USER-FAULT '):
+        return False
+    if profile == 'riscv-qemu':
+        traps = re.findall(
+            rb'^usertrap\(\): unexpected scause 0x([0-9a-f]+) pid=([0-9]+)\n'
+            rb' +sepc=0x[0-9a-f]+ stval=0x([0-9a-f]+)$', body, re.M)
+        allowed = {b'r': {b'd'}, b'w': {b'f'}}
+    else:
+        traps = [
+            (cause, pid, address) for cause, address, pid in re.findall(
+                rb'^usertrap: ecode=([0-9]+) era=[0-9a-f]+ badv=([0-9a-f]+) '
+                rb'pid=([0-9]+) instruction=[0-9a-f]+$', body, re.M)
+        ]
+        # A page privilege violation can be reported for either data access.
+        allowed = {b'r': {b'1', b'5', b'7'}, b'w': {b'2', b'4', b'7'}}
+    if len(traps) != len(expected) or len(traps) != len(re.findall(rb'usertrap(?:\(\))?:', body)):
+        return False
+    for cause, pid, address in traps:
+        access = expected.pop((int(pid), int(address, 16)), None)
+        if access is None or cause not in allowed[access]:
+            return False
+    return True
+
+
 class Guest:
     def __init__(self, command, log):
         self.p = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -90,10 +121,14 @@ def main():
                 if not match: raise RuntimeError(f'{c}: missing child exit record')
                 code=int(match[1])
                 if code != 0: raise RuntimeError(f'{c}: child exited {code}')
-                if re.search(rb'usertrap(?:\(\))?:|panic:|BOOT-FAIL:',body):
+                trap = re.search(rb'usertrap(?:\(\))?:',body)
+                known_faults = path in ('/linux_rlimittest', '/linux_cowtest')
+                unexpected = (not expected_linux_faults(a.profile, body) if known_faults else trap)
+                if unexpected or re.search(rb'panic:|BOOT-FAIL:',body):
                     tail=body[-12000:].decode(errors='replace')
                     raise RuntimeError(f'{c}: guest fault in child output:\n{tail}')
             elif c == 'usertests -q': g.expect(b'ALL TESTS PASSED',240)
+            elif c == 'linux_vm': g.expect(b'linux_vm: PASS',240)
             else: g.expect((c.split()[0]+': PASS').encode(),60)
             g.expect(b'$ ')
             results.append({'test':c,'status':'passed'});print(c+': passed',flush=True)

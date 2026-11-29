@@ -308,21 +308,21 @@ uvmdealloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz)
   return newsz;
 }
 
-// Recursively free page-table pages.
-// All leaf mappings must already have been removed.
-void
-freewalk(pagetable_t pagetable)
+// Traverse a detached hierarchy. Only ordinary leaves below owned_end
+// may still be present.
+static void
+freewalk(pagetable_t pagetable,int level,uint64 base,uint64 owned_end)
 {
-  // there are 2^9 = 512 PTEs in a page table.
-  for (int i = 0; i < 512; i++) {
-    pte_t pte = pagetable[i];
-    if ((pte & PTE_V) && !pte_is_leaf(pte)) {
-      // this PTE points to a lower-level page table.
-      uint64 child = PTE2PA(pte);
-      freewalk((pagetable_t)pa_to_kva(child));
-      pagetable[i] = 0;
-    } else if (pte & PTE_V) {
-      panic("freewalk: leaf");
+  for(int i=0;i<512;i++) {
+    pte_t pte=pagetable[i];
+    if(!(pte&PTE_V))continue;
+    uint64 va=base+((uint64)i<<(PGSHIFT+9*level));
+    void *page=(void *)pa_to_kva(PTE2PA(pte));
+    if(level && !pte_is_leaf(pte)) {
+      freewalk(page,level-1,va,owned_end);
+    } else {
+      if(level || va>=owned_end || !pte_is_leaf(pte))panic("freewalk: unexpected leaf");
+      kfree(page);
     }
   }
   kfree((void *)pagetable);
@@ -370,40 +370,134 @@ uvmprune(pagetable_t root)
   pt_leave(locked);
 }
 
-// Free user memory pages,
-// then free page-table pages.
 void
-uvmfree(pagetable_t pagetable, uint64 sz)
+uvmfree(pagetable_t pagetable)
 {
-  if (sz > 0)
-    uvmunmap(pagetable, 0, PGROUNDUP(sz) / PGSIZE, 1);
-  freewalk(pagetable);
+  freewalk(pagetable,PTLEVELS-1,0,0);
 }
 
-// Given a parent process's page table, copy
-// its memory into a child's page table.
-// Copies both the page table and the
-// physical memory.
-// returns 0 on success, -1 on failure.
-// frees any allocated pages on failure.
-int
-uvmcopy(pagetable_t old,pagetable_t new,uint64 sz)
+// Unpublished and permanently detached process roots cannot be entered again.
+// Remove borrowed leaves, then acknowledge one global invalidation before
+// returning any owned leaf or page-table page to the allocator.
+void
+uvmfree_final(pagetable_t root,uint64 sz)
 {
+  uint64 next;
+  for(uint64 va=TF_BANK_BASE;va<MAXVA;va=next) {
+    pte_t *pte=walk_span(root,va,&next);
+    if(pte)*pte=0;
+  }
+  pte_t *stub=walk(root,SIGTRAMP,0);
+  if(stub && (*stub&PTE_V) && PTE2PA(*stub)==kva_to_pa(linux_signal_page()))
+    *stub=0;
+  arch_tlb_flush(root,0,MAXVA);
+  freewalk(root,PTLEVELS-1,0,PGROUNDUP(sz));
+}
+
+static uint64
+clone_cow_leaves(struct mm_context *mm,pte_t *source,pte_t *child,
+                 uint64 va,uint64 sz,int *protected)
+{
+  // Groups of 32 aligned entries fit in the current leaf table and keep
+  // the parent PT lock hold time bounded.
+  uint64 end=va+(32-(va/PGSIZE)%32)*PGSIZE;
+  for(;va<end && va<sz && mm_has_brk_page(mm,va);va+=PGSIZE,source++,child++) {
+    uint64 entry=*source;
+    if(!(entry&PTE_V) || !pte_is_user(entry) || !pte_can_write(entry))break;
+    if(*child&PTE_V)panic("COW child remap");
+    page_get((void *)pa_to_kva(PTE2PA(entry)));
+    *child=pte_as_cow(entry);
+    if(!pte_is_cow(entry)) {
+      *source=*child;
+      *protected=1;
+    }
+  }
+  return va;
+}
+
+// Inherit ordinary leaves into a private child root while the parent
+// user gate is closed. Drop all installed child references on failure.
+int
+uvmcopy(struct mm_context *mm,pagetable_t new,uint64 sz,int share_heap)
+{
+  pagetable_t old=mm->root;
+  int protected=0,error=0;
   uint64 i=0,next;
   for(;i<sz;i=next) {
     struct mm_context *locked=pt_enter(old);
     pte_t *pte=walk_span(old,i,&next);
     if(!pte || !(*pte&PTE_V)) {pt_leave(locked);continue;}
-    uint flags=PTE_FLAGS(*pte);
+    uint64 entry=*pte;
+    uint64 pa=PTE2PA(entry);
+    if(share_heap && mm_has_brk_page(mm,i) && pte_is_user(entry) && pte_can_write(entry)) {
+      pte_t *child=walk(new,i,1);
+      if(!child) {pt_leave(locked);error=-1;break;}
+      next=clone_cow_leaves(mm,pte,child,i,sz,&protected);
+      pt_leave(locked);
+      continue;
+    }
+    if(pte_is_cow(entry))
+      entry=pte_reprotect(entry,(entry & (PTE_R | PTE_X)) | PTE_W);
     char *mem=kalloc();
-    if(!mem) {pt_leave(locked);goto err;}
-    memmove(mem,(void *)pa_to_kva(PTE2PA(*pte)),PGSIZE);
+    if(!mem) {pt_leave(locked);error=-1;break;}
+    memmove(mem,(void *)pa_to_kva(pa),PGSIZE);
     pt_leave(locked);
-    if(mappages(new,i,PGSIZE,(uint64)mem,flags)) {kfree(mem);goto err;}
+    if(mappages(new,i,PGSIZE,(uint64)mem,PTE_FLAGS(entry))) {
+      kfree(mem);error=-1;break;
+    }
   }
-  return 0;
-err:
-  uvmunmap(new,0,i/PGSIZE,1);return -1;
+  // Parent user execution remains paused until this acknowledgement.
+  if(protected) {
+    mm_pt_lock(mm);
+    tlb_flush_mm_users_locked(mm,mm->linux_brk_min,PGROUNDUP(mm->linux_brk)-mm->linux_brk_min);
+    mm_pt_unlock(mm);
+  }
+  if(error)uvmunmap(new,0,i/PGSIZE,1);
+  return error;
+}
+
+// A failed clone has already dropped its child mappings. Restore only
+// writable pages that are exclusively owned when we retake the PT lock.
+void
+uvm_cow_restore(struct mm_context *mm)
+{
+  int changed=0;
+  mm_pt_lock(mm);
+  uint64 first=mm->linux_brk_min,end=PGROUNDUP(mm->linux_brk);
+  for(uint64 va=first;va<end;va+=PGSIZE) {
+    pte_t *pte=walk(mm->root,va,0);
+    if(!pte || !(*pte&PTE_V) || !pte_is_cow(*pte))continue;
+    if(page_refs((void *)pa_to_kva(PTE2PA(*pte)))!=1)continue;
+    *pte=pte_reprotect(*pte,(*pte & (PTE_R | PTE_X)) | PTE_W);
+    changed=1;
+  }
+  if(changed)tlb_flush_mm_users_locked(mm,first,end-first);
+  mm_pt_unlock(mm);
+}
+
+// The PT lock stabilizes the leaf for callers doing an immediate kernel
+// write. Other address spaces can drop their references while we copy.
+uint64
+vm_write_page_locked(struct mm_context *mm,uint64 va,pte_t *pte)
+{
+  if(!pte || !(*pte&PTE_V) || !pte_is_user(*pte) || !pte_is_leaf(*pte) ||
+     (*pte&PTE_NONE) || !pte_can_write(*pte))return 0;
+  uint64 old=pa_to_kva(PTE2PA(*pte));
+  if(!pte_is_cow(*pte))return old;
+  if(!mm || !mm_pt_holding(mm))panic("COW write without PT lock");
+  uint64 entry=pte_reprotect(*pte,(*pte & (PTE_R | PTE_X)) | PTE_W);
+  uint64 next=old;
+  if(page_refs((void *)old)>1) {
+    next=(uint64)kalloc();
+    if(!next)return 0;
+    memmove((void *)next,(void *)old,PGSIZE);
+    if(entry&PTE_X)arch_icache_sync();
+    entry=pte_leaf(kva_to_pa(next),PTE_FLAGS(entry));
+  }
+  *pte=entry;
+  tlb_flush_mm_users_locked(mm,PGROUNDDOWN(va),PGSIZE);
+  if(next!=old)kfree((void *)old);
+  return next;
 }
 
 // mark a PTE invalid for user access.
@@ -442,9 +536,10 @@ copyout(pagetable_t root,uint64 psz,uint64 dst,char *src,uint64 len)
     uint64 page=PGROUNDDOWN(dst),pa=walkaddr(root,page);
     if(!pa)pa=vmfault(root,psz,page,0);
     pte_t *pte=pa?walk(root,page,0):0;
-    if(!pte || !(*pte&PTE_W)) {
+    if(pte && pte_is_cow(*pte))pa=vm_write_page_locked(current_mm(root),page,pte);
+    if(!pa || !pte || !(*pte&PTE_W)) {
       pt_leave(locked);
-      if(!pa && copy_file_fault(root,page,2))continue;
+      if(!pte && !pa && copy_file_fault(root,page,2))continue;
       return -1;
     }
     uint64 n=PGSIZE-(dst-page);if(n>len)n=len;
@@ -514,7 +609,18 @@ vmfault_locked(pagetable_t pagetable, uint64 psz, uint64 va, uint access)
   struct proc *p = myproc();
   // The caller may have sampled sz before waiting for the PT lock. A shared
   // sbrk shrink must not be undone by a later lazy fault using that old size.
-  if (p && p->mm->root == pagetable) psz = p->mm->sz;
+  if (p && p->mm->root == pagetable) {
+    psz=p->mm->sz;
+    // The resident final brk page has page-granular hardware permissions.
+    if(p->syscall_abi==ABI_LINUX && access==2 &&
+       mm_has_brk_page(p->mm,PGROUNDDOWN(va))) {
+      pte_t *pte=walk(pagetable,va,0);
+      int shared=pte && pte_is_cow(*pte);
+      uint64 page=vm_write_page_locked(p->mm,va,pte);
+      if(page && !shared)arch_tlb_flush_local_all();
+      return page;
+    }
+  }
   if (va >= psz) return 0;
   if (p && p->mm->root == pagetable && p->syscall_abi == ABI_LINUX)
     return linux_mmap_fault_locked(p, va, access);

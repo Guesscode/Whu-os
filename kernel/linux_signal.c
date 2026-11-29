@@ -578,7 +578,7 @@ user_sp(struct proc *p, uint64 sp)
     return 0;
   mm_pt_lock(p->mm);
   pte_t *pte = walk(p->mm->root, sp - 1, 0);
-  int valid = pte && (*pte & PTE_V) && pte_is_user(*pte) && (*pte & PTE_W);
+  int valid = pte && (*pte & PTE_V) && pte_is_user(*pte) && pte_can_write(*pte);
   mm_pt_unlock(p->mm);
   return valid;
 }

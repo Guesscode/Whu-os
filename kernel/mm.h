@@ -48,12 +48,15 @@ void mm_get(struct mm_context *);
 void mm_put(struct mm_context *);
 void mm_live_get(struct mm_context *);
 int mm_live_put(struct mm_context *);
+static inline int mm_has_brk_page(struct mm_context *mm, uint64 va)
+{ return va>=mm->linux_brk_min && va<mm->linux_brk; }
 void aspace_wait_turn(struct mm_context *);
 void aspace_cancel_turn(struct mm_context *);
 void aspace_enter_reserved(struct mm_context *,struct proc *);
 void aspace_enter(struct mm_context *,struct proc *);
 void aspace_leave(struct mm_context *);
 void tlb_flush_mm_range(struct mm_context *,uint64,uint64);
+void tlb_flush_mm_users_locked(struct mm_context *,uint64,uint64);
 void tlb_gather_begin(struct tlb_gather *,pagetable_t);
 void tlb_gather_add(struct tlb_gather *,uint64,uint64,int);
 void tlb_gather_finish(struct tlb_gather *);

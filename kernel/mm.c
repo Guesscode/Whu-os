@@ -112,7 +112,7 @@ void mm_put(struct mm_context *mm)
   for(int i=0;i<mm->vma.count;i++)
     if(linux_vma_at(&mm->vma,i)->end || linux_vma_at(&mm->vma,i)->file ||
        linux_vma_at(&mm->vma,i)->shm || linux_vma_at(&mm->vma,i)->rw_mapping)panic("free mapped mm");
-  if(mm->root)proc_freepagetable(mm->root,mm->sz);
+  if(mm->root)uvmfree_final(mm->root,mm->sz);
   linux_vma_table_free(&mm->vma);
   kfree(mm);
 }
@@ -169,6 +169,15 @@ void tlb_flush_mm_range(struct mm_context *mm,uint64 va,uint64 size)
 {
   __atomic_add_fetch(&mm->generation,1,__ATOMIC_RELEASE);
   arch_tlb_flush(mm->root,va,size);
+}
+void tlb_flush_mm_users_locked(struct mm_context *mm,uint64 va,uint64 size)
+{
+  if(!mm_pt_holding(mm))panic("user TLB flush without PT lock");
+  // No new CPU can enter userspace through this mm while PT is held.
+  // Both trap entry and return switch roots and invalidate local translations.
+  uint64 targets=__atomic_load_n(&mm->user_active,__ATOMIC_ACQUIRE);
+  __atomic_add_fetch(&mm->generation,1,__ATOMIC_RELEASE);
+  arch_tlb_flush_mask(targets,va,size);
 }
 void tlb_gather_begin(struct tlb_gather *g,pagetable_t root)
 { memset(g,0,sizeof(*g));g->root=root;g->first=~0UL; }

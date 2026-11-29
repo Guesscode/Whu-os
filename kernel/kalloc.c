@@ -8,10 +8,14 @@
 #include "page.h"
 
 struct run { struct run *next; };
+struct page_range {
+  uint64 start, end;
+  uint *refs;
+};
 static struct {
   struct spinlock lock;
   struct run *free;
-  struct boot_range usable[BOOT_MAX_RAM+BOOT_MAX_RESERVED];
+  struct page_range usable[BOOT_MAX_RAM+BOOT_MAX_RESERVED];
   uint usable_count;
   struct page_stats stats;
 } kmem;
@@ -22,11 +26,7 @@ static void add_usable(uint64 first,uint64 end)
   first=PGROUNDUP(first); end=PGROUNDDOWN(end);
   if(first>=end)return;
   if(kmem.usable_count==BOOT_MAX_RAM+BOOT_MAX_RESERVED)panic("usable memory capacity");
-  kmem.usable[kmem.usable_count++]=(struct boot_range){first,end};
-  for(uint64 pa=first;pa<end;pa+=PGSIZE) {
-    struct run *r=(void *)pa_to_kva(pa);
-    r->next=kmem.free;kmem.free=r;kmem.stats.free_pages++;kmem.stats.managed_pages++;
-  }
+  kmem.usable[kmem.usable_count++]=(struct page_range){first,end,0};
 }
 void kinit(void)
 {
@@ -45,20 +45,69 @@ void kinit(void)
     }
     add_usable(cursor,end);
   }
-  if(kmem.stats.free_pages<512)panic("insufficient usable RAM");
+  uint64 total=0, longest=0;
+  struct page_range *metadata=0;
+  for(uint i=0;i<kmem.usable_count;i++) {
+    struct page_range *range=&kmem.usable[i];
+    uint64 size=range->end-range->start;
+    total+=size/PGSIZE;
+    if(size>longest) { metadata=range;longest=size; }
+  }
+  uint64 bytes=PGROUNDUP(total*sizeof(uint));
+  if(!metadata || bytes>=longest || total-bytes/PGSIZE<512)
+    panic("insufficient usable RAM");
+  // Index only real RAM; reserve the reference array before publishing pages.
+  uint *refs=(void *)pa_to_kva(metadata->start);
+  memset(refs,0,bytes);
+  metadata->start+=bytes;
+  for(uint i=0;i<kmem.usable_count;i++) {
+    struct page_range *range=&kmem.usable[i];
+    range->refs=refs;
+    for(uint64 pa=range->start;pa<range->end;pa+=PGSIZE) {
+      struct run *r=(void *)pa_to_kva(pa);
+      r->next=kmem.free;kmem.free=r;kmem.stats.free_pages++;
+      refs++;
+    }
+  }
+  kmem.stats.managed_pages=kmem.stats.free_pages;
 }
-static int owns_page(uint64 pa)
+static uint *page_ref(void *page)
 {
-  if(pa&(PGSIZE-1))return 0;
+  uint64 pa=kva_to_pa((uint64)page);
+  if(!page || (pa&(PGSIZE-1)) || pa_to_kva(pa)!=(uint64)page)return 0;
   uint lo=0,hi=kmem.usable_count;
   while(lo<hi) {
     uint mid=lo+(hi-lo)/2;
     if(pa<kmem.usable[mid].start)hi=mid;
     else if(pa>=kmem.usable[mid].end)lo=mid+1;
-    else return 1;
+    else return kmem.usable[mid].refs+(pa-kmem.usable[mid].start)/PGSIZE;
   }
   return 0;
 }
+
+void page_get(void *page)
+{
+  uint *ref=page_ref(page);
+  if(!ref)panic("page_get: ownership");
+  uint old=__atomic_fetch_add(ref,1,__ATOMIC_RELAXED);
+  if(!old || old==~0U)panic("page_get: reference count");
+}
+
+uint page_refs(void *page)
+{
+  uint *ref=page_ref(page);
+  uint count=ref?__atomic_load_n(ref,__ATOMIC_ACQUIRE):0;
+  if(!count)panic("page_refs: no live reference");
+  return count;
+}
+
+static void page_acquire_free(struct run *page)
+{
+  uint *ref=page_ref(page);
+  if(!ref || __atomic_load_n(ref,__ATOMIC_RELAXED))panic("page_alloc: reference count");
+  __atomic_store_n(ref,1,__ATOMIC_RELAXED);
+}
+
 int page_alloc(uint order,uint flags,void **out)
 {
   if(!out || order || flags&~(PAGE_ZERO|PAGE_DMA32))return -95;
@@ -73,6 +122,7 @@ int page_alloc(uint order,uint flags,void **out)
   r=*link;
   if(r) {
     *link=r->next;kmem.stats.free_pages--;
+    page_acquire_free(r);
 #ifdef PERF_DIAG
     kmem.stats.allocations++;
 #endif
@@ -87,7 +137,11 @@ int page_alloc(uint order,uint flags,void **out)
 }
 int page_free(void *p,uint order)
 {
-  if(order || !p || pa_to_kva(kva_to_pa((uint64)p))!=(uint64)p || !owns_page(kva_to_pa((uint64)p)))return -22;
+  uint *ref=order?0:page_ref(p);
+  if(!ref)return -22;
+  uint old=__atomic_fetch_sub(ref,1,__ATOMIC_ACQ_REL);
+  if(!old)panic("page_free: reference underflow");
+  if(old>1)return 0;
 #ifdef PAGE_POISON
   memset(p,1,PGSIZE);
 #endif
@@ -117,6 +171,7 @@ uint page_batch_alloc(void **pages,uint count,uint flags)
       while(*link && kva_to_pa((uint64)*link)>=0x100000000UL)link=&(*link)->next;
     if(!*link)break;
     struct run *r=*link;*link=r->next;pages[n++]=r;kmem.stats.free_pages--;
+    page_acquire_free(r);
 #ifdef PERF_DIAG
     kmem.stats.allocations++;
 #endif
@@ -133,7 +188,10 @@ uint page_batch_alloc(void **pages,uint count,uint flags)
 void page_batch_free(void **pages,uint count)
 {
   for(uint i=0;i<count;i++) {
-    if(!pages[i] || pa_to_kva(kva_to_pa((uint64)pages[i]))!=(uint64)pages[i] || !owns_page(kva_to_pa((uint64)pages[i])))panic("batch free ownership");
+    uint *ref=page_ref(pages[i]);
+    uint expected=1;
+    if(!ref || !__atomic_compare_exchange_n(ref,&expected,0,0,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))
+      panic("batch free: expected one reference");
 #ifdef PAGE_POISON
     memset(pages[i],1,PGSIZE);
 #endif

@@ -11,6 +11,7 @@
 #include "fs.h"
 #include "file.h"
 #include "stat.h"
+#include "page.h"
 
 #define SHARED_PAGES 128
 static struct {
@@ -1058,13 +1059,13 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
     if(o->end && o->start<v.end && o->end>base)
       release_shared(o,o->start>base?o->start:base,o->end<v.end?o->end:v.end);
   }
-  put_vmas(&old);uvmfree(staged,0);drop_vma(&v);
+  put_vmas(&old);uvmfree(staged);drop_vma(&v);
   if(prot&4)arch_icache_sync();
   linux_vma_table_free(&old);linux_vma_table_free(&next);
   return base;
 fail:
   if(held)put_vmas(&next);
-  remove_pages(staged,&v,base,prepared);uvmfree(staged,0);
+  remove_pages(staged,&v,base,prepared);uvmfree(staged);
   uvmprune(p->mm->root);drop_vma(&v);
 done:
   linux_vma_table_free(&old);linux_vma_table_free(&next);return result;
@@ -1158,7 +1159,12 @@ linux_mprotect(struct proc *p,uint64 start,uint64 len,uint64 prot)
   int perm=((prot&1)?PTE_R:0)|((prot&2)?PTE_W:0)|((prot&4)?PTE_X:0);
   for(uint64 a=start;a<end;a+=PGSIZE) {
     pte_t *pte=walk(p->mm->root,a,0);
-    if(pte && (*pte&PTE_V))*pte=pte_reprotect(*pte,perm);
+    if(!pte || !(*pte&PTE_V))continue;
+    uint64 entry=pte_reprotect(*pte,perm);
+    if((perm&PTE_W) && mm_has_brk_page(p->mm,a) &&
+       page_refs((void *)pa_to_kva(PTE2PA(entry)))>1)
+      entry=pte_as_cow(entry);
+    *pte=entry;
   }
   tlb_flush_mm_range(p->mm,start,end-start);
   mm_pt_unlock(p->mm);
