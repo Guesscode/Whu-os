@@ -394,6 +394,18 @@ uvmfree_final(pagetable_t root,uint64 sz)
   freewalk(root,PTLEVELS-1,0,PGROUNDUP(sz));
 }
 
+static int
+share_ordinary_leaf(struct mm_context *mm, uint64 va, pte_t entry)
+{
+  if (!(entry & PTE_V) || !pte_is_leaf(entry) || !mm_has_cow_page(mm, va))
+    return 0;
+  // A resident protected ELF page retains its real permissions. Unlike a
+  // PROT_NONE page, the stack guard has neither PTE_U nor PTE_NONE.
+  if (va < mm->linux_stack_min)
+    return pte_is_user(entry) || (entry & PTE_NONE);
+  return pte_is_user(entry) && pte_can_write(entry);
+}
+
 static uint64
 clone_cow_leaves(struct mm_context *mm,pte_t *source,pte_t *child,
                  uint64 va,uint64 sz,int *protected)
@@ -401,14 +413,15 @@ clone_cow_leaves(struct mm_context *mm,pte_t *source,pte_t *child,
   // Groups of 32 aligned entries fit in the current leaf table and keep
   // the parent PT lock hold time bounded.
   uint64 end=va+(32-(va/PGSIZE)%32)*PGSIZE;
-  for(;va<end && va<sz && mm_has_brk_page(mm,va);va+=PGSIZE,source++,child++) {
+  for(;va<end && va<sz;va+=PGSIZE,source++,child++) {
     uint64 entry=*source;
-    if(!(entry&PTE_V) || !pte_is_user(entry) || !pte_can_write(entry))break;
+    if(!share_ordinary_leaf(mm,va,entry))break;
     if(*child&PTE_V)panic("COW child remap");
     page_get((void *)pa_to_kva(PTE2PA(entry)));
-    *child=pte_as_cow(entry);
-    if(!pte_is_cow(entry)) {
-      *source=*child;
+    pte_t inherited=pte_can_write(entry)?pte_as_cow(entry):entry;
+    *child=inherited;
+    if(inherited!=entry) {
+      *source=inherited;
       *protected=1;
     }
   }
@@ -418,7 +431,7 @@ clone_cow_leaves(struct mm_context *mm,pte_t *source,pte_t *child,
 // Inherit ordinary leaves into a private child root while the parent
 // user gate is closed. Drop all installed child references on failure.
 int
-uvmcopy(struct mm_context *mm,pagetable_t new,uint64 sz,int share_heap)
+uvmcopy(struct mm_context *mm,pagetable_t new,uint64 sz,int share_private)
 {
   pagetable_t old=mm->root;
   int protected=0,error=0;
@@ -429,7 +442,7 @@ uvmcopy(struct mm_context *mm,pagetable_t new,uint64 sz,int share_heap)
     if(!pte || !(*pte&PTE_V)) {pt_leave(locked);continue;}
     uint64 entry=*pte;
     uint64 pa=PTE2PA(entry);
-    if(share_heap && mm_has_brk_page(mm,i) && pte_is_user(entry) && pte_can_write(entry)) {
+    if(share_private && share_ordinary_leaf(mm,i,entry)) {
       pte_t *child=walk(new,i,1);
       if(!child) {pt_leave(locked);error=-1;break;}
       next=clone_cow_leaves(mm,pte,child,i,sz,&protected);
@@ -449,7 +462,8 @@ uvmcopy(struct mm_context *mm,pagetable_t new,uint64 sz,int share_heap)
   // Parent user execution remains paused until this acknowledgement.
   if(protected) {
     mm_pt_lock(mm);
-    tlb_flush_mm_users_locked(mm,mm->linux_brk_min,PGROUNDUP(mm->linux_brk)-mm->linux_brk_min);
+    uint64 first=mm_cow_start(mm);
+    tlb_flush_mm_users_locked(mm,first,PGROUNDUP(mm->linux_brk)-first);
     mm_pt_unlock(mm);
   }
   if(error)uvmunmap(new,0,i/PGSIZE,1);
@@ -463,9 +477,10 @@ uvm_cow_restore(struct mm_context *mm)
 {
   int changed=0;
   mm_pt_lock(mm);
-  uint64 first=mm->linux_brk_min,end=PGROUNDUP(mm->linux_brk);
-  for(uint64 va=first;va<end;va+=PGSIZE) {
-    pte_t *pte=walk(mm->root,va,0);
+  uint64 first=mm_cow_start(mm),end=PGROUNDUP(mm->linux_brk);
+  uint64 next;
+  for(uint64 va=first;va<end;va=next) {
+    pte_t *pte=walk_span(mm->root,va,&next);
     if(!pte || !(*pte&PTE_V) || !pte_is_cow(*pte))continue;
     if(page_refs((void *)pa_to_kva(PTE2PA(*pte)))!=1)continue;
     *pte=pte_reprotect(*pte,(*pte & (PTE_R | PTE_X)) | PTE_W);
@@ -611,9 +626,10 @@ vmfault_locked(pagetable_t pagetable, uint64 psz, uint64 va, uint access)
   // sbrk shrink must not be undone by a later lazy fault using that old size.
   if (p && p->mm->root == pagetable) {
     psz=p->mm->sz;
-    // The resident final brk page has page-granular hardware permissions.
+    // Ordinary ELF, stack and brk have page-granular permissions.
+    // The write helper rejects nonresident pages, guards and true read-only leaves.
     if(p->syscall_abi==ABI_LINUX && access==2 &&
-       mm_has_brk_page(p->mm,PGROUNDDOWN(va))) {
+       mm_has_cow_page(p->mm,PGROUNDDOWN(va))) {
       pte_t *pte=walk(pagetable,va,0);
       int shared=pte && pte_is_cow(*pte);
       uint64 page=vm_write_page_locked(p->mm,va,pte);

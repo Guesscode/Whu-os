@@ -19,6 +19,7 @@ struct mm_context {
   // Shared published process-info snapshot, protected by pt_lock.
   uint64 published_vm_bytes,published_resident_pages;
   uint64 sz, linux_brk_min, linux_brk;
+  uint64 linux_stack_min; // First Linux stack page above the guard, or zero.
   uint used_p3_shared; // Sticky for this mm. Ordinary user I/O skips file preparation.
   struct linux_vma_table vma;
 };
@@ -48,8 +49,14 @@ void mm_get(struct mm_context *);
 void mm_put(struct mm_context *);
 void mm_live_get(struct mm_context *);
 int mm_live_put(struct mm_context *);
-static inline int mm_has_brk_page(struct mm_context *mm, uint64 va)
-{ return va>=mm->linux_brk_min && va<mm->linux_brk; }
+static inline uint64 mm_cow_start(struct mm_context *mm)
+{
+  // Only the standard Linux ELF path installs linux_stack_min. Its LOAD
+  // pages are private ordinary leaves below the stack and brk.
+  return mm->linux_stack_min ? 0 : mm->linux_brk_min;
+}
+static inline int mm_has_cow_page(struct mm_context *mm, uint64 va)
+{ return va>=mm_cow_start(mm) && va<mm->linux_brk; }
 void aspace_wait_turn(struct mm_context *);
 void aspace_cancel_turn(struct mm_context *);
 void aspace_enter_reserved(struct mm_context *,struct proc *);

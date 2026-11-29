@@ -886,7 +886,7 @@ clone_abort(struct proc *np,uint64 flags)
 int
 kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64 tls)
 {
-  int error,share_heap=0;
+  int error,share_private=0;
   struct proc *p=myproc(),*np=allocproc(&error);
   if(!np)return error;
   release(&np->lock);
@@ -916,12 +916,13 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
     if(p->syscall_abi==ABI_LINUX) {
       uint64 base=linux_mmap_base(p);
       if(ordinary>base)ordinary=base;
-      share_heap=__atomic_load_n(&p->mm->live,__ATOMIC_ACQUIRE)==1 &&
-                 p->mm->linux_brk>p->mm->linux_brk_min;
+      share_private=__atomic_load_n(&p->mm->live,__ATOMIC_ACQUIRE)==1 &&
+                 p->mm->linux_brk>mm_cow_start(p->mm);
     }
     np->mm->sz=p->mm->sz;
-    if(uvmcopy(p->mm,np->mm->root,ordinary,share_heap) || linux_mmap_fork(p,np))goto vm_fail;
+    if(uvmcopy(p->mm,np->mm->root,ordinary,share_private) || linux_mmap_fork(p,np))goto vm_fail;
     np->mm->sz=p->mm->sz;
+    np->mm->linux_stack_min=p->mm->linux_stack_min;
     np->mm->linux_brk_min=p->mm->linux_brk_min;np->mm->linux_brk=p->mm->linux_brk;
   }
   np->syscall_abi=p->syscall_abi;
@@ -988,7 +989,7 @@ vm_fail:
   mm_user_resume(p->mm);mm_vm_unlock(p->mm);
 fail:
   clone_abort(np,flags);
-  if(share_heap)uvm_cow_restore(p->mm);
+  if(share_private)uvm_cow_restore(p->mm);
   return error;
 }
 int kfork(void)

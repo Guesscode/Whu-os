@@ -653,6 +653,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   aspace_leave(oldmm);
   aspace_init(newmm,pagetable);
   newmm->sz=sz;newmm->linux_brk_min=sz;newmm->linux_brk=sz;
+  if(linux_stack)newmm->linux_stack_min=sz-(uint64)stack_pages*PGSIZE;
   mm_publish_vm(newmm,new_abi==ABI_LINUX);
   acquire(&p->lock);
   p->mm=newmm;

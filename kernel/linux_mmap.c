@@ -1161,7 +1161,7 @@ linux_mprotect(struct proc *p,uint64 start,uint64 len,uint64 prot)
     pte_t *pte=walk(p->mm->root,a,0);
     if(!pte || !(*pte&PTE_V))continue;
     uint64 entry=pte_reprotect(*pte,perm);
-    if((perm&PTE_W) && mm_has_brk_page(p->mm,a) &&
+    if((perm&PTE_W) && mm_has_cow_page(p->mm,a) &&
        page_refs((void *)pa_to_kva(PTE2PA(entry)))>1)
       entry=pte_as_cow(entry);
     *pte=entry;
