@@ -140,6 +140,27 @@ ext4_rw_setattr(struct file *metadata, int mode, uint uid, uint gid, uint64 now_
   unlock(0);
   return rc;
 }
+
+int
+ext4_rw_set_times(struct file *metadata, const struct ext4_rw_stat *times, uint fields)
+{
+  struct whu_lwext4_stat change = {
+    .atime = times->atime, .atime_nsec = times->atime_ns,
+    .mtime = times->mtime, .mtime_nsec = times->mtime_ns,
+    .ctime = times->ctime, .ctime_nsec = times->ctime_ns,
+    .valid = (fields & INODE_TIME_ATIME ? WHU_LWEXT4_STAT_ATIME : 0) |
+             (fields & INODE_TIME_MTIME ? WHU_LWEXT4_STAT_MTIME : 0),
+  };
+  lock(0);
+  // An open handle retains the inode across rename or last unlink.
+  uint64 ino = metadata->rw_handle ? metadata->rw_handle->stat.ino : metadata->rw_stat.ino;
+  int rc = -116;
+  if (rw.active && rw.leased && ino && ino <= UINT32_MAX)
+    rc = whu_lwext4_set_times_inode(&rw.volume, ino, &change);
+  unlock(0);
+  return rc;
+}
+
 int ext4_rw_open_path(const char *path,int flags,uint permissions,struct file *f)
 {
   char internal[MAXPATH+5];struct whu_lwext4_stat s;

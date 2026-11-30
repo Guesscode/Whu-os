@@ -971,15 +971,19 @@ sys_linux_utimensat(void)
     flags = LINUX_AT_EMPTY_PATH;
   } else if (argstr(1, input, sizeof(input)) < 0) return -14;
   struct file metadata;
+  // Path-only ext4 metadata pins the mount, not the inode. Keep the
+  // resolved entry stable until the update has completed.
+  linux_namespace_lock();
   int rc = linux_metadata_at(dirfd, input, flags, &metadata);
-  if (rc) return rc;
+  if (rc) goto unlock;
   for (int i = 0; i < 2; i++) {
     long nsec = requested[i].nsec;
     if (nsec != LINUX_UTIME_NOW && nsec != LINUX_UTIME_OMIT &&
         (nsec < 0 || nsec >= 1000000000L)) { rc = -22; goto out; }
   }
   if (metadata.type == FD_EXT4) { rc = -30; goto out; }
-  if (metadata.type != FD_INODE && metadata.type != FD_DEVICE) { rc = -95; goto out; }
+  if (metadata.type != FD_INODE && metadata.type != FD_DEVICE &&
+      metadata.type != FD_EXT4_RW) { rc = -95; goto out; }
   uint64 now;
   rc = boot_realtime_ns(&now);
   if (rc) goto out;
@@ -988,6 +992,17 @@ sys_linux_utimensat(void)
       requested[i].sec = now / 1000000000UL;
       requested[i].nsec = now % 1000000000UL;
     }
+  }
+  if (metadata.type == FD_EXT4_RW) {
+    uint fields = (requested[0].nsec != LINUX_UTIME_OMIT ? INODE_TIME_ATIME : 0) |
+                  (requested[1].nsec != LINUX_UTIME_OMIT ? INODE_TIME_MTIME : 0);
+    struct ext4_rw_stat change = {
+      .atime = requested[0].sec, .atime_ns = requested[0].nsec,
+      .mtime = requested[1].sec, .mtime_ns = requested[1].nsec,
+      .ctime = now / 1000000000UL, .ctime_ns = now % 1000000000UL,
+    };
+    rc = ext4_rw_set_times(&metadata, &change, fields);
+    goto out;
   }
   begin_op();
   struct inode *ip = metadata.ip;
@@ -1007,6 +1022,8 @@ sys_linux_utimensat(void)
   end_op();
 out:
   linux_metadata_put(&metadata);
+unlock:
+  linux_namespace_unlock();
   return rc;
 }
 
