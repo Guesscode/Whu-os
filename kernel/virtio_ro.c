@@ -15,6 +15,9 @@
 // 独立于 xv6 原生盘：单队列、单请求，只提交读请求；不依赖设备宣告 RO。
 #define RO_SECTOR_SIZE           512U
 #define RO_AVAIL_NO_INTERRUPT    1
+#define RO_STATUS_OK             0
+#define RO_STATUS_IOERR          1
+#define RO_STATUS_UNSUPP         2
 
 static struct {
   struct virtio_transport transport;
@@ -29,6 +32,7 @@ static struct {
   uint64 capacity;
   int ready;
   int present;
+  int error_reported;
 } ro;
 
 // Bounded read-through cache for this permanently read-only disk.
@@ -143,35 +147,65 @@ read_sectors(uint64 sector, uint length)
   io_fence();
   vt_notify(&ro.transport);
   uint64 start = r_time();
-  // Most QEMU completions arrive well before a scheduling tick. Yielding on
-  // the first poll lets a CPU-bound sibling delay every read by a
-  // whole tick (100ms), even though the device has already completed it.
-  // Poll for at most 1ms, then retain cooperative waits and the real timeout.
-  uint64 poll = clock_frequency() / 1000;
-  while (ro.used->idx == ro.used_idx) {
+  uint64 hz = clock_frequency();
+  // Poll briefly, then yield until the device completes or the real deadline.
+  uint64 poll = hz / 1000;
+  uint16 used;
+  uint32 id = ~0U, len = 0;
+  unsigned char status = 0xff;
+  const char *failure = "timeout";
+  int keep_queue = 0;
+  while ((used = ro.used->idx) == ro.used_idx) {
     uint64 elapsed = r_time() - start;
-    if (elapsed >= clock_frequency()*2)
-      goto fail;
+    if (elapsed >= hz * 2) {
+      // A completion may arrive between the index sample and the clock read.
+      io_fence();
+      used = ro.used->idx;
+      if (used == ro.used_idx) {
+        status = ro.status;
+        goto fail;
+      }
+      break;
+    }
     if (elapsed >= poll) yield();
     io_fence();
   }
   io_fence();
-  uint32 id = ro.used->ring[ro.used_idx % NUM].id;
-  uint32 len = ro.used->ring[ro.used_idx % NUM].len;
-  unsigned char status = ro.status;
+  id = ro.used->ring[ro.used_idx % NUM].id;
+  len = ro.used->ring[ro.used_idx % NUM].len;
+  status = ro.status;
 #ifdef XV6_RO_FAULT
   // 仅用于隔离构建的测试，模拟设备返回损坏的完成项。
   if (XV6_RO_FAULT == 1) len = length;
   if (XV6_RO_FAULT == 2) id = 1;
-  if (XV6_RO_FAULT == 3) status = 1;
+  if (XV6_RO_FAULT == 3) status = 0xfe;
 #endif
-  // A successful read reports all requested data plus the status byte.
-  if ((uint16)(ro.used->idx - ro.used_idx) != 1 || id != 0 ||
-      len != length + 1 || status != 0)
+  failure = "completion";
+  if ((uint16)(used - ro.used_idx) != 1 || id != 0 ||
+      !len || len > length + 1)
     goto fail;
-  ro.used_idx++;
-  return 0;
+  if (status == RO_STATUS_OK && len == length + 1) {
+    ro.used_idx = used;
+    return 0;
+  }
+  if (status == RO_STATUS_IOERR || status == RO_STATUS_UNSUPP) {
+    failure = "device";
+    keep_queue = 1;
+  }
+
 fail:
+  if (!ro.error_reported || !keep_queue) {
+    printk("virtio-ro: %s sector=%lu bytes=%u avail=%u seen=%u used=%u id=%u len=%u status=%u elapsed_ticks=%lu hz=%lu\n",
+           failure, sector, length, (uint)ro.avail->idx, (uint)ro.used_idx,
+           (uint)used, id, len, (uint)status, r_time() - start, hz);
+    ro.error_reported = 1;
+  }
+  if (keep_queue) {
+    // A valid error completion consumed this request. The caller discards the
+    // failed fill and the next request can use the queue and the other pages.
+    ro.used_idx = used;
+    return -1;
+  }
   ro_cache_invalidate();
   __atomic_store_n(&ro.ready, 0, __ATOMIC_RELEASE);
   vt_reset(&ro.transport);
