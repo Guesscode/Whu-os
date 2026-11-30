@@ -237,14 +237,17 @@ discard_packets(struct linux_socket *s)
 }
 
 static struct linux_socket *
-new_socket(int type)
+new_socket(int domain, int type)
 {
   struct linux_socket *s = (void *)kalloc();
   if (!s) return 0;
   memset(s, 0, sizeof(*s));
-  s->domain = AF_INET;
+  s->domain = domain;
   s->type = type;
-  s->send_buffer = s->receive_buffer = type == SOCK_STREAM ? PGSIZE : UDP_BYTES_LIMIT;
+  uint buffer = UDP_BYTES_LIMIT;
+  if (type == SOCK_STREAM)
+    buffer = domain == AF_INET ? STREAM_LIMIT : PGSIZE;
+  s->send_buffer = s->receive_buffer = buffer;
   s->inode = ++loopback.next_inode;
   s->next = loopback.sockets;
   loopback.sockets = s;
@@ -393,7 +396,7 @@ sys_linux_socket(void)
   struct file *file = filealloc();
   if (!file) return -23;
   acquire(&loopback.lock);
-  struct linux_socket *s = new_socket(type);
+  struct linux_socket *s = new_socket(AF_INET, type);
   int fd = s ? attach_socket(file, s, flags) : -12;
   if (s && fd < 0) close_endpoint(s);
   release(&loopback.lock);
@@ -420,10 +423,9 @@ sys_linux_socketpair(void)
   }
   int error = -12;
   acquire(&loopback.lock);
-  struct linux_socket *first = new_socket(SOCK_STREAM);
-  struct linux_socket *second = first ? new_socket(SOCK_STREAM) : 0;
+  struct linux_socket *first = new_socket(AF_UNIX, SOCK_STREAM);
+  struct linux_socket *second = first ? new_socket(AF_UNIX, SOCK_STREAM) : 0;
   if (second) {
-    first->domain = second->domain = AF_UNIX;
     first->peer = second;
     second->peer = first;
     first->connected = second->connected = 1;
@@ -548,7 +550,7 @@ establish_stream(struct linux_socket *s, struct linux_socket *listener,
     if (outgoing) kfree(outgoing);
     return -12;
   }
-  struct linux_socket *peer = new_socket(SOCK_STREAM);
+  struct linux_socket *peer = new_socket(AF_INET, SOCK_STREAM);
   if (!peer) {
     kfree(incoming); kfree(outgoing);
     return -12;
