@@ -28,6 +28,8 @@ __asm__(".global _start\n_start:\n .option push\n .option norelax\n lla gp, __gl
 #define O_CLOEXEC 0x80000
 #define AT_SYMLINK_NOFOLLOW 0x100
 #define AT_REMOVEDIR 0x200
+#define POLLIN 1
+#define LTP_CLEANUP_MAX_SECONDS 60
 
 struct ltp_case {
   const char *words[9]; // runtest tag, executable, arguments, NULL
@@ -48,6 +50,12 @@ struct dir_identity {
   unsigned char unused[108];
 };
 _Static_assert(sizeof(struct dir_identity) == 128, "Linux stat64");
+
+struct cleanup {
+  const struct dir_identity *identity;
+  int progress[2];
+  long group_deadline;
+};
 
 static long
 call(word nr, word a0, word a1, word a2, word a3, word a4)
@@ -186,7 +194,21 @@ pause_briefly(void)
   call(LINUX_SYS_nanosleep, (word)&delay, 0, 0, 0, 0);
 }
 
-static int remove_owned_tree(const char *path, const struct dir_identity *owned);
+static int remove_owned_tree(const char *path, const struct dir_identity *owned,
+                             int progress);
+
+static long
+read_cleanup_progress(int fd)
+{
+  struct { int fd; short events, revents; } item = {fd, POLLIN, 0};
+  struct timespec immediate = {0, 0};
+  long ready = call(LINUX_SYS_ppoll, (word)&item, 1, (word)&immediate, 0, 0);
+  if (ready <= 0) return ready == -EINTR ? 0 : ready;
+  if (!(item.revents & POLLIN)) return 0;
+  char updates[512];
+  long n = call(LINUX_SYS_read, fd, (word)updates, sizeof(updates), 0, 0);
+  return n == -EINTR ? 0 : n;
+}
 
 static void
 kill_case_task(int pid)
@@ -217,7 +239,7 @@ stop_new_processes(const int *baseline, int count, int direct_pid)
 
 static int
 run_child(const char *program, char **argv, char **env, int seconds, const char *tag,
-          const struct dir_identity *cleanup)
+          struct cleanup *cleanup)
 {
   int baseline[PID_SNAPSHOT_CAPACITY], count;
   long started = monotonic_ms();
@@ -228,7 +250,10 @@ run_child(const char *program, char **argv, char **env, int seconds, const char 
 
   long pid = call(LINUX_SYS_clone, SIGCHLD, 0, 0, 0, 0);
   if (!pid) {
-    if (cleanup) finish(remove_owned_tree(program, cleanup) != 0);
+    if (cleanup) {
+      call(LINUX_SYS_close, cleanup->progress[0], 0, 0, 0, 0);
+      finish(remove_owned_tree(program, cleanup->identity, cleanup->progress[1]) != 0);
+    }
     long rc = call(LINUX_SYS_execve, (word)program, (word)argv, (word)env, 0, 0);
     report("execve", program, rc);
     finish(127);
@@ -241,6 +266,14 @@ run_child(const char *program, char **argv, char **env, int seconds, const char 
   int status = 0, reaped = 0, timed_out = 0;
   long rescue_started = -1;
   long deadline = started + 1000 * seconds;
+  long hard_deadline = 0;
+  if (cleanup) {
+    call(LINUX_SYS_close, cleanup->progress[1], 0, 0, 0, 0);
+    cleanup->progress[1] = -1;
+    hard_deadline = started + 1000 * LTP_CLEANUP_MAX_SECONDS;
+    if (hard_deadline > cleanup->group_deadline) hard_deadline = cleanup->group_deadline;
+    if (deadline > hard_deadline) deadline = hard_deadline;
+  }
   for (;;) {
     if (!reaped) {
       long rc = call(LINUX_SYS_wait4, pid, (word)&status, WNOHANG, 0, 0);
@@ -263,6 +296,17 @@ run_child(const char *program, char **argv, char **env, int seconds, const char 
 
     long now = monotonic_ms();
     if (now < 0) return -1;
+    if (cleanup && !timed_out && now < deadline) {
+      // The sole writer reports completed deletions. Drain the pipe before
+      // sleeping so even a deletion burst cannot leave the writer blocked.
+      long progress = read_cleanup_progress(cleanup->progress[0]);
+      if (progress > 0) deadline = now + 1000 * seconds;
+      if (progress < 0) {
+        report("cleanup-progress", program, progress);
+        deadline = now;
+      }
+      if (deadline > hard_deadline) deadline = hard_deadline;
+    }
     if (!timed_out && now >= deadline) {
       timed_out = 1;
       deadline = now + 1000 * LTP_REAP_SECONDS;
@@ -387,13 +431,25 @@ volume_empty(void)
 // open directory and lstat before recursing. A p3 lease must never cross a
 // symlink or remove a mounted subtree from another device.
 static long
-remove_tree(int parent, const char *name, const struct dir_identity *identity, unsigned depth)
+remove_entry(int parent, const char *name, int flags, int progress)
+{
+  long rc = call(LINUX_SYS_unlinkat, parent, (word)name, flags, 0, 0);
+  if (rc) return rc;
+  do {
+    rc = call(LINUX_SYS_write, progress, (word)"R", 1, 0, 0);
+  } while (rc == -EINTR);
+  return rc == 1 ? 0 : -EIO;
+}
+
+static long
+remove_tree(int parent, const char *name, const struct dir_identity *identity,
+            unsigned depth, int progress)
 {
   // WHU-OS resolves absolute paths within MAXPATH. Each descent consumes
   // at least one slash and one name byte, so this also bounds stack use.
   if (depth >= MAXPATH / 2) return -ELOOP;
   if (!is_directory(identity))
-    return call(LINUX_SYS_unlinkat, parent, (word)name, 0, 0, 0);
+    return remove_entry(parent, name, 0, progress);
   long fd = call(LINUX_SYS_openat, parent, (word)name,
                  O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0, 0);
   if (fd < 0) return fd;
@@ -418,7 +474,7 @@ remove_tree(int parent, const char *name, const struct dir_identity *identity, u
         continue;
       }
       if (!rc && identity->dev != found.dev) rc = -EXDEV;
-      if (!rc) rc = remove_tree(fd, child, &found, depth + 1);
+      if (!rc) rc = remove_tree(fd, child, &found, depth + 1, progress);
       if (rc) {
         report("cleanup-entry", child, rc);
         break;
@@ -428,16 +484,16 @@ remove_tree(int parent, const char *name, const struct dir_identity *identity, u
   long closed = call(LINUX_SYS_close, fd, 0, 0, 0, 0);
   if (rc) return rc;
   if (closed) return closed;
-  return call(LINUX_SYS_unlinkat, parent, (word)name, AT_REMOVEDIR, 0, 0);
+  return remove_entry(parent, name, AT_REMOVEDIR, progress);
 }
 
 static int
-remove_owned_tree(const char *path, const struct dir_identity *owned)
+remove_owned_tree(const char *path, const struct dir_identity *owned, int progress)
 {
   struct dir_identity current;
   long rc = directory_identity(path, &current);
   if (rc == 0 && !same_identity(owned, &current)) rc = -ESTALE;
-  if (!rc) rc = remove_tree(AT_FDCWD, path, owned, 0);
+  if (!rc) rc = remove_tree(AT_FDCWD, path, owned, 0, progress);
   if (rc) report("cleanup-tree", path, rc);
   return rc != 0;
 }
@@ -497,6 +553,8 @@ prepare_musl(void)
 void __attribute__((noreturn))
 ltp_entry(word *stack)
 {
+  long started = monotonic_ms();
+  if (started < 0) finish(2);
   if (stack[0] != 2) finish(2);
   const char *libc = (char *)stack[2];
   int musl = equal(libc, "musl");
@@ -561,7 +619,23 @@ ltp_entry(word *stack)
   }
   // Every workload has closed. Reuse the same reap contract for cleanup, and
   // keep cleanup independent of the loader that launches workload programs.
-  int removed = run_child(tmpdir, 0, 0, LTP_CLEANUP_SECONDS, 0, &owned);
+  struct cleanup cleanup = {
+    .identity = &owned,
+    // Leave the existing reap windows and time to unmount before contest's
+    // group watchdog. Progress can only consume time left by the cases.
+    .group_deadline = started + 1000 * (LTP_GROUP_SECONDS - LTP_REAP_SECONDS -
+                                       LTP_REAP_RESERVE_SECONDS - 1),
+  };
+  long pipe_result = call(LINUX_SYS_pipe2, (word)cleanup.progress, O_CLOEXEC, 0, 0, 0);
+  if (pipe_result < 0) {
+    report("cleanup-pipe", tmpdir, pipe_result);
+    release_tmp(owned_mountpoint);
+    finish(2);
+  }
+  int removed = run_child(tmpdir, 0, 0, LTP_CLEANUP_SECONDS, 0, &cleanup);
+  call(LINUX_SYS_close, cleanup.progress[0], 0, 0, 0, 0);
+  if (cleanup.progress[1] >= 0)
+    call(LINUX_SYS_close, cleanup.progress[1], 0, 0, 0, 0);
   if (removed < 0) {
     print("linux-ltp: could not verify TMPDIR cleanup process\n");
     finish(2);
