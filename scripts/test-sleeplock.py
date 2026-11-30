@@ -119,6 +119,12 @@ void wakeup(void *chan)
  }
 }
 
+void panic(const char *message)
+{
+ fprintf(stderr,"unexpected kernel panic: %s\n",message);
+ abort();
+}
+
 static void reset(void)
 {
  static int live;
@@ -126,7 +132,8 @@ static void reset(void)
  memset(&tested,0,sizeof(tested));
  for(unsigned i=0;i<9;i++) {
   struct proc *p=&processes[i];mutex_lock(&p->mutex);
-  CHECK(!p->chan && !p->sleeping);p->signal=p->killed=p->prepared=p->acquired=p->finished=0;
+  CHECK(!p->chan && !p->sleeping && !p->sleep_locks);
+  p->signal=p->killed=p->prepared=p->acquired=p->finished=0;
   CHECK(!pthread_mutex_unlock(&p->mutex));
  }
  sleep_gate_pid=sleep_gate_entered=sleep_gate_open=hold_after_acquire=acquired_gate_open=0;
@@ -138,9 +145,18 @@ static void reset(void)
 static unsigned waiters(void)
 { acquire(&tested.lk);unsigned n=tested.waiters;release(&tested.lk);return n; }
 static void owner_enter(void)
-{ CHECK(holdingsleep(&tested));CHECK(tested.owner_cookie==current->task_cookie);CHECK(atomic_fetch_add(&in_critical,1)==0);protected_counter++; }
+{
+ CHECK(holdingsleep(&tested));
+ CHECK(tested.owner_cookie==current->task_cookie && current->sleep_locks==1);
+ CHECK(atomic_fetch_add(&in_critical,1)==0);
+ protected_counter++;
+}
 static void owner_leave(void)
-{ CHECK(atomic_fetch_sub(&in_critical,1)==1);releasesleep(&tested); }
+{
+ CHECK(atomic_fetch_sub(&in_critical,1)==1);
+ releasesleep(&tested);
+ CHECK(!current->sleep_locks);
+}
 static void test_owner_cookie(void)
 {
  for(unsigned interruptible=0;interruptible<2;interruptible++) {
@@ -312,8 +328,8 @@ int main(void)
 STUBS = {
     'arch.h': '', 'memlayout.h': '',
     'spinlock.h': '''#ifndef HOST_SPINLOCK_H\n#define HOST_SPINLOCK_H\n#include <pthread.h>\nstruct spinlock { pthread_mutex_t mutex; int owner; };\nvoid initlock(struct spinlock *, char *);\nvoid acquire(struct spinlock *);\nvoid release(struct spinlock *);\n#endif\n''',
-    'proc.h': '''#ifndef HOST_PROC_H\n#define HOST_PROC_H\n#include <pthread.h>\nstruct proc { int pid; uint64 task_cookie; pthread_mutex_t mutex; pthread_cond_t condition; void *chan; unsigned sleeping,signal,killed,prepared,acquired,finished; int result; };\nstruct proc *myproc(void);\nstatic inline uint64 proc_task_cookie(const struct proc *p) { return p->task_cookie; }\n#endif\n''',
-    'defs.h': '''void sleep_prepare(void *);\nint sleep_prepare_interruptible(void *);\nvoid model_sleep(void);\nvoid wakeup(void *);\n''',
+    'proc.h': '''#ifndef HOST_PROC_H\n#define HOST_PROC_H\n#include <pthread.h>\nstruct proc { int pid; uint64 task_cookie; pthread_mutex_t mutex; pthread_cond_t condition; void *chan; unsigned sleeping,signal,killed,prepared,acquired,finished,sleep_locks; int result; };\nstruct proc *myproc(void);\nstatic inline uint64 proc_task_cookie(const struct proc *p) { return p->task_cookie; }\n#endif\n''',
+    'defs.h': '''void sleep_prepare(void *);\nint sleep_prepare_interruptible(void *);\nvoid model_sleep(void);\nvoid wakeup(void *);\nvoid panic(const char *) __attribute__((noreturn));\n''',
 }
 
 

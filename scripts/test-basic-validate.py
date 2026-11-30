@@ -21,6 +21,9 @@ SUCCESS = {
               'umount success.\nreturn: 0\n',
 }
 
+PLATFORM_COMPLETE = (b'contest: complete basic=64 busybox-groups=2 lua-groups=2 '
+                     b'libctest-groups=2 libcbench-groups=2 iozone-groups=2 nonzero=0\n')
+
 
 def output(name, body):
     return (f'========== START test_{name} ==========\n{body}'
@@ -86,8 +89,14 @@ def platform_fixture():
                 lines.extend((f'linux-lua: {libc} semantics PASS date file maxmin random round sin sort strings exit',
                               f'linux-lua: {libc} exit=0'))
             lines.append(f'contest: end {path} exit=0')
-    lines.append('contest: complete basic=64 busybox-groups=2 lua-groups=2 nonzero=0')
-    return ('\n'.join(lines) + '\n').encode(), paths, manifests
+    for suite in ('libctest', 'libcbench', 'iozone'):
+        for libc in ('musl', 'glibc'):
+            path = f'/{libc}/{suite}_testcode.sh'
+            lines.extend((f'contest: start {path}',
+                          f'#### OS COMP TEST GROUP START {suite}-{libc} ####',
+                          f'#### OS COMP TEST GROUP END {suite}-{libc} ####',
+                          f'contest: end {path} exit=0'))
+    return ('\n'.join(lines) + '\n').encode() + PLATFORM_COMPLETE, paths, manifests
 
 
 def platform_check(data, paths, manifests):
@@ -221,7 +230,7 @@ class EvidenceChecks(unittest.TestCase):
 
     def test_submission_mixed_exact_completion_summary(self):
         data, paths, _ = platform_fixture()
-        line = b'contest: complete basic=64 busybox-groups=2 lua-groups=2 nonzero=0\n'
+        line = PLATFORM_COMPLETE
         for replacement in (b'', b'contest: complete\n', line + line,
                             line.replace(b'nonzero=0', b'nonzero=1'),
                             line.replace(b'lua-groups=2', b'lua-groups=1'),
@@ -243,7 +252,7 @@ class EvidenceChecks(unittest.TestCase):
 
     def test_submission_mixed_malformed_platform_markers_cannot_disappear(self):
         data, paths, manifests = platform_fixture()
-        complete = b'contest: complete basic=64 busybox-groups=2 lua-groups=2 nonzero=0\n'
+        complete = PLATFORM_COMPLETE
         for marker in (b'prefix#### OS COMP TEST GROUP START lua-musl ####\n',
                        b'prefix\r#### OS COMP TEST GROUP START lua-musl ####\n',
                        b'prefix\rcontest: end /musl/lua_testcode.sh exit=1\n',
