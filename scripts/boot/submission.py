@@ -436,13 +436,20 @@ def parse_cyclictest_body(data, libc):
     if len(stop) == 1:
         expected.append(b'====== kill hackbench: ' + stop[0] + b' ======')
     ordered = len(stop) == 1 and controls == expected
-    hackbench_time = re.findall(rb'^Time:[ \t]+(\d+\.\d+)[ \t]*$', workload, re.M)
-    sigint = b'Signal 2 caught' in workload and len(hackbench_time) == 1 and float(hackbench_time[0]) > 0
-    lifecycle = re.findall(rb'^linux-cyclictest: ' + libc.encode() +
-                           rb' shell-raw=(-?\d+) timeout=([01]) script-drained=([01])'
-                           rb' recovered=([01]) cleanup=([01])$', after if complete_group else body, re.M)
+    lifecycle = list(re.finditer(rb'^linux-cyclictest: ' + libc.encode() +
+                                rb' shell-raw=(-?\d+) timeout=([01]) script-drained=([01])'
+                                rb' recovered=([01]) cleanup=([01])$',
+                                after if complete_group else body, re.M))
+    # The script signals hackbench without waiting for it. Accept its final
+    # timing while the launcher is still waiting for descendants to exit.
+    timing_limit = len(workload)
+    if complete_group and len(lifecycle) == 1:
+        timing_limit += len(end_marker) + lifecycle[0].start()
+    hackbench_time = list(re.finditer(rb'^Time:[ \t]+(\d+\.\d+)[ \t]*$', enclosed, re.M))
+    sigint = (b'Signal 2 caught' in workload and len(hackbench_time) == 1 and
+              hackbench_time[0].end() <= timing_limit and float(hackbench_time[0][1]) > 0)
     fields = ('shell_raw', 'timeout', 'script_drained', 'recovered', 'cleanup')
-    cleanup = dict(zip(fields, map(int, lifecycle[0]))) if len(lifecycle) == 1 else {}
+    cleanup = dict(zip(fields, map(int, lifecycle[0].groups()))) if len(lifecycle) == 1 else {}
     errors = []
     if not complete_group or not ordered:
         errors.append('missing, incomplete or out-of-order cyclictest group')

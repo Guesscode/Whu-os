@@ -339,6 +339,24 @@ class ExtraSubmission(unittest.TestCase):
                 self.assertTrue(result['complete_group'])
                 self.assertTrue(result['errors'])
 
+    def test_cyclictest_accepts_late_hackbench_time_before_cleanup(self):
+        original = self.cyclic('musl')
+        timing = b'Time: 2.15\n'
+        lifecycle = b'linux-cyclictest: musl'
+        without_timing = original.replace(timing, b'')
+        late = without_timing.replace(lifecycle, timing + lifecycle)
+        result, _, _ = submission.parse_cyclictest_body(late, 'musl')
+        self.assertEqual(result['status'], 'passed')
+
+        boundary = b'contest: end /musl/cyclictest_testcode.sh'
+        after_cleanup = without_timing.replace(boundary, timing + boundary)
+        duplicated = late.replace(boundary, timing + boundary)
+        for changed in (after_cleanup, duplicated):
+            with self.subTest(changed=changed[-155:]):
+                result, _, _ = submission.parse_cyclictest_body(changed, 'musl')
+                self.assertFalse(result['hackbench_sigint'])
+                self.assertEqual(result['status'], 'failed')
+
     def test_full_release_order_and_accounted_cyclictest_failure(self):
         fixture = FullSubmission()
         fixture.setUp()

@@ -274,11 +274,18 @@ cleanup(int *recovered)
 // Init reaps orphaned workers. An empty difference from the stable baseline
 // proves every child is gone, including zombies still waiting to be reaped.
 static int
-drain(const int *before, int count, int kill_remaining, long limit)
+drain(const int *before, int count, long child, int *raw, int kill_remaining)
 {
   long started = monotonic_ms();
   if (started < 0) return -1;
+  long limit = kill_remaining ? KILL_MS : GRACE_MS;
+  int signaled[PID_SNAPSHOT_CAPACITY], signals = 0;
   for (;;) {
+    if (child) {
+      long rc = call(LINUX_SYS_wait4, child, (word)raw, WNOHANG, 0, 0);
+      if (rc == child) child = 0;
+      else if (rc != 0 && rc != -4) return -1;
+    }
     int after[PID_SNAPSHOT_CAPACITY], n;
     if (process_snapshot(after, &n)) return -1;
     int remaining = 0;
@@ -288,11 +295,16 @@ drain(const int *before, int count, int kill_remaining, long limit)
       if (known) continue;
       remaining++;
       if (kill_remaining) {
+        int already_signaled = 0;
+        for (int j = 0; j < signals; j++) if (signaled[j] == after[i]) already_signaled = 1;
+        if (already_signaled) continue;
+        if (signals == PID_SNAPSHOT_CAPACITY) return -1;
         long rc = call(LINUX_SYS_kill, after[i], SIGKILL, 0, 0, 0);
         if (rc < 0 && rc != -3) return -1;
+        signaled[signals++] = after[i];
       }
     }
-    if (!remaining) return 0;
+    if (!remaining && !child) return 0;
     long now = monotonic_ms();
     if (now < 0 || now - started >= limit) return -1;
     pause_briefly();
@@ -354,16 +366,14 @@ entry(word *stack)
     if (child < 0) failed = 1;
     else {
       long waited = wait_child(child, &raw, SCRIPT_MS);
-      if (waited != child) {
-        timeout = waited == 0;
-        call(LINUX_SYS_kill, child, SIGKILL, 0, 0, 0);
-        waited = wait_child(child, &raw, 5000);
-      }
-      drained = waited == child && !drain(before, count, 0, GRACE_MS);
+      timeout = waited == 0;
+      drained = waited == child && raw == 0 && !drain(before, count, 0, &raw, 0);
       if (!drained) {
         recovered = 1;
-        // If the direct child is still unreaped, this VM cannot safely reuse p3.
-        safe_to_cleanup = waited == child && !drain(before, count, 1, KILL_MS);
+        // A timed-out shell may still depend on its descendants. Reap it
+        // during the same bounded recovery window used to stop those tasks.
+        long pending = waited == child ? 0 : child;
+        safe_to_cleanup = !drain(before, count, pending, &raw, 1);
       }
     }
   }
