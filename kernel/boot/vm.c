@@ -80,12 +80,9 @@ static void remote_sync(uint op,uint64 mask,uint64 va,uint64 size)
   __atomic_store_n(&sync_busy,0,__ATOMIC_RELEASE);
 #endif
 }
-void arch_tlb_flush(pagetable_t root,uint64 va,uint64 size)
+void arch_tlb_flush_mask(uint64 mask,uint64 va,uint64 size)
 {
   push_off();
-  // ASID zero is shared. Broadcast even for a just-detached root: its final
-  // trapframe/table release must not depend on myproc() still using that root.
-  (void)root;
   io_fence(); // PTE stores must be globally visible before remote invalidation.
 #if defined(__riscv)
   if(size && size<=16*4096 && va<=~0UL-size)
@@ -94,8 +91,14 @@ void arch_tlb_flush(pagetable_t root,uint64 va,uint64 size)
 #else
   arch_tlb_flush_local_all();
 #endif
-  remote_sync(1,__atomic_load_n(&boot_online_mask,__ATOMIC_ACQUIRE)&~(1UL<<boot_cpu_id()),va,size);
+  remote_sync(1,mask&~(1UL<<boot_cpu_id()),va,size);
   pop_off();
+}
+void arch_tlb_flush(pagetable_t root,uint64 va,uint64 size)
+{
+  // ASID zero is shared. General callers must invalidate on all online CPUs.
+  (void)root;
+  arch_tlb_flush_mask(__atomic_load_n(&boot_online_mask,__ATOMIC_ACQUIRE),va,size);
 }
 void arch_icache_sync(void)
 {

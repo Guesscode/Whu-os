@@ -56,6 +56,11 @@ static inline uint64 pte_leaf(uint64 pa, uint64 perm) {
     ((perm & PTE_W) ? PTE_D : 0) |
     ((perm & PTE_R) ? 0 : (1UL << 61)) | ((perm & PTE_X) ? 0 : (1UL << 62));
 }
+// All ordinary writable leaves start dirty. A clear D with logical W
+// deliberately requests the page-modification exception for COW.
+static inline int pte_is_cow(uint64 pte) { return (pte & (PTE_W | PTE_D)) == PTE_W; }
+static inline int pte_can_write(uint64 pte) { return !!(pte & PTE_W); }
+static inline uint64 pte_as_cow(uint64 pte) { return pte & ~PTE_D; }
 // Preserve PA, PLV and MAT; D/NR/NX must follow the new software R/W/X bits.
 static inline uint64 pte_reprotect(uint64 pte, uint64 rwx) {
   rwx &= PTE_R | PTE_W | PTE_X;

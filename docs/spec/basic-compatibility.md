@@ -49,7 +49,8 @@ basic 主要覆盖成功路径。映射读出字符串不证明全部 SHARED 写
 
 ## 实现范围与限制
 
-- Linux ABI、结构布局、fd/信号/错误码以[ABI 契约](syscall-abi.md)为准；普通fork仍复制地址空间，
+- Linux ABI、结构布局、fd/信号/错误码以[ABI 契约](syscall-abi.md)为准。普通 fork 创建独立地址空间，
+  合格的私有堆页按[映射契约](linux-memory-mapping.md#普通-linux-堆页的-fork-继承)写时复制。
   P2接通共享mm/files/fs/sighand、独立TLS、CLONE_THREAD及组生命周期，
   同mm支持多CPU并行；futex已接通WAIT/WAKE、bitset与最小REQUEUE，P3已补非PI robust和内部定向32/33。
   源码构建的展开库已解除glibc动态取消缺库，但static/dynamic取消点仍有原运行库断言差异；

@@ -47,11 +47,15 @@ CPU/status、timebase、initrd、bootargs、stdout/alias、MMIO 和 PLIC context
 ## 3. RAM 与页分配
 
 可分配页是页对齐后的真实 RAM 减去固件低区、内核 LOAD/BSS/全部栈、FDT、
-initrd 与固件保留区。内核、DTB、initrd 的非法重叠在建 freelist 前拒绝。
-`kinit()` 一次完成区间减法；`kfree()` 检查 canonical KVA 和真实归属。
+initrd、固件保留区与分配器元数据。内核、DTB、initrd 的非法重叠在建 freelist 前拒绝。
+`kinit()` 完成区间减法后，在最大可用区间预留紧凑的页引用数组。数组只为 RAM 页计数，
+物理地址之间的保留洞不占条目。
 
 `page_alloc()` 当前只支持 order 0 与 `PAGE_ZERO|PAGE_DMA32`；高阶或未知 flag
 返回 `-95`，OOM 返回 `-12`。批量接口一次取得全局锁并在锁外清零。
+分配取得一个引用，`page_get()` 为已持有的物理页增持。
+`kfree()` 核对地址与区间后减持，最后一个引用归还空闲链表。
+批量归还接口接收独占页。页表撤销路径在旧翻译失效后减持。
 `PAGE_POISON` 和性能统计均为显式诊断开关，默认不增加热路径输出。
 
 ## 4. 固件服务、时钟和电源

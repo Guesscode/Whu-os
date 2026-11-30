@@ -57,16 +57,16 @@ uint64 usertrap(void)
     mm_pt_lock(p->mm);
     pte_t *pte=va<MAXVA?walk(p->mm->root,va,0):0;
     if(pte && (*pte&PTE_V) && pte_is_user(*pte)) {
-      int allowed=ecode==4 && (*pte&PTE_W) && !(*pte&PTE_D);
+      int allowed=ecode==4 && (*pte&PTE_W) && (*pte&PTE_D);
       if(allowed) {
-        if(ecode==4)*pte|=PTE_D;
+        // A concurrent writer can resolve COW before we take the PT lock.
         uint64 pair=va&~8191UL,asid=0;
         asm volatile("invtlb 0x6, %0, %1"::"r"(asid),"r"(pair):"memory");
         handled=1;
       }
     }
     mm_pt_unlock(p->mm);
-    if(!handled && (ecode==1 || ecode==2 || ecode==3)) {
+    if(!handled && ecode<=4) {
       fault_result=vmfault_user(p,va,ecode==3?4:ecode==1?1:2);
       handled=fault_result>0;
     }

@@ -28,6 +28,7 @@ void arch_tlb_poll(void);
 void arch_sync_poll(void);
 #endif
 void arch_tlb_flush(pagetable_t, uint64, uint64);
+void arch_tlb_flush_mask(uint64, uint64, uint64);
 void arch_icache_sync(void);
 #endif
 #endif

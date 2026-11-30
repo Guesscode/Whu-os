@@ -105,10 +105,9 @@ static int key_locked(struct mm_context *mm, uint64 address, int private,
     *file = v->file;
     break;
   }
-  // Like Linux's PageAnon read-only case, a non-private anonymous/COW word
-  // needs writable backing. A read-only native SHARED alias still names the
-  // common inode object and can rendezvous with another writable mapping.
-  if (key->kind == FUTEX_SHARED_MM && !(*pte & PTE_W)) return -14;
+  // Anonymous non-private keys require logical write permission. A
+  // read-only native SHARED alias can still use the common inode key.
+  if (key->kind == FUTEX_SHARED_MM && !pte_can_write(*pte)) return -14;
   return 0;
 }
 
@@ -387,11 +386,15 @@ int linux_futex_clear_tid(struct mm_context *mm, uint64 address)
   mm_pt_lock(mm);
   int error = key_locked(mm, address, 0, 1, &key, &file, &word);
   pte_t *pte = error ? 0 : walk(mm->root, address, 0);
-  if (!error && (!pte || !(*pte & PTE_W))) error = -14;
   if (!error) {
-    __atomic_store_n(word, 0, __ATOMIC_RELEASE);
-    mm->copy_seq++;
-    select_wake(key, 1, FUTEX_BITSET_MATCH_ANY, &ready);
+    uint64 page=vm_write_page_locked(mm,address,pte);
+    if(!page)error=-14;
+    else {
+      word=(void *)(page+address%PGSIZE);
+      __atomic_store_n(word, 0, __ATOMIC_RELEASE);
+      mm->copy_seq++;
+      select_wake(key, 1, FUTEX_BITSET_MATCH_ANY, &ready);
+    }
   }
   mm_pt_unlock(mm);
   wake_selected(ready);
@@ -426,7 +429,7 @@ static int robust_death(struct proc *p, int owner_tid, uint64 node, long offset,
   mm_pt_lock(p->mm);
   int error = key_locked(p->mm, address, 0, 1, &key, &file, &word);
   pte_t *pte = error ? 0 : walk(p->mm->root, address, 0);
-  if (!error && (!pte || !(*pte & PTE_W))) error = -14;
+  if (!error && (!pte || !pte_can_write(*pte))) error = -14;
   if (!error) {
     uint32 value = __atomic_load_n(word, __ATOMIC_ACQUIRE);
     for (int retry = 0; retry < 128; retry++) {
@@ -436,6 +439,11 @@ static int robust_death(struct proc *p, int owner_tid, uint64 node, long offset,
         break;
       }
       if ((value & ROBUST_TID_MASK) != (uint)owner_tid) break;
+      if(pte_is_cow(*pte)) {
+        uint64 page=vm_write_page_locked(p->mm,address,pte);
+        if(!page) {error=-14;break;}
+        word=(void *)(page+address%PGSIZE);
+      }
       uint32 dead = (value & ROBUST_WAITERS) | ROBUST_OWNER_DIED;
       if (__atomic_compare_exchange_n(word, &value, dead, 0,
                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {

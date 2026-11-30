@@ -795,7 +795,7 @@ proc_pagetable(struct proc *p)
   // to/from user space, so not PTE_U.
   if (mappages(pagetable, TRAMPOLINE, PGSIZE, (uint64)trampoline,
                PTE_R | PTE_X) < 0) {
-    uvmfree(pagetable, 0);
+    uvmfree(pagetable);
     return 0;
   }
 
@@ -804,24 +804,11 @@ proc_pagetable(struct proc *p)
   if (mappages(pagetable, proc_trapframe_va(p), PGSIZE, (uint64)(p->trapframe),
                PTE_R | PTE_W) < 0) {
     uvmunmap(pagetable, TRAMPOLINE, 1, 0);
-    uvmfree(pagetable, 0);
+    uvmfree(pagetable);
     return 0;
   }
 
   return pagetable;
-}
-
-// Free a process's page table, and free the
-// physical memory it refers to.
-void
-proc_freepagetable(pagetable_t pagetable, uint64 sz)
-{
-  uvmunmap(pagetable, TRAMPOLINE, 1, 0);
-  uvmunmap(pagetable, TF_BANK_BASE, NPROC, 0);
-  pte_t *stub=walk(pagetable,SIGTRAMP,0);
-  if(stub && (*stub&PTE_V) && PTE2PA(*stub)==kva_to_pa(linux_signal_page()))
-    uvmunmap(pagetable, SIGTRAMP, 1, 0);
-  uvmfree(pagetable, sz);
 }
 
 // Set up first user process.
@@ -899,7 +886,7 @@ clone_abort(struct proc *np,uint64 flags)
 int
 kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64 tls)
 {
-  int error;
+  int error,share_heap=0;
   struct proc *p=myproc(),*np=allocproc(&error);
   if(!np)return error;
   release(&np->lock);
@@ -926,9 +913,14 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
     if(mm_trapframe_map(np->mm,proc_trapframe_va(np),np->trapframe))goto vm_fail;
   } else {
     uint64 ordinary=p->mm->sz;
-    if(p->syscall_abi==ABI_LINUX && ordinary>linux_mmap_base(p))ordinary=linux_mmap_base(p);
+    if(p->syscall_abi==ABI_LINUX) {
+      uint64 base=linux_mmap_base(p);
+      if(ordinary>base)ordinary=base;
+      share_heap=__atomic_load_n(&p->mm->live,__ATOMIC_ACQUIRE)==1 &&
+                 p->mm->linux_brk>p->mm->linux_brk_min;
+    }
     np->mm->sz=p->mm->sz;
-    if(uvmcopy(p->mm->root,np->mm->root,ordinary) || linux_mmap_fork(p,np))goto vm_fail;
+    if(uvmcopy(p->mm,np->mm->root,ordinary,share_heap) || linux_mmap_fork(p,np))goto vm_fail;
     np->mm->sz=p->mm->sz;
     np->mm->linux_brk_min=p->mm->linux_brk_min;np->mm->linux_brk=p->mm->linux_brk;
   }
@@ -995,7 +987,9 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
 vm_fail:
   mm_user_resume(p->mm);mm_vm_unlock(p->mm);
 fail:
-  clone_abort(np,flags);return error;
+  clone_abort(np,flags);
+  if(share_heap)uvm_cow_restore(p->mm);
+  return error;
 }
 int kfork(void)
 { int id=kclone(0,0,0,0,0);return id<0?-1:id; }

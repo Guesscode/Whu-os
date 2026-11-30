@@ -19,9 +19,21 @@
 - brk 保留区与 mmap 区分离。首个空洞优先复用，相邻同保护匿名区间可合并。
 - munmap 地址页对齐、长度非零，长度向上取整；只允许操作 mmap 区，允许
   无映射区间重复解除。中间解除需要额外区间槽位，不足时原映射保持不变。
-- fork 复制私有页；失败 exec 保留旧映射，成功 exec 和退出清理 VMA。
+- fork 按本契约的私有页规则继承映射。失败 exec 保留旧映射，成功 exec 和退出清理 VMA。
   Linux任意空洞不会触发原生lazy sbrk补页；显式DONTNEED匿名洞的恢复见下节。
-  PTE撤销与回收经过TLB gather。
+  活动页表的批量撤销通过 TLB gather 完成。
+
+## 普通 Linux 堆页的 fork 继承
+
+从只有一个活跃任务持有的 Linux mm 创建独立子 mm 时，已驻留且逻辑可写的 `brk` 私有页采用 COW。
+父子各持物理页引用，父映射完成写保护和 TLB 同步后发布子任务。共享 mm 的多个任务仍访问同一映射。
+当这类父 mm 创建独立子 mm，普通页按逻辑权限复制。文件和匿名 mmap 由 VMA 的原有继承规则处理。
+
+写缺页、`copyout` 和 futex 的直接内核写在页表锁内处理 COW。独占页可恢复硬件写权限，
+多引用页复制后更新 PTE，取得相关 CPU 的失效确认再归还旧引用。`mprotect` 降权保留所有权，
+恢复写权限时重查页引用，`PROT_NONE` 仍拒绝访问。缩堆、子 mm 回滚、exec 和退出按映射寿命减持。
+最终脱离的页表完成一次全在线 CPU 确认后整体回收，trampoline、trapframe 和信号桩按借用映射处理。
+[专项验证](../plans/linux-fork-memory-followup.md)
 
 ## VMA容量与准备内存（P4）
 

@@ -5,6 +5,7 @@
 typedef unsigned long word;
 #define PAGE 4096UL
 #define CAP (128UL * PAGE)
+#define DATA_RESOURCE 2
 #define STACK_RESOURCE 3
 #define CANARY 0x6b92a7134cdef580UL
 #define BIT(n) (1UL << ((n) - 1))
@@ -41,6 +42,14 @@ static long call(word nr, word x0, word x1, word x2, word x3, word x4, word x5)
 }
 static void print(const char *s)
 { word n = 0; while (s[n]) n++; call(64, 1, (word)s, n, 0, 0, 0); }
+static void print_word(word value, int radix)
+{
+  const char digits[] = "0123456789abcdef";
+  char text[24]; int pos = sizeof(text) - 1;
+  text[pos] = 0;
+  do { text[--pos] = digits[value % radix]; value /= radix; } while (value);
+  print(text + pos);
+}
 static void __attribute__((noreturn)) quit(int code)
 { call(94, code, 0, 0, 0, 0, 0); for (;;) {} }
 static void check(int ok, int line)
@@ -124,10 +133,18 @@ static void queries_and_errors(void)
       CHECK(limit(identities[i], resources[j], 0, 0) == 0);
     }
   for (word resource = 0; resource < 16; resource++)
-    if (resource != STACK_RESOURCE && resource != 7) {
+    if (resource != DATA_RESOURCE && resource != STACK_RESOURCE && resource != 7) {
       rejected(0, resource, 0, -95);
       rejected(pid(), resource | (1UL << 32), ~0UL, -95);
     }
+  struct guarded data = {CANARY, {123, 456}, CANARY};
+  CHECK(limit(0, DATA_RESOURCE, 0, (word)&data.limit) == 0);
+  CHECK(data.limit.cur == ~0UL && data.limit.max == ~0UL);
+  CHECK(data.before == CANARY && data.after == CANARY);
+  CHECK(limit(pid(), DATA_RESOURCE | (1UL << 32), 0, 0) == 0);
+  CHECK(limit(0, DATA_RESOURCE, 0, 1) == -14);
+  rejected(0, DATA_RESOURCE, (word)&data.limit, -95);
+  rejected(pid(), DATA_RESOURCE, ~0UL, -95);
   const word invalid[] = {16, 0x7fffffffUL, 0x80000000UL, ~0UL, 0x100000010UL};
   for (word i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
     rejected(0, invalid[i], 0, -22);
@@ -198,6 +215,13 @@ static void pointer_errors(void)
   unmap(pages, 2 * PAGE);
 }
 
+static void checked_fault(long child, word address, int write)
+{
+  CHECK(wait_status(child) == 11);
+  print("EXPECTED-USER-FAULT ");
+  print_word(child, 10); print(write ? " w " : " r ");
+  print_word(address, 16); print("\n");
+}
 static void fault(word address, int write)
 {
   long child = fork_child();
@@ -207,7 +231,7 @@ static void fault(word address, int write)
     else { unsigned char value = *byte; asm volatile("" : : "r"(value) : "memory"); }
     quit(99); // A successful access is a test failure, not a successful child.
   }
-  CHECK(wait_status(child) == 11); // Real SIGSEGV; assertion exits cannot satisfy it.
+  checked_fault(child, address, write);
   unchanged();
 }
 static void stack_bounds(word initial_sp)
@@ -368,9 +392,10 @@ void __attribute__((noreturn)) rlimit_entry(word *initial)
       CHECK(limit(0,3,0,(word)&actual)==0 && actual.cur==100*1024 && actual.max==actual.cur);
       volatile unsigned char *low=(void *)(stack_top-actual.cur);
       unsigned char saved=*low;*low=saved^0x5a;CHECK(*low==(unsigned char)(saved^0x5a));*low=saved;
+      word guard = stack_top - actual.cur - 1;
       long child=fork_child();
-      if(!child){*(volatile unsigned char *)(stack_top-actual.cur-1)=7;quit(99);}
-      CHECK(wait_status(child)==11);quit(0);
+      if(!child){*(volatile unsigned char *)guard=7;quit(99);}
+      checked_fault(child, guard, 1);quit(0);
     }
     if (equal(argv[1], "after-nofile-exec")) {
       nofile_query(42, 42); quit(0);
