@@ -1,5 +1,13 @@
 #include "ext4_ro.h"
 
+#if __STDC_HOSTED__
+#include <string.h>
+#else
+#include "types.h"
+#include "arch.h"
+#include "defs.h"
+#endif
+
 #define BLOCK_SIZE 4096U
 #define EXTENTS_FLAG 0x80000U
 #define INODE_TYPE_MASK 0xf000U
@@ -337,13 +345,39 @@ read_extent_bytes(const struct ext4_ro_volume *v, const struct ext4_ro_inode *in
     int rc = map_extent(v, inode, (unsigned int)logical, block, &physical);
     if (rc) return rc;
     if (physical && (rc = read_block(v, physical, block)) != 0) return rc;
-    for (unsigned int i = 0; i < n; i++)
-      out[i] = physical ? block[inside + i] : 0;
+    if (physical)
+      memmove(out, block + inside, n);
+    else
+      memset(out, 0, n);
     out += n;
     offset += n;
     length -= n;
     *actual += n;
   }
+  return 0;
+}
+
+int
+ext4_ro_data_block(const struct ext4_ro_volume *v, const struct ext4_ro_inode *inode,
+                   unsigned long long offset, void *scratch,
+                   unsigned long long *disk_offset)
+{
+  unsigned int actual;
+  int rc = read_arguments(v, inode, 0, 0, scratch, &actual);
+  if (rc) return rc;
+  if ((inode->mode & INODE_TYPE_MASK) != INODE_REGULAR ||
+      !(inode->flags & EXTENTS_FLAG))
+    return EXT4_RO_UNSUPPORTED;
+  if (offset % BLOCK_SIZE || offset > inode->size ||
+      BLOCK_SIZE > inode->size - offset)
+    return 1;
+  unsigned long long logical = offset / BLOCK_SIZE, physical;
+  if (logical > 0xffffffffULL)
+    return EXT4_RO_UNSUPPORTED;
+  rc = map_extent(v, inode, (unsigned int)logical, scratch, &physical);
+  if (rc) return rc;
+  if (!physical) return 1;
+  *disk_offset = physical * BLOCK_SIZE;
   return 0;
 }
 

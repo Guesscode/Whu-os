@@ -2,7 +2,9 @@
 
 > 2026-11-24：NET1公共网络接线完成规定验收，400项源的完整平台libctest为800/868；8个原socket身份新增通过，原身份和评分断言零回退。NET2原iperf仍保留启动竞态，见[网络计划](../plans/loopback-network-public-integration.md)。
 
-维护日期：2026-11-29（Asia/Shanghai）。最新本地组合候选的默认八套件已在双架构自然关机。
+维护日期：2026-11-30（Asia/Shanghai）。GitLab 十一套件的线上中止和本地联合复验见
+[线上回执](#gitlab-eleven-online-20261130)与[恢复候选](#gitlab-eleven-recovery-20261130)。
+2026-11-28 本地组合候选的默认八套件已在双架构自然关机。
 与只读缓存基线相比，1436 个原身份和 1544 条参考评分断言逐项无变化。[完整记录](#integrated-eight-20261128)
 此前 UTF-8 候选使 libctest 从 800/868 提高到 809/868，RV glibc 新增 4 项，LA glibc 新增 5 项。八套件线上回执待测。
 团队已确认线上 libctest 只计 RV musl 和 LA musl，本地各通过 217/217。RV glibc 和 LA glibc
@@ -1756,7 +1758,300 @@ S默认原生已重新通过，未延长官方libctest的5秒预算。完整LA�
 实际PC停在NX页，沿用已有PNX限制，不计S的完整NX通过；本轮LA使用现有mapping范围。
 历史mapping初跑遗漏官方盘导致资源缺失，补挂只读盘后通过；S原生也挂只读官方盘重新通过。
 
+## GitLab 十一套件试测候选（2026-11-30）
+
+GitLab `whu-os` 的提交入口按 basic、BusyBox、Lua、libctest、libcbench、iozone、iperf、
+netperf、LTP、lmbench、cyclictest 执行。LTP 沿用已审核的 169 条官方盘命令。两种 libc
+均保留原工作负载，libctest 的 glibc 组仍按既有线上规则处理。
+[构建与运行契约](platform-submission.md#自动执行)
+
+独立 LTP 复核中，两架构、两种 libc 均记录 169 个退出状态。原 `linkat02` 的超容量
+预分配请求返回 ENOSPC，保留用例失败并继续后续命令。两组 glibc 的 `write01`
+仍有原时限超时。正式套件接力由 LTP 独占、回收 p3 后再交给 lmbench。
+
+独立 cyclictest 双架构的启动器均完成回收，底盘散列一致。LA musl 的原程序仍在库内
+调度参数查询失败。RV musl 有压力的 8 线程场景在整组时限内未完成，回收后继续运行 glibc。
+双架构 glibc 均有四场原采样，原压力程序未给出 `Time:`，由启动器补充回收，严格验收保留失败。
+证据在 `logs/run/online-cyclictest-20261130/integrated-target-aiY3qumF/`。
+
+首个公开试测提交 `15d07f1` 的 LA 原生 p1 初始空闲 58 块。glibc BusyBox 递归读取原盘目录时，
+可写层目录材料化耗尽 p1，Lua 和 libctest 随后因 ENOSPC 提前结束。`1ff97b2` 仅省去提交盘内原生
+用户程序的 DWARF 段。RV 与 LA 的初始空闲分别为 1146、938 块；两架构各 59 个用户 ELF 的入口、
+ABI 和实际装载段一致。四个 BusyBox 组的 55 条盘内命令及补充语义均通过，LA 越过原中止位置。
+初次与增量构建的四产物散列一致。失败原日志和复验分别在 `logs/run/submission-docker-2pg1voib/`
+和 `logs/run/submission-docker-j5fr11hi/`。
+
+GitLab `whu-os` 已核对为 `1ff97b2`。该提交的 443 个归档构建输入与 Git 对象逐字节一致。
+修正版联合轮两架构均完成前八套件及两组 LTP，LTP 四组共 676 个退出，公开评分器重放
+1407 原始分。两台均进入 lmbench 后 Docker Desktop 停止，未取得本轮 lmbench、cyclictest
+或整机自然关机判定。恢复原容器后导出了中断前的原串口。源码与产物散列及重放结果在
+`logs/run/full-verified-siNmWqVa/`。
+
+同提交的第二次本地联合轮完成录制。LA 在 3981.165 秒关机，22 个分组闭合，两组 lmbench
+均有 24 条输出和 36 个字段。RV 在 5668.001 秒关机，超过 4200 秒本地窗口，musl lmbench
+有 23 条输出和 28 个字段，glibc 为 24 条和 36 个字段。RV musl cyclictest 的原压力 P8
+触发外层看门狗，glibc cyclictest 未启动。原八套件的 1436 个结果身份和判定与先前归档一致。
+LTP 四组各 169 个退出，公开重放为 336／340／356／336，共 1368 原始分。
+完整本地记录在 `logs/run/submission-docker-l7f8m7t9/`。
+
 ## 最新线上回执
+
+<a id="gitlab-eleven-online-20261130"></a>
+
+### 2026-11-30 GitLab 十一套件入口试测
+
+11 月 30 日 12:07 下载的两架构串口均完成前八套件的 16 个分组，随后在 musl LTP 内中止，
+记录 `runner exit=2; powering off`。远端 `whu-os` 在核对时指向 `1ff97b2`。
+下载材料缺少平台构建提交、产物散列及 QEMU 版本。公开评分器 `d1bb3a3c` 与原计分表逐项核对，
+原输入、SHA-256 和重放结果在 `logs/run/gitlab-online-20261130-nbh966cs/`。
+
+| LTP 原始分 | RV musl | RV glibc | LA musl | LA glibc | 合计 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 11 月 28 日独立 LTP 候选线上 | 401 | 391 | 407 | 347 | 1546 |
+| 本次版本的最终本地联合轮 | 336 | 340 | 356 | 336 | 1368 |
+| 11 月 30 日线上 | 313 | 0 | 82 | 0 | 395 |
+
+本次两组 musl 均缺 LTP 结束标记。公开分派器在日志结束时结算当前组，保留已经输出原生
+`Summary: passed` 和用例结束行的得分。RV 启动 151 条，取得 150 个退出状态。
+此前 `open04` 与 `times03` 超时后已回收。最后 `umask01` 在 8 秒用例时限和 2 秒回收期限后
+未能确认后代闭合。与本地最终联合轮相比，150 条已结束用例的分数一致，后续未运行项合计少 23 分。
+
+LA 记录全部 169 个退出状态。前 28 条进入用例，`execve01` 至 `writev07` 连续 141 条返回
+127，合计比本地少 274 分，其中 `getpid01` 少 100 分。最后辅助 p3 报 `/tmp cleanup failed`。
+启动器在 `execve` 返回时用 127 退出，串口缺少原始 errno。清理日志也合并了删除、目录核验及卸载错误，
+因此具体出错环节待取证。此前 LA 的 p1 空间故障日志本轮未出现，两组 BusyBox 各 54 线上分。
+
+两架构的 glibc LTP、lmbench 和 cyclictest 均未启动。LTP 原始 395 分按平台公式折算为
+66.0497609583 分，其他套件合计 1333.4732989569 分，重算总分 1399.5230599151。
+历史 LTP 线上 1546 原始分折算为 229.2740735001 分。本轮 iperf 24 场均有实际输出，
+总分 16。8 场单路 TCP 的接收速率为 314–354 Kbit/s，超出公开评分器接受的输出单位范围。
+两组 musl libctest 仍各为 217 分，glibc libctest 沿用原线上范围。
+
+<a id="gitlab-eleven-recovery-20261130"></a>
+
+### 2026-11-30 十一套件恢复候选
+
+以 `1ff97b2201838bb3f5251dc9e365b01b81e12e9f` 为基线。以下专项复用
+`zhouzhouyi/os-contest:20260510`，镜像 ID 为
+`sha256:85dec949df7cef41fd03d30c6ad69f952204540e18d2c62bced9d2e262fef12d`，
+使用 QEMU 9.2.1、原盘原 ELF 与独立写盘快照。每个收据目录分别记录源码、
+实际 QEMU 命令、产物散列和原串口。
+
+- **LTP。** 保留原 169 条命令及各用例时限，额外回收使用组内预留。启动器记录
+  `execve` 的原始 errno，并由受监督的子进程清理本组私有目录。专项四组均记录
+  169 个退出状态且启动器退出 0。RV `umask01` 与 LA musl `execve01` 退出 0，
+  四组均无连续 127。glibc 的 RV `times03`、RV 和 LA `write01` 仍超时，均完成回收。
+  两台分别在 118.737、114.119 秒自然关机。p3 快照均通过 `e2fsck -fn`，只保留
+  `lost+found`，分配为 11 个 inode 和 2057 个块。公开评分器重放 RV musl/glibc
+  为 350／341，LA 为 356／348，合计 1395 原始分。线上 LA 连续 127 未在专项复现，
+  旧串口缺少 errno，历史内核故障点待取证。收据为
+  `logs/run/ltp-recovery-target-UQkAcnOy/`。
+- **网络。** 同源双架构 A/B 只提高 IPv4 TCP 的默认缓冲区。两臂各 24 场 iperf 和
+  20 场 netperf 均有原输出、退出与回收。八个单路 TCP 接收速率从 285–344 Kbit/s
+  提升至 4.77–5.50 Mbit/s，公开评分器本地重放由 20 升至 24，八个字段均有正分。
+  最新线上试测的 16 分是独立回执。收据为 `logs/run/loopback-window-mHlbBMFo/`。
+- **lmbench 管道专项。** 两轮交替执行 RV musl 盘内原
+  `lat_ctx -P 1 -s 32 2 4 8 16 24 32 64 96`，管道等待计数是两臂的唯一内核差分。
+  四台均有 8 档正计时、原退出及回收，盘散列一致。对照／候选的 64 进程档
+  分别为 81.07／53.46、84.84／52.97 μs，整机用时分别为 148.647／147.581、
+  142.176／148.209 秒。旧联合轮的缺档未在独立基线复现。
+  原始命令与数据在 `logs/run/pipe-latctx-pair-7yZchgS2/`。
+- **cyclictest。** 双架构专项的四组原脚本均退出，清理成功，两台分别在
+  113.290、42.754 秒自然关机。RV musl、RV glibc、LA glibc 四场均有有效采样。
+  RV musl 的 hackbench 达到 400 个 worker，原 `Time: 77.943` 在脚本组结束后、
+  启动器确认后代闭合前输出。宿主验收器按此边界识别唯一原计时。两组 glibc 分别
+  完成 160、360 个 worker 时收到原 SIGINT，缺原 `Time:`，启动器随后回收残留。
+  LA musl 的四场仍在库内调度查询退出，沿用[同 ELF 参考证据](#cyclictest-la-musl-reference)。
+  公开评分器本地重放四组合分别为 6.212854、6.075853、0、6.271092 分。收据为
+  `logs/run/cyclic-combined-cmJGppnL/`，严格结果见 `cyclictest-strict-replay.json`。
+
+修订过期宿主样例后，basic、BusyBox、iozone、libctest、lmbench、Lua 和提交检查
+共 178 项通过。实际 sleeplock 源码的宿主模型通过普通及 ASan/UBSan 两种构建，各
+完成 8000 次并发获取，所有持有计数归零。清理函数宿主专项使用真实目录
+系统调用，覆盖多批目录项、外链目标保留、额外根目录项、替换目录拒绝及 127 字节
+路径，记录为 `logs/run/host-ltp-cleanup-K2taIlXt/`。
+
+十一套件完整复验使用
+`WHU_SUBMISSION_JOBS=auto WHU_SUBMISSION_LMBENCH=1 bash scripts/boot/docker-submission.sh "$RV_IMG" "$LA_IMG"`。
+构建归档共 443 个文件，SHA-256 为
+`365c4ac93196605708ce7979ac203f6e6fccbc12a80dae0114bccfac6b025384`。
+两架构均完成新建和增量构建，四个产物前后散列相同。以两个单核 1 GiB 客体并行，
+12:53 开始复验。收据为 `logs/run/submission-docker-23aou9sx/`，驱动与 p3 观测在
+`logs/run/integrated-recovery-I1ZYSISi/`。此轮冻结后补入的 cyclictest 宿主验收修正
+以原串口单独重放。两架构均自然关机，QEMU 退出 0。RV 用时 2809.266 秒，LA
+3249.424 秒，均低于 4200 秒。两架构各闭合 22 组，1436 个旧结果身份及判定均保持。
+辅助 p3 关机后只保留 `lost+found`，各有 30711 个空闲块和 32757 个空闲 inode，
+两张官方盘快照的写入范围为 0 字节，底盘散列前后一致。旧源码归档的严格驱动
+因既有 libctest、iozone 限制及下文 lmbench、cyclictest 缺口退出 1。
+
+本轮客体串口已完成双架构前八套件及四组 LTP，每组各记录 169 个退出状态，
+启动器均退出 0，随后交接 lmbench。RV `umask01` 及 LA musl `execve01` 退出 0，
+四组均未发生启动器返回 127。公开评分器按原串口重放 RV 为 350／353、LA 为
+356／348，合计 1407 原始分。前四套件的 1544 条旧参考评分断言逐项保持。
+两架构 musl lmbench 均完成 `lat_ctx` 八档输出、后代闭合及清理。RV 64 进程档
+为 146.24 μs，旧联合轮缺此计时。阶段性原串口和对照报告在联合轮的驱动收据内。
+
+另对照 `cbbec0a` 的源码和原失败日志。当前分支在 p3 的 `utimensat` 返回
+EOPNOTSUPP，四组合中的九个用例受影响。
+分支同时缺失 `/proc/<pid>/status`、`getpgid` 及 `getsid`。针对这三组接口的
+修复已在本地候选接入，完整修复源码归档为
+`dff9f529cc4bb9d2b0d215ef7b227cd5c6cd6cbc31705e9d8951f9def908732a`。
+同一来源的私有快照已完成四组 169 条原调用。两份辅助盘的 fsck 和回收通过。
+RV、LA 的 proc 原生断言、p3 时间戳和原 ext4 接口检查均退出 0。两台分别在
+150.659、167.532 秒内自然关机。两组 glibc 中既有的 `write01` 仍按原时限
+超时且成功回收。收据为 `logs/run/ltp-compat-recovery-6QilNMA5/run-WlqiMjuX/`。
+
+以 `cbbec0a` 的准确内核及原启动器复跑独立 LTP，四组同收据为
+401／405／408／401，合计 1615。两台在 270.317、248.322 秒自然关机。
+与本轮联合版 1407 逐项比较，p3 时间戳缺失对应少 146 分，进程组及会话查询
+缺失对应少 40 分，进程 status 缺失对应少 20 分。另两分来自单核 `getcwd04`
+的历史混合判定，新版按原用例要求报告 TCONF。历史 1604 本地结果及 1546
+线上回执仍单列。对照收据为 `logs/run/ltp-history-PicX0H2r/cbbec0a-vs-integrated.json`。
+
+恢复三个接口后的专项按公开评分器重放为 RV 402／405、LA 408／400，合计
+1615，对首轮联合的 1407 增加 208 分。对历史同批 1615 逐项比较，仅 RV
+两组 `link05` 各多一分、glibc 两组单核 `getcwd04` 各少一分。四组
+原 `chmod01`、`link05` 均实际退出 0。差异报告在
+`logs/run/ltp-compat-recovery-6QilNMA5/{score-delta,historical-delta}.json`。
+
+四组原 `lat_ctx` 均输出 8 档，两架构的全部 20 场 netperf 均有正分，iperf 本地
+公开重放 24 分。四组公开 lmbench 各有 36 个计分字段。本轮试验省略部分已处理
+访问故障的串口诊断，四组原 `lat_sig prot` 均缺 `Protection fault:`。该工具将
+故障时间扣除信号处理参考时间，差值非正时省略输出。公开评分器没有该字段，
+本地原工作量验收仍要求原计时。已撤回日志试验，保留历史故障诊断并安排原 ELF 对照。
+按四组合的原第十条 `./lmbench_all lat_sig -P 1 prot lat_sig` 独立对照，
+静默臂的四组均省略该行，历史诊断臂四组均恢复。RV 为 306.6365／276.6558 μs，
+LA 为 248.6211／245.2715 μs，计时含串口诊断开销。所有客体原脚本退出、
+后代闭合和 p3 清理通过。RV 墙钟从 156.131 到 161.179 秒，LA 从
+156.128 到 158.397 秒。收据为 `logs/run/lmbench-protection-signal-ZIymaTPs/`。
+
+cyclictest 的 RV musl 严格重放通过。两组 glibc 四场均有有效采样，因原 hackbench
+未完成全部 worker 启动而缺 `Time:`，启动器回收了残留。LA musl 仍是盘内 libc
+调度查询限制。公开评分器本地重放 RV 为 6.461678／5.937003，LA 为 0／5.675421。
+另对候选的早期 FIFO 抢占与剩余普通任务时间片做了隔离对照。RV glibc 完成的
+worker 从 120 增至 160，LA glibc 两臂均为 160，两组仍缺原 `Time:`。
+对照 RV 的关机证据受该专项的宿主观察期限截断。该调度改动仍在独立实验中，
+收据为 `logs/run/cyclic-fifo-ab-UHQ2P01S/pair-report.json`。
+
+受控设备读错复用本轮的两个精确内核产物，使用独立辅助盘及 QEMU blkdebug。
+两架构分别确认首扇区和后续跨块读取返回 EIO，失败 exec 保留旧程序并释放候选引用。
+原接口检查、自然关机和盘面恢复通过，证据在 `logs/run/p3-exact-eio-RuI5ygKL/`。
+同一整机快照的双架构单核、四核原生 `linux_vm`、`usertests -q` 均通过。
+另 12 个 futex、线程 VM、SysV 共享内存专项均通过。旧原生驱动漏挂官方盘、
+未识别 p3 两个预期 SIGBUS，并在原 RV 保护用例的 60 秒宿主观察限结束。
+原子用例和回收断言保持，独立观察确认 RV 保护单核、四核通过，且四组
+p3 原接口均退出 0。记录在 `logs/run/stage3-integrated-llUouNEk/` 与
+`logs/run/stage3-abi-followup-9WvUXUo8/`。
+
+使用最终修复归档补挂匹配官方只读盘后，双架构单核、四核的
+`linux_filetest` 均通过真实跨后端断言。LA 单核、四核的
+`linux_protect mapping` 通过官方 libm、EOF 保护、映射生命周期等原检查。
+收据分别为 `logs/run/stage3-native-file-5LeOt2Zs/` 和
+`logs/run/stage3-la-protect-Tpa0P01n/`。
+
+同一归档再补双架构单核、四核的 `linux_vm`、`usertests -q`、futex、线程 VM、SysV 共享内存
+和 p3 原接口，以及 RV 单核、四核的完整 `linux_protect`。这 26 次原生执行均通过。
+复用同一 Docker 验证容器和 QEMU 9.2.1，两架构各用独立盘写快照，每架构按原顺序运行。
+收据为 `logs/run/stage3-exact-native-AA7U6n5e/verified.json`，同目录保留实际命令和逐例串口。
+
+UnixBench 用该整机快照按原顺序串行验证。RV、LA 分别在 1025.088、1021.639 秒
+自然关机，108 条原调用均退出 0 且完成后代回收。36 条 `fstime` 实际读回
+172032000 字节，四组均释放 p3。RV 有 48/54、LA 有 49/54 通过严格核验。
+剩余 11 个 shell 情形的客体抽样未覆盖全部短暂文件。最终源码的原 shell 专项
+沿用 QEMU 旁路逐 worker 取证，12 条原调用均取得正 COUNT、真实预期退出、
+逐 worker 内容和回收证据。核对 1251 个 worker、5004 份文件和 54434763 字节，
+两份 p3 均通过离线审计。专项收据为
+`logs/run/stage3-unixbench-shell-mCfr3XyJ/full-passive-shell/validated.json`。串行整轮收据在
+`logs/run/stage3-integrated-llUouNEk/stage3-unixbench-ha6qr6Pq/verification.json`。
+
+#### 最终十一套件本地结果
+
+最终联合复验归档的 443 个构建文件逐字节匹配完整修复归档。实际启动归档
+SHA-256 为 `42c2fb340bd7a464727986060a6cbef372f9d6769e2c6611e7093d21166e9f1a`。
+新建和增量构建的四份产物散列一致。两架构各按顺序闭合 22 个分组后自然关机，QEMU
+均退出 0。RV 用时 4067.725 秒，LA 为 3620.472 秒，均在每架构 4200 秒本地窗口内。
+前八套件的 1436 个结果身份及 1544 条参考评分断言逐项一致。两组线上范围内的
+musl libctest 各通过 217/217，四组 BusyBox 的原 55 条命令均完成。
+两份 p3 盘面通过 `e2fsck -fn`，关机后各有 30711 个空闲块、32757 个空闲 inode，
+根目录保留 `lost+found`。两张官方盘的快照写入均为 0 字节，底盘散列一致。
+整机收据为 `logs/run/submission-docker-y8uz8arx/`，构建输入与盘面核验在
+`logs/run/final-submission-recovery-dzXV6cqG/`。
+
+复用整机的两个精确内核和各自的私有 p3，在文件首扇区及后续跨块读中注入设备错误。
+两架构均记录实际 VirtIO 读结果 `-5`、设备状态 `1`。失败 exec 保留旧程序并释放候选
+引用，原 ext4 接口、预期 SIGBUS、p3 离线核验和自然关机均通过。输入与实际读错收据在
+`logs/run/p3-exact-eio-final-NG4JjNgv/`。
+
+最终联合轮的四组 LTP 各记录 169 个退出，启动器均退出 0，未出现 127。
+公开评分器本地重放 RV 为 402／405、LA 为 396／400，合计 1603 原始分。
+比接口专项少的 12 分均来自 LA musl `times03`，它输出了全部 12 条原 TPASS，
+在测试框架输出汇总前触及 8 秒用例时限，随后完成回收。两组 glibc `write01`
+在 12 秒内未完成原文件负载，均已回收。原 ELF 按 `BUFSIZ` 到 1 字节逐次写入，
+glibc 每组 8192 次、33558528 字节，musl 每组 1024 次、524800 字节。
+原串口与重放在 `logs/run/final-submission-recovery-dzXV6cqG/live-ltp-replay.json`。
+
+`write01` 另做双架构单变量对照。候选以 inode 查询取得文件长度，省去写入前读取首数据
+扇区。四个对照臂均使用原 glibc ELF、参数和 12 秒期限，实际退出 137 并完成回收。
+两臂的追加别名、截断、空洞读回、`fsync` 和实际 VirtIO 写 EIO 后重试均通过。该改动保留在
+独立实验，整机结果继续绑定冻结快照。收据为 `logs/run/p3-write-size-phases-yXDYwSLg/`。
+
+| 公开评分器本地重放 | RV musl | RV glibc | LA musl | LA glibc | 合计 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LTP 原始分 | 402 | 405 | 396 | 400 | 1603 |
+| iperf | 6 | 6 | 6 | 6 | 24 |
+| lmbench | 40.431637 | 40.217838 | 41.558117 | 41.245932 | 163.453523 |
+| cyclictest | 5.228835 | 5.266889 | 0 | 4.523866 | 15.019591 |
+
+四组 netperf 的 20 场原输出均有正分，合计 25.543964 分。四组 lmbench 均通过 24 条原
+输出、36 个计分字段、八档 `lat_ctx` 及退出和回收核验。原 `Protection fault:` 计时
+依次为 307.9606、330.6547、276.8735、278.2957 μs，含原故障诊断开销。
+
+RV musl 的原 hackbench 启动并回收 400 个 worker，输出 `Time: 82.778`。有压力的八线程
+场景中第 1 号线程的实际采样数为 0，严格验收失败。RV、LA 的 glibc 均有四场有效采样。
+原 SIGINT 到达时，hackbench 按已完成的 40-worker 小组累计报告 80、40 个 worker，
+未到达 400 个 worker 全员就绪后的计时点。启动器回收了剩余任务。
+LA musl 仍在官方 libc 调度参数查询处退出，沿用[同 ELF 参考证据](#cyclictest-la-musl-reference)。
+四组均完成 p3 清理，无组级看门狗超时。整机严格验证因 cyclictest、既有 iozone 向量模式
+限制及本地 glibc libctest 判定退出 1。该候选仍待取得 GitLab 线上回执。
+
+该快照的 18 次独占冷启动在 28 个优先性能格中达到 F7LY 底线 27 格，达到同架构
+Linux 延迟目标 3 格。四份独立构建的内核与提交产物装载段一致。[固定参照三轮对照](../plans/linux-candidate-performance-roadmap.md#固定-f7ly-和-linux-三轮对照)
+
+#### 单核 sysinfo 纳入后的联合复验
+
+单核 `sysinfo` 扫描范围改动另经双架构 A/B 和原生 1/4 CPU `linux_systemtest` 验证后纳入。
+443 个构建文件只有 `kernel/proc.c` 变化。源码归档为
+`a922a21452f0573b8666b7006006d17fade09cf37d792d82ce8c6dae4f2921ff`，实际启动归档为
+`a1db1ef4b677941e2dddf994950b98156aba3e5c6ad05af093f53d5f1950dc44`。178 项宿主检查全通过。
+收据为 `logs/run/submission-sysinfo-final-idk7D0Tn/`。
+
+联合 LTP 四组均记录 169 个实际退出，启动器全部退出 0，未出现 127 或清理错误。
+RV musl／glibc 重放为 402／405，LA 为 408／400，合计 1615 原始分。LA musl `times03`
+本轮在原 8 秒内输出 12 条 TPASS 和计分汇总。两组 glibc `write01` 仍超时并完成回收。
+与 `dff9f529…` 的结果逐项对照，676 个身份中 675 项的原退出、超时和重放判定相同。
+差异收据为 `logs/run/submission-sysinfo-final-idk7D0Tn/ltp-vs-previous.json`。
+
+四个新建和增量构建产物逐字节一致。两台客体分别在 QEMU 驱动计时 2393.011 秒和
+2669.505 秒闭合 22 组，自然关机且退出 0。旧八套件的 1436 个结果身份与 1544 条参考
+计分断言一致。两份 p3 通过 `e2fsck -fn` 并恢复原空闲数及根目录，官方盘快照写入 0 字节。
+宿主在运行期间出现墙钟跳变，验收使用驱动记录的单调时钟区间。完整串口和产物在
+`logs/run/submission-docker-m98z9su8/`，逐项核验为上述复验收据的 `validation.json`。
+
+iperf 24/24 正分，重放 24 分，netperf 20/20 正分，重放 26.969131 分。四组 lmbench 各取得
+24 条原输出、36 个评分字段、八档 `lat_ctx` 和正的保护故障计时，重放合计 168.677396 分。
+cyclictest 在 RV 两组和 LA glibc 重放有正分，合计 13.262814 分，四组均完成 p3 清理。
+RV musl 的原 400-worker hackbench 输出 `Time: 21.804`，八线程压力场景的实际采样数为
+1／0／0／0／0／0／0／0。两组 glibc 有四场有效采样，原 hackbench 全员就绪前收到 SIGINT。
+LA musl 仍在原 libc 调度查询退出。严格驱动记录这些缺口、原 iozone 向量模式与本地
+glibc libctest 判定，退出 1。19:44 远端核对仍为 `1ff97b2`，本次修复待 GitLab 试测。
+
+相同两份精确内核的 p3 受控读错均验证到两个实际 VirtIO EIO，原进程保留、候选引用释放、
+预期 SIGBUS 和盘面恢复均通过。宿主重启发生在 LA 自然关机、盘面证据落盘之后，恢复脚本
+用留存串口、设备 trace 和独立盘核对剩余断言。收据为 `logs/run/p3-exact-eio-sysinfo-yixbq4Hw/`。
+
+同源发布性能复验取得 18 次有效冷启动，F7LY 优先探针 16/16，原 `lat_proc` 12/12。
+相对归档 WHU 原版的 24 个保护格全部通过，同架构 Linux 延迟目标为 4/28。
+最终性能及其产物绑定见[单核 sysinfo 扫描范围复验](../plans/linux-candidate-performance-roadmap.md#单核-sysinfo-扫描范围复验)。
 
 <a id="ltp-online-20261128"></a>
 
@@ -1947,8 +2242,36 @@ LA 两个单核只读格的 P95 在该快照仍高于 F7LY。后续批量继承�
 此后开发轮复用冻结 F7LY 实测。新入口首次运行只启动一台 LA WHU，216 条探针样本和资源检查通过，
 单核 9 格的中位数和 P95 均低于对应的固定 F7LY 数值。RV 批量继承快照的两次 WHU 客体取到
 432 条探针样本，8 个优先格均低于固定参照。RV 原 `lat_proc` 的一次 WHU 客体六项均低于固定中位数。
+最新批量继承冻结组合另以同源双架构构建各跑一次原 `lat_proc`。两台自然关机，12 项真实等待、
+后代闭合和 p3 恢复通过。固定 F7LY 中位数对照 RV 6/6、LA 5/6 领先，LA musl `fork+execve`
+为 5.199／5.107 ms。堆页 COW 草稿 PR #20 的独立构建通过 RV/LA 单核和四核的 30 条专项
+及 25 项宿主检查。本轮无更新 LTP 成绩，原线上 1546 分沿用对应回执。
+在同一批量继承快照上增加 p3 首扇区复用，双架构单轮 `lat_proc` 12 项均领先固定 F7LY，
+LA 与 RV 的 musl `fork+execve` 分别为 3.572 和 4.539 ms。真实等待、后代闭合、p3 恢复及自然关机通过。
+批量继承快照另做两轮 RV 单核短负载复测，432 条有效样本的 9/9 格汇总中位数和 P95 均领先固定 F7LY，
+含上一轮 P95 落后的 64 KiB 读写两格。
+重基的 32 页批量分裂候选通过 RV 的低内存 OOM 和四核 TLB 确认专项。以同一单核探针跑三臂首轮，
+RV/LA 的 16 MiB 逐页写中位数分别从组合基线的 134.538／104.627 ms 降至 14.227／12.964 ms，
+当轮 WHU 原版为 19.156／17.155 ms。六台客体的总 1296 条样本、逐批回收与自然关机有效。
+RV 同轮稀疏写三臂另取得 648 条样本。候选 16 MiB 稀疏写较组合基线更快，峰值页数相同，
+64 KiB 稀疏写和 16 MiB 只读的单轮 P95 上升，继续保留原样本及复验项。
+RV 单核三轮复测的 1944 条样本均有效，16 MiB 只读的候选／组合基线 P95 为 3.152／2.394 ms，
+上轮 9.141 ms 未重现。LA 稀疏首轮三臂各 216 条有效样本，低内存单核、四核的 19 项专项通过。
+组合候选 `gate-xzBedXgd` 双架构 exec 和 p3 的 8 条实际运行及 25 项宿主检查通过。
+原 `lat_proc` 单轮的 12 格均领先固定 F7LY，两台自然关机且 p3 恢复。
+该快照的 LA 单核和四核探针首轮 18/18 格领先。RV 的四核补测两轮 9/9 格领先，
+4 MiB 只读 P95 为 1.219 ms，含首轮的三次四核样本汇总为 1.580 ms。
+另在独立 512 槽、AF_UNIX `socketpair` 候选运行原 hackbench。四组合均达到 400 个活动 worker，
+原 SIGINT 后等待状态为 0。两台客体自然关机，p3 恢复。正式 cyclictest 运行和线上成绩仍待验收。
+该压力候选在 RV 64 KiB 的 exec、读、写及 LA 64 KiB、4 MiB 只读尚未达到固定 F7LY 单轮参照。
 发布门槛以最终候选的逐格三轮配对判定。
-正式套件和线上结果仍按对应的历史快照记录。
+
+GitLab 开发候选的构建输入固定于 `fb39e52`。QEMU 9.2.1 双架构提交构建、再构建散列及 25 项宿主检查已通过。
+默认轮的前四套件共 1252 个结果身份与既有基线一致，musl libctest 双架构均为 217/217。
+RV、LA 的 glibc libctest 本地结果分别为 187/217、188/217，继续按既定线上范围处理。
+默认轮剩余套件及显式 lmbench 的完整联合验收仍在进行。线上结果沿用各自的历史快照。
+[GitLab 快照及运行记录](../plans/linux-candidate-performance-roadmap.md#gitlab-开发候选快照)
+
 [命令、输入散列与配对状态](../plans/linux-candidate-performance-roadmap.md#2026-11-29-实施记录)
 
 <a id="iperf-window-20261128"></a>

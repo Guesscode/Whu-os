@@ -5,7 +5,8 @@ struct file;
 struct ext4_rw_handle;
 struct ext4_rw_mapping;
 struct ext4_rw_stat {
-  uint64 ino,size,blocks,atime,mtime,ctime;
+  uint64 ino,size,blocks;
+  long atime,mtime,ctime;
   uint mode,nlink,uid,gid,atime_ns,mtime_ns,ctime_ns;
 };
 struct ext4_rw_space { uint64 blocks,free,files,ffree;uint block_size; };
@@ -15,10 +16,12 @@ void ext4_rw_init(void);
 int ext4_rw_metadata(const char *,struct file *);
 // A nonnegative mode changes permissions. -1 selects an ownership update.
 int ext4_rw_setattr(struct file *, int mode, uint uid, uint gid, uint64 now_ns);
+int ext4_rw_set_times(struct file *, const struct ext4_rw_stat *, uint fields);
 int ext4_rw_lookup(const char *,int *,char *);
 int ext4_rw_open_path(const char *,int,uint,struct file *);
 int ext4_rw_mkdir(const char *,uint);
 int ext4_rw_unlink(const char *,int);
+int ext4_rw_link(const char *,const char *);
 int ext4_rw_rename(const char *,const char *,uint);
 int ext4_rw_symlink(const char *,const char *);
 int ext4_rw_readlink(const char *,char *,uint);

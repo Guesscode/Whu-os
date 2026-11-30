@@ -115,7 +115,8 @@ status 与超时错误不得被吞掉。官方盘后端只发送读请求，但�
 ## 8. 用户 ABI、ELF 与构建
 
 生成脚本按架构选择 syscall 指令；ELF machine 严格检查 RV=243、LA=258。
-Linux ELF 获得 argc/argv/envp/auxv、64 KiB 栈和 guard，原生 xv6 仍是一页栈。
+标准 Linux ELF 获得 argc/argv/envp/auxv，默认预留 512 KiB 用户栈并保留 guard。
+栈页按需提交，原生 xv6 仍使用一页栈。[初始栈契约](linux-dynamic-elf.md#初始栈与事务)
 解释器别名只对官方盘的已知路径精确映射。LA libc 的 statx 使用真实 inode/ext4
 元数据并验证 path/fd/flags/error，不代表实现完整 Linux VFS。
 

@@ -211,6 +211,8 @@ int             mappages(pagetable_t, uint64, uint64, uint64, int);
 pagetable_t     uvmcreate(void);
 uint64          uvmalloc(pagetable_t, uint64, uint64, int);
 uint64          uvmdealloc(pagetable_t, uint64, uint64);
+int             uvm_stack_reserve(pagetable_t, uint64, uint64);
+int             uvm_stack_copyout(pagetable_t, uint64, uint64, char *, uint64);
 struct mm_context;
 int             uvmcopy(struct mm_context *, pagetable_t, uint64, int);
 void            uvm_cow_restore(struct mm_context *);

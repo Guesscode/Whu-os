@@ -571,6 +571,7 @@ linux_mmap_fault_signal(struct proc *p,uint64 va,uint access)
   int own=!mm_pt_holding(p->mm);if(own)mm_pt_lock(p->mm);
   struct linux_vma *v=find_vma(p,va);
   int sig=!v?0:!(v->prot&access)?11:file_eof_page(v,PGROUNDDOWN(va))?7:11;
+  if (!v && mm_has_stack_page(p->mm, va)) sig=11;
   if(own)mm_pt_unlock(p->mm);
   return sig;
 }
@@ -1126,6 +1127,7 @@ linux_mprotect(struct proc *p,uint64 start,uint64 len,uint64 prot)
     pte_t *pte=walk(p->mm->root,a,0);
     if(!pte || !(*pte&PTE_V)) {
       struct linux_vma *v=find_vma(p,a);
+      if (pte && pte_is_stack_reservation(*pte)) continue;
       if(!file_eof_page(v,a) && !anonymous_discarded(v) && !p3_shared(v)) {result=-12;break;}
       continue;
     }
@@ -1159,9 +1161,14 @@ linux_mprotect(struct proc *p,uint64 start,uint64 len,uint64 prot)
   int perm=((prot&1)?PTE_R:0)|((prot&2)?PTE_W:0)|((prot&4)?PTE_X:0);
   for(uint64 a=start;a<end;a+=PGSIZE) {
     pte_t *pte=walk(p->mm->root,a,0);
-    if(!pte || !(*pte&PTE_V))continue;
+    if (!pte) continue;
+    if (pte_is_stack_reservation(*pte)) {
+      *pte = PTE_NONE | perm;
+      continue;
+    }
+    if (!(*pte & PTE_V)) continue;
     uint64 entry=pte_reprotect(*pte,perm);
-    if((perm&PTE_W) && mm_has_brk_page(p->mm,a) &&
+    if((perm&PTE_W) && mm_has_cow_page(p->mm,a) &&
        page_refs((void *)pa_to_kva(PTE2PA(entry)))>1)
       entry=pte_as_cow(entry);
     *pte=entry;

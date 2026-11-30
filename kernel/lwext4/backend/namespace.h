@@ -95,6 +95,9 @@ int whu_lwext4_chown_inode(struct whu_lwext4_volume *volume, uint32_t ino,
                            uint32_t uid, uint32_t gid, uint64_t now_ns);
 int whu_lwext4_chmod_inode(struct whu_lwext4_volume *volume, uint32_t ino,
                            uint32_t mode, uint64_t now_ns);
+/* valid selects atime/mtime. A successful change also writes ctime. */
+int whu_lwext4_set_times_inode(struct whu_lwext4_volume *volume, uint32_t ino,
+                               const struct whu_lwext4_stat *times);
 int whu_lwext4_set_times(struct whu_lwext4_volume *volume, const char *path,
                          int64_t atime, uint32_t atime_nsec,
                          int64_t mtime, uint32_t mtime_nsec,

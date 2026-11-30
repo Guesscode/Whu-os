@@ -15,7 +15,7 @@ ifneq ($(SUBMISSION),1)
 $(error SUBMISSION 必须为 0 或 1)
 endif
 endif
-WHU_SUBMISSION_LMBENCH ?= 0
+WHU_SUBMISSION_LMBENCH ?= 1
 ifneq ($(WHU_SUBMISSION_LMBENCH),0)
 ifneq ($(WHU_SUBMISSION_LMBENCH),1)
 $(error WHU_SUBMISSION_LMBENCH 必须为 0 或 1)
@@ -47,6 +47,9 @@ ifeq ($(SUBMISSION_LMBENCH),1)
 UFLAGS += -DSUBMISSION_LMBENCH
 endif
 LDFLAGS := -z max-page-size=4096
+# Submission p1 also supplies writable workspace for the official scripts.
+# DWARF sections in its native executables are never loaded by the guest.
+NATIVE_USER_LDFLAGS := $(LDFLAGS) $(if $(filter 1,$(SUBMISSION)),--strip-debug)
 ifeq ($(PERF_DIAG),1)
 CFLAGS += -DPERF_DIAG
 endif
@@ -86,7 +89,7 @@ submission: build
 # 分离内核/用户配置，诊断开关不改写已有用户镜像。
 $(B)/kernel-config.stamp $(B)/user-config.stamp: config-force
 	@mkdir -p $(@D)
-	@printf '%s\n' '$(CC)' '$(LD)' '$(DYN_LD)' '$(LDFLAGS)' '$(if $(findstring kernel-config,$@),$(CFLAGS) $(ASFLAGS),$(UFLAGS))' > $@.tmp
+	@printf '%s\n' '$(CC)' '$(LD)' '$(DYN_LD)' '$(LDFLAGS)' '$(if $(findstring kernel-config,$@),$(CFLAGS) $(ASFLAGS),$(UFLAGS) $(NATIVE_USER_LDFLAGS))' > $@.tmp
 	@$(CC) -dumpfullversion >> $@.tmp
 	@sha256sum Makefile mk/platform/$(PROFILE).mk >> $@.tmp
 	@cmp -s $@ $@.tmp || mv $@.tmp $@
@@ -118,7 +121,7 @@ $(KERNEL): $(OBJECTS) $(LINKER)
 
 NAMES := cat echo forktest grep init kill ln ls mkdir rm sh stressfs usertests grind wc zombie logstress basic_run basic_prep linux_p0 linux_elf linux_static linux_dyn dynmain dyninterp linux_probe abi_test forphan dorphan sync fp_test bench
 ifeq ($(SUBMISSION),1)
-NAMES += contest linux_lua linux_libctest linux_libcbench linux_iozone linux_netbench
+NAMES += contest linux_lua linux_libctest linux_libcbench linux_iozone linux_netbench linux_ltp linux_cyclictest
 endif
 ifeq ($(SUBMISSION_LMBENCH),1)
 NAMES += linux_lmbench
@@ -136,8 +139,9 @@ NAMES += linux_signaltest linux_filetest linux_clocktest
 # New device/mount/system diagnostics use separate private test disks. The
 # default native image retains all existing regressions and writebig capacity.
 TEST_PROGRAMS ?=
-ifneq ($(filter-out linux_devtest linux_mounttest linux_systemtest linux_sigwaittest linux_itimertest linux_timedwaittest linux_rlimittest linux_cowtest linux_randomtest linux_libctest linux_libcbench linux_lua linux_execerrtest linux_exe linux_exetest linux_pread linux_preadtest linux_threadtest linux_synctest linux_execmat linux_futextest linux_futexex linux_ext4test linux_shmtest linux_iozone linux_iozonecheck linux_socktest linux_netbench linux_lmbench,$(TEST_PROGRAMS)),)
-$(error TEST_PROGRAMS 仅接受 linux_devtest linux_mounttest linux_systemtest linux_sigwaittest linux_itimertest linux_timedwaittest linux_rlimittest linux_cowtest linux_randomtest linux_libctest linux_libcbench linux_lua linux_execerrtest linux_exe linux_exetest linux_pread linux_preadtest linux_threadtest linux_synctest linux_execmat linux_futextest linux_futexex linux_ext4test linux_shmtest linux_iozone linux_iozonecheck linux_socktest linux_netbench linux_lmbench)
+AVAILABLE_TEST_PROGRAMS := linux_devtest linux_mounttest linux_systemtest linux_sigwaittest linux_itimertest linux_timedwaittest linux_rlimittest linux_cowtest linux_randomtest linux_libctest linux_libcbench linux_lua linux_execerrtest linux_exe linux_exetest linux_pread linux_preadtest linux_threadtest linux_synctest linux_execmat linux_futextest linux_futexex linux_ext4test linux_shmtest linux_iozone linux_iozonecheck linux_socktest linux_netbench linux_lmbench linux_ltp linux_cyclictest
+ifneq ($(filter-out $(AVAILABLE_TEST_PROGRAMS),$(TEST_PROGRAMS)),)
+$(error TEST_PROGRAMS 仅接受 $(AVAILABLE_TEST_PROGRAMS))
 endif
 NAMES += $(filter-out $(NAMES),$(TEST_PROGRAMS))
 ifneq ($(filter linux_lmbench,$(NAMES)),)
@@ -188,12 +192,13 @@ locale-runtime-check:
 $(LOCALE_FILE): | locale-runtime-check
 	@test -f $@
 endif
-FS_KEY := $(shell { printf '%s\n' '$(CC)' '$(DYN_LD)' '$(UFLAGS)' '$(LDFLAGS)' '$(NAMES)' '$(UNWIND_KEY)' '$(LOCALE_KEY)'; $(CC) -dumpfullversion; python3 scripts/mkaux.py --tool-id; sha256sum $(USER_INPUTS) $(KERNEL_HEADERS) Makefile README mkfs/mkfs.c scripts/mkaux.py mk/platform/$(PROFILE).mk; } | sha256sum | cut -c1-12)
+LTP_INPUTS := scripts/boot/ltp_runtest.py scripts/boot/ltp-cases.json
+FS_KEY := $(shell { printf '%s\n' '$(CC)' '$(DYN_LD)' '$(UFLAGS)' '$(LDFLAGS)' '$(NAMES)' '$(UNWIND_KEY)' '$(LOCALE_KEY)'; $(CC) -dumpfullversion; python3 scripts/mkaux.py --tool-id; sha256sum $(USER_INPUTS) $(if $(filter linux_ltp,$(NAMES)),$(LTP_INPUTS)) $(KERNEL_HEADERS) Makefile README mkfs/mkfs.c scripts/mkaux.py mk/platform/$(PROFILE).mk; } | sha256sum | cut -c1-12)
 NATIVE_FS_IMAGE := $(B)/native-fs-$(FS_KEY).img
 FS_IMAGE ?= $(B)/fs-$(FS_KEY).img
 # FS_IMAGE 在目标声明前展开；build 依赖在此补入。
 build: $(FS_IMAGE)
-	@printf 'PROFILE=%s\nARCH=%s\nKERNEL=%s\nFS_IMAGE=%s\nNATIVE_FS_IMAGE=%s\nNATIVE_START_LBA=2048\nFAT_START_LBA=6144\nSUBMISSION_LMBENCH=%s\n' '$(PROFILE)' '$(ARCH)' '$(KERNEL)' '$(FS_IMAGE)' '$(NATIVE_FS_IMAGE)' '$(SUBMISSION_LMBENCH)' > $(B)/run.conf.tmp
+	@printf 'PROFILE=%s\nARCH=%s\nKERNEL=%s\nFS_IMAGE=%s\nNATIVE_FS_IMAGE=%s\nNATIVE_START_LBA=2048\nFAT_START_LBA=6144\nSUBMISSION_EXTRA=%s\nSUBMISSION_LMBENCH=%s\n' '$(PROFILE)' '$(ARCH)' '$(KERNEL)' '$(FS_IMAGE)' '$(NATIVE_FS_IMAGE)' '$(SUBMISSION)' '$(SUBMISSION_LMBENCH)' > $(B)/run.conf.tmp
 	@cmp -s $(B)/run.conf $(B)/run.conf.tmp || mv $(B)/run.conf.tmp $(B)/run.conf
 	@rm -f $(B)/run.conf.tmp
 $(B)/user/%.o: user/%.c $(B)/user-config.stamp
@@ -208,16 +213,16 @@ $(B)/user/usys.S: user/usys.pl
 $(B)/user/usys.o: $(B)/user/usys.S $(B)/user-config.stamp
 	$(CC) $(UFLAGS) -c -o $@ $<
 $(B)/user/_%: $(B)/user/%.o $(ULIB) user/user.ld
-	$(LD) $(LDFLAGS) -T user/user.ld -o $@ $< $(ULIB)
+	$(LD) $(NATIVE_USER_LDFLAGS) -T user/user.ld -o $@ $< $(ULIB)
 	perl -0777 -pi -e 'substr($$_,7,2)="\xff\x01"' $@
 $(B)/user/_bench: $(B)/user/bench.o user/user.ld
-	$(LD) $(LDFLAGS) -T user/user.ld -o $@ $<
+	$(LD) $(NATIVE_USER_LDFLAGS) -T user/user.ld -o $@ $<
 	perl -0777 -pi -e 'substr($$_,7,2)="\xff\x02"' $@
 $(B)/user/_fp_test: $(B)/user/fp_test.o $(B)/user/fpstate.o $(ULIB) user/user.ld
-	$(LD) $(LDFLAGS) -T user/user.ld -o $@ $(filter %.o,$^)
+	$(LD) $(NATIVE_USER_LDFLAGS) -T user/user.ld -o $@ $(filter %.o,$^)
 	perl -0777 -pi -e 'substr($$_,7,2)="\xff\x01"' $@
 $(B)/user/_linux_probe: $(B)/user/linux_probe.o $(ULIB) user/user.ld
-	$(LD) $(LDFLAGS) -T user/user.ld -o $@ $< $(ULIB)
+	$(LD) $(NATIVE_USER_LDFLAGS) -T user/user.ld -o $@ $< $(ULIB)
 	perl -0777 -pi -e 'substr($$_,7,2)="\xff\x02"' $@
 $(B)/user/_linux_elf: user/linux_elf.c $(B)/user-config.stamp
 	@mkdir -p $(@D)
@@ -253,10 +258,18 @@ $(B)/user/_linux_filetest: user/linux_filetest.c $(B)/user-config.stamp
 $(B)/user/_linux_clocktest: user/linux_clocktest.c $(B)/user-config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
-$(B)/user/_linux_devtest $(B)/user/_linux_mounttest $(B)/user/_linux_systemtest $(B)/user/_linux_sigwaittest $(B)/user/_linux_itimertest $(B)/user/_linux_timedwaittest $(B)/user/_linux_rlimittest $(B)/user/_linux_cowtest $(B)/user/_linux_randomtest $(B)/user/_linux_libctest $(B)/user/_linux_libcbench $(B)/user/_linux_lua $(B)/user/_linux_execerrtest $(B)/user/_linux_exetest $(B)/user/_linux_preadtest $(B)/user/_linux_threadtest $(B)/user/_linux_synctest $(B)/user/_linux_execmat $(B)/user/_linux_futextest $(B)/user/_linux_futexex $(B)/user/_linux_ext4test $(B)/user/_linux_shmtest $(B)/user/_linux_iozone $(B)/user/_linux_iozonecheck $(B)/user/_linux_socktest $(B)/user/_linux_netbench $(B)/user/_linux_lmbench $(B)/user/_lmbench_hello: $(B)/user/_%: user/%.c $(B)/user-config.stamp
+$(B)/user/_linux_devtest $(B)/user/_linux_mounttest $(B)/user/_linux_systemtest $(B)/user/_linux_sigwaittest $(B)/user/_linux_itimertest $(B)/user/_linux_timedwaittest $(B)/user/_linux_rlimittest $(B)/user/_linux_cowtest $(B)/user/_linux_randomtest $(B)/user/_linux_libctest $(B)/user/_linux_libcbench $(B)/user/_linux_lua $(B)/user/_linux_execerrtest $(B)/user/_linux_exetest $(B)/user/_linux_preadtest $(B)/user/_linux_threadtest $(B)/user/_linux_synctest $(B)/user/_linux_execmat $(B)/user/_linux_futextest $(B)/user/_linux_futexex $(B)/user/_linux_ext4test $(B)/user/_linux_shmtest $(B)/user/_linux_iozone $(B)/user/_linux_iozonecheck $(B)/user/_linux_socktest $(B)/user/_linux_netbench $(B)/user/_linux_lmbench $(B)/user/_lmbench_hello $(B)/user/_linux_cyclictest: $(B)/user/_%: user/%.c $(B)/user-config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
 $(B)/user/_linux_libctest: user/linux_libctest_locale.h
+$(B)/user/ltp_runtest.h: $(LTP_INPUTS)
+	@mkdir -p $(@D)
+	python3 $< > $@.tmp
+	mv $@.tmp $@
+$(B)/user/contest.o: private UFLAGS += -I$(B)/user
+$(B)/user/contest.o: $(B)/user/ltp_runtest.h
+$(B)/user/_linux_ltp: user/linux_ltp.c $(B)/user/ltp_runtest.h $(B)/user-config.stamp
+	$(CC) $(UFLAGS) -I$(B)/user -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
 # Preserve native ABI and LOAD bytes; omit unneeded symbol/debug sections in this
 # new wrapper to retain space for the existing writebig regression.
 $(B)/user/_linux_entry: $(B)/user/linux_entry.o $(ULIB) user/user.ld

@@ -268,6 +268,122 @@ class IozoneSubmission(unittest.TestCase):
             self.assertEqual(submission.suite_scope_errors(data, spans), [])
 
 
+class ExtraSubmission(unittest.TestCase):
+    @staticmethod
+    def body(suite, libc, output, exit_code=0, trailer=''):
+        path = f'/{libc}/{suite}_testcode.sh'
+        return (f'contest: start {path}\n'
+                f'#### OS COMP TEST GROUP START {suite}-{libc} ####\n'
+                f'{output}'
+                f'#### OS COMP TEST GROUP END {suite}-{libc} ####\n'
+                f'{trailer}'
+                f'contest: end {path} exit={exit_code}\n').encode()
+
+    def test_ltp_preserves_native_timeouts_and_requires_actual_exits(self):
+        data = self.body('ltp', 'musl', 'RUN LTP CASE getpid01\nSummary:\npassed 100\n'
+                         'FAIL LTP CASE getpid01 : 0\nRUN LTP CASE times03\n'
+                         'TIMEOUT LTP CASE times03\nFAIL LTP CASE times03 : 137\n')
+        tags = ['getpid01', 'times03']
+        result, body, spans = submission.parse_ltp_body(data, 'musl', tags)
+        self.assertEqual(result['status'], 'completed-unscored')
+        self.assertEqual(result['recorded_exits'], 2)
+        self.assertEqual(result['timeouts'], 1)
+        self.assertEqual(result['cases'][-1]['exit'], 137)
+        self.assertIn(b'Summary:\npassed 100\n', body)
+        self.assertEqual(submission.suite_scope_errors(data, spans), [])
+        self.assertTrue(submission.suite_scope_errors(data + b'RUN LTP CASE orphan\n', spans))
+        pending = data.split(b'FAIL LTP CASE times03 : 137\n')[0]
+        result, _, _ = submission.parse_ltp_body(pending, 'musl', tags)
+        self.assertEqual(result['recorded_exits'], 1)
+        self.assertEqual(result['interrupted'], dict(name='times03', exit=None, timed_out=True))
+        for changed in (data.replace(b'times03 : 137', b'times03 : 999'),
+                        data.replace(b'FAIL LTP CASE times03 : 137\n', b''),
+                        data.replace(b'GROUP END ltp-musl', b'GROUP END ltp-glibc'),
+                        data.replace(b'end /musl/ltp_testcode.sh exit=0', b'timeout /musl/ltp_testcode.sh')):
+            with self.subTest(changed=changed[-120:]):
+                parsed, retained, _ = submission.parse_ltp_body(changed, 'musl', tags)
+                self.assertEqual(parsed['status'], 'incomplete')
+                self.assertIn(b'RUN LTP CASE times03\n', retained)
+
+    @classmethod
+    def cyclic(cls, libc, exit_code=0):
+        lines = []
+        for index, name in enumerate(submission.CYCLICTEST_CASES):
+            if index == 2:
+                lines.append('====== start hackbench ======')
+            lines.append(f'====== cyclictest {name} begin ======')
+            for thread in range(1 if index % 2 == 0 else 8):
+                lines.append(f'T: {thread} ( {100 + thread}) P:99 I:{1000 + thread * 500} '
+                             'C: 27 Min: 90 Act: 100 Avg: 110 Max: 230')
+            lines.append(f'====== cyclictest {name} end: success ======')
+        lines.extend(('Signal 2 caught', 'Time: 2.15', '====== kill hackbench: success ======', ''))
+        trailer = (f'linux-cyclictest: {libc} shell-raw=0 timeout=0 script-drained={1 - exit_code} '
+                   f'recovered={exit_code} cleanup=0\n')
+        return cls.body('cyclictest', libc, '\n'.join(lines), exit_code, trailer)
+
+    def test_cyclictest_keeps_failed_cases_separate_from_cleanup(self):
+        original = self.cyclic('musl')
+        result, _, spans = submission.parse_cyclictest_body(original, 'musl')
+        self.assertEqual(result['errors'], [])
+        self.assertEqual(result['cleanup']['cleanup'], 0)
+        self.assertEqual(submission.suite_scope_errors(original, spans), [])
+        self.assertTrue(submission.suite_scope_errors(original + b'====== start hackbench ======\n', spans))
+        for changed in (self.cyclic('musl', 1),
+                        original.replace(b'cleanup=0', b'cleanup=1'),
+                        original.replace(b'P:99', b'P:0', 1),
+                        original.replace(b'C: 27', b'C: 0', 1),
+                        original.replace(b'Time: 2.15\n', b''),
+                        original.replace(b'NO_STRESS_P1 end: success', b'NO_STRESS_P1 end: fail')):
+            with self.subTest(changed=changed[-155:]):
+                result, _, _ = submission.parse_cyclictest_body(changed, 'musl')
+                self.assertTrue(result['complete_group'])
+                self.assertTrue(result['errors'])
+
+    def test_cyclictest_accepts_late_hackbench_time_before_cleanup(self):
+        original = self.cyclic('musl')
+        timing = b'Time: 2.15\n'
+        lifecycle = b'linux-cyclictest: musl'
+        without_timing = original.replace(timing, b'')
+        late = without_timing.replace(lifecycle, timing + lifecycle)
+        result, _, _ = submission.parse_cyclictest_body(late, 'musl')
+        self.assertEqual(result['status'], 'passed')
+
+        boundary = b'contest: end /musl/cyclictest_testcode.sh'
+        after_cleanup = without_timing.replace(boundary, timing + boundary)
+        duplicated = late.replace(boundary, timing + boundary)
+        for changed in (after_cleanup, duplicated):
+            with self.subTest(changed=changed[-155:]):
+                result, _, _ = submission.parse_cyclictest_body(changed, 'musl')
+                self.assertFalse(result['hackbench_sigint'])
+                self.assertEqual(result['status'], 'failed')
+
+    def test_full_release_order_and_accounted_cyclictest_failure(self):
+        fixture = FullSubmission()
+        fixture.setUp()
+        data, paths = fixture.contract_transcript()
+        before, summary = data.split(b'contest: complete')
+        network = b''.join(self.body(suite, libc, '')
+                           for suite in submission.NETWORK_SUITES for libc in submission.LIBCS)
+        ltp = b''.join(self.body('ltp', libc, '') + f'contest: ltp {libc} ticks=500\n'.encode()
+                       for libc in submission.LIBCS)
+        lm = b''.join(LmbenchSubmission.body(libc) for libc in submission.LIBCS)
+        cyclic = self.cyclic('musl', 1) + self.cyclic('glibc')
+        summary = b'contest: complete' + summary.replace(
+            b' nonzero=0', b' iperf-groups=2 netperf-groups=2 ltp-groups=2 lmbench-groups=2 '
+            b'cyclictest-groups=2 nonzero=1')
+        tail = b'submission: runner exit=1; powering off\n'
+        complete = before + network + ltp + lm + cyclic + summary + tail
+        opts = dict(lmbench=True, network=True, extra=True)
+        self.assertEqual(submission.contest_contract_errors(complete, paths, **opts), [])
+        for changed in (before + network + lm + ltp + cyclic + summary + tail,
+                        complete.replace(b'nonzero=1\n', b'nonzero=0\n'),
+                        complete.replace(b'ticks=500', b'ticks=25001', 1),
+                        complete.replace(b'submission: runner exit=1', b'submission: runner exit=0'),
+                        complete.replace(self.cyclic('glibc'), b'')):
+            with self.subTest(changed=changed[-165:]):
+                self.assertTrue(submission.contest_contract_errors(changed, paths, **opts))
+
+
 class LmbenchSubmission(unittest.TestCase):
     @staticmethod
     def body(libc):

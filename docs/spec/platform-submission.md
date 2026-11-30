@@ -19,6 +19,8 @@
 产物从 `build/submission/<profile>/` 导出；每次复制当前构建结果，不能靠旧同名文件。
 源码无需 `.git` 或其他隐藏目录，不提交预编译二进制。`make build` 继续输出
 `build/<profile>/` 的交互模式，进入 shell，保留已有开发测试入口。
+提交镜像的原生用户 ELF 在链接时省去 DWARF 调试段，为 p1 上的真实测例写入保留数据块。
+原生入口、可装载段及辅助盘分区几何沿用相同构建契约。
 
 安装`linux_libctest`时（包含`make all`）同时从`user/runtime/gcc-unwind/`固定上游源码
 离线构建真实C展开资源，作为独立mkfs输入放入原生p1的`/libgcc_s.so.1`。
@@ -40,8 +42,9 @@
 该资源只提供GCC C展开/personality接口，不宣称完整算术libgcc或C++运行库；来源与许可见
 [固定源码清单](../../user/runtime/gcc-unwind/SOURCE.json)。本轮新资源的最终实测仍查状态表。
 
-包含 `linux_libctest` 的构建还使用规定镜像中的 `localedef`，从随仓库发布的 locale 文本与
-UTF-8 字符映射离线生成标准小端 `C.UTF-8` 归档。构建校验来源及归档内容，将 gzip 包安装到
+包含 `linux_libctest` 的构建使用 `localedef`，从随仓库发布的 locale 文本和 UTF-8 字符映射
+离线生成标准小端 `C.UTF-8` 归档。校验源码后，构建将 emoji 转写规则临时转换成 2.35 和 2.39
+均支持的 Unicode 符号写法，继续校验原定归档散列，再将 gzip 包安装到
 辅助盘 p1 的 `/locale.gz`。提交入口在 glibc 整套运行前创建专用目录，挂载辅助 p3，由盘内
 BusyBox 解包到 RV 的 `/usr/lib/locale/locale-archive` 或 LA 的 `/usr/lib64/locale/locale-archive`。
 已有挂载目录或同名归档会使准备失败。后代关闭后按对象身份清理归档并卸载 p3，再交给后续套件。
@@ -132,8 +135,10 @@ host固定四组合原输入SHA、架构/PT_INTERP，逐行核对8个argv、阶�
 本地每架构4200秒外层窗口保持，原程序与libctest预算不变；服务器总时限仍无数值来源。
 
 init 在 runner 结束后 `sync()` 并调用原生 poweroff：RV 使用 SBI SRST，LA 使用
-QEMU GED，只允许 PID 1。默认依次运行 basic、BusyBox、Lua、libctest、libcbench、iozone、iperf 和 netperf。
-正常完成的汇总为`contest: complete basic=64 busybox-groups=2 lua-groups=2 libctest-groups=2 libcbench-groups=2 iozone-groups=2 iperf-groups=2 netperf-groups=2 nonzero=0`。
+QEMU GED，只允许 PID 1。GitLab `whu-os` 默认依次运行 basic、BusyBox、Lua、libctest、
+libcbench、iozone、iperf、netperf、LTP、lmbench 和 cyclictest，各组先 musl 后 glibc。
+结束汇总记录每个套件的实际组数，默认轮中的 LTP、lmbench 和 cyclictest 分别记录
+`ltp-groups=2 lmbench-groups=2 cyclictest-groups=2`。
 其中nonzero统计launcher/原生子程序退出，不表示全部libctest断言通过：原runtest在Pass
 时也exit1，原top脚本最后echo仍可返回0。host对全部217身份的START/END/Pass/FAIL、
 正文与控制记录严格判断，分别报告harness_status和functional_status；任一真实FAIL
@@ -154,26 +159,48 @@ QEMU GED，只允许 PID 1。默认依次运行 basic、BusyBox、Lua、libctest
 退出码和资源闭合。若启动、运行、清理或记录写入失败，runner 中止后续组，由 init 关机。
 旧候选与新整机状态见[NET4 默认网络入口](../plans/loopback-network-public-integration.md#net4-default-network)。
 
-### lmbench 独立提交候选
+### LTP 提交范围
 
-`make all WHU_SUBMISSION_LMBENCH=1` 生成相同四个导出文件。在辅助盘安装
-`linux_lmbench` 和源码构建的 `lmbench_hello`，在两组 netperf 后串行运行 musl、
-glibc 盘内原脚本。构建在各架构的 `run.conf`
+`linux_ltp` 按官方盘 `runtest/syscalls` 的顺序执行历史独立候选审核过的 169 条原命令。
+构建从源码清单生成启动器的参数和时限表。启动前逐条核对盘上的名称和参数，串口保留
+原 ELF 的断言、实际退出状态及装载失败的 errno。用例沿用原时限，超时后向直系子进程
+及遗留后代发送 SIGKILL。两秒回收期限耗尽时可使用每组共享的六秒回收余量。
+
+每组独占辅助盘 p3，并提供私有 `TMPDIR`。确认后代结束后，启动器的清理子进程核对
+目录设备及 inode，按目录描述符删除本组目录，再核对 p3 根目录并卸载。构建核算所有
+用例时限、回收时间和清理时限，须在 2500 秒组看门狗以内。回收状态无法确认时停止
+后续组，由 init 同步并关机。
+
+### lmbench 提交入口
+
+普通 `make all` 在辅助盘安装 `linux_lmbench` 和源码构建的 `lmbench_hello`，
+在 LTP 后串行运行 musl、glibc 盘内原脚本。独立诊断可用 `WHU_SUBMISSION_LMBENCH=0`
+关闭本组。构建在各架构的 `run.conf`
 写入生效的 `SUBMISSION_LMBENCH`，Docker 验收入口将同一开关传给构建和验收器。
 
 每个 launcher 有 3600 秒客体看门狗，超时或退出非零时停止后续组，由 init 同步并关机。
 每组重新取得 p3 和辅助路径，检查独占卷及清理回执，沿用
 [LM4 运行契约](workload-probes.md#lm4-optional-runner)。
-成功的 runner 汇总在 `netperf-groups=2` 后带有 `lmbench-groups=2`。
+正常 runner 汇总在 `ltp-groups=2` 后带有 `lmbench-groups=2`。
 
 使用相同 Docker/QEMU 配置运行 `WHU_SUBMISSION_LMBENCH=1 bash scripts/boot/docker-submission.sh`。
 验收记录原盘脚本、ELF 和 24 个 argv，逐组核对 24 条负载输出、36 个计分字段、
-外层运行顺序、看门狗 tick、后代闭合和清理。原串口及预期保护故障诊断完整保存。
+外层运行顺序、看门狗 tick、后代闭合和清理。原串口及保护故障诊断完整保存。
 输出覆盖、独立诊断验证的工作量和平台实际得分分别记录。
-`qemu-runtime.json` 记录 QEMU 墙钟时间和退出状态。每架构本地验收仍为 4200 秒，
-候选最多另观察 7200 秒以保存完整证据。超出验收窗口，即使自然关机也返回失败。
+`qemu-runtime.json` 记录 QEMU 墙钟时间和退出状态。每架构本地验收仍为 4200 秒。
+观察上限为基本窗口加已启用套件的组看门狗总量。lmbench 另加 7200 秒，
+LTP 和 cyclictest 合计另加 5450 秒。超出验收窗口后继续保存证据，验收判为失败。
 正式启用的条件见[阶段计划](../plans/lmbench-original-workload.md#lm4-entry-candidate)。
 默认八套件后的双架构本地预算与字段覆盖见[同源码联合轮](official-test-status.md#integrated-lmbench-20261128)。
+GitLab 十一套件恢复候选的预算与字段覆盖见[单核 sysinfo 纳入后的联合复验](official-test-status.md#单核-sysinfo-纳入后的联合复验)。
+
+### cyclictest 提交入口
+
+`linux_cyclictest` 在 lmbench 后执行官方盘原脚本，保留有压力和无压力的 1、8 线程场景、
+原亲和性和实时优先级、hackbench 启动时序和原 SIGINT。启动器独占使用 p3，下一组开始前确认
+进程及盘面回收。脚本退出和实际采样分开核对。需要强制回收时在同一个有界窗口内
+终止并等待脚本和遗留后代，随后核对并清理工作目录。225 秒组看门狗保持，严格验收
+报告实际采样失败和回收情况。回收无法确认时结束本轮并由 init 关机。
 
 ### 提交模式的 syscall 诊断
 

@@ -1,10 +1,10 @@
-// Shared by the libcbench/iozone launchers in a private, serial workload VM.
+// Shared by the launchers in a private, serial workload VM.
 // Caller provides call(), copy(), number(), and kernel/param.h.
 #ifndef WHU_LINUX_RUNNER_LIFECYCLE_H
 #define WHU_LINUX_RUNNER_LIFECYCLE_H
 // A newly opened /proc contains one bounded PID snapshot. Unlike the selected
 // five-case pipe, this does not assume arbitrary tests keep inherited fds open.
-#define PID_SNAPSHOT_CAPACITY 128
+#define PID_SNAPSHOT_CAPACITY NPROC
 static unsigned char proc_entries[4096];
 static int
 process_snapshot(int *pids,int *count)
@@ -52,7 +52,7 @@ process_snapshot(int *pids,int *count)
   return failed?-1:0;
 }
 
-static int
+static inline int
 new_processes_closed(const int *before,int count)
 {
   int proven[PID_SNAPSHOT_CAPACITY],proven_count=0;

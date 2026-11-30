@@ -321,7 +321,7 @@ wake_signal_locked(struct proc *p)
 {
   p->chan = 0;
   if (p->state == SLEEPING)
-    p->state = RUNNABLE;
+    proc_make_runnable_locked(p);
 }
 
 int
@@ -350,7 +350,7 @@ linux_signal_queue_locked(struct proc *p, int sig, int sender, int code, int sta
   if (sig == LINUX_SIGCONT) {
     s->pending &= ~STOP_SIGNALS;
     if (p->state == STOPPED) {
-      p->state = RUNNABLE;
+      proc_make_runnable_locked(p);
       p->chan = 0;
       s->stop_pending = 0;
       s->continued_pending = 1;
@@ -359,7 +359,7 @@ linux_signal_queue_locked(struct proc *p, int sig, int sender, int code, int sta
     s->pending &= ~SIGNAL_BIT(LINUX_SIGCONT);
   }
   if (sig == LINUX_SIGKILL && p->state == STOPPED)
-    p->state = RUNNABLE;
+    proc_make_runnable_locked(p);
   uint64 bit = SIGNAL_BIT(sig);
   // 被屏蔽的信号仍可成为 pending；解除屏蔽时再按当前处置丢弃。
   if (!(s->blocked & bit) && ignored(s, sig))

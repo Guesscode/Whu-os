@@ -26,6 +26,117 @@ struct spinlock pid_lock;
 extern void forkret(void);
 static void freeproc(struct proc *p);
 static uint occupied_slots;
+// The first slot beyond every successfully allocated task.
+static uint task_slot_limit;
+
+// FIFO is introduced for the one-CPU image. The task lock protects each
+// priority, and IRQ masking serializes queue order and selection on that CPU.
+static uint fifo_tasks;
+static struct proc *fifo_members[NPROC];
+static uint64 fifo_order;
+
+static void
+set_fifo_priority_locked(struct proc *p,int priority)
+{
+  if (!p->fifo_priority && priority) {
+    fifo_members[fifo_tasks]=p;
+    __atomic_add_fetch(&fifo_tasks,1,__ATOMIC_RELEASE);
+  } else if (p->fifo_priority && !priority) {
+    uint index=0;
+    while (index<fifo_tasks && fifo_members[index]!=p) index++;
+    if (index==fifo_tasks) panic("FIFO member missing");
+    uint last=__atomic_sub_fetch(&fifo_tasks,1,__ATOMIC_RELEASE);
+    fifo_members[index]=fifo_members[last];
+    fifo_members[last]=0;
+  }
+  if (p->fifo_priority != priority) {
+    p->fifo_priority=priority;
+    p->fifo_order=priority ? ++fifo_order : 0;
+  }
+}
+
+void
+proc_make_runnable_locked(struct proc *p)
+{
+  if (p->fifo_priority)
+    p->fifo_order=++fifo_order;
+  p->state=RUNNABLE;
+}
+
+static struct proc *
+lock_task_by_tid(int tid)
+{
+  if (!tid) {
+    struct proc *p=myproc();
+    acquire(&p->lock);
+    return p;
+  }
+  for (struct proc *p=proc;p<&proc[NPROC];p++) {
+    acquire(&p->lock);
+    if (p->state!=UNUSED && p->state!=USED && p->pid==tid)
+      return p;
+    release(&p->lock);
+  }
+  return 0;
+}
+
+int
+proc_sched_priority(int tid)
+{
+  if (tid<0) return -22;
+  struct proc *p=lock_task_by_tid(tid);
+  if (!p) return -3;
+  int priority=p->fifo_priority;
+  release(&p->lock);
+  return priority;
+}
+
+int
+proc_sched_set_priority(int tid,int priority)
+{
+  if (tid<0) return -22;
+  if (priority && boot_info.cpu_count!=1) return -95;
+  struct proc *p=lock_task_by_tid(tid);
+  if (!p) return -3;
+  set_fifo_priority_locked(p,priority);
+  release(&p->lock);
+  return 0;
+}
+
+static struct proc *
+next_fifo_task(void)
+{
+  if (!__atomic_load_n(&fifo_tasks,__ATOMIC_ACQUIRE)) return 0;
+  struct proc *best=0;
+  int priority=0;
+  uint64 order=0;
+  // FIFO tasks are admitted only in a one-CPU boot. The caller already
+  // masks interrupts, so the live membership and execution states are stable.
+  for (uint i=0;i<fifo_tasks;i++) {
+    struct proc *p=fifo_members[i];
+    if (p->state==RUNNABLE &&
+        (p->fifo_priority>priority || (p->fifo_priority==priority && p->fifo_order<order))) {
+      best=p;priority=p->fifo_priority;order=p->fifo_order;
+    }
+  }
+  return best;
+}
+
+// Return through the existing scheduler after all signal/IRQ locks are gone.
+int
+proc_sched_preempt(void)
+{
+  if (!__atomic_load_n(&fifo_tasks,__ATOMIC_ACQUIRE)) return 0;
+  push_off();
+  struct proc *p=mycpu()->proc;
+  struct proc *next=p && mycpu()->noff==1 ? next_fifo_task() : 0;
+  int ready=next && (next->fifo_priority>p->fifo_priority ||
+    (next->fifo_priority==p->fifo_priority && next->fifo_order<p->fifo_order));
+  pop_off();
+  return ready;
+}
+
+
 // Keep room for a publisher and a task still finishing its off-CPU retirement.
 int proc_slots_pressure(void)
 { return __atomic_load_n(&occupied_slots,__ATOMIC_ACQUIRE)>=NPROC-2; }
@@ -223,6 +334,24 @@ proc_setpgid(int pid, int pgid)
 }
 
 int
+proc_get_group_id(int pid, int session)
+{
+  if (pid < 0) return -3;
+  acquire(&wait_lock);
+  struct proc *task = lock_task_by_tid(pid);
+  int result = -3;
+  if (task) {
+    // A process remains visible until wait reaps it. An exiting non-leader
+    // thread loses its TID once it becomes a zombie.
+    if (task->state != ZOMBIE || task->group->anchor == task)
+      result = session ? task->group->sid : task->group->pgid;
+    release(&task->lock);
+  }
+  release(&wait_lock);
+  return result;
+}
+
+int
 proc_new_session(void)
 {
   struct task_group *g = myproc()->group;
@@ -255,7 +384,7 @@ void proc_group_wake_locked(struct task_group *g)
     acquire(&p->lock);
     if(p->group==g && p->state!=UNUSED && p->state!=USED && p->chan) {
       p->chan=0;
-      if(p->state==SLEEPING)p->state=RUNNABLE;
+      if(p->state==SLEEPING)proc_make_runnable_locked(p);
     }
     release(&p->lock);
   }
@@ -293,7 +422,7 @@ group_exit_request_locked(struct task_group *g,int status,int fatal)
     acquire(&q->lock);
     if(q->group==g && q->state!=UNUSED && q->state!=USED && q->state!=ZOMBIE) {
       q->killed=1;q->chan=0;
-      if(q->state==SLEEPING || q->state==STOPPED)q->state=RUNNABLE;
+      if(q->state==SLEEPING || q->state==STOPPED)proc_make_runnable_locked(q);
     }
     release(&q->lock);
   }
@@ -350,7 +479,7 @@ proc_group_exec_prepare(struct proc *p)
     if(q!=p && q->group==g && q->state!=UNUSED && q->state!=USED && q->state!=ZOMBIE) {
       q->exec_interrupt=1;q->chan=0;
       if(q->state==STOPPED)q->exec_restore_stopped=1;
-      if(q->state==SLEEPING || q->state==STOPPED)q->state=RUNNABLE;
+      if(q->state==SLEEPING || q->state==STOPPED)proc_make_runnable_locked(q);
     }
     release(&q->lock);
   }
@@ -381,7 +510,7 @@ proc_group_exec_abort(struct proc *p)
       if(q->group==g) {
         q->exec_interrupt=0;
         if(q->chan==&g->exec_owner_cookie) {
-          q->chan=0;if(q->state==SLEEPING)q->state=RUNNABLE;
+          q->chan=0;if(q->state==SLEEPING)proc_make_runnable_locked(q);
         }
       }
       release(&q->lock);
@@ -405,7 +534,7 @@ proc_group_exec_commit(struct proc *p)
     if(q!=p && q->group==g && q->state!=UNUSED && q->state!=ZOMBIE) {
       if(!q->exec_parked)panic("exec peer outside safe point");
       q->exec_die=1;q->chan=0;
-      if(q->state==SLEEPING || q->state==STOPPED)q->state=RUNNABLE;
+      if(q->state==SLEEPING || q->state==STOPPED)proc_make_runnable_locked(q);
     }
     release(&q->lock);
   }
@@ -716,6 +845,15 @@ found:
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + KSTACK_PAGES * PGSIZE;
 
+  // Publish the scan limit before this task can become runnable or arm a
+  // wait. Never shrink it, because a higher slot may still be live.
+  uint slot_end = (p - proc) + 1;
+  uint limit = __atomic_load_n(&task_slot_limit, __ATOMIC_RELAXED);
+  while (limit < slot_end &&
+         !__atomic_compare_exchange_n(&task_slot_limit, &limit, slot_end, 0,
+                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+    ;
+
   return p;
 }
 
@@ -766,6 +904,7 @@ freeproc(struct proc *p)
   task_release_context(p);
   if (p->group) group_put(p->group);
   p->group = 0;
+  set_fifo_priority_locked(p,0);
   p->task_cookie = 0;
   p->pid = 0;
   p->name[0] = 0;
@@ -825,7 +964,7 @@ userinit(void)
   p->fs->cwd = namei("/");
   p->group->live=1;
 
-  p->state = RUNNABLE;
+  proc_make_runnable_locked(p);
 
   release(&p->lock);
 }
@@ -886,7 +1025,7 @@ clone_abort(struct proc *np,uint64 flags)
 int
 kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64 tls)
 {
-  int error,share_heap=0;
+  int error,share_private=0;
   struct proc *p=myproc(),*np=allocproc(&error);
   if(!np)return error;
   release(&np->lock);
@@ -916,12 +1055,13 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
     if(p->syscall_abi==ABI_LINUX) {
       uint64 base=linux_mmap_base(p);
       if(ordinary>base)ordinary=base;
-      share_heap=__atomic_load_n(&p->mm->live,__ATOMIC_ACQUIRE)==1 &&
-                 p->mm->linux_brk>p->mm->linux_brk_min;
+      share_private=__atomic_load_n(&p->mm->live,__ATOMIC_ACQUIRE)==1 &&
+                 p->mm->linux_brk>mm_cow_start(p->mm);
     }
     np->mm->sz=p->mm->sz;
-    if(uvmcopy(p->mm,np->mm->root,ordinary,share_heap) || linux_mmap_fork(p,np))goto vm_fail;
+    if(uvmcopy(p->mm,np->mm->root,ordinary,share_private) || linux_mmap_fork(p,np))goto vm_fail;
     np->mm->sz=p->mm->sz;
+    np->mm->linux_stack_min=p->mm->linux_stack_min;
     np->mm->linux_brk_min=p->mm->linux_brk_min;np->mm->linux_brk=p->mm->linux_brk;
   }
   np->syscall_abi=p->syscall_abi;
@@ -978,17 +1118,16 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
   clone_unregister_locked(np);np->group->live++;
   if(flags&LINUX_CLONE_PARENT_SETTID)
     copyout(p->mm->root,p->mm->sz,parent_tid,(char *)&id,sizeof(id));
-  np->state=RUNNABLE;
+  set_fifo_priority_locked(np,p->fifo_priority);
+  proc_make_runnable_locked(np);
   release(&np->lock);wakeup(src);group_put(src);release(&wait_lock);
-  // New pthreads get a scheduling turn once construction/publication and all
-  // kernel locks are complete. No user lock is assumed to have been released.
-  if(flags&LINUX_CLONE_THREAD)yield();
+  // Normal trap-return preemption still runs higher-priority runnable tasks.
   return id;
 vm_fail:
   mm_user_resume(p->mm);mm_vm_unlock(p->mm);
 fail:
   clone_abort(np,flags);
-  if(share_heap)uvm_cow_restore(p->mm);
+  if(share_private)uvm_cow_restore(p->mm);
   return error;
 }
 int kfork(void)
@@ -1311,7 +1450,7 @@ group_continue_locked(struct task_group *g)
       p->signals.pending&=~stops;p->signals.stop_pending=0;
       p->group_stopped=p->exec_restore_stopped=0;
       if(g->phase==GROUP_RUNNING)p->exec_interrupt=0;
-      if(p->state==STOPPED) {resumed=1;p->state=RUNNABLE;p->chan=0;}
+      if(p->state==STOPPED) {resumed=1;proc_make_runnable_locked(p);p->chan=0;}
     }
     release(&p->lock);
   }
@@ -1409,7 +1548,19 @@ scheduler(void)
     intr_off();
 
     int found = 0;
-    for (p = proc; p < &proc[NPROC]; p++) {
+    uint limit = boot_info.cpu_count == 1 ?
+      __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE) : NPROC;
+    for (uint slot = 0;;) {
+      p=next_fifo_task();
+      if (!p) {
+        if (slot == limit) {
+          if (limit == NPROC) break;
+          // A task that ran during this pass may have published higher slots.
+          limit = __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE);
+          if (slot == limit) break;
+        }
+        p=&proc[slot++];
+      }
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
         struct mm_context *mm = p->mm;
@@ -1501,6 +1652,16 @@ yield(void)
   release(&p->lock);
 }
 
+void
+proc_sched_rotate(void)
+{
+  struct proc *p=myproc();
+  acquire(&p->lock);
+  proc_make_runnable_locked(p);
+  sched();
+  release(&p->lock);
+}
+
 // A fork child's very first scheduling by scheduler()
 // will swtch to forkret.
 void
@@ -1574,27 +1735,23 @@ sleep(void)
   release(&p->lock);
 }
 
-// Wake up all processes sleeping on channel chan.
+// Wake a registered channel witness without scanning unrelated tasks.
+void
+proc_wake_on(struct proc *p, void *chan)
+{
+  acquire(&p->lock);
+  if (p->chan==chan) {
+    p->chan=0;
+    if (p->state==SLEEPING) proc_make_runnable_locked(p);
+  }
+  release(&p->lock);
+}
+
 void
 wakeup(void *chan)
 {
-  struct proc *p;
-
-  for (p = proc; p < &proc[NPROC]; p++) {
-    acquire(&p->lock);
-    if (p->chan == chan) {
-      // If the process is waiting for wakeups on this channel,
-      // signal that the wakeup happened by clearing p->chan.
-      p->chan = 0;
-
-      // If this waiting process has gotten so far as to actually
-      // go to sleep, also set it back to RUNNING.
-      if (p->state == SLEEPING) {
-        p->state = RUNNABLE;
-      }
-    }
-    release(&p->lock);
-  }
+  uint limit = __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE);
+  for (struct proc *p = proc; p < proc + limit; p++) proc_wake_on(p, chan);
 }
 
 // Kill the process with the given pid.
@@ -1791,8 +1948,10 @@ linux_load_tick(uint tick)
 uint
 linux_system_processes(uint64 loads[3])
 {
+  uint limit = boot_info.cpu_count == 1 ?
+    __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE) : NPROC;
   uint count = 0;
-  for (struct proc *p = proc; p < proc+NPROC; p++) {
+  for (struct proc *p = proc; p < proc + limit; p++) {
     acquire(&p->lock);
     if (p->state != UNUSED && p->state != USED) count++;
     release(&p->lock);

@@ -15,15 +15,20 @@
 #include "linux_mount.h"
 #include "linux_system.h"
 #include "futex.h"
+#include "page.h"
+#include "disk.h"
 
-// Each read-only ext4 executable handle owns a scratch page.
 struct execfile {
   struct inode *ip;
   struct file *rw;
   int native_op;
   struct ext4_ro_volume volume;
   struct ext4_ro_inode inode;
-  void *scratch;
+  union {
+    void *scratch;  // Owned by the read-only ext4 handle.
+    uchar *prefix;  // Borrowed while a writable-ext4 object is exec-pinned.
+  };
+  uint prefix_len;
   uint64 size;
   char path[MAXPATH]; // Display name only; native/EXT4 identity is held above.
 };
@@ -166,11 +171,12 @@ execclose(struct execfile *f)
 {
   if (f->ip) iunlockput(f->ip);
   if(f->native_op)end_op();
-  if(f->rw)fileclose(f->rw);
-  if (f->scratch) kfree(f->scratch);
+  if (f->rw) fileclose(f->rw);
+  else if (f->scratch) kfree(f->scratch);
   f->ip = 0;
   f->native_op=0;f->rw=0;
   f->scratch = 0;
+  f->prefix_len = 0;
 }
 
 static int
@@ -178,14 +184,32 @@ execread(struct execfile *f, uint64 dst, uint off, uint len)
 {
   unsigned int actual;
   if (f->ip) return readi(f->ip, 0, dst, off, len);
-  if(f->rw)return ext4_rw_read_at(f->rw,off,(void *)dst,len);
+  if (f->rw) {
+    if (f->prefix_len && off <= f->prefix_len && len <= f->prefix_len - off) {
+      memmove((void *)dst, f->prefix + off, len);
+      return len;
+    }
+    if (f->prefix && !off && !f->prefix_len && len &&
+        len <= DISK_SECTOR_SIZE && len <= f->size) {
+      uint fill = f->size < DISK_SECTOR_SIZE ? f->size : DISK_SECTOR_SIZE;
+      int received = ext4_rw_read_at(f->rw, 0, f->prefix, fill);
+      if (received < 0) return received;
+      uint copied = (uint)received < len ? (uint)received : len;
+      memmove((void *)dst, f->prefix, copied);
+      if ((uint)received == fill) f->prefix_len = fill;
+      else f->prefix = 0;
+      return copied;
+    }
+    return ext4_rw_read_at(f->rw, off, (void *)dst, len);
+  }
   if (ext4_ro_pread(&f->volume, &f->inode, off, (void *)dst, len,
                     f->scratch, &actual)) return -1;
   return actual;
 }
 
-static int loadseg(pde_t *, uint64, struct execfile *, uint, uint);
-static int loadinterp(pagetable_t, char *, uint64 *, uint64 *, uint64 *);
+static int load_segment(pagetable_t, struct execfile *, const struct proghdr *,
+                        uint64 *, int);
+static int loadinterp(pagetable_t, char *, uint64 *, uint64 *, uint64 *, uchar *);
 
 #define EXEC_SCRIPT_LEVELS 4
 #define EXEC_SCRIPT_HEADER 256
@@ -269,7 +293,14 @@ kexec(char *path, char **argv, char **envp, char *execfn)
 {
   char *s, *last;
   int i, nclosing = 0;
-  uint64 argc, envc, sz = 0, sp, ustack[MAXARG], envstack[MAXARG];
+  uint64 argc, envc, sz = 0, sp;
+  // Executable reads, including the interpreter, finish before argv/envp.
+  union {
+    uchar prefix[DISK_SECTOR_SIZE];
+    struct {
+      uint64 argv[MAXARG], envp[MAXARG];
+    };
+  } work;
   uint64 stackbase, off, phdr = 0, bias = 0, interp_base = 0, entry, new_a1 = 0;
   uint64 load_end = 0;
   uint stack_pages = USERSTACK;
@@ -312,6 +343,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   }
 
   for (;;) {
+    if (file.rw) file.prefix = work.prefix;
     uint size = file.size < sizeof(elf) ? file.size : sizeof(elf);
     if (size && execread(&file, (uint64)&elf, 0, size) != size) {
       error = -5;
@@ -447,17 +479,9 @@ kexec(char *path, char **argv, char **envp, char *execfn)
       if (!ph.memsz)
         continue;
     }
-    uint64 sz1;
-    // Only standard Linux ELF uses sparse LOADs; keep the native ABI layout.
-    uint64 first = linux_stack ? PGROUNDDOWN(ph.vaddr) : sz;
-    if ((sz1 = uvmalloc(pagetable, first, ph.vaddr + ph.memsz,
-                        flags2perm(ph.flags))) == 0) {
-      error = -12;
-      goto bad;
-    }
-    sz = sz1;
-    if (loadseg(pagetable, ph.vaddr, &file, (uint)ph.off, (uint)ph.filesz) < 0) {
-      error = -5;
+    int loaded = load_segment(pagetable, &file, &ph, &sz, linux_stack);
+    if (loaded < 0) {
+      error = loaded;
       goto bad;
     }
   }
@@ -483,7 +507,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
     int rc = linux_abspath(interp_path, interp);
     if (!rc) rc = exec_backend_check(interp);
     if (rc) { linux_namespace_unlock(); error = rc; goto bad; }
-    rc = loadinterp(pagetable, interp, &sz, &interp_base, &entry);
+    rc = loadinterp(pagetable, interp, &sz, &interp_base, &entry, work.prefix);
     linux_namespace_unlock();
     if (rc < 0) {
       error = rc;
@@ -493,23 +517,28 @@ kexec(char *path, char **argv, char **envp, char *execfn)
 
   p = myproc();
 
-  // Allocate some pages at the next page boundary.
-  // Make the first inaccessible as a stack guard.
-  // Use the rest as the user stack.
+  // Both ABIs keep the original guard and virtual stack bounds. Linux
+  // commits only the pages used for argv, envp and auxv before publication.
   sz = PGROUNDUP(sz);
-  uint64 sz1;
-  if ((sz1 = uvmalloc(pagetable, sz, sz + (stack_pages + 1) * PGSIZE, PTE_W)) ==
-      0) {
+  uint64 stack_top = sz + (stack_pages + 1) * PGSIZE;
+  uint64 initial_top = linux_stack ? sz + PGSIZE : stack_top;
+  if (!uvmalloc(pagetable, sz, initial_top, PTE_W)) {
     error = -12;
     goto bad;
   }
-  sz = sz1;
-  uvmclear(pagetable, sz - (stack_pages + 1) * PGSIZE);
+  uvmclear(pagetable, sz);
+  sz = stack_top;
+  if (linux_stack && uvm_stack_reserve(pagetable, initial_top, stack_top)) {
+    error = -12;
+    goto bad;
+  }
+  int (*stack_copy)(pagetable_t, uint64, uint64, char *, uint64) =
+    linux_stack ? uvm_stack_copyout : copyout;
   sp = sz;
   stackbase = sp - stack_bytes;
 
   // Copy argument strings into new stack, remember their
-  // addresses in ustack[].
+  // addresses in work.argv[].
   error = -7;
   for (argc = 0; argv[argc]; argc++) {
     if (argc >= MAXARG - 1) goto bad;
@@ -517,25 +546,32 @@ kexec(char *path, char **argv, char **envp, char *execfn)
     sp -= sp % 16; // riscv sp must be 16-byte aligned
     if (sp < stackbase)
       goto bad;
-    if (copyout(pagetable, sz, sp, argv[argc], strlen(argv[argc]) + 1) < 0)
+    if (stack_copy(pagetable, sz, sp, argv[argc], strlen(argv[argc]) + 1) < 0) {
+      if (linux_stack) error = -12;
       goto bad;
-    ustack[argc] = sp;
+    }
+    work.argv[argc] = sp;
   }
-  ustack[argc] = 0;
+  work.argv[argc] = 0;
 
   if (linux_stack) {
     for (envc = 0; envp[envc]; envc++) {
       if (envc >= MAXARG - 1)
         goto bad;
       sp -= strlen(envp[envc]) + 1;
-      if (sp < stackbase ||
-          copyout(pagetable, sz, sp, envp[envc], strlen(envp[envc]) + 1) < 0)
+      if (sp < stackbase) goto bad;
+      if (uvm_stack_copyout(pagetable, sz, sp, envp[envc], strlen(envp[envc]) + 1) < 0) {
+        error = -12;
         goto bad;
-      envstack[envc] = sp;
+      }
+      work.envp[envc] = sp;
     }
     sp -= strlen(execfn) + 1;
-    if (sp < stackbase || copyout(pagetable, sz, sp, execfn, strlen(execfn) + 1) < 0)
+    if (sp < stackbase) goto bad;
+    if (uvm_stack_copyout(pagetable, sz, sp, execfn, strlen(execfn) + 1) < 0) {
+      error = -12;
       goto bad;
+    }
     uint64 execfn = sp;
     // The kernel boot seed never enters userspace. Each attempt consumes a
     // fresh block, even if later stack construction or old-map writeback fails.
@@ -543,17 +579,19 @@ kexec(char *path, char **argv, char **envp, char *execfn)
     sp = (sp - sizeof(random)) & ~15ULL;
     if (sp < stackbase) goto bad;
     if (exec_random(random) < 0) { error = -5; goto bad; }
-    int random_copy = copyout(pagetable, sz, sp, (char *)random, sizeof(random));
+    int random_copy = uvm_stack_copyout(pagetable, sz, sp, (char *)random, sizeof(random));
     for (uint j = 0; j < sizeof(random); j++) ((volatile uchar *)random)[j] = 0;
-    if (random_copy < 0)
+    if (random_copy < 0) {
+      error = -12;
       goto bad;
+    }
     uint64 random_addr = sp;
     uint64 words[2 * MAXARG + 32];
     int n = 0;
     words[n++] = argc;
-    for (i = 0; i < argc; i++) words[n++] = ustack[i];
+    for (i = 0; i < argc; i++) words[n++] = work.argv[i];
     words[n++] = 0;
-    for (i = 0; i < envc; i++) words[n++] = envstack[i];
+    for (i = 0; i < envc; i++) words[n++] = work.envp[i];
     words[n++] = 0;
     // Only values backed by actual mappings and the firmware seed are supplied.
     words[n++] = 3; words[n++] = phdr;             // AT_PHDR
@@ -566,16 +604,18 @@ kexec(char *path, char **argv, char **envp, char *execfn)
     words[n++] = 31; words[n++] = execfn;          // AT_EXECFN
     words[n++] = 0; words[n++] = 0;                // AT_NULL
     sp = (sp - n * sizeof(uint64)) & ~15ULL;
-    if (sp < stackbase || copyout(pagetable, sz, sp, (char *)words,
-                                  n * sizeof(uint64)) < 0)
+    if (sp < stackbase) goto bad;
+    if (uvm_stack_copyout(pagetable, sz, sp, (char *)words, n * sizeof(uint64)) < 0) {
+      error = -12;
       goto bad;
+    }
     new_a1 = 0;
   } else {
     // xv6 和旧私有探针沿用 a0/a1 入口约定。
     sp -= (argc + 1) * sizeof(uint64);
     sp -= sp % 16;
     if (sp < stackbase ||
-        copyout(pagetable, sz, sp, (char *)ustack, (argc + 1) * sizeof(uint64)) < 0)
+        copyout(pagetable, sz, sp, (char *)work.argv, (argc + 1) * sizeof(uint64)) < 0)
       goto bad;
     new_a1 = sp;
   }
@@ -653,6 +693,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   aspace_leave(oldmm);
   aspace_init(newmm,pagetable);
   newmm->sz=sz;newmm->linux_brk_min=sz;newmm->linux_brk=sz;
+  if(linux_stack)newmm->linux_stack_min=sz-(uint64)stack_pages*PGSIZE;
   mm_publish_vm(newmm,new_abi==ABI_LINUX);
   acquire(&p->lock);
   p->mm=newmm;
@@ -706,7 +747,8 @@ bad:
 
 // 在主程序之后加载独立解释器；execfile管理所选后端的事务/pin。
 static int
-loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
+loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry,
+           uchar *prefix)
 {
   struct execfile file = {0};
   struct elfhdr elf;
@@ -715,6 +757,7 @@ loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
   uint64 load_end = *sz;
   int rc = execopen(&file, path);
   if (rc < 0) return rc;
+  if (file.rw) file.prefix = prefix;
   if (file.size < sizeof(elf)) goto out;
   if (execread(&file, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf)) {
     ok = -5;
@@ -761,15 +804,9 @@ loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
     load_end = ph.vaddr + ph.memsz;
     if (!ph.memsz)
       continue;
-    uint64 next = uvmalloc(pt, PGROUNDDOWN(ph.vaddr), ph.vaddr + ph.memsz,
-                          flags2perm(ph.flags));
-    if (!next) {
-      ok = -12;
-      goto out;
-    }
-    *sz = next;
-    if (loadseg(pt, ph.vaddr, &file, (uint)ph.off, (uint)ph.filesz) < 0) {
-      ok = -5;
+    int loaded = load_segment(pt, &file, &ph, sz, 1);
+    if (loaded < 0) {
+      ok = loaded;
       goto out;
     }
   }
@@ -778,6 +815,64 @@ loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry)
 out:
   execclose(&file);
   return ok;
+}
+
+// Read a segment into private, unpublished pages.
+static int loadseg(pagetable_t, uint64, struct execfile *, uint, uint);
+
+static int
+load_readonly_segment(pagetable_t root, struct execfile *file,
+                      const struct proghdr *ph, uint64 *sz, int perm)
+{
+  uint64 data_end = ph->vaddr + ph->filesz;
+  uint64 end = ph->vaddr + ph->memsz;
+  for (uint64 va = PGROUNDDOWN(ph->vaddr); va < end; va += PGSIZE) {
+    uint64 start = va < ph->vaddr ? ph->vaddr : va;
+    uint64 limit = va + PGSIZE < data_end ? va + PGSIZE : data_end;
+    uint64 bytes = limit > start ? limit - start : 0;
+    uint64 offset = ph->off + start - ph->vaddr;
+    void *page = 0;
+    if (bytes == PGSIZE) {
+      unsigned long long disk_offset;
+      int rc = ext4_ro_data_block(&file->volume, &file->inode, offset,
+                                   file->scratch, &disk_offset);
+      if (!rc) rc = virtio_ro_get_page(disk_offset, &page);
+      if (rc < 0) return -5;
+    }
+    if (!page) {
+      if (page_alloc(0, PAGE_ZERO, &page)) return -12;
+      if (bytes && execread(file, (uint64)page + start - va, offset, bytes) != bytes) {
+        kfree(page);
+        return -5;
+      }
+    }
+    if (mappages(root, va, PGSIZE, (uint64)page, PTE_R | PTE_U | perm)) {
+      kfree(page);
+      return -12;
+    }
+    // The caller can unwind the last mapped page even if the next read fails.
+    *sz = va + PGSIZE < end ? va + PGSIZE : end;
+  }
+  return 0;
+}
+
+static int
+load_segment(pagetable_t root, struct execfile *file, const struct proghdr *ph,
+             uint64 *sz, int linux_stack)
+{
+  int perm = flags2perm(ph->flags);
+  // Only standard Linux images have COW-capable LOAD leaves. The cache page
+  // stays immutable even if mprotect later grants this mapping private writes.
+  if (linux_stack && !(perm & PTE_W) && file->volume.read == virtio_ro_read) {
+    _Static_assert(PGSIZE == 4096, "ext4 cache blocks must match user pages");
+    return load_readonly_segment(root, file, ph, sz, perm);
+  }
+  // Only standard Linux ELF uses sparse LOADs; keep the native ABI layout.
+  uint64 first = linux_stack ? PGROUNDDOWN(ph->vaddr) : *sz;
+  uint64 next = uvmalloc(root, first, ph->vaddr + ph->memsz, perm);
+  if (!next) return -12;
+  *sz = next;
+  return loadseg(root, ph->vaddr, file, ph->off, ph->filesz) < 0 ? -5 : 0;
 }
 
 // 读取未必页对齐的文件段；目标页必须已经映射。

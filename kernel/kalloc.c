@@ -157,7 +157,9 @@ void *kalloc(void)
 { void *p;return page_alloc(0,0,&p)?0:p; }
 void kfree(void *p)
 { if(page_free(p,0))panic("kfree: page not owned by allocator"); }
-uint page_batch_alloc(void **pages,uint count,uint flags)
+// A speculative batch stops before dipping into reserve under the same
+// lock as ordinary allocation. The caller can still allocate a needed page.
+uint page_batch_alloc_above(void **pages,uint count,uint flags,uint64 reserve)
 {
   if(!pages || flags&~(PAGE_ZERO|PAGE_DMA32))return 0;
   uint n=0;
@@ -165,7 +167,7 @@ uint page_batch_alloc(void **pages,uint count,uint flags)
 #ifdef PERF_DIAG
   kmem.stats.global_locks++;
 #endif
-  while(n<count) {
+  while(n<count && kmem.stats.free_pages>reserve) {
     struct run **link=&kmem.free;
     if(flags&PAGE_DMA32)
       while(*link && kva_to_pa((uint64)*link)>=0x100000000UL)link=&(*link)->next;
@@ -185,6 +187,8 @@ uint page_batch_alloc(void **pages,uint count,uint flags)
   }
   return n;
 }
+uint page_batch_alloc(void **pages,uint count,uint flags)
+{ return page_batch_alloc_above(pages,count,flags,0); }
 void page_batch_free(void **pages,uint count)
 {
   for(uint i=0;i<count;i++) {

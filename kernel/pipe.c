@@ -16,9 +16,34 @@ struct pipe {
   char data[PIPESIZE];
   uint nread;    // number of bytes read
   uint nwrite;   // number of bytes written
+  uint readers_waiting;
+  uint writers_waiting;
   int readopen;  // read fd is still open
   int writeopen; // write fd is still open
 };
+
+static void
+pipe_wake(uint waiters, void *channel)
+{
+  if (waiters)
+    wakeup(channel);
+}
+
+// The pipe lock covers registration as well as readiness. A waiter is
+// counted before releasing it, even if woken before actually sleeping.
+static int
+pipe_wait(struct pipe *pi, uint *waiters, void *channel)
+{
+  int rc = sleep_prepare_interruptible(channel);
+  if (rc < 0)
+    return rc;
+  (*waiters)++;
+  release(&pi->lock);
+  sleep();
+  acquire(&pi->lock);
+  (*waiters)--;
+  return 0;
+}
 
 int
 pipepoll(struct pipe *pi, int readable, int writable)
@@ -55,6 +80,8 @@ pipealloc(struct file **f0, struct file **f1)
   pi->writeopen = 1;
   pi->nwrite = 0;
   pi->nread = 0;
+  pi->readers_waiting = 0;
+  pi->writers_waiting = 0;
   initlock(&pi->lock, "pipe");
   (*f0)->type = FD_PIPE;
   (*f0)->readable = 1;
@@ -84,10 +111,10 @@ pipeclose(struct pipe *pi, int writable)
   acquire(&pi->lock);
   if (writable) {
     pi->writeopen = 0;
-    wakeup(&pi->nread);
+    pipe_wake(pi->readers_waiting, &pi->nread);
   } else {
     pi->readopen = 0;
-    wakeup(&pi->nwrite);
+    pipe_wake(pi->writers_waiting, &pi->nwrite);
   }
   if (pi->readopen == 0 && pi->writeopen == 0) {
     release(&pi->lock);
@@ -139,14 +166,11 @@ pipevector(struct pipe *pi, struct file_iovec **pages, int count, int total,
       uint need = !done && total <= PIPESIZE ? total : 1;
       if (free < need) {
         if (nonblock) { error = -11; break; }
-        wakeup(&pi->nread);
-        if (sleep_prepare_interruptible(&pi->nwrite) < 0) {
+        pipe_wake(pi->readers_waiting, &pi->nread);
+        if (pipe_wait(pi, &pi->writers_waiting, &pi->nwrite) < 0) {
           error = pr->syscall_abi == ABI_LINUX ? -LINUX_ERESTARTSYS : -1;
           break;
         }
-        release(&pi->lock);
-        sleep();
-        acquire(&pi->lock);
         continue;
       }
       if (chunk > free) chunk = free;
@@ -156,13 +180,10 @@ pipevector(struct pipe *pi, struct file_iovec **pages, int count, int total,
         if (done || !pi->writeopen) break;
         if (nonblock) { error = -11; break; }
         if (killed(pr)) { error = -1; break; }
-        if (sleep_prepare_interruptible(&pi->nread) < 0) {
+        if (pipe_wait(pi, &pi->readers_waiting, &pi->nread) < 0) {
           error = pr->syscall_abi == ABI_LINUX ? -LINUX_ERESTARTSYS : -1;
           break;
         }
-        release(&pi->lock);
-        sleep();
-        acquire(&pi->lock);
         continue;
       }
       if (chunk > occupied) chunk = occupied;
@@ -182,7 +203,10 @@ pipevector(struct pipe *pi, struct file_iovec **pages, int count, int total,
     position += chunk;
   }
   // Even an interrupted/partial operation must publish its progress to peers.
-  if (done) wakeup(writing ? &pi->nread : &pi->nwrite);
+  if (done) {
+    if (writing) pipe_wake(pi->readers_waiting, &pi->nread);
+    else pipe_wake(pi->writers_waiting, &pi->nwrite);
+  }
   release(&pi->lock);
   if (broken && pr->syscall_abi == ABI_LINUX) {
     proc_signal_lock();

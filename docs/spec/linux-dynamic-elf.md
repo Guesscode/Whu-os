@@ -18,19 +18,23 @@ PT_INTERP 的主程序也会被拒绝，尚未支持静态 PIE 等通用装载�
 ## LOAD、入口与权限
 
 LOAD 要求 `filesz <= memsz`，虚拟地址与文件偏移的页内偏移相同，`p_align`
-有效且同余。当前只接收按地址升序、互不共享页的 LOAD；入口须位于可执行 LOAD，
+有效且同余。当前只接收按地址升序、虚拟页互不重叠的 LOAD；入口须位于可执行 LOAD，
 主程序的程序头表必须落在已装载的文件内容中。
 
 解释器基址为主程序映射末端向上 2 MiB 对齐后再加 2 MiB，避免相互覆盖。
 解释器装载后，初始 PC 指向解释器入口；auxv 中的 `AT_ENTRY` 仍指向主程序入口。
 内核负责装载和交接，动态重定位由用户态解释器执行。
 
-标准 Linux 主程序及解释器仅为非空 LOAD 的实际页范围分配清零页面，段前和段间
+标准 Linux 主程序及解释器仅映射非空 LOAD 的实际页范围，段前和段间
 完整空洞保持未映射。空段仍检查文件、地址、同余和顺序，但不分配页或抬高栈/堆起点；
 旧私有 ABI / 原生 xv6 路径保持连续布局。`sz` 是地址上界，fork/释放跳过不存在的页，
 Linux 用户访问和用户拷贝不会用原生 lazy-sbrk 规则补洞。
 
-LOAD 继续使用已有可读权限集合，尚未支持共享页 LOAD、ASLR 或完整动态链接器接口。
+官方只读 ext4 上的非可写 LOAD 可为完整、对齐的文件数据页直接持有设备缓存页引用。
+部分页、BSS 或无法直接映射的块走清零分配及按需复制，可写 LOAD 和其他后端也使用私有清零页。
+缓存页保持不可变，后续 `mprotect` 授予私有写权限时通过 COW 隔离。
+LOAD 读取在 exec 提交前完成，读错返回 EIO 并释放候选页表及文件引用。LOAD 继续使用已有可读权限集合，
+ASLR 和完整动态链接器接口尚未支持。
 阶段10在原生普通文件映射上补充只读ext4 PRIVATE、受限MAP_FIXED、PROT_NONE和真实EOF
 整页SIGBUS；仍为当前独立mm/eager模型，不是F7LY式通用缺页框架。
 mprotect已接入真实用户页及登记的EOF洞，完整边界见[映射契约](linux-memory-mapping.md)，
@@ -40,8 +44,9 @@ mprotect已接入真实用户页及登记的EOF洞，完整边界见[映射契�
 
 ## 初始栈与事务
 
-标准Linux默认使用512KiB栈和guard；降低RLIMIT_STACK后，下一次exec按soft分配并保留guard，
-字节边界与限制继承见[ABI](syscall-abi.md#有界栈上限p4)。sp保持16字节对齐。栈布局为argc、argv、
+标准 Linux 初始栈默认预留 512 KiB 并保留 guard。降低 `RLIMIT_STACK` 后，下一次 exec 按 soft limit
+确定预留范围。装载时提交初始参数访问的页，其余页在首次合法访问时提交。字节边界与限制继承见
+[ABI](syscall-abi.md#有界栈上限p4)。sp 保持 16 字节对齐。栈布局为 argc、argv、
 NULL、envp、NULL、auxv，相关字符串和指针位于新地址空间。提供的 auxv 项及
 未提供项以[ABI 契约](syscall-abi.md)为准，不伪造随机数或硬件能力。
 
@@ -61,7 +66,7 @@ AT_RANDOM 指向新栈中 16 字节随机数据。启动时仅消费当前 QEMU 
 解析明确失败。没有固定值、时间戳或其他弱源回退，没有通用熵池或ASLR。阶段8新增
 getrandom仅在独立nonce1/counter域使用同一真实boot key，旧AT_RANDOM nonce0/counter及
 16字节路径不变，细节见[ABI](syscall-abi.md#有界boot-seeded随机字节)。
-失败 exec 可以消耗一个 block，但不能更换旧栈、映射或 ABI；fork 复制既有
+失败 exec 可以消耗一个 block，但不能更换旧栈、映射或 ABI；fork 继承既有
 用户栈内容，下一次成功 exec 才取得新值。该机制依赖可信固件实际提供随机种子，
 不把手工固定 DTB 或虚拟机整机状态克隆后的随机性算入当前支持范围。
 

@@ -12,6 +12,7 @@
 #include "memlayout.h"
 #include "spinlock.h"
 #include "sleeplock.h"
+#include "proc.h"
 #include "fs.h"
 #include "buf.h"
 #include "virtio.h"
@@ -20,6 +21,7 @@
 #include "disk.h"
 
 struct disk_completion {
+  struct proc *waiter;
   int done;
   int error;
 };
@@ -67,8 +69,8 @@ static struct disk {
   struct virtio_blk_req ops[NUM];
 
   struct spinlock vdisk_lock;
-  // Raw partial-sector writes and native buffer writes share this lock.
-  // Interrupt completion never acquires it.
+  // Serialize data and flush requests through descriptor reclamation. Raw
+  // partial-sector writes also hold this lock across read-modify-write.
   struct sleeplock io_lock;
   struct disk_slice slice[4];
   uint claimed;
@@ -84,6 +86,7 @@ static void disk_irq(void *context) {(void)context;virtio_disk_intr();}
 static char disk_queue[2*PGSIZE] __attribute__((aligned(PGSIZE)));
 static uchar disk_bounce[PGSIZE] __attribute__((aligned(PGSIZE)));
 _Static_assert(NUM && !(NUM&(NUM-1)), "virtqueue size must be a power of two");
+_Static_assert(NUM >= 3, "virtqueue must hold a data descriptor chain");
 _Static_assert(NUM*sizeof(struct virtq_desc)+sizeof(struct virtq_avail)<=PGSIZE &&
                sizeof(struct virtq_used)<=PGSIZE, "virtqueue exceeds two pages");
 
@@ -133,7 +136,6 @@ free_desc(int i)
   disk.desc[i].flags = 0;
   disk.desc[i].next = 0;
   disk.free[i] = 1;
-  wakeup(&disk.free[0]);
 }
 
 // free a chain of descriptors.
@@ -151,20 +153,43 @@ free_chain(int i)
   }
 }
 
-// allocate three descriptors (they need not be contiguous).
-// disk transfers always use three descriptors.
-static int
-alloc3_desc(int *idx)
+// Each io_lock owner reclaims its chain before the next submission.
+static void
+alloc_descs(int *idx, int count)
 {
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < count; i++) {
     idx[i] = alloc_desc();
-    if (idx[i] < 0) {
-      for (int j = 0; j < i; j++)
-        free_desc(idx[j]);
-      return -1;
-    }
+    if (idx[i] < 0)
+      panic("virtio descriptor exhaustion");
   }
-  return 0;
+}
+
+// The synchronous caller holds io_lock and vdisk_lock. Publishing the
+// completion and preparing to sleep under vdisk_lock prevents a missed IRQ.
+static int
+disk_submit_wait(int head, uint expected_length)
+{
+  struct disk_completion completion = {.waiter = myproc()};
+  if (!completion.waiter)
+    panic("virtio request without task");
+  disk.info[head].completion = &completion;
+  disk.info[head].expected_length = expected_length;
+
+  disk.avail->ring[disk.avail->idx % NUM] = head;
+  io_fence();
+  disk.avail->idx++;
+  io_fence();
+  vt_notify(&disk.transport);
+
+  while (!completion.done) {
+    sleep_prepare(&completion);
+    release(&disk.vdisk_lock);
+    sleep();
+    acquire(&disk.vdisk_lock);
+  }
+  disk.info[head].completion = 0;
+  free_chain(head);
+  return completion.error;
 }
 
 // io_lock is held. DMA buffers must be physically contiguous kernel memory.
@@ -176,8 +201,6 @@ disk_request(uint64 sector, void *data, uint length, int write)
       length > disk.transport.capacity - sector * DISK_SECTOR_SIZE)
     return -22;
   if (write && disk.transport.readonly) return -30;
-  struct disk_completion completion = {0, 0};
-
   acquire(&disk.vdisk_lock);
 
   // the spec's Section 5.2 says that legacy block operations use
@@ -186,15 +209,7 @@ disk_request(uint64 sector, void *data, uint length, int write)
 
   // allocate the three descriptors.
   int idx[3];
-  while (1) {
-    if (alloc3_desc(idx) == 0) {
-      break;
-    }
-    sleep_prepare(&disk.free[0]);
-    release(&disk.vdisk_lock);
-    sleep();
-    acquire(&disk.vdisk_lock);
-  }
+  alloc_descs(idx, 3);
 
   // format the three descriptors.
   // qemu's virtio-blk.c reads them.
@@ -228,35 +243,9 @@ disk_request(uint64 sector, void *data, uint length, int write)
   disk.desc[idx[2]].flags = VRING_DESC_F_WRITE; // device writes the status
   disk.desc[idx[2]].next = 0;
 
-  disk.info[idx[0]].completion = &completion;
-  disk.info[idx[0]].expected_length = write ? 1 : length + 1;
-
-  // tell the device the first index in our chain of descriptors.
-  disk.avail->ring[disk.avail->idx % NUM] = idx[0];
-
-  io_fence();
-
-  // tell the device another avail ring entry is available.
-  disk.avail->idx += 1; // not % NUM ...
-
-  io_fence();
-
-  vt_notify(&disk.transport); // value is queue number
-
-
-  // Wait for virtio_disk_intr() to say request has finished.
-  while (!completion.done) {
-    sleep_prepare(&completion);
-    release(&disk.vdisk_lock);
-    sleep();
-    acquire(&disk.vdisk_lock);
-  }
-
-  disk.info[idx[0]].completion = 0;
-  free_chain(idx[0]);
-
+  int rc = disk_submit_wait(idx[0], write ? 1 : length + 1);
   release(&disk.vdisk_lock);
-  return completion.error;
+  return rc;
 }
 
 // Submit the virtio-blk FLUSH command. It has no data descriptor, only a
@@ -265,21 +254,9 @@ static int
 disk_flush_request(void)
 {
   if (!disk.transport.flush) return -95;
-  struct disk_completion completion = {0, 0};
   acquire(&disk.vdisk_lock);
   int idx[2];
-  while (1) {
-    idx[0] = alloc_desc();
-    if (idx[0] >= 0) {
-      idx[1] = alloc_desc();
-      if (idx[1] >= 0) break;
-      free_desc(idx[0]);
-    }
-    sleep_prepare(&disk.free[0]);
-    release(&disk.vdisk_lock);
-    sleep();
-    acquire(&disk.vdisk_lock);
-  }
+  alloc_descs(idx, 2);
 
   struct virtio_blk_req *req = &disk.ops[idx[0]];
   req->type = VIRTIO_BLK_T_FLUSH;
@@ -294,24 +271,9 @@ disk_flush_request(void)
   disk.desc[idx[1]].len = 1;
   disk.desc[idx[1]].flags = VRING_DESC_F_WRITE;
   disk.desc[idx[1]].next = 0;
-  disk.info[idx[0]].completion = &completion;
-  disk.info[idx[0]].expected_length = 1;
-
-  disk.avail->ring[disk.avail->idx % NUM] = idx[0];
-  io_fence();
-  disk.avail->idx++;
-  io_fence();
-  vt_notify(&disk.transport);
-  while (!completion.done) {
-    sleep_prepare(&completion);
-    release(&disk.vdisk_lock);
-    sleep();
-    acquire(&disk.vdisk_lock);
-  }
-  disk.info[idx[0]].completion = 0;
-  free_chain(idx[0]);
+  int rc = disk_submit_wait(idx[0], 1);
   release(&disk.vdisk_lock);
-  return completion.error;
+  return rc;
 }
 
 static int
@@ -541,7 +503,7 @@ virtio_disk_intr()
     completion->error = disk.info[id].status != 0 ||
       disk.used->ring[disk.used_idx % NUM].len != disk.info[id].expected_length ? -5 : 0;
     completion->done = 1;
-    wakeup(completion);
+    proc_wake_on(completion->waiter, completion);
 
     disk.used_idx += 1;
   }

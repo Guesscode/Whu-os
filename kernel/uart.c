@@ -40,8 +40,8 @@
 
 // for transmission.
 static struct spinlock tx_lock;
-static int tx_busy; // is the UART busy sending?
-static int tx_chan; // &tx_chan is the "wait channel"
+// consolewrite serializes access to uartwrite, so only one writer can sleep.
+static struct proc *tx_waiter;
 
 extern volatile int panicking; // from printk.c
 extern volatile int panicked;  // from printk.c
@@ -84,19 +84,20 @@ uartwrite(char buf[], int n)
 
   int i = 0;
   while (i < n) {
-    while(tx_busy != 0){
-      // wait for a UART interrupt to set tx_busy to 0.
-      if (sleep_prepare_interruptible(&tx_chan) < 0) {
+    // A delayed interrupt does not make an already empty THR busy again.
+    while ((ReadReg(LSR) & LSR_TX_IDLE) == 0) {
+      if (sleep_prepare_interruptible(&tx_waiter) < 0) {
         release(&tx_lock);
         return i ? i : -LINUX_ERESTARTSYS;
       }
+      tx_waiter = myproc();
       release(&tx_lock);
       sleep();
       acquire(&tx_lock);
+      tx_waiter = 0;
     }
     WriteReg(THR, buf[i]);
     i += 1;
-    tx_busy = 1;
   }
 
   release(&tx_lock);
@@ -107,7 +108,7 @@ int
 uartwrite_ready(void)
 {
   acquire(&tx_lock);
-  int ready = !tx_busy;
+  int ready = (ReadReg(LSR) & LSR_TX_IDLE) != 0;
   release(&tx_lock);
   return ready;
 }
@@ -158,11 +159,8 @@ uartintr(void)
   ReadReg(ISR); // acknowledge the interrupt
 
   acquire(&tx_lock);
-  if (ReadReg(LSR) & LSR_TX_IDLE) {
-    // UART finished transmitting; wake up sending thread.
-    tx_busy = 0;
-    wakeup(&tx_chan);
-  }
+  if (tx_waiter && (ReadReg(LSR) & LSR_TX_IDLE))
+    proc_wake_on(tx_waiter, &tx_waiter);
   release(&tx_lock);
 
   // read and process incoming characters, if any.

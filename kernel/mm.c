@@ -39,7 +39,11 @@ void mm_vm_lock(struct mm_context *mm)
   acquire(&mm->vm_guard);
   while(mm->vm_busy) {
     sleep_prepare(&mm->vm_busy);
-    release(&mm->vm_guard);sleep();acquire(&mm->vm_guard);
+    mm->vm_waiters++;
+    release(&mm->vm_guard);
+    sleep();
+    acquire(&mm->vm_guard);
+    mm->vm_waiters--;
   }
   mm->vm_busy=1;
   __atomic_store_n(&mm->vm_owner,proc_task_cookie(myproc()),__ATOMIC_RELEASE);
@@ -50,7 +54,8 @@ void mm_vm_unlock(struct mm_context *mm)
   if(!mm_vm_holding(mm) || mm->user_gate)panic("VM transaction release");
   acquire(&mm->vm_guard);
   __atomic_store_n(&mm->vm_owner,0,__ATOMIC_RELEASE);mm->vm_busy=0;
-  wakeup(&mm->vm_busy);
+  // Registration and this check share vm_guard, including before sleep().
+  if (mm->vm_waiters) wakeup(&mm->vm_busy);
   release(&mm->vm_guard);
 }
 // Only user execution is paused. Kernel copies may hold inode/pipe locks and
@@ -70,9 +75,9 @@ void mm_user_resume(struct mm_context *mm)
   if(!mm_vm_holding(mm))panic("resume without VM transaction");
   mm_pt_lock(mm);
   if(!mm->user_gate)panic("user gate underflow");
-  int open=!--mm->user_gate;
+  int wake = !--mm->user_gate && mm->user_waiters;
   mm_pt_unlock(mm);
-  if(open)wakeup(&mm->user_gate); // Never PT -> task lock.
+  if (wake) wakeup(&mm->user_gate); // Never PT -> task lock.
 }
 void mm_user_leave(struct mm_context *mm)
 {
@@ -88,7 +93,10 @@ void mm_user_enter(struct mm_context *mm)
     sleep_prepare(&mm->user_gate);
     mm_pt_lock(mm);
     int open=!mm->user_gate;
-    if(open)__atomic_fetch_or(&mm->user_active,1UL<<cpuid(),__ATOMIC_RELEASE);
+    if (open)
+      __atomic_fetch_or(&mm->user_active, 1UL<<cpuid(), __ATOMIC_RELEASE);
+    else
+      mm->user_waiters++;
     mm_pt_unlock(mm);
     if(open) {
       acquire(&p->lock);
@@ -97,6 +105,9 @@ void mm_user_enter(struct mm_context *mm)
       intr_off();return;
     }
     sleep();
+    mm_pt_lock(mm);
+    mm->user_waiters--;
+    mm_pt_unlock(mm);
     proc_user_checkpoint();
   }
 }
@@ -107,7 +118,8 @@ void mm_put(struct mm_context *mm)
   int previous=__atomic_fetch_sub(&mm->ref,1,__ATOMIC_ACQ_REL);
   if(previous<=0)panic("mm reference underflow");
   if(previous!=1)return;
-  if(mm->live || mm->active || mm->user_active || mm->vm_busy || mm->user_gate)
+  if(mm->live || mm->active || mm->user_active || mm->vm_busy ||
+     mm->vm_waiters || mm->user_gate || mm->user_waiters)
     panic("free active mm");
   for(int i=0;i<mm->vma.count;i++)
     if(linux_vma_at(&mm->vma,i)->end || linux_vma_at(&mm->vma,i)->file ||
@@ -177,7 +189,8 @@ void tlb_flush_mm_users_locked(struct mm_context *mm,uint64 va,uint64 size)
   // Both trap entry and return switch roots and invalidate local translations.
   uint64 targets=__atomic_load_n(&mm->user_active,__ATOMIC_ACQUIRE);
   __atomic_add_fetch(&mm->generation,1,__ATOMIC_RELEASE);
-  arch_tlb_flush_mask(targets,va,size);
+  // Each CPU re-enters through a local flush after acquiring the PT lock.
+  if(targets)arch_tlb_flush_mask(targets,va,size);
 }
 void tlb_gather_begin(struct tlb_gather *g,pagetable_t root)
 { memset(g,0,sizeof(*g));g->root=root;g->first=~0UL; }

@@ -16,7 +16,9 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 ## Linux 已分派接口
 
-分派表共 **104 个入口**。UnixBench 与 LTP 本地候选先后接入 `umask`（166）、`fchownat`（54）、`fchmodat`（53）和 `setpgid`（154），此前 LM2 已接入 `msync`（227）。
+分派表共 **117 个入口**。十一套件恢复候选恢复了 `getpgid` 与 `getsid`。
+全套件候选新增 `linkat`、`fallocate`、`clock_getres`、`socketpair` 和七个调度入口。
+此前的 104 个入口已包含 `umask`（166）、`fchownat`（54）、`fchmodat`（53）、`setpgid`（154）及 `msync`（227）。
 NET3 时为 99 个入口（新增setitimer103，NET1/NET2新增13个socket入口和setsid157；iozone后为84）（iozone新增pselect6(72)、sync81与SysV194—197）（P3新增robust99/100；PR #8新增futex98，PR #4新增madvise233；P2新增普通信号tkill/tgkill，PR #3接入truncate/ftruncate、fsync/fdatasync及定位写68；阶段10为67、阶段8为62、A+B为61、
 137轮为60、阶段6G为59、阶段5B为32）。阶段10还在既有mmap/mprotect/prlimit等入口
 补真实语义，不因扩展能力重复计算syscall数量；
@@ -32,6 +34,7 @@ NET3 时为 99 个入口（新增setitimer103，NET1/NET2新增13个socket入口
 | 29 | `ioctl` | 真实字符设备RTC_RD_TIME，console/tty未知请求ENOTTY；cmd取低32位，详见设备契约 |
 | 39、40、43、44 | `umount2`、`mount`、`statfs`、`fstatfs` | 真实辅助盘FAT16及挂载引用/统计，见[资源与挂载](mount-resources.md) |
 | 45、46 | `truncate`、`ftruncate` | native与FAT regular file按真实后端截断；拒绝活跃映射，native扩展为稀疏零区；路径截断遵守只读ext4边界 |
+| 47 | `fallocate` | 校验范围及可写 fd。普通预分配和 `KEEP_SIZE` 请求超过 p3 总容量时返回 ENOSPC，其他尚未支持的分配返回 EOPNOTSUPP。 |
 | 53、54 | `fchmodat`、`fchownat` | 原生卷和可写 p3 的权限位、属主、属组及 ctime。53 取三个参数并跟随末分量链接，54 支持 `AT_SYMLINK_NOFOLLOW` 及 `AT_EMPTY_PATH`。 |
 | 57 | `close` | 释放 fd 持有的文件引用 |
 | 59 | `pipe2` | 建立管道，支持 flags=0 / O_CLOEXEC；坏用户数组、fd 耗尽、全局文件对象 / 页分配失败分别保留 EFAULT / EMFILE / ENFILE / ENOMEM，失败回收全部端点 |
@@ -42,22 +45,28 @@ NET3 时为 99 个入口（新增setitimer103，NET1/NET2新增13个socket入口
 | 67 | `pread64` | 真实位置读取，保持共享OFD位置；支持既有可seek后端，流为ESPIPE，边界与前缀见下节 |
 | 68 | `pwrite64` | OFD锁内定位写后恢复共享位置；native/FAT/可写ext4及可写块设备复用真实写路径，保留APPEND及后端边界 |
 | 36、38、78、276 | `symlinkat`、`renameat`、`readlinkat`、`renameat2` | 原生与p3可写ext4符号链接，rename遵守各后端合同；renameat2 仅 0 / NOREPLACE，跨后端 EXDEV、下层迁移不支持 |
+| 37 | `linkat` | 支持原生卷及可写 p3 的卷内硬链接，包含 dirfd 和 `AT_SYMLINK_FOLLOW`。跨后端返回 EXDEV，暂不支持空源路径和 FAT 硬链接。 |
 | 48、79、88 | `faccessat`、`newfstatat`、`utimensat` | raw faccessat 旧三参 ABI；root 单用户检查、持久 mode/time、NOFOLLOW / EMPTY_PATH，见下节 |
 | 80、291 | `fstat`、`statx` | 转换原生 / ext4 元数据；`statx` 支持限定 path / fd / flags，不能外推完整身份、时间戳或文件系统能力 |
 | 81 | `sync` | 写回原生共享页、等待日志提交、同步活跃可写ext4缓存及辅助设备FLUSH；真实分配/I/O/能力错误继续返回，不影响原生sys_sync合同 |
 | 72 | `pselect6` | LP64 read/write/except集合、真实就绪位总数、期限/临时mask/EINTR和内部暂停；负nfds为EINVAL，按NOFILE已分配表容量裁剪，已选坏fd为EBADF。LM1-A已完成规定验收，详见下节 |
 | 82、83 | `fsync`、`fdatasync` | native先写回共享映射缓存、等待日志提交，再发送virtio FLUSH；FAT在挂载锁内FLUSH；可写ext4同步真实后端缓存和设备；未协商能力返回EOPNOTSUPP，管道返回EINVAL |
 | 154 | `setpgid` | 修改调用进程或同一会话内尚未 exec 的直接子进程的 PGID。可用目标 TGID 建组，或加入会话内已有组。零 pid 指调用者 TGID，零 pgid 指目标 TGID。 |
+| 155、156 | `getpgid`、`getsid` | 查询已发布任务所属进程组的 PGID、SID。零 pid 指调用者。进程退出后可查询到父进程完成回收，负 pid 或已不存在的任务返回 ESRCH。 |
 | 157 | `setsid` | 以调用者 TGID 创建 PGID/SID。当该数值仍被任何进程组占用时返回 EPERM。fork 继承，exec 保留。 |
 | 198、200—210、242 | `socket`、`bind`至`shutdown`、`accept4` | 有界IPv4本机UDP/TCP，fd/OFD、标量/向量IO、poll与stat接线；非外部网络，见[公共合同](next-stage-functional-contract.md#loopback-network-contract) |
+| 199 | `socketpair` | 创建互连的 AF_UNIX SOCK_STREAM 端点。协议为 0，可带 NONBLOCK 和 CLOEXEC，两个 fd 一起发布。不涉及地址绑定或连接。 |
 | 93、94 | `exit`、`exit_group` | raw exit只退当前task；exit_group固定一次组退出原因并终止全部成员，普通状态取低8位 |
 | 96、178 | `set_tid_address`、`gettid` | 登记4字节退出清零目标并返回task TID；旧mm有其他live使用者时真实清零并唤醒一个非PRIVATE futex等待者 |
 | 98 | `futex` | WAIT/WAKE与WAIT_BITSET/WAKE_BITSET、REQUEUE3/131、受限普通/原生SHARED key、原期限及clear-TID唤醒；非PI robust退出接入相同key，详见下节 |
 | 99、100 | `set_robust_list`、`get_robust_list` | 24字节LP64逐task登记/注销及真实TID查询；有界非PI owner-death清理，详见退出协议 |
-| 101、115 | `nanosleep`、`clock_nanosleep` | 真实硬件时钟已逝时间判定，tick调度等待；不提前到期，信号返回EINTR与剩余时间，不随SA_RESTART重启 |
+| 101、115 | `nanosleep`、`clock_nanosleep` | 以硬件时钟判定期限，通过真实定时器截止队列唤醒。信号返回 EINTR，相对等待可读回剩余时间，两者均不受 SA_RESTART 重启。 |
 | 103 | `setitimer` | ITIMER_REAL、32字节LP64 itimerval、旧值与取消、线程组SIGALRM。CPU定时器返回EOPNOTSUPP，未知种类返回EINVAL |
 | 113、169 | `clock_gettime`、`gettimeofday` | 使用启动时钟服务；`clock_gettime` 支持 realtime(0)、monotonic(1)、realtime_coarse(5)；5读取同一真实realtime源，睡眠仍仅0/1 |
+| 114 | `clock_getres` | 支持时钟 0、1、5，返回实际计数器周期向上取整到纳秒。结果指针可为空。 |
 | 116、179 | `syslog`、`sysinfo` | 真实printk ring、进程/内存/时钟/负载；syslog仅READ_ALL3与SIZE_BUFFER10 |
+| 119—121、125、126 | `sched_setscheduler`、`sched_getscheduler`、`sched_getparam`、`sched_get_priority_max`、`sched_get_priority_min` | SCHED_OTHER 优先级为 0，SCHED_FIFO 为 1–99。FIFO 仅可在单核客体启用。任务按优先级调度，同优先级按就绪顺序。 |
+| 122、123 | `sched_setaffinity`、`sched_getaffinity` | 查询实际在线 CPU 掩码。设置接受包含全部在线 CPU 的掩码，部分在线 CPU 的约束暂不支持。 |
 | 124 | `sched_yield` | 交出当前 CPU |
 | 129—131、133—136、139 | `kill`、`tkill`、`tgkill`、`rt_sigsuspend/action/procmask/pending/return` | 普通信号1—31、libc定向32/33、组pending与task定向pending、真实用户帧与FP/TLS、组STOP/CONT和阻塞中断；无完整实时队列 |
 | 137 | `rt_sigtimedwait` | 普通1—31同步pending消费、128B info、单调超时及EINTR；高32—64等待集合EOPNOTSUPP，详细顺序见下节 |
@@ -169,8 +178,9 @@ THREAD共享；普通fork及非THREAD clone复制，包括CLONE_VM但不同组�
 输出旧值失败返回EFAULT并不提交新限制，跨页copyout可留下前缀。
 旧值快照、输出及发布在关系锁内串行；用户copy只持PT短锁，不等待VM事务或文件IO。
 
-设置不会撤掉已经映射的当前栈。后续标准Linux ELF exec采样soft，按页向上取整分配栈并保留
-真实guard，参数/环境/auxv按soft字节边界检查，soft=0返回E2BIG；失败不改变旧镜像或限制。
+设置不会撤掉已经映射的当前栈。后续标准 Linux ELF exec 采样 soft，按页向上取整预留栈并保留
+真实 guard。参数、环境及 auxv 按 soft 字节边界检查，其余预留页在首次合法访问时提交。
+soft 为 0 时返回 E2BIG，失败保留旧镜像及限制。
 不提供自动栈增长，不将限制当成当前SP余量，也不限制用户自行mmap的pthread栈。
 旧ff/2及native私有栈仍沿用一页合同，和标准Linux exec区分。跨组权限及其他rlimit未因此扩展。
 
@@ -191,8 +201,8 @@ open/pipe/dup通过共同分配入口只选择小于soft的fd，耗尽返回EMFI
 提高本进程已降低的hard返回EPERM；当前没有CAP_SYS_RESOURCE提权或跨进程设置模型。
 new/old可以指向同一结构，返回变更前的值。输出失败时不提交新限制，copyout仍可留下
 输出前缀；任一失败不修改限制。new=NULL为纯查询，old=NULL不输出，不支持的资源仍明确拒绝。
-全局打开文件对象池容量为 `NFILE=256`，用尽时 pipe 和 open 等返回 ENFILE。dup 和继承可以引用同一对象。
-系统最多使用 `NPROC=128` 个 task 槽，线程和进程均占一槽。clone 缺 task 槽返回 EAGAIN，
+全局打开文件对象池容量为 `NFILE=512`，用尽时 pipe 和 open 等返回 ENFILE。dup 和继承可以引用同一对象。
+系统最多使用 `NPROC=512` 个 task 槽，线程和进程均占一槽。clone 缺 task 槽返回 EAGAIN，
 分配内存失败返回 ENOMEM。CPU、AS、NPROC 等其他 Linux rlimit 及自动栈增长暂不支持。
 对应测试为`linux_rlimittest`的nofile部分和原libctest `rlimit_open_files`；
 容量调整和实测状态见[LM3 验收](../plans/lmbench-original-workload.md#lm3-resource-budget)。
@@ -384,7 +394,9 @@ UID 和 GID 各以 32 位保存，传入 `(uid_t)-1` 或 `(gid_t)-1` 保留对�
 `fstat`、`newfstatat`、`statx` 可读回更新。官方只读 ext4 返回 EROFS，可写 FAT 返回 EOPNOTSUPP。
 raw faccessat为三参旧接口，不读取未定义的第四寄存器；root可绕过R/W DAC，但普通文件X仍
 要求任一执行位。只读ext4写检查及utimens返回EROFS。读取noatime；显式utimens支持NOW/OMIT，
-完整预检后再写，两个OMIT按Linux不查路径立即成功。stat/statx保留真实mode、分配块和时间有效位。
+完整预检后再写，两个OMIT按Linux不查路径立即成功。可写 p3 支持按路径及打开的描述符更新
+真实 inode，更新的 atime、mtime 与 ctime 在同一次 inode 更新中写入。符号链接根据 NOFOLLOW
+选择对象。stat/statx保留真实mode、分配块和时间有效位。
 
 clock_nanosleep仅clock0/1、flags0/TIMER_ABSTIME，其他clock/flag为EINVAL；相对等待按硬件
 已逝时间，绝对等待与相应clock_gettime同源。相对EINTR写剩余，绝对模式忽略remaining，
@@ -465,10 +477,10 @@ version=2 的旧探针使用 Linux syscall 表但仍沿用 xv6 的 `a0/a1` 入�
 
 标准 ELF 接受受限 ET_EXEC，或带单一 PT_INTERP 的 ET_DYN。主程序 ET_DYN 固定
 bias=0x200000；解释器置于主程序之后的独立 2 MiB 对齐区域，进入解释器入口。
-无解释器 ET_DYN、需要解释器但缺失 PT_INTERP、无序 / 共享页 LOAD 等情况拒绝。
+无解释器 ET_DYN、需要解释器但缺失 PT_INTERP、LOAD 无序或虚拟页重叠等情况拒绝。
 装载细节与路径别名见[动态 ELF 契约](linux-dynamic-elf.md)。
 
-标准 Linux 使用 512 KiB 用户栈和 guard，初始 sp 16 字节对齐，依次为 argc、argv、
+标准 Linux 默认预留 512 KiB 用户栈并保留 guard，初始 sp 16 字节对齐，依次为 argc、argv、
 NULL、envp、NULL、auxv。当前提供 `AT_PHDR/PHENT/PHNUM/PAGESZ/BASE/ENTRY/RANDOM/EXECFN`
 及 `AT_NULL`。AT_RANDOM 指向新栈中 16 字节数据，源自实际 DTB seed 和每 exec 唯一的
 ChaCha20 block；缺失随机源时标准 Linux exec 失败。尚无完整身份和硬件能力项，
@@ -499,7 +511,8 @@ native越EOF定位写仍拒绝稀疏洞；短写、坏指针及错误均保留�
 
 ## 系统观察与设备
 
-proc提供root/PID目录、PID/stat(字段1–24)、meminfo、mounts，以及当前self/exe链接。
+proc提供root/PID目录、PID/stat(字段1–24)、PID/status、meminfo、mounts，以及当前self/exe链接。
+`status` 按打开时的快照报告名称、状态、TGID、PID、父进程、线程数和当前单 root 凭据。
 `/proc/sys/kernel/pid_max` 是只读文本，由任务 ID 分配器使用的 `LINUX_PID_MAX` 生成。
 `sys`、`kernel` 目录和该文件可以枚举，PID 分配耗尽时仍沿用上文返回值。
 普通文本/目录每open一页
@@ -510,7 +523,7 @@ PTLEVELS及VMA空洞重新计数；native成功非零sbrk也重新发布，VM为
 lazy增长不增加驻留页，实际fault成功后在PT锁内增加RSS；失败及零增量sbrk不改统计。
 PGID/SID由真实线程组报告并沿fork/exec维护；controlling tty和fault accounting未支持，相关字段为0、tpgid=-1。尚无完整POSIX作业控制或procfs。
 
-`/proc` 根目录每次打开保存最多 128 个按升序观察到的进程组 ID。记录按读取时生成，
+`/proc` 根目录每次打开保存最多 `NPROC` 个按升序观察到的线程组 ID。记录按读取时生成，
 保留变长 dirent、字节偏移及共享打开文件对象的读取位置。
 `/proc/self`动态指向当前PID目录；self或本进程数字PID的exe为真实执行对象magic link。
 native inode/ext4 volume+inode由独立file引用pin住，fork继承、成功exec替换、失败保留、

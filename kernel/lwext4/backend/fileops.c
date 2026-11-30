@@ -277,6 +277,7 @@ whu_lwext4_read_at(struct whu_lwext4_open *open_file, uint64_t offset,
                    void *buffer, size_t length)
 {
   struct whu_lwext4_volume *volume;
+  struct ext4_inode inode;
   uint64_t saved_position;
   size_t received = 0;
   int error;
@@ -289,7 +290,10 @@ whu_lwext4_read_at(struct whu_lwext4_open *open_file, uint64_t offset,
   error = enter_volume(volume);
   if (error) return error;
   saved_position = open_file->file.fpos;
-  error = refresh_size(&open_file->file);
+  // Check EOF before ext4_fread subtracts fpos from the current inode size.
+  error = ext4_raw_inode_fill_file(&open_file->file, &inode);
+  if (error == EOK)
+    open_file->file.fsize = ext4_inode_get_size(&volume->blockdev.device.fs->sb, &inode);
   if (error == EOK && offset < open_file->file.fsize) {
     open_file->file.fpos = offset;
     error = ext4_fread(&open_file->file, buffer, length, &received);

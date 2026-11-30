@@ -112,6 +112,8 @@ struct proc {
 
   // p->lock must be held when using these:
   enum procstate state; // Process state
+  int fifo_priority;    // Zero selects the ordinary scheduler.
+  uint64 fifo_order;    // Queue order within a priority; also retained on preemption.
   void *chan;           // If non-zero, sleeping on chan
   int killed;           // If non-zero, have been killed
   int xstate;           // Exit status to be returned to parent's wait
@@ -171,6 +173,13 @@ int linux_tkill(int, int, int);
 int proc_parent_tgid(struct proc *);
 int proc_new_session(void);
 int proc_setpgid(int pid, int pgid);
+int proc_get_group_id(int pid, int session);
+int proc_sched_priority(int tid);
+int proc_sched_set_priority(int tid, int priority);
+void proc_sched_rotate(void);
+int proc_sched_preempt(void);
+void proc_make_runnable_locked(struct proc *);
+void proc_wake_on(struct proc *, void *);
 
 // A descriptor lookup pins the open file while the caller may sleep.
 // The caller releases the returned reference with fileclose(). Closing a

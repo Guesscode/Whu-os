@@ -13,12 +13,15 @@ struct mm_context {
   // Sleepable VM transaction lock, implemented with a separate wait guard.
   struct spinlock vm_guard;
   int vm_busy;
+  uint vm_waiters; // Prepared and sleeping VM waiters, guarded by vm_guard.
   uint64 vm_owner;
   uint user_gate; // Nested pauses by the VM transaction owner.
+  uint user_waiters; // Closed-gate waiters, guarded by pt_lock.
   uint64 active, user_active, generation, copy_seq;
   // Shared published process-info snapshot, protected by pt_lock.
   uint64 published_vm_bytes,published_resident_pages;
   uint64 sz, linux_brk_min, linux_brk;
+  uint64 linux_stack_min; // First Linux stack page above the guard, or zero.
   uint used_p3_shared; // Sticky for this mm. Ordinary user I/O skips file preparation.
   struct linux_vma_table vma;
 };
@@ -48,8 +51,20 @@ void mm_get(struct mm_context *);
 void mm_put(struct mm_context *);
 void mm_live_get(struct mm_context *);
 int mm_live_put(struct mm_context *);
-static inline int mm_has_brk_page(struct mm_context *mm, uint64 va)
-{ return va>=mm->linux_brk_min && va<mm->linux_brk; }
+static inline uint64 mm_cow_start(struct mm_context *mm)
+{
+  // Only the standard Linux ELF path installs linux_stack_min. Its LOAD
+  // pages are private ordinary leaves below the stack and brk.
+  return mm->linux_stack_min ? 0 : mm->linux_brk_min;
+}
+static inline int mm_has_cow_page(struct mm_context *mm, uint64 va)
+{ return va>=mm_cow_start(mm) && va<mm->linux_brk; }
+static inline int mm_has_stack_page(struct mm_context *mm, uint64 va)
+{ return mm->linux_stack_min && va >= mm->linux_stack_min && va < mm->linux_brk_min; }
+// An invalid leaf can store stack permissions. PTE_NONE distinguishes a
+// reservation with PROT_NONE from an absent leaf and from the valid guard.
+static inline int pte_is_stack_reservation(pte_t pte)
+{ return (pte & (PTE_V | PTE_NONE)) == PTE_NONE; }
 void aspace_wait_turn(struct mm_context *);
 void aspace_cancel_turn(struct mm_context *);
 void aspace_enter_reserved(struct mm_context *,struct proc *);

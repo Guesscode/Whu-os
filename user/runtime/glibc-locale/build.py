@@ -28,6 +28,21 @@ def valid_archive(path, manifest):
     return len(archive) == size and hashlib.sha256(archive).hexdigest() == manifest['archive_sha256']
 
 
+def prepare_locales(directory):
+    locales = directory / 'locales'
+    shutil.copytree(SOURCE / 'locales', locales)
+    translit = locales / 'translit_emojis'
+    # Older localedef versions require Unicode symbols on the left of rules.
+    rules = translit.read_text(encoding='utf-8').splitlines(keepends=True)
+    for index, rule in enumerate(rules):
+        if rule and not rule[0].isascii():
+            codepoint = ord(rule[0])
+            width = 4 if codepoint <= 0xffff else 8
+            rules[index] = f'<U{codepoint:0{width}X}>{rule[1:]}'
+    translit.write_text(''.join(rules), encoding='utf-8')
+    return locales
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
@@ -42,6 +57,7 @@ def main():
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         tmp = Path(directory)
+        locales = prepare_locales(tmp)
         charmap = tmp / 'UTF-8'
         with gzip.open(SOURCE / 'charmaps/UTF-8.gz', 'rb') as src, charmap.open('wb') as dest:
             shutil.copyfileobj(src, dest)
@@ -49,9 +65,9 @@ def main():
         categories.mkdir()
         archive_dir = tmp / 'usr/lib/locale'
         archive_dir.mkdir(parents=True)
-        env = dict(os.environ, LC_ALL='C', I18NPATH=str(SOURCE))
+        env = dict(os.environ, LC_ALL='C', I18NPATH=str(tmp))
         subprocess.run(['localedef', '--little-endian', '--no-archive', '-f', charmap,
-                        '-i', SOURCE / 'locales/C', categories], env=env, check=True)
+                        '-i', locales / 'C', categories], env=env, check=True)
         subprocess.run(['localedef', '--little-endian', '--prefix', tmp,
                         '--add-to-archive', categories], env=env, check=True)
         compressed = tmp / output.name

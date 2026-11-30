@@ -33,7 +33,9 @@
 #define LINUX_SYS_unlinkat    35
 #define LINUX_SYS_truncate    45
 #define LINUX_SYS_ftruncate   46
+#define LINUX_SYS_fallocate   47
 #define LINUX_SYS_symlinkat    36
+#define LINUX_SYS_linkat       37
 #define LINUX_SYS_renameat     38
 #define LINUX_SYS_faccessat    48
 #define LINUX_SYS_chdir       49
@@ -68,8 +70,16 @@
 #define LINUX_SYS_nanosleep   101
 #define LINUX_SYS_setitimer   103
 #define LINUX_SYS_clock_gettime 113
+#define LINUX_SYS_clock_getres 114
 #define LINUX_SYS_clock_nanosleep 115
 #define LINUX_SYS_sched_yield 124
+#define LINUX_SYS_sched_setscheduler 119
+#define LINUX_SYS_sched_getscheduler 120
+#define LINUX_SYS_sched_getparam 121
+#define LINUX_SYS_sched_setaffinity 122
+#define LINUX_SYS_sched_getaffinity 123
+#define LINUX_SYS_sched_get_priority_max 125
+#define LINUX_SYS_sched_get_priority_min 126
 #define LINUX_SYS_kill        129
 #define LINUX_SYS_tkill       130
 #define LINUX_SYS_tgkill      131
@@ -81,6 +91,8 @@
 #define LINUX_SYS_rt_sigreturn 139
 #define LINUX_SYS_times       153
 #define LINUX_SYS_setpgid     154
+#define LINUX_SYS_getpgid     155
+#define LINUX_SYS_getsid      156
 #define LINUX_SYS_uname       160
 #define LINUX_SYS_umask       166
 #define LINUX_SYS_gettimeofday 169
@@ -121,6 +133,7 @@
 
 // Linux asm-generic IPv4 socket entry points.
 #define LINUX_SYS_socket 198
+#define LINUX_SYS_socketpair 199
 #define LINUX_SYS_bind 200
 #define LINUX_SYS_listen 201
 #define LINUX_SYS_accept 202

@@ -110,7 +110,7 @@ uint64 usertrap(void)
     else setkilled(p);
   }
   if(killed(p))kexit(-1);
-  if(device==2)yield();
+  if(device==2 || proc_sched_preempt())yield();
   prepare_return();
   return kva_to_pa((uint64)p->mm->root);
 }
@@ -149,6 +149,6 @@ void kerneltrap(void)
     printk("kerneltrap: estat=%lx era=%lx badv=%lx\n",status,pc,la_badv());
     panic("kerneltrap");
   }
-  if(device==2 && myproc())yield();
+  if((device==2 && myproc()) || proc_sched_preempt())yield();
   la_set_era(pc);la_set_prmd(prmd);
 }
