@@ -14,11 +14,20 @@ __asm__(".global _start\n_start:\n .option push\n .option norelax\n lla gp, __gl
 #define SIGCHLD 17
 #define SIGKILL 9
 #define EINTR 4
+#define ENOENT 2
+#define EIO 5
 #define EEXIST 17
 #define ESRCH 3
+#define EXDEV 18
+#define ENOTDIR 20
+#define ENOTEMPTY 39
+#define ELOOP 40
+#define ESTALE 116
+#define O_DIRECTORY 0x10000
+#define O_NOFOLLOW 0x20000
+#define O_CLOEXEC 0x80000
 #define AT_SYMLINK_NOFOLLOW 0x100
 #define AT_REMOVEDIR 0x200
-#define CLEANUP_SECONDS 15
 
 struct ltp_case {
   const char *words[9]; // runtest tag, executable, arguments, NULL
@@ -31,6 +40,14 @@ struct ltp_case {
 static char manifest[64 * 1024];
 static char *commands[CASE_COUNT][9];
 static unsigned order[CASE_COUNT];
+static long reap_reserve_ms = 1000 * LTP_REAP_RESERVE_SECONDS;
+
+struct dir_identity {
+  word dev, ino;
+  unsigned mode;
+  unsigned char unused[108];
+};
+_Static_assert(sizeof(struct dir_identity) == 128, "Linux stat64");
 
 static long
 call(word nr, word a0, word a1, word a2, word a3, word a4)
@@ -82,6 +99,17 @@ print(const char *s)
   }
 }
 
+static void
+report(const char *stage, const char *target, long value)
+{
+  char line[384];
+  char *p = copy(copy(copy(line, "linux-ltp: "), stage), " target=");
+  p = copy(copy(p, target), " value=");
+  if (value < 0) *p++ = '-';
+  copy(number(p, value < 0 ? 0U - (unsigned)value : (unsigned)value), "\n");
+  print(line);
+}
+
 static void __attribute__((noreturn))
 finish(int status)
 {
@@ -96,7 +124,7 @@ finish(int status)
 static int
 load_commands(void)
 {
-  long fd = call(LINUX_SYS_openat, AT_FDCWD, (word)"ltp/runtest/syscalls", 0x80000, 0, 0);
+  long fd = call(LINUX_SYS_openat, AT_FDCWD, (word)"ltp/runtest/syscalls", O_CLOEXEC, 0, 0);
   if (fd < 0) return -1;
   word bytes = 0;
   long n;
@@ -158,48 +186,80 @@ pause_briefly(void)
   call(LINUX_SYS_nanosleep, (word)&delay, 0, 0, 0, 0);
 }
 
+static int remove_owned_tree(const char *path, const struct dir_identity *owned);
+
+static void
+kill_case_task(int pid)
+{
+  long rc = call(LINUX_SYS_kill, pid, SIGKILL, 0, 0, 0);
+  if (rc < 0 && rc != -ESRCH) {
+    char name[16];
+    number(name, pid);
+    report("kill", name, rc);
+  }
+}
+
 // The submission VM runs one workload at a time. The contest parent and its
 // watchdog predate the snapshot. Linux kill accepts positive PIDs only here.
-static int
-stop_new_processes(const int *baseline, int count)
+static void
+stop_new_processes(const int *baseline, int count, int direct_pid)
 {
   int pids[PID_SNAPSHOT_CAPACITY], current;
-  if (process_snapshot(pids, &current) < 0) return -1;
+  if (process_snapshot(pids, &current) < 0) return;
   for (int i = 0; i < current; i++) {
+    if (pids[i] == direct_pid) continue;
     int known = 0;
     for (int j = 0; j < count; j++)
       if (pids[i] == baseline[j]) known = 1;
-    if (known) continue;
-    long rc = call(LINUX_SYS_kill, pids[i], SIGKILL, 0, 0, 0);
-    if (rc < 0 && rc != -ESRCH) return -1;
+    if (!known) kill_case_task(pids[i]);
   }
-  return 0;
 }
 
 static int
-run_child(const char *program, char **argv, char **env, int seconds, const char *tag)
+run_child(const char *program, char **argv, char **env, int seconds, const char *tag,
+          const struct dir_identity *cleanup)
 {
   int baseline[PID_SNAPSHOT_CAPACITY], count;
   long started = monotonic_ms();
-  if (started < 0 || process_snapshot(baseline, &count) < 0) return -1;
+  if (started < 0 || process_snapshot(baseline, &count) < 0) {
+    report("baseline", program, -1);
+    return -1;
+  }
 
   long pid = call(LINUX_SYS_clone, SIGCHLD, 0, 0, 0, 0);
   if (!pid) {
-    call(LINUX_SYS_execve, (word)program, (word)argv, (word)env, 0, 0);
+    if (cleanup) finish(remove_owned_tree(program, cleanup) != 0);
+    long rc = call(LINUX_SYS_execve, (word)program, (word)argv, (word)env, 0, 0);
+    report("execve", program, rc);
     finish(127);
   }
-  if (pid < 0) return -1;
+  if (pid < 0) {
+    report("clone", program, pid);
+    return -1;
+  }
 
   int status = 0, reaped = 0, timed_out = 0;
+  long rescue_started = -1;
   long deadline = started + 1000 * seconds;
   for (;;) {
     if (!reaped) {
       long rc = call(LINUX_SYS_wait4, pid, (word)&status, WNOHANG, 0, 0);
-      if (rc < 0 && rc != -EINTR) return -1;
+      if (rc < 0 && rc != -EINTR) {
+        report("wait4", program, rc);
+        return -1;
+      }
       reaped = rc == pid;
     }
-    if (reaped && !new_processes_closed(baseline, count))
+    if (reaped && !new_processes_closed(baseline, count)) {
+      if (rescue_started >= 0) {
+        long recovered = monotonic_ms();
+        if (recovered < 0) return -1;
+        long elapsed = recovered - rescue_started;
+        reap_reserve_ms = elapsed < reap_reserve_ms ? reap_reserve_ms - elapsed : 0;
+        report("reap-rescue-complete", program, elapsed);
+      }
       return (status & 127) ? 128 + (status & 127) : (status >> 8) & 255;
+    }
 
     long now = monotonic_ms();
     if (now < 0) return -1;
@@ -214,8 +274,22 @@ run_child(const char *program, char **argv, char **env, int seconds, const char 
         print("linux-ltp: private TMPDIR cleanup timed out\n");
       }
     }
-    if (timed_out && (now >= deadline || stop_new_processes(baseline, count) < 0))
-      return -1;
+    if (timed_out) {
+      if (now >= deadline) {
+        if (rescue_started >= 0 || !reap_reserve_ms) {
+          report("reap-unconfirmed", program, pid);
+          report("reap-direct-exited", program, reaped);
+          return -1;
+        }
+        rescue_started = now;
+        deadline = now + reap_reserve_ms;
+        report("reap-rescue", program, reap_reserve_ms);
+      }
+      // A failed /proc observation must neither bypass the final proof nor
+      // prevent the direct child from receiving SIGKILL.
+      if (!reaped) kill_case_task(pid);
+      stop_new_processes(baseline, count, pid);
+    }
     pause_briefly();
   }
 }
@@ -227,58 +301,168 @@ mkdir_path(const char *path, int mode)
   return rc == 0 ? 1 : rc == -EEXIST ? 0 : -1;
 }
 
+static const char *
+next_dirent(unsigned char *buffer, long bytes, long *offset)
+{
+  unsigned char *entry = buffer + *offset;
+  if (bytes - *offset < 24) return 0;
+  unsigned size = entry[16] | ((unsigned)entry[17] << 8);
+  if (size < 24 || size % 8 || size > bytes - *offset) return 0;
+  const char *name = (const char *)entry + 19;
+  unsigned end = 19;
+  while (end < size && entry[end]) {
+    if (entry[end] == '/') return 0;
+    end++;
+  }
+  if (end == 19 || end == size || end - 19 > 255) return 0;
+  *offset += size;
+  return name;
+}
+
+static long
+stat_at(int fd, const char *name, struct dir_identity *identity)
+{
+  return call(LINUX_SYS_newfstatat, fd, (word)name, (word)identity,
+              AT_SYMLINK_NOFOLLOW, 0);
+}
+
+static int
+is_directory(const struct dir_identity *identity)
+{
+  return (identity->mode & 0170000) == 0040000;
+}
+
+static int
+same_identity(const struct dir_identity *a, const struct dir_identity *b)
+{
+  return a->dev == b->dev && a->ino == b->ino;
+}
+
+static long
+directory_identity(const char *path, struct dir_identity *identity)
+{
+  long rc = stat_at(AT_FDCWD, path, identity);
+  if (rc == 0 && !is_directory(identity)) return -ENOTDIR;
+  return rc;
+}
+
 static int
 volume_empty(void)
 {
   unsigned char buffer[512];
-  long fd = call(LINUX_SYS_openat, AT_FDCWD, (word)"/tmp", 0x90000, 0, 0);
-  if (fd < 0) return -1;
+  long fd = call(LINUX_SYS_openat, AT_FDCWD, (word)"/tmp",
+                 O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0, 0);
+  if (fd < 0) {
+    report("volume-open", "/tmp", fd);
+    return -1;
+  }
   int failed = 0;
   while (!failed) {
     long n = call(LINUX_SYS_getdents64, fd, (word)buffer, sizeof(buffer), 0, 0);
     if (n == -EINTR) continue;
-    if (n < 0 || n > (long)sizeof(buffer)) { failed = 1; break; }
+    if (n < 0 || n > (long)sizeof(buffer)) {
+      report("volume-getdents", "/tmp", n);
+      failed = 1;
+      break;
+    }
     if (!n) break;
     for (long offset = 0; offset < n;) {
-      unsigned char *entry = buffer + offset;
-      if (n - offset < 24) { failed = 1; break; }
-      unsigned size = entry[16] | ((unsigned)entry[17] << 8);
-      if (size < 24 || size % 8 || size > n - offset) { failed = 1; break; }
-      unsigned end = 19;
-      while (end < size && entry[end]) end++;
-      const char *name = (char *)entry + 19;
-      if (end == size || (!equal(name, ".") && !equal(name, "..") && !equal(name, "lost+found"))) {
+      const char *name = next_dirent(buffer, n, &offset);
+      if (!name || (!equal(name, ".") && !equal(name, "..") && !equal(name, "lost+found"))) {
+        report("volume-entry", name ? name : "/tmp", name ? -ENOTEMPTY : -EIO);
         failed = 1;
         break;
       }
-      offset += size;
     }
   }
-  if (call(LINUX_SYS_close, fd, 0, 0, 0, 0) < 0) failed = 1;
+  long rc = call(LINUX_SYS_close, fd, 0, 0, 0, 0);
+  if (rc < 0) {
+    report("volume-close", "/tmp", rc);
+    failed = 1;
+  }
   return failed ? -1 : 0;
 }
 
-struct dir_identity {
-  word dev, ino;
-  unsigned mode;
-  unsigned char unused[108];
-};
-_Static_assert(sizeof(struct dir_identity) == 128, "Linux stat64");
-
-static int
-directory_identity(const char *path, struct dir_identity *identity)
+// Like the native file fixture's remove_tree, walk entries relative to an
+// open directory and lstat before recursing. A p3 lease must never cross a
+// symlink or remove a mounted subtree from another device.
+static long
+remove_tree(int parent, const char *name, const struct dir_identity *identity, unsigned depth)
 {
-  long rc = call(LINUX_SYS_newfstatat, AT_FDCWD, (word)path, (word)identity,
-                 AT_SYMLINK_NOFOLLOW, 0);
-  return rc == 0 && (identity->mode & 0170000) == 0040000 ? 0 : -1;
+  // WHU-OS resolves absolute paths within MAXPATH. Each descent consumes
+  // at least one slash and one name byte, so this also bounds stack use.
+  if (depth >= MAXPATH / 2) return -ELOOP;
+  if (!is_directory(identity))
+    return call(LINUX_SYS_unlinkat, parent, (word)name, 0, 0, 0);
+  long fd = call(LINUX_SYS_openat, parent, (word)name,
+                 O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0, 0);
+  if (fd < 0) return fd;
+
+  struct dir_identity opened;
+  long rc = call(LINUX_SYS_fstat, fd, (word)&opened, 0, 0, 0);
+  if (!rc && !same_identity(identity, &opened)) rc = -ESTALE;
+  while (!rc) {
+    unsigned char buffer[512];
+    long n = call(LINUX_SYS_getdents64, fd, (word)buffer, sizeof(buffer), 0, 0);
+    if (n == -EINTR) continue;
+    if (n < 0 || n > (long)sizeof(buffer)) { rc = n < 0 ? n : -EIO; break; }
+    if (!n) break;
+    for (long offset = 0; offset < n;) {
+      const char *child = next_dirent(buffer, n, &offset);
+      if (!child) { rc = -EIO; break; }
+      if (equal(child, ".") || equal(child, "..")) continue;
+      struct dir_identity found;
+      rc = stat_at(fd, child, &found);
+      if (rc == -ENOENT) {
+        rc = 0;
+        continue;
+      }
+      if (!rc && identity->dev != found.dev) rc = -EXDEV;
+      if (!rc) rc = remove_tree(fd, child, &found, depth + 1);
+      if (rc) {
+        report("cleanup-entry", child, rc);
+        break;
+      }
+    }
+  }
+  long closed = call(LINUX_SYS_close, fd, 0, 0, 0, 0);
+  if (rc) return rc;
+  if (closed) return closed;
+  return call(LINUX_SYS_unlinkat, parent, (word)name, AT_REMOVEDIR, 0, 0);
 }
 
 static int
-release_tmp(int made_tmp)
+remove_owned_tree(const char *path, const struct dir_identity *owned)
 {
-  if (call(LINUX_SYS_umount2, (word)"/tmp", 0, 0, 0, 0) < 0) return -1;
-  if (made_tmp && call(LINUX_SYS_unlinkat, AT_FDCWD, (word)"/tmp", AT_REMOVEDIR, 0, 0) < 0)
+  struct dir_identity current;
+  long rc = directory_identity(path, &current);
+  if (rc == 0 && !same_identity(owned, &current)) rc = -ESTALE;
+  if (!rc) rc = remove_tree(AT_FDCWD, path, owned, 0);
+  if (rc) report("cleanup-tree", path, rc);
+  return rc != 0;
+}
+
+static int
+release_tmp(const struct dir_identity *owned_mountpoint)
+{
+  long rc = call(LINUX_SYS_umount2, (word)"/tmp", 0, 0, 0, 0);
+  if (rc < 0) {
+    report("umount", "/tmp", rc);
     return -1;
+  }
+  if (!owned_mountpoint) return 0;
+  struct dir_identity current;
+  rc = directory_identity("/tmp", &current);
+  if (!rc && !same_identity(owned_mountpoint, &current)) rc = -ESTALE;
+  if (rc) {
+    report("mountpoint-identity", "/tmp", rc);
+    return -1;
+  }
+  rc = call(LINUX_SYS_unlinkat, AT_FDCWD, (word)"/tmp", AT_REMOVEDIR, 0, 0);
+  if (rc) {
+    report("mountpoint-remove", "/tmp", rc);
+    return -1;
+  }
   return 0;
 }
 
@@ -328,11 +512,15 @@ ltp_entry(word *stack)
   }
 
   int made_tmp = mkdir_path("/tmp", 01777);
-  if (made_tmp < 0 || call(LINUX_SYS_mount, (word)"/dev/vda3", (word)"/tmp",
-                           (word)"ext4", 0, 0) < 0) {
-    print("linux-ltp: ext4 /tmp mount failed\n");
+  struct dir_identity mountpoint;
+  long mount_result = made_tmp < 0 ? made_tmp : directory_identity("/tmp", &mountpoint);
+  if (!mount_result)
+    mount_result = call(LINUX_SYS_mount, (word)"/dev/vda3", (word)"/tmp", (word)"ext4", 0, 0);
+  if (mount_result < 0) {
+    report("mount", "/tmp", mount_result);
     finish(2);
   }
+  const struct dir_identity *owned_mountpoint = made_tmp ? &mountpoint : 0;
 
   char tmpdir_env[64];
   char *tmpdir = copy(tmpdir_env, "TMPDIR=");
@@ -341,7 +529,7 @@ ltp_entry(word *stack)
   struct dir_identity owned;
   if (pid <= 0 || volume_empty() || mkdir_path(tmpdir, 0700) != 1 ||
       directory_identity(tmpdir, &owned)) {
-    release_tmp(made_tmp);
+    release_tmp(owned_mountpoint);
     print("linux-ltp: private TMPDIR setup failed\n");
     finish(2);
   }
@@ -363,7 +551,7 @@ ltp_entry(word *stack)
     print(line);
     char program[128];
     copy(copy(copy(program, directory), "/ltp/testcases/bin/"), commands[i][0]);
-    int code = run_child(program, commands[i], env, ltp_cases[i].seconds, tag);
+    int code = run_child(program, commands[i], env, ltp_cases[i].seconds, tag, 0);
     if (code < 0) {
       print("linux-ltp: could not verify process cleanup\n");
       finish(2);
@@ -371,22 +559,16 @@ ltp_entry(word *stack)
     copy(number(copy(copy(copy(line, "FAIL LTP CASE "), tag), " : "), code), "\n");
     print(line);
   }
-  struct dir_identity current;
-  if (directory_identity(tmpdir, &current) || current.dev != owned.dev || current.ino != owned.ino) {
-    release_tmp(made_tmp);
-    print("linux-ltp: private TMPDIR identity changed\n");
-    finish(2);
-  }
-  // Every workload has closed before removing only this launcher's directory.
-  char *cleanup[] = {"busybox", "rm", "-rf", "--", tmpdir, 0};
-  const char *busybox = musl ? "/musl/busybox" : "/glibc/busybox";
-  int removed = run_child(busybox, cleanup, env, CLEANUP_SECONDS, 0);
+  // Every workload has closed. Reuse the same reap contract for cleanup, and
+  // keep cleanup independent of the loader that launches workload programs.
+  int removed = run_child(tmpdir, 0, 0, LTP_CLEANUP_SECONDS, 0, &owned);
   if (removed < 0) {
     print("linux-ltp: could not verify TMPDIR cleanup process\n");
     finish(2);
   }
-  int empty = removed == 0 && !volume_empty();
-  if (release_tmp(made_tmp) || !empty) {
+  if (removed) report("cleanup-child-exit", tmpdir, removed);
+  int empty = volume_empty() == 0;
+  if (release_tmp(owned_mountpoint) || removed || !empty) {
     print("linux-ltp: /tmp cleanup failed\n");
     finish(2);
   }
