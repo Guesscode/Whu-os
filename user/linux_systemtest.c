@@ -27,8 +27,8 @@ struct stat64 {
 };
 struct process_stat { long pid,field[25];char state,comm[16]; };
 struct directory_info {
-  int own,child,meminfo,mounts,stat,self,exe,dot,parent;
-  word own_ino,child_ino,self_ino,exe_ino;
+  int own,child,meminfo,mounts,stat,status,self,exe,sys,dot,parent;
+  word own_ino,child_ino,self_ino,exe_ino,status_ino;
 };
 _Static_assert(sizeof(struct sysinfo64)==112 &&
                __builtin_offsetof(struct sysinfo64,procs)==80 &&
@@ -171,8 +171,10 @@ static struct directory_info scan_directory(long fd,long target,int root)
       else if(same(name,"meminfo")){found.meminfo++;CHECK(root && type==8);}
       else if(same(name,"mounts")){found.mounts++;CHECK(root && type==8);}
       else if(same(name,"stat")){found.stat++;CHECK(!root && type==8);}
+      else if(same(name,"status")){found.status++;found.status_ino=ino;CHECK(!root && type==8);}
       else if(same(name,"self")){found.self++;found.self_ino=ino;CHECK(root && type==10);}
       else if(same(name,"exe")){found.exe++;found.exe_ino=ino;CHECK(!root && type==10);}
+      else if(same(name,"sys")){found.sys++;CHECK(root && type==4);}
       else {
         const char *end=name;long pid=integer(&end);CHECK(root && !*end && pid>0 && type==4);
         if(pid==own){found.own++;found.own_ino=ino;}
@@ -183,9 +185,23 @@ static struct directory_info scan_directory(long fd,long target,int root)
     CHECK(seek(fd,0,1)==previous);
   }
   CHECK(found.dot==1 && found.parent==1);
-  if(root)CHECK(found.meminfo==1 && found.mounts==1 && found.self==1 && !found.stat && !found.exe);
-  else CHECK(found.stat==1 && found.exe==1 && !found.self && !found.meminfo && !found.mounts);
+  if(root)CHECK(found.meminfo==1 && found.mounts==1 && found.self==1 && found.sys==1);
+  else CHECK(found.stat==1 && found.status==1 && found.exe==1);
   return found;
+}
+
+static const char *
+status_field(const char *body,const char *label)
+{
+  word n=length(label);
+  for (const char *line=body; *line;) {
+    const char *end=line;
+    while (*end && *end!='\n') end++;
+    if ((word)(end-line)>=n && equal(line,label,n)) return line+n;
+    line=*end ? end+1 : end;
+  }
+  CHECK(0);
+  return "";
 }
 
 static void expect_link(long directory,const char *name,const char *expected)
@@ -259,6 +275,26 @@ static void proc_tests(void)
   long n=read_all(statfd,text,sizeof(text));CHECK(n==st.size);
   struct process_stat self=parse_stat(text);valid_process(&self,own,call(173,0,0,0,0,0,0));
   CHECK(self.state=='R');
+  long statusfd=open_at(pidfd,"status",0);
+  CHECK(statusfd>=0);
+  struct stat64 status=metadata(statusfd);
+  CHECK(status.ino==files.status_ino && status.ino!=st.ino && status.dev==root.dev &&
+        (status.mode&0177777)==0100444);
+  CHECK(read_all(statusfd,text,sizeof(text))==status.size);
+  const char *value=status_field(text,"Tgid:\t");
+  CHECK(integer(&value)==own && *value=='\n');
+  value=status_field(text,"Pid:\t");
+  CHECK(integer(&value)==own && *value=='\n');
+  value=status_field(text,"PPid:\t");
+  CHECK(integer(&value)==self.field[4] && *value=='\n');
+  value=status_field(text,"Threads:\t");
+  CHECK(integer(&value)==self.field[20] && *value=='\n');
+  CHECK(equal(status_field(text,"Uid:\t"),"0\t0\t0\t0\n",8));
+  CHECK(equal(status_field(text,"Gid:\t"),"0\t0\t0\t0\n",8));
+  long via_self=open_file("/proc/self/status",0);
+  CHECK(metadata(via_self).ino==status.ino);
+  close_fd(via_self);
+  close_fd(statusfd);
   CHECK(open_at(pidfd,"cmdline",0)==-2);
   CHECK(call(79,pidfd,(word)"cmdline",(word)&st,0,0,0)==-2);
   close_fd(statfd);close_fd(pidfd);close_fd(fd);
@@ -338,8 +374,11 @@ static void snapshot_tests(void)
   char path[64];proc_path(path,child,"/stat");long held=open_file(path,0);
   long n=read_all(held,saved,sizeof(saved));struct process_stat snapshot=parse_stat(saved);
   valid_process(&snapshot,child,own);CHECK((word)snapshot.field[22]>=start);
+  CHECK(call(155,child,0,0,0,0,0)==snapshot.field[5]);
+  CHECK(call(156,child,0,0,0,0,0)==snapshot.field[6]);
   put_byte(gate[1]);close_fd(gate[1]);close_fd(ready[0]);
   int status=-1;CHECK(call(260,child,(word)&status,0,0,0,0)==child && status==0);
+  CHECK(call(155,child,0,0,0,0,0)==-3 && call(156,child,0,0,0,0,0)==-3);
   CHECK(open_at(CWD,path,0)==-2);proc_path(path,child,"");struct stat64 st;
   CHECK(call(79,CWD,(word)path,(word)&st,0,0,0)==-2);
   CHECK(seek(held,0,0)==0 && read_all(held,text,sizeof(text))==n && equal(text,saved,n));
@@ -403,6 +442,8 @@ void __attribute__((noreturn)) system_entry(word *stack)
   struct process_stat inherited=process(call(173,0,0,0,0,0,0));
   expected_pgid=inherited.field[5];expected_sid=inherited.field[6];
   CHECK(expected_pgid>0 && expected_sid>0);
+  CHECK(call(155,0,0,0,0,0,0)==expected_pgid && call(156,0,0,0,0,0,0)==expected_sid);
+  CHECK(call(155,-1,0,0,0,0,0)==-3 && call(156,-1,0,0,0,0,0)==-3);
   decimal(own_number,own);proc_path(own_path,own,"/stat");
   executable=(char *)stack[1];
   const char *name=executable;for(const char *p=name;*p;p++)if(*p=='/')name=p+1;

@@ -173,6 +173,7 @@ int linux_tkill(int, int, int);
 int proc_parent_tgid(struct proc *);
 int proc_new_session(void);
 int proc_setpgid(int pid, int pgid);
+int proc_get_group_id(int pid, int session);
 int proc_sched_priority(int tid);
 int proc_sched_set_priority(int tid, int priority);
 void proc_sched_rotate(void);

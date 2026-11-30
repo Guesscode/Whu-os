@@ -64,7 +64,7 @@ proc_make_runnable_locked(struct proc *p)
 }
 
 static struct proc *
-lock_sched_task(int tid)
+lock_task_by_tid(int tid)
 {
   if (!tid) {
     struct proc *p=myproc();
@@ -84,7 +84,7 @@ int
 proc_sched_priority(int tid)
 {
   if (tid<0) return -22;
-  struct proc *p=lock_sched_task(tid);
+  struct proc *p=lock_task_by_tid(tid);
   if (!p) return -3;
   int priority=p->fifo_priority;
   release(&p->lock);
@@ -96,7 +96,7 @@ proc_sched_set_priority(int tid,int priority)
 {
   if (tid<0) return -22;
   if (priority && boot_info.cpu_count!=1) return -95;
-  struct proc *p=lock_sched_task(tid);
+  struct proc *p=lock_task_by_tid(tid);
   if (!p) return -3;
   set_fifo_priority_locked(p,priority);
   release(&p->lock);
@@ -329,6 +329,24 @@ proc_setpgid(int pid, int pgid)
   if (pgid < 0) return -22;
   acquire(&wait_lock);
   int result = setpgid_locked(caller, pid, pgid);
+  release(&wait_lock);
+  return result;
+}
+
+int
+proc_get_group_id(int pid, int session)
+{
+  if (pid < 0) return -3;
+  acquire(&wait_lock);
+  struct proc *task = lock_task_by_tid(pid);
+  int result = -3;
+  if (task) {
+    // A process remains visible until wait reaps it. An exiting non-leader
+    // thread loses its TID once it becomes a zombie.
+    if (task->state != ZOMBIE || task->group->anchor == task)
+      result = session ? task->group->sid : task->group->pgid;
+    release(&task->lock);
+  }
   release(&wait_lock);
   return result;
 }

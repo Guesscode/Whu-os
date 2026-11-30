@@ -153,6 +153,22 @@ sys_linux_setpgid(void)
 }
 
 uint64
+sys_linux_getpgid(void)
+{
+  int pid;
+  argint(0, &pid);
+  return proc_get_group_id(pid, 0);
+}
+
+uint64
+sys_linux_getsid(void)
+{
+  int pid;
+  argint(0, &pid);
+  return proc_get_group_id(pid, 1);
+}
+
+uint64
 sys_linux_setsid(void)
 {
   return proc_new_session();
