@@ -16,7 +16,8 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 ## Linux 已分派接口
 
-分派表共 **115 个入口**。全套件候选新增 `linkat`、`fallocate`、`clock_getres`、`socketpair` 和七个调度入口。
+分派表共 **117 个入口**。十一套件恢复候选恢复了 `getpgid` 与 `getsid`。
+全套件候选新增 `linkat`、`fallocate`、`clock_getres`、`socketpair` 和七个调度入口。
 此前的 104 个入口已包含 `umask`（166）、`fchownat`（54）、`fchmodat`（53）、`setpgid`（154）及 `msync`（227）。
 NET3 时为 99 个入口（新增setitimer103，NET1/NET2新增13个socket入口和setsid157；iozone后为84）（iozone新增pselect6(72)、sync81与SysV194—197）（P3新增robust99/100；PR #8新增futex98，PR #4新增madvise233；P2新增普通信号tkill/tgkill，PR #3接入truncate/ftruncate、fsync/fdatasync及定位写68；阶段10为67、阶段8为62、A+B为61、
 137轮为60、阶段6G为59、阶段5B为32）。阶段10还在既有mmap/mprotect/prlimit等入口
@@ -51,6 +52,7 @@ NET3 时为 99 个入口（新增setitimer103，NET1/NET2新增13个socket入口
 | 72 | `pselect6` | LP64 read/write/except集合、真实就绪位总数、期限/临时mask/EINTR和内部暂停；负nfds为EINVAL，按NOFILE已分配表容量裁剪，已选坏fd为EBADF。LM1-A已完成规定验收，详见下节 |
 | 82、83 | `fsync`、`fdatasync` | native先写回共享映射缓存、等待日志提交，再发送virtio FLUSH；FAT在挂载锁内FLUSH；可写ext4同步真实后端缓存和设备；未协商能力返回EOPNOTSUPP，管道返回EINVAL |
 | 154 | `setpgid` | 修改调用进程或同一会话内尚未 exec 的直接子进程的 PGID。可用目标 TGID 建组，或加入会话内已有组。零 pid 指调用者 TGID，零 pgid 指目标 TGID。 |
+| 155、156 | `getpgid`、`getsid` | 查询已发布任务所属进程组的 PGID、SID。零 pid 指调用者。进程退出后可查询到父进程完成回收，负 pid 或已不存在的任务返回 ESRCH。 |
 | 157 | `setsid` | 以调用者 TGID 创建 PGID/SID。当该数值仍被任何进程组占用时返回 EPERM。fork 继承，exec 保留。 |
 | 198、200—210、242 | `socket`、`bind`至`shutdown`、`accept4` | 有界IPv4本机UDP/TCP，fd/OFD、标量/向量IO、poll与stat接线；非外部网络，见[公共合同](next-stage-functional-contract.md#loopback-network-contract) |
 | 199 | `socketpair` | 创建互连的 AF_UNIX SOCK_STREAM 端点。协议为 0，可带 NONBLOCK 和 CLOEXEC，两个 fd 一起发布。不涉及地址绑定或连接。 |
@@ -392,7 +394,9 @@ UID 和 GID 各以 32 位保存，传入 `(uid_t)-1` 或 `(gid_t)-1` 保留对�
 `fstat`、`newfstatat`、`statx` 可读回更新。官方只读 ext4 返回 EROFS，可写 FAT 返回 EOPNOTSUPP。
 raw faccessat为三参旧接口，不读取未定义的第四寄存器；root可绕过R/W DAC，但普通文件X仍
 要求任一执行位。只读ext4写检查及utimens返回EROFS。读取noatime；显式utimens支持NOW/OMIT，
-完整预检后再写，两个OMIT按Linux不查路径立即成功。stat/statx保留真实mode、分配块和时间有效位。
+完整预检后再写，两个OMIT按Linux不查路径立即成功。可写 p3 支持按路径及打开的描述符更新
+真实 inode，更新的 atime、mtime 与 ctime 在同一次 inode 更新中写入。符号链接根据 NOFOLLOW
+选择对象。stat/statx保留真实mode、分配块和时间有效位。
 
 clock_nanosleep仅clock0/1、flags0/TIMER_ABSTIME，其他clock/flag为EINVAL；相对等待按硬件
 已逝时间，绝对等待与相应clock_gettime同源。相对EINTR写剩余，绝对模式忽略remaining，
@@ -507,7 +511,8 @@ native越EOF定位写仍拒绝稀疏洞；短写、坏指针及错误均保留�
 
 ## 系统观察与设备
 
-proc提供root/PID目录、PID/stat(字段1–24)、meminfo、mounts，以及当前self/exe链接。
+proc提供root/PID目录、PID/stat(字段1–24)、PID/status、meminfo、mounts，以及当前self/exe链接。
+`status` 按打开时的快照报告名称、状态、TGID、PID、父进程、线程数和当前单 root 凭据。
 `/proc/sys/kernel/pid_max` 是只读文本，由任务 ID 分配器使用的 `LINUX_PID_MAX` 生成。
 `sys`、`kernel` 目录和该文件可以枚举，PID 分配耗尽时仍沿用上文返回值。
 普通文本/目录每open一页
@@ -518,7 +523,7 @@ PTLEVELS及VMA空洞重新计数；native成功非零sbrk也重新发布，VM为
 lazy增长不增加驻留页，实际fault成功后在PT锁内增加RSS；失败及零增量sbrk不改统计。
 PGID/SID由真实线程组报告并沿fork/exec维护；controlling tty和fault accounting未支持，相关字段为0、tpgid=-1。尚无完整POSIX作业控制或procfs。
 
-`/proc` 根目录每次打开保存最多 128 个按升序观察到的进程组 ID。记录按读取时生成，
+`/proc` 根目录每次打开保存最多 `NPROC` 个按升序观察到的线程组 ID。记录按读取时生成，
 保留变长 dirent、字节偏移及共享打开文件对象的读取位置。
 `/proc/self`动态指向当前PID目录；self或本进程数字PID的exe为真实执行对象magic link。
 native inode/ext4 volume+inode由独立file引用pin住，fork继承、成功exec替换、失败保留、
