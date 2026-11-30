@@ -46,7 +46,7 @@ NET3 时为 99 个入口（新增setitimer103，NET1/NET2新增13个socket入口
 | 68 | `pwrite64` | OFD锁内定位写后恢复共享位置；native/FAT/可写ext4及可写块设备复用真实写路径，保留APPEND及后端边界 |
 | 36、38、78、276 | `symlinkat`、`renameat`、`readlinkat`、`renameat2` | 原生与p3可写ext4符号链接，rename遵守各后端合同；renameat2 仅 0 / NOREPLACE，跨后端 EXDEV、下层迁移不支持 |
 | 37 | `linkat` | 支持原生卷及可写 p3 的卷内硬链接，包含 dirfd 和 `AT_SYMLINK_FOLLOW`。跨后端返回 EXDEV，暂不支持空源路径和 FAT 硬链接。 |
-| 48、79、88 | `faccessat`、`newfstatat`、`utimensat` | raw faccessat 旧三参 ABI；root 单用户检查、持久 mode/time、NOFOLLOW / EMPTY_PATH，见下节 |
+| 48、79、88、439 | `faccessat`、`newfstatat`、`utimensat`、`faccessat2` | 访问检查、路径元数据和持久时间戳，见下节 |
 | 80、291 | `fstat`、`statx` | 转换原生 / ext4 元数据；`statx` 支持限定 path / fd / flags，不能外推完整身份、时间戳或文件系统能力 |
 | 81 | `sync` | 写回原生共享页、等待日志提交、同步活跃可写ext4缓存及辅助设备FLUSH；真实分配/I/O/能力错误继续返回，不影响原生sys_sync合同 |
 | 72 | `pselect6` | LP64 read/write/except集合、真实就绪位总数、期限/临时mask/EINTR和内部暂停；负nfds为EINVAL，按NOFILE已分配表容量裁剪，已选坏fd为EBADF。LM1-A已完成规定验收，详见下节 |
@@ -392,8 +392,15 @@ UID 和 GID 各以 32 位保存，传入 `(uid_t)-1` 或 `(gid_t)-1` 保留对�
 非目录清除 set-user-ID 位，组执行位已设置时也清除 set-group-ID 位。`fchmodat` 设置 mode 的低 12 位，
 保留文件类型、属主和属组，并更新 ctime。原生和 p3 的
 `fstat`、`newfstatat`、`statx` 可读回更新。官方只读 ext4 返回 EROFS，可写 FAT 返回 EOPNOTSUPP。
-raw faccessat为三参旧接口，不读取未定义的第四寄存器；root可绕过R/W DAC，但普通文件X仍
-要求任一执行位。只读ext4写检查及utimens返回EROFS。读取noatime；显式utimens支持NOW/OMIT，
+原始 `faccessat` 接收三个参数并忽略 a3。`faccessat2` 接收
+`AT_EACCESS`、`AT_SYMLINK_NOFOLLOW` 和 `AT_EMPTY_PATH`，在查找路径前拒绝未知 mode 或 flags，
+返回 `EINVAL`。末项符号链接按 `AT_SYMLINK_NOFOLLOW` 决定是否跟随。传入 `AT_EMPTY_PATH`
+和空字符串可检查已打开的文件描述符或 `AT_FDCWD` 指定的当前目录。实际 UID/GID 与有效
+UID/GID 在固定 root 模型中相同，因此 `AT_EACCESS` 使用相同凭据。root 可绕过读取、写入和目录
+搜索所需的 DAC 权限，普通文件的执行检查仍要求至少一个执行位。对官方只读 ext4 普通文件
+和目录请求写入权限返回 `EROFS`。[Linux v6.12 实现](https://github.com/torvalds/linux/blob/adc218676eef25575469234709c2d87185ca223a/fs/open.c#L467-L549)
+
+只读 ext4 的 utimens 返回 `EROFS`。读取沿用 noatime，显式 utimens 支持 NOW/OMIT，
 完整预检后再写，两个OMIT按Linux不查路径立即成功。可写 p3 支持按路径及打开的描述符更新
 真实 inode，更新的 atime、mtime 与 ctime 在同一次 inode 更新中写入。符号链接根据 NOFOLLOW
 选择对象。stat/statx保留真实mode、分配块和时间有效位。

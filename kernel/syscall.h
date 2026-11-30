@@ -38,6 +38,7 @@
 #define LINUX_SYS_linkat       37
 #define LINUX_SYS_renameat     38
 #define LINUX_SYS_faccessat    48
+#define LINUX_SYS_faccessat2  439
 #define LINUX_SYS_chdir       49
 #define LINUX_SYS_fchmodat    53
 #define LINUX_SYS_fchownat    54
