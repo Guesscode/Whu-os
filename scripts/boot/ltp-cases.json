@@ -394,7 +394,7 @@
     "chmod01", "chmod03", "chown01", "chown02", "chown03", "close01", "close02", "confstr01",
     "dup01", "dup02", "dup03", "dup04", "dup05", "dup06", "dup07",
     "dup201", "dup202", "dup203", "dup204", "dup205", "dup206", "dup207",
-    "execve01", "execve02", "execve03", "exit02", "faccessat01", "faccessat02",
+    "execve01", "execve02", "execve03", "exit02", "faccessat01", "faccessat02", "faccessat201",
     "fchmodat01", "fchmodat02", "fchownat01", "fcntl02", "fcntl03", "fstat02", "fstat03", "fstatfs02",
     "fsync02", "fsync03", "ftruncate01", "ftruncate03", "getcwd01", "getcwd02", "getcwd03", "getcwd04",
     "getegid01", "getegid02", "geteuid01", "geteuid02", "getgid03", "getpgid01", "getpgid02",

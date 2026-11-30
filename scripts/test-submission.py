@@ -16,6 +16,7 @@ import submission
 import libcbench_validate as bench
 import iozone_validate as iozone
 import lmbench_validate as lmbench
+from ltp_runtest import GROUP_BUDGET
 
 spec = importlib.util.spec_from_file_location('libctest_fixtures', ROOT / 'scripts' / 'test-libctest.py')
 fixtures = importlib.util.module_from_spec(spec)
@@ -375,9 +376,10 @@ class ExtraSubmission(unittest.TestCase):
         complete = before + network + ltp + lm + cyclic + summary + tail
         opts = dict(lmbench=True, network=True, extra=True)
         self.assertEqual(submission.contest_contract_errors(complete, paths, **opts), [])
+        past_deadline = f'ticks={GROUP_BUDGET * submission.TICKS_PER_SECOND + 1}'.encode()
         for changed in (before + network + lm + ltp + cyclic + summary + tail,
                         complete.replace(b'nonzero=1\n', b'nonzero=0\n'),
-                        complete.replace(b'ticks=500', b'ticks=25001', 1),
+                        complete.replace(b'ticks=500', past_deadline, 1),
                         complete.replace(b'submission: runner exit=1', b'submission: runner exit=0'),
                         complete.replace(self.cyclic('glibc'), b'')):
             with self.subTest(changed=changed[-165:]):
