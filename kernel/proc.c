@@ -27,7 +27,7 @@ extern void forkret(void);
 static void freeproc(struct proc *p);
 static uint occupied_slots;
 // The first slot beyond every successfully allocated task.
-static uint wakeup_slot_limit;
+static uint task_slot_limit;
 
 // FIFO is introduced for the one-CPU image. The task lock protects each
 // priority, and IRQ masking serializes queue order and selection on that CPU.
@@ -848,9 +848,9 @@ found:
   // Publish the scan limit before this task can become runnable or arm a
   // wait. Never shrink it, because a higher slot may still be live.
   uint slot_end = (p - proc) + 1;
-  uint limit = __atomic_load_n(&wakeup_slot_limit, __ATOMIC_RELAXED);
+  uint limit = __atomic_load_n(&task_slot_limit, __ATOMIC_RELAXED);
   while (limit < slot_end &&
-         !__atomic_compare_exchange_n(&wakeup_slot_limit, &limit, slot_end, 0,
+         !__atomic_compare_exchange_n(&task_slot_limit, &limit, slot_end, 0,
                                       __ATOMIC_RELEASE, __ATOMIC_RELAXED))
     ;
 
@@ -1121,9 +1121,7 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
   set_fifo_priority_locked(np,p->fifo_priority);
   proc_make_runnable_locked(np);
   release(&np->lock);wakeup(src);group_put(src);release(&wait_lock);
-  // New pthreads get a scheduling turn once construction/publication and all
-  // kernel locks are complete. No user lock is assumed to have been released.
-  if(flags&LINUX_CLONE_THREAD)yield();
+  // Normal trap-return preemption still runs higher-priority runnable tasks.
   return id;
 vm_fail:
   mm_user_resume(p->mm);mm_vm_unlock(p->mm);
@@ -1550,10 +1548,17 @@ scheduler(void)
     intr_off();
 
     int found = 0;
-    for (int slot=0;;) {
+    uint limit = boot_info.cpu_count == 1 ?
+      __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE) : NPROC;
+    for (uint slot = 0;;) {
       p=next_fifo_task();
       if (!p) {
-        if (slot==NPROC) break;
+        if (slot == limit) {
+          if (limit == NPROC) break;
+          // A task that ran during this pass may have published higher slots.
+          limit = __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE);
+          if (slot == limit) break;
+        }
         p=&proc[slot++];
       }
       acquire(&p->lock);
@@ -1745,7 +1750,7 @@ proc_wake_on(struct proc *p, void *chan)
 void
 wakeup(void *chan)
 {
-  uint limit = __atomic_load_n(&wakeup_slot_limit, __ATOMIC_ACQUIRE);
+  uint limit = __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE);
   for (struct proc *p = proc; p < proc + limit; p++) proc_wake_on(p, chan);
 }
 
@@ -1943,8 +1948,10 @@ linux_load_tick(uint tick)
 uint
 linux_system_processes(uint64 loads[3])
 {
+  uint limit = boot_info.cpu_count == 1 ?
+    __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE) : NPROC;
   uint count = 0;
-  for (struct proc *p = proc; p < proc+NPROC; p++) {
+  for (struct proc *p = proc; p < proc + limit; p++) {
     acquire(&p->lock);
     if (p->state != UNUSED && p->state != USED) count++;
     release(&p->lock);
