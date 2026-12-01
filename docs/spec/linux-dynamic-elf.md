@@ -50,6 +50,10 @@ mprotect已接入真实用户页及登记的EOF洞，完整边界见[映射契�
 NULL、envp、NULL、auxv，相关字符串和指针位于新地址空间。提供的 auxv 项及
 未提供项以[ABI 契约](syscall-abi.md)为准，不伪造随机数或硬件能力。
 
+通过 Linux ABI 调用 `execve` 时，空参数向量和空向量指针都生成一个空字符串 `argv[0]`。
+ELF 主程序从初始栈看到 `argc=1`，随后是 `argv` 的 NULL 终止项及原环境。
+脚本仍按解释器规则重组参数。[Linux v6.12 实现](https://github.com/torvalds/linux/blob/adc218676eef25575469234709c2d87185ca223a/fs/exec.c#L1939-L1952)
+
 内核进入标准 ELF 主程序或解释器时，`a0=0`（空 rtld finalizer），`a1=0`；argc/argv
 只从初始栈读取。exec 的共享成功返回路径按新镜像的 `linux_stack` 选择这一 a0 值，
 不受旧调用者使用 xv6 或 Linux syscall 表的影响。旧私有与原生 ELF 保留 argc/argv

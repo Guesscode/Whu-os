@@ -16,7 +16,7 @@ Linux 未分派调用返回 `-38`（`ENOSYS`）；xv6 未分派调用返回 `-1`
 
 ## Linux 已分派接口
 
-分派表共 **117 个入口**。十一套件恢复候选恢复了 `getpgid` 与 `getsid`。
+分派表共 **124 个入口**。本轮在 200 项快照的 120 个入口上新增 50、52、286、287。十一套件恢复候选恢复了 `getpgid` 与 `getsid`。
 全套件候选新增 `linkat`、`fallocate`、`clock_getres`、`socketpair` 和七个调度入口。
 此前的 104 个入口已包含 `umask`（166）、`fchownat`（54）、`fchmodat`（53）、`setpgid`（154）及 `msync`（227）。
 NET3 时为 99 个入口（新增setitimer103，NET1/NET2新增13个socket入口和setsid157；iozone后为84）（iozone新增pselect6(72)、sync81与SysV194—197）（P3新增robust99/100；PR #8新增futex98，PR #4新增madvise233；P2新增普通信号tkill/tgkill，PR #3接入truncate/ftruncate、fsync/fdatasync及定位写68；阶段10为67、阶段8为62、A+B为61、
@@ -27,15 +27,15 @@ NET3 时为 99 个入口（新增setitimer103，NET1/NET2新增13个socket入口
 | 编号 | 调用 | 当前能力与限制 |
 | --- | --- | --- |
 | 17 | `getcwd` | 返回维护的 Linux 绝对工作目录，检查缓冲区长度 |
-| 23、24、25 | `dup`、`dup3`、`fcntl` | 共享文件引用 / 偏移，描述符 CLOEXEC 独立；dup3 支持 O_CLOEXEC，拒绝同一 fd；fcntl 支持 DUPFD / GETFD / SETFD / DUPFD_CLOEXEC / GETFL / SETFL；未实现文件锁 |
+| 23、24、25 | `dup`、`dup3`、`fcntl` | 共享文件引用 / 偏移，描述符 CLOEXEC 独立；dup3 支持 O_CLOEXEC，拒绝同一 fd；支持 DUPFD / GETFD / SETFD / DUPFD_CLOEXEC / GETFL / SETFL。原生卷、x0 与 p3 的 inode 支持非阻塞 POSIX 字节范围锁 GETLK / SETLK，关闭此进程持有的同 inode 任一 fd 会释放其锁。F_SETLKW 与 OFD 锁尚未接入。 |
 | 34、35 | `mkdirat`、`unlinkat` | 在可写 xv6 层操作，支持已声明的 dirfd / 路径解析；只读 ext4 不可删除，无完整权限及 whiteout 语义 |
-| 49 | `chdir` | 验证原生、proc、FAT 或 p3 目录并维护 cwd。可写 p3 记录真实目录 inode。原生深路径可超出 Linux 路径缓存。 |
+| 49、50 | `chdir`、`fchdir` | 按路径或已打开目录切换 cwd。原生卷按 inode 识别，p3 校验打开对象，x0 支持只读目录。已删除的原生目录可通过 fd 进入，随后 getcwd 返回 ENOENT。 |
 | 56 | `openat` | 支持读 / 写模式、`O_CREAT`、`O_EXCL`、`O_TRUNC`、`O_DIRECTORY`、`O_CLOEXEC`；64 位 ABI 接受 O_LARGEFILE 且不扩大后端文件大小上限；支持 APPEND / NONBLOCK / NOFOLLOW；无通用 copy-up 及完整 flags |
 | 29 | `ioctl` | 真实字符设备RTC_RD_TIME，console/tty未知请求ENOTTY；cmd取低32位，详见设备契约 |
 | 39、40、43、44 | `umount2`、`mount`、`statfs`、`fstatfs` | 真实辅助盘FAT16及挂载引用/统计，见[资源与挂载](mount-resources.md) |
 | 45、46 | `truncate`、`ftruncate` | native与FAT regular file按真实后端截断；拒绝活跃映射，native扩展为稀疏零区；路径截断遵守只读ext4边界 |
 | 47 | `fallocate` | 校验范围及可写 fd。普通预分配和 `KEEP_SIZE` 请求超过 p3 总容量时返回 ENOSPC，其他尚未支持的分配返回 EOPNOTSUPP。 |
-| 53、54 | `fchmodat`、`fchownat` | 原生卷和可写 p3 的权限位、属主、属组及 ctime。53 取三个参数并跟随末分量链接，54 支持 `AT_SYMLINK_NOFOLLOW` 及 `AT_EMPTY_PATH`。 |
+| 52、53、54 | `fchmod`、`fchmodat`、`fchownat` | 52 钉住已打开的文件，保留 dup、改名和解除链接后的对象身份。原生卷和可写 p3 的权限位、属主、属组及 ctime。53 取三个参数并跟随末分量链接，54 支持 `AT_SYMLINK_NOFOLLOW` 及 `AT_EMPTY_PATH`。 |
 | 57 | `close` | 释放 fd 持有的文件引用 |
 | 59 | `pipe2` | 建立管道，支持 flags=0 / O_CLOEXEC；坏用户数组、fd 耗尽、全局文件对象 / 页分配失败分别保留 EFAULT / EMFILE / ENFILE / ENOMEM，失败回收全部端点 |
 | 61 | `getdents64` | 将已有目录视图转成 Linux 目录记录，受当前文件后端与路径模型限制 |
@@ -44,6 +44,8 @@ NET3 时为 99 个入口（新增setitimer103，NET1/NET2新增13个socket入口
 | 62、65、66 | `lseek`、`readv`、`writev` | 普通文件 / 管道向量 I/O、共享偏移及部分完成；管道不可 seek，设备多 iovec readv 不支持 |
 | 67 | `pread64` | 真实位置读取，保持共享OFD位置；支持既有可seek后端，流为ESPIPE，边界与前缀见下节 |
 | 68 | `pwrite64` | OFD锁内定位写后恢复共享位置；native/FAT/可写ext4及可写块设备复用真实写路径，保留APPEND及后端边界 |
+| 69、70 | `preadv`、`pwritev` | 在给定的 64 位偏移完成向量 I/O，保留共享文件位置。管道返回 ESPIPE。 |
+| 286、287 | `preadv2`、`pwritev2` | flags=0 时支持显式位置，以及 offset=-1 时消费并推进共享位置。管道只接受后一种用法。非空传输指定 RWF 标志返回 EOPNOTSUPP。 |
 | 36、38、78、276 | `symlinkat`、`renameat`、`readlinkat`、`renameat2` | 原生与p3可写ext4符号链接，rename遵守各后端合同；renameat2 仅 0 / NOREPLACE，跨后端 EXDEV、下层迁移不支持 |
 | 37 | `linkat` | 支持原生卷及可写 p3 的卷内硬链接，包含 dirfd 和 `AT_SYMLINK_FOLLOW`。跨后端返回 EXDEV，暂不支持空源路径和 FAT 硬链接。 |
 | 48、79、88、439 | `faccessat`、`newfstatat`、`utimensat`、`faccessat2` | 访问检查、路径元数据和持久时间戳，见下节 |
@@ -65,7 +67,7 @@ NET3 时为 99 个入口（新增setitimer103，NET1/NET2新增13个socket入口
 | 113、169 | `clock_gettime`、`gettimeofday` | 使用启动时钟服务；`clock_gettime` 支持 realtime(0)、monotonic(1)、realtime_coarse(5)；5读取同一真实realtime源，睡眠仍仅0/1 |
 | 114 | `clock_getres` | 支持时钟 0、1、5，返回实际计数器周期向上取整到纳秒。结果指针可为空。 |
 | 116、179 | `syslog`、`sysinfo` | 真实printk ring、进程/内存/时钟/负载；syslog仅READ_ALL3与SIZE_BUFFER10 |
-| 119—121、125、126 | `sched_setscheduler`、`sched_getscheduler`、`sched_getparam`、`sched_get_priority_max`、`sched_get_priority_min` | SCHED_OTHER 优先级为 0，SCHED_FIFO 为 1–99。FIFO 仅可在单核客体启用。任务按优先级调度，同优先级按就绪顺序。 |
+| 119—121、125、126 | `sched_setscheduler`、`sched_getscheduler`、`sched_getparam`、`sched_get_priority_max`、`sched_get_priority_min` | 查询 FIFO、RR 的范围为 1–99，OTHER、BATCH、IDLE、DEADLINE、EXT 为 0，非法策略返回 EINVAL。可设置 OTHER，以及单核客体上的 FIFO；提高 FIFO 优先级受目标线程组 RTPRIO soft 限制。任务按优先级调度，同优先级按就绪顺序。 |
 | 122、123 | `sched_setaffinity`、`sched_getaffinity` | 查询实际在线 CPU 掩码。设置接受包含全部在线 CPU 的掩码，部分在线 CPU 的约束暂不支持。 |
 | 124 | `sched_yield` | 交出当前 CPU |
 | 129—131、133—136、139 | `kill`、`tkill`、`tgkill`、`rt_sigsuspend/action/procmask/pending/return` | 普通信号1—31、libc定向32/33、组pending与task定向pending、真实用户帧与FP/TLS、组STOP/CONT和阻塞中断；无完整实时队列 |
@@ -85,7 +87,7 @@ NET3 时为 99 个入口（新增setitimer103，NET1/NET2新增13个socket入口
 | 227 | `msync` | 校验地址、范围和 flags，支持同页一致性的 MS_INVALIDATE / 异步提示及 p3 SHARED 的 MS_SYNC 范围写回；见[p3 映射契约](linux-memory-mapping.md#p3-shared-mapping) |
 | 233 | `madvise` | 仅匿名PRIVATE的DONTNEED(4)：真实回收数据页/RSS，保留VMA与权限，后续合法访问补零；其他advice及文件范围EINVAL，空洞ENOMEM；见[映射契约](linux-memory-mapping.md) |
 | 260 | `wait4` | 支持正pid/-1、WNOHANG/WUNTRACED/WCONTINUED、真实signal/stop/continue状态；不支持进程组或非空rusage |
-| 261 | `prlimit64` | 当前组 STACK 和 NOFILE 查询与设置，DATA 只读，CORE 固定零上限；跨组操作返回 EOPNOTSUPP |
+| 261 | `prlimit64` | 当前组支持查询全部 16 个资源号。STACK、NOFILE、RSS、NPROC、LOCKS、RTPRIO 可以有界设置，其他资源的设置边界见下文。跨组操作返回 EOPNOTSUPP |
 | 278 | `getrandom` | 真实DTB种子/ChaCha20独立public域，支持flags0/1，单次最多256字节，按页返回真实copyout前缀；不含熵池/重播种，详见下节 |
 
 非PI robust99/100已在P3接入，登记、查询及退出清理边界见下文。
@@ -165,15 +167,19 @@ cookie/state/mm重查；不再等待共享mm的ticket。睡眠锁以cookie识别
 
 ### 有界栈上限（P4）
 
-`prlimit64(pid, resource, new, old)`支持pid=0/self；resource=3为RLIMIT_STACK，
-resource=7的描述符限制见下一节。resource=2 查询 RLIMIT_DATA，当前 soft/hard 均为
-`RLIM_INFINITY`，分配仍受现有虚拟地址区间和物理页容量约束，提供 `new` 时返回 EOPNOTSUPP。
-resource=4 查询 RLIMIT_CORE。当前内核禁用 core dump，soft/hard 都为 0。设置 `{0,0}`
-有效，soft 大于 hard 返回 EINVAL，提高 hard 返回 EPERM。无效的输入或输出地址返回 EFAULT。
-[Linux v6.12 限额校验](https://github.com/torvalds/linux/blob/adc218676eef25575469234709c2d87185ca223a/kernel/sys.c#L1467-L1510)
+RV64 和 LA64 的 `prlimit64(pid, resource, new, old)` 均使用调用号 261。pid 为 0 或当前组 ID 时可查询以下 16 个资源。pid 取低 32 位有符号值，resource 取低 32 位无符号值。负 pid 或超出 0–15 的编号返回 EINVAL，跨组调用返回 EOPNOTSUPP。
 
-pid取低32位有符号值，resource取低32位无符号值；编号不在0—15或负PID先EINVAL，
-其余资源及跨组PID返回EOPNOTSUPP。
+| 资源 | 初始 soft / hard | 设置与执行 |
+| --- | --- | --- |
+| CPU、FSIZE、DATA、AS、RTTIME | infinity / infinity | 当前没有独立的每进程限额，提供 new 返回 EOPNOTSUPP。RAM、地址空间和后端文件大小仍有各自的边界。 |
+| CORE、MEMLOCK、SIGPENDING、MSGQUEUE、NICE | 0 / 0 | 当前配置没有 core dump、内存锁定、排队信号分配、POSIX 消息队列或 nice 提升能力。可设置 {0,0}。 |
+| STACK、NOFILE | 栈容量、描述符表容量 | 分别控制后续 exec 的栈大小和 fd 分配范围。 |
+| RSS、LOCKS | infinity / infinity | Linux 保留的限额字段，在线程组中存储，fork 复制，exec 保留。 |
+| NPROC | NPROC / NPROC | 线程组保存用户设置。客体的实际 UID 固定为 0，适用 Linux 的 UID 0 豁免，任务数另受全局槽位限制。 |
+| RTPRIO | 99 / 99 | 提升 FIFO 优先级须满足当前 soft limit，已持有的优先级可保留或降低。 |
+
+支持设置的资源均检查 soft ≤ hard。降低 hard 后再提高会返回 EPERM。无效输出地址返回 EFAULT。
+[实现](../../kernel/linux_system.c) · [Linux 限额语义](https://man7.org/linux/man-pages/man2/getrlimit.2.html)
 
 STACK soft/hard初值均为`LINUX_USERSTACK * PGSIZE`（512KiB），存在线程组并受wait_lock保护。
 THREAD共享；普通fork及非THREAD clone复制，包括CLONE_VM但不同组的情况；exec保留限制。
@@ -186,7 +192,7 @@ THREAD共享；普通fork及非THREAD clone复制，包括CLONE_VM但不同组�
 真实 guard。参数、环境及 auxv 按 soft 字节边界检查，其余预留页在首次合法访问时提交。
 soft 为 0 时返回 E2BIG，失败保留旧镜像及限制。
 不提供自动栈增长，不将限制当成当前SP余量，也不限制用户自行mmap的pthread栈。
-旧ff/2及native私有栈仍沿用一页合同，和标准Linux exec区分。跨组权限及其他rlimit未因此扩展。
+旧ff/2及native私有栈仍沿用一页合同，和标准Linux exec区分。跨组操作按上表中的 pid 范围处理。
 
 原libctest的100KiB lowering现在真实生效，不修改runner或忽略setup诊断。
 固定只读查询属于P4之前的历史策略：默认栈扩大后继续拒绝设置会造成原runner初始化回退，
@@ -372,6 +378,11 @@ sleep最后检查，没有新等待框架。首轮双架构4CPU137/旧133/signal
 
 ## 文件、路径与持久元数据
 
+Linux 路径参数使用 128 字节缓冲区，包含末尾 NUL。在这个范围内遇到不可读页返回
+`EFAULT`，读满 128 字节仍无 NUL 返回 `ENAMETOOLONG`，NUL 可以位于最后一个可读字节。
+该规则覆盖两条路径的 `linkat`、`renameat` 以及普通路径和挂载入口。exec 的参数和环境字符串有独立长度上限。
+[路径参数实现](../../kernel/sysfile.c) · [Linux v6.12 路径获取](https://github.com/torvalds/linux/blob/v6.12/fs/namei.c)
+
 Linux路径逐分量查找再处理`.`/`..`，相对链接基于链接所在目录，绝对链接从根开始；
 最多40次follow，支持native链接到只读ext4目标。stat/open尾斜杠要求真实目录，
 unlink/rename末分量链接不跟随；readlink按实际长度复制，不补NUL。可信ext4支持
@@ -418,6 +429,11 @@ clock_nanosleep仅clock0/1、flags0/TIMER_ABSTIME，其他clock/flag为EINVAL；
 
 ### 64位文件位置 I/O（阶段10及后续）
 
+RV64 与 LA64 的 `preadv` 和 `pwritev` 从第 4 个系统调用参数取得完整的有符号偏移。
+内核先复制 iovec 描述符并检查用户地址范围，然后在同一打开文件描述的锁内完成各段传输并恢复原偏移。
+负偏移返回 `EINVAL`。地址范围内的后续数据页无法访问时，返回已传输的字节数，首段即故障时返回 `EFAULT`。
+[向量实现](../../kernel/file.c) · [Linux v6.12 位置参数与 I/O 边界](https://github.com/torvalds/linux/blob/v6.12/fs/read_write.c)
+
 共享open-file description的off为uint64，但有效位置限定0..INT64_MAX。
 lseek的SET/CUR/END在加减前检查：负结果EINVAL，超出有效范围EOVERFLOW，失败不改位置。
 允许在普通文件上定位到4GiB以上；这不是扩大原生文件容量或新增稀疏洞写入。
@@ -450,8 +466,9 @@ EOF/拒洞及真实后端；host模型不等于guest锁等待EINTR已验证。�
 ## 内存边界
 
 `brk` 在 fork 中继承，成功 exec 后重置；分配失败返回原 break。匿名 `mmap`
-支持 flags=`MAP_PRIVATE | MAP_ANONYMOUS`（0x22）、fd=-1、offset=0，允许忽略
+支持 flags=`MAP_PRIVATE | MAP_ANONYMOUS`（0x22）和 offset=0，忽略 fd，允许忽略
 非固定地址提示。单次长度不超过32MiB，保护支持NONE或含R的R/W/X组合。
+[Linux v6.12 mmap 文件引用](https://github.com/torvalds/linux/blob/adc218676eef25575469234709c2d87185ca223a/mm/mmap.c#L504-L546)
 MAP_STACK仅作为Linux无操作提示接收，仍创建原PRIVATE/SHARED类型的真实VMA，不提供自动栈增长；
 glibc线程栈的guard/mprotect仍按真实权限处理，未知flag仍拒绝。
 每mm最多8192个映射区间，普通映射立即分配；匿名PRIVATE/NONE可作有界非驻留保留，
