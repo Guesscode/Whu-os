@@ -472,7 +472,7 @@ sys_linux_write(void)
 // Copy every iovec descriptor before any I/O. Data pages are checked as they
 // are consumed, so a later data fault returns the actual transferred prefix.
 static long
-linux_vector_io(int writing, int positioned)
+linux_vector_io(int writing, long position, int flags)
 {
   struct proc *p = myproc();
   struct file_iovec *pages[FILE_IOV_MAX / FILE_IOV_PER_PAGE] = {0};
@@ -483,14 +483,7 @@ linux_vector_io(int writing, int positioned)
   argint(0, &fd);
   argaddr(1, &addr);
   argaddr(2, &count_arg);
-  long position = -1;
-  if (positioned) {
-    // Both supported Linux ABIs are LP64: pos_l holds the entire offset.
-    uint64 raw;
-    argaddr(3, &raw);
-    position = (long)raw;
-    if (position < 0) return -22;
-  }
+  int positioned = position >= 0;
   struct file *f = proc_fdget(p, fd);
   if (!f) return -9;
   if (positioned && !fileseekable(f)) {
@@ -539,6 +532,10 @@ linux_vector_io(int writing, int positioned)
   if (positioned && sum > 0x7fffffffffffffffUL - (uint64)position) {
     result = -22; goto out;
   }
+  // RWF_* semantics require backend support. Reject them before any I/O.
+  if (sum && flags) {
+    result = -95; goto out;
+  }
   uint64 remaining = sum;
   for (int i = 0; i < count && remaining; i++) {
     struct file_iovec *v = file_iov_at(pages, i);
@@ -558,25 +555,51 @@ out:
 uint64
 sys_linux_readv(void)
 {
-  return linux_vector_io(0, 0);
+  return linux_vector_io(0, -1, 0);
 }
 
 uint64
 sys_linux_writev(void)
 {
-  return linux_vector_io(1, 0);
+  return linux_vector_io(1, -1, 0);
+}
+
+static long
+linux_positioned_vector_io(int writing, int version2)
+{
+  // On both LP64 targets pos_l contains the full offset. Linux reserves
+  // offset -1 in v2 for I/O using the open file description's position.
+  uint64 raw;
+  int flags = 0;
+  argaddr(3, &raw);
+  if (version2) argint(5, &flags);
+  long position = (long)raw;
+  if (position < 0 && !(version2 && position == -1)) return -22;
+  return linux_vector_io(writing, position, flags);
 }
 
 uint64
 sys_linux_preadv(void)
 {
-  return linux_vector_io(0, 1);
+  return linux_positioned_vector_io(0, 0);
 }
 
 uint64
 sys_linux_pwritev(void)
 {
-  return linux_vector_io(1, 1);
+  return linux_positioned_vector_io(1, 0);
+}
+
+uint64
+sys_linux_preadv2(void)
+{
+  return linux_positioned_vector_io(0, 1);
+}
+
+uint64
+sys_linux_pwritev2(void)
+{
+  return linux_positioned_vector_io(1, 1);
 }
 
 uint64

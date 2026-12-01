@@ -87,6 +87,22 @@ static void positioned_vectors(long fd)
   CHECK(seek(alias, 0, 1) == 29);
   CHECK(pwritefile(alias, data + 5, 7, 5) == 7);
 
+  CHECK(call(286, alias, (word)input, 3, 5, ~0UL, 0) == 7);
+  CHECK(buffer[0] == pattern(5) && buffer[11] == pattern(11));
+  CHECK(seek(fd, 0, 1) == 29);
+  CHECK(call(287, alias, (word)output, 2, -1, 0, 0) == 7);
+  CHECK(seek(fd, 0, 1) == 36);
+  CHECK(call(286, fd, (word)input, 3, -1, 0, 0) == 7);
+  CHECK(buffer[0] == pattern(36) && buffer[11] == pattern(42));
+  CHECK(seek(alias, 0, 1) == 43);
+  CHECK(call(287, fd, (word)output, 2, 5, 0, -1) == -95);
+  CHECK(call(286, alias, (word)input, 3, -1, 0, 8) == -95);
+  CHECK(call(286, fd, (word)input, 3, -2, 0, 0) == -22);
+  CHECK(preadfile(fd, buffer, 1, 29) == 1 && buffer[0] == 'a');
+  CHECK(preadfile(fd, buffer, 1, 5) == 1 && buffer[0] == pattern(5));
+  CHECK(seek(alias, 0, 1) == 43);
+  CHECK(pwritefile(fd, data + 29, 7, 29) == 7 && seek(fd, 29, 0) == 29);
+
   // A range outside the address space fails during vector import. An
   // inaccessible mapped page instead faults when its segment is consumed.
   input[2].base = TOP;
@@ -155,6 +171,12 @@ static void backend_edges(const char *directory)
   CHECK(call(82,pipefd[0],0,0,0,0,0)==-22&&call(83,pipefd[1],0,0,0,0,0)==-22);
   CHECK(preadfile(pipefd[0],buffer,1,0)==-29&&preadfile(pipefd[0],buffer,0,0)==-29);
   CHECK(call(69,pipefd[0],0,0,0,0,0)==-29 && call(70,pipefd[1],0,0,0,0,0)==-29);
+  struct iovec stream = {(word)buffer, 1};
+  buffer[0] = 'q';
+  CHECK(call(287,pipefd[1],(word)&stream,1,0,0,0) == -29);
+  CHECK(call(287,pipefd[1],(word)&stream,1,-1,0,0) == 1);
+  buffer[0] = 0;
+  CHECK(call(286,pipefd[0],(word)&stream,1,-1,0,0) == 1 && buffer[0] == 'q');
   CHECK(preadfile(pipefd[1],buffer,1,0)==-9);closefile(pipefd[0]);closefile(pipefd[1]);
   long fd=openfile(directory,0x10000);CHECK(fd>=0);
   CHECK(preadfile(fd,buffer,1,0)==-21);

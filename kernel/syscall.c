@@ -166,6 +166,8 @@ extern uint64 sys_linux_pread64(void);
 extern uint64 sys_linux_pwrite64(void);
 extern uint64 sys_linux_preadv(void);
 extern uint64 sys_linux_pwritev(void);
+extern uint64 sys_linux_preadv2(void);
+extern uint64 sys_linux_pwritev2(void);
 extern uint64 sys_linux_truncate(void);
 extern uint64 sys_linux_ftruncate(void);
 extern uint64 sys_linux_fallocate(void);
@@ -336,6 +338,8 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_pwrite64] = sys_linux_pwrite64,
   [LINUX_SYS_preadv] = sys_linux_preadv,
   [LINUX_SYS_pwritev] = sys_linux_pwritev,
+  [LINUX_SYS_preadv2] = sys_linux_preadv2,
+  [LINUX_SYS_pwritev2] = sys_linux_pwritev2,
   [LINUX_SYS_truncate] = sys_linux_truncate,
   [LINUX_SYS_ftruncate] = sys_linux_ftruncate,
   [LINUX_SYS_sync] = sys_linux_sync,

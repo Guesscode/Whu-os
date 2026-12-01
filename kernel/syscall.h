@@ -124,6 +124,8 @@
 #define LINUX_SYS_getrandom   278
 
 #define LINUX_SYS_renameat2 276
+#define LINUX_SYS_preadv2 286
+#define LINUX_SYS_pwritev2 287
 #define LINUX_SYS_statx 291
 
 #define LINUX_SYS_ioctl 29
