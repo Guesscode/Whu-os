@@ -405,6 +405,7 @@ sys_linux_dup3(void)
   }
   struct file *f = filedup(p->files->ofile[oldfd]);
   struct file *old = p->files->ofile[newfd];
+  if (old) record_close(p->files, old);
   p->files->ofile[newfd] = f;
   p->files->cloexec[newfd] = !!(flags & LINUX_O_CLOEXEC);
   release(&p->files->lock);
@@ -431,6 +432,7 @@ sys_linux_fcntl(void)
     release(&p->files->lock);
   } else if (cmd == 3) result = filegetflags(f);
   else if (cmd == 4) result = filesetflags(f, arg);
+  else if (cmd == 5 || cmd == 6) result = record_fcntl(p, fd, f, cmd, arg);
   else if (cmd == 0 || cmd == 1030) {
     acquire(&p->files->lock);
     int valid = arg < p->files->nofile_cur;

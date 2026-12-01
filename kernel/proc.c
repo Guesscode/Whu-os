@@ -600,6 +600,7 @@ proc_fdtake(struct proc *p, int fd)
   if (fd < 0 || fd >= NOFILE) return 0;
   acquire(&p->files->lock);
   struct file *f = p->files->ofile[fd];
+  if (f) record_close(p->files, f);
   p->files->ofile[fd] = 0;
   p->files->cloexec[fd] = 0;
   release(&p->files->lock);
@@ -614,6 +615,7 @@ proc_fdtake_cloexec(struct proc *p, int fd)
   struct file *f = 0;
   if (p->files->cloexec[fd] && p->files->ofile[fd]) {
     f = p->files->ofile[fd];
+    record_close(p->files, f);
     p->files->ofile[fd] = 0;
     p->files->cloexec[fd] = 0;
   }
@@ -679,6 +681,7 @@ files_put(struct files_context *files)
     release(&files->lock);
     return;
   }
+  record_release(files);
   release(&files->lock);
   for (int fd = 0; fd < NOFILE; fd++) {
     if (files->reserved[fd]) panic("free reserved fd");
@@ -722,6 +725,9 @@ proc_files_exec_commit(struct proc *p, struct files_context *prepared)
 {
   if (!prepared) return 0;
   struct files_context *old = p->files;
+  acquire(&old->lock);
+  if (old->ref == 1) record_exec(old, prepared);
+  release(&old->lock);
   p->files = prepared;
   return old;
 }

@@ -2,6 +2,7 @@
 struct buf;
 struct context;
 struct file;
+struct files_context;
 struct inode;
 struct pipe;
 struct proc;
@@ -17,6 +18,13 @@ struct ext4_ro_inode;
 void            linux_mmap_init(void);
 int             linux_mmap_cached_read(struct inode*, int, uint64, uint, uint);
 void            linux_mmap_cached_write(struct inode*, const char*, uint, uint, uint64);
+
+// linux_record_lock.c: descriptor removal hooks run under the descriptor table lock.
+void            record_lock_init(void);
+int             record_fcntl(struct proc*, int, struct file*, int, uint64);
+void            record_close(struct files_context*, struct file*);
+void            record_release(struct files_context*);
+void            record_exec(struct files_context*, struct files_context*);
 
 // bio.c
 void            binit(void);
@@ -51,6 +59,7 @@ void            fileinit(void);
 uint            filegetflags(struct file*);
 int             filesetflags(struct file*, uint64);
 long            fileseek(struct file*, long, int);
+long            fileoffset(struct file*, long, int, int);
 int             fileseekable(struct file*);
 long            filevector(struct file*, struct file_iovec**, int, int, int, long);
 int             fileread(struct file*, uint64, int n);

@@ -80,6 +80,7 @@ _Static_assert(sizeof(struct linux_sighand) <= PGSIZE, "sighand fits one page");
 struct files_context {
   struct spinlock lock;
   int ref;
+  uint record_count;  // POSIX byte-range locks owned by this table.
   uint64 nofile_cur, nofile_max;
   struct file *ofile[NOFILE];
   uchar cloexec[NOFILE];

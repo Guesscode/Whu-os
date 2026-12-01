@@ -104,6 +104,7 @@ void
 fileinit(void)
 {
   initlock(&ftable.lock, "ftable");
+  record_lock_init();
   linux_fs_init();
   linux_mount_init();
   ext4_rw_init();
@@ -587,6 +588,13 @@ filewrite(struct file *f, uint64 addr, int n)
 long
 fileseek(struct file *f, long delta, int whence)
 {
+  return fileoffset(f, delta, whence, 1);
+}
+
+// Resolve SEEK_CUR and SEEK_END for both lseek and byte-range locks.
+long
+fileoffset(struct file *f, long delta, int whence, int move)
+{
   if (!fileseekable(f)) return -29;
   if (whence < 0 || whence > 2) return -22;
   acquiresleep(&f->ext4_lock);
@@ -618,7 +626,7 @@ fileseek(struct file *f, long delta, int whence)
   } else if (base > maximum || (uint64)delta > maximum - base) {
     result = -75;
   } else result = base + delta;
-  if (result >= 0) f->off = result;
+  if (result >= 0 && move) f->off = result;
   releasesleep(&f->ext4_lock);
   return result;
 }
