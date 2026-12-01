@@ -96,11 +96,20 @@ proc_sched_set_priority(int tid,int priority)
 {
   if (tid<0) return -22;
   if (priority && boot_info.cpu_count!=1) return -95;
-  struct proc *p=lock_task_by_tid(tid);
-  if (!p) return -3;
-  set_fifo_priority_locked(p,priority);
-  release(&p->lock);
-  return 0;
+  proc_signal_lock();
+  struct proc *p = lock_task_by_tid(tid);
+  int error = -3;
+  if (p) {
+    if (priority > p->fifo_priority && (uint64)priority > p->group->limits.rtprio.current) {
+      error = -1;
+    } else {
+      set_fifo_priority_locked(p, priority);
+      error = 0;
+    }
+    release(&p->lock);
+  }
+  proc_signal_unlock();
+  return error;
 }
 
 static struct proc *
@@ -265,7 +274,11 @@ group_alloc_single(int tgid)
   if(g) {
     memset(g,0,sizeof(*g));g->ref=1;g->tgid=tgid;g->epoch=1;
     g->pgid=g->sid=tgid;
-    g->stack_cur=g->stack_max=(uint64)LINUX_USERSTACK*PGSIZE;
+    uint64 stack = (uint64)LINUX_USERSTACK * PGSIZE;
+    g->limits.stack = (struct linux_rlimit64){stack, stack};
+    g->limits.rss = g->limits.locks = (struct linux_rlimit64){~0UL, ~0UL};
+    g->limits.nproc = (struct linux_rlimit64){NPROC, NPROC};
+    g->limits.rtprio = (struct linux_rlimit64){99, 99};
     initlock(&g->sig_lock,"group signals");
   }
   return g;
@@ -1043,7 +1056,7 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
   if(flags&LINUX_CLONE_THREAD) {
     group_put(np->group);np->group=src;group_get(src);
   } else {
-    np->group->stack_cur=src->stack_cur;np->group->stack_max=src->stack_max;
+    np->group->limits = src->limits;
     np->group->preparing++;
   }
   src->preparing++;group_get(src);

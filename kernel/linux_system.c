@@ -621,7 +621,12 @@ sys_linux_syslog(void)
   return kernel_log_read(address, length);
 }
 
-struct linux_rlimit64 { uint64 current, maximum; };
+enum linux_resource {
+  RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_DATA, RLIMIT_STACK, RLIMIT_CORE, RLIMIT_RSS,
+  RLIMIT_NPROC, RLIMIT_NOFILE, RLIMIT_MEMLOCK, RLIMIT_AS, RLIMIT_LOCKS,
+  RLIMIT_SIGPENDING, RLIMIT_MSGQUEUE, RLIMIT_NICE, RLIMIT_RTPRIO, RLIMIT_RTTIME,
+  RLIMIT_COUNT
+};
 _Static_assert(sizeof(struct linux_rlimit64) == 16 &&
                __builtin_offsetof(struct linux_rlimit64, maximum) == 8,
                "Linux rlimit64 ABI");
@@ -635,47 +640,54 @@ sys_linux_prlimit64(void)
   argint(0, &pid); argint(1, &raw_resource);
   argaddr(2, &newaddr); argaddr(3, &oldaddr);
   uint resource = (uint)raw_resource;
-  if (resource >= 16 || pid < 0) return -22;
+  if (resource >= RLIMIT_COUNT || pid < 0) return -22;
   struct proc *p = myproc();
-  // Self-only: no cross-task credential/capability model. Stack limits belong
-  // to the process group; they affect subsequent exec, not existing mappings.
   if (pid && pid != proc_tgid(p)) return -95;
-  struct linux_rlimit64 limit;
-  if (resource==2) {
-    // There is no user-configured RLIMIT_DATA. The region and RAM bounds
-    // in the VM implementation remain independent allocation limits.
+  struct linux_rlimit64 limit, next, *slot = 0;
+  // A missing per-process cap is distinct from the machine's RAM, file
+  // backend or task-table capacity. Reject setters we cannot enforce.
+  switch (resource) {
+  case RLIMIT_CPU: case RLIMIT_FSIZE: case RLIMIT_DATA: case RLIMIT_AS: case RLIMIT_RTTIME:
     if (newaddr) return -95;
-    limit=(struct linux_rlimit64){~0UL,~0UL};
-    return oldaddr && copyout(p->mm->root,p->mm->sz,oldaddr,(char *)&limit,sizeof(limit))<0 ? -14 : 0;
-  }
-  if (resource == 4) {
-    // RLIMIT_CORE has a fixed hard limit of zero because the kernel
-    // cannot generate a core dump.
-    if (newaddr) {
-      struct linux_rlimit64 requested;
-      if (copyin(p->mm->root, p->mm->sz, (char *)&requested, newaddr,
-                 sizeof(requested)) < 0) return -14;
-      if (requested.current > requested.maximum) return -22;
-      if (requested.maximum != 0) return -1;
-    }
+    limit = (struct linux_rlimit64){~0UL, ~0UL};
+    break;
+  case RLIMIT_CORE: case RLIMIT_MEMLOCK: case RLIMIT_SIGPENDING:
+  case RLIMIT_MSGQUEUE: case RLIMIT_NICE:
+    // No coredumps, memory locking, queued-signal allocations, POSIX MQ
+    // or nice increases in this profile. Ordinary kill signals use a bit.
     limit = (struct linux_rlimit64){0, 0};
-    return oldaddr && copyout(p->mm->root, p->mm->sz, oldaddr, (char *)&limit,
-                              sizeof(limit)) < 0 ? -14 : 0;
+    break;
+  case RLIMIT_STACK: slot = &p->group->limits.stack; break;
+  case RLIMIT_RSS: slot = &p->group->limits.rss; break;
+  case RLIMIT_NPROC: slot = &p->group->limits.nproc; break;
+  case RLIMIT_LOCKS: slot = &p->group->limits.locks; break;
+  case RLIMIT_RTPRIO: slot = &p->group->limits.rtprio; break;
+  case RLIMIT_NOFILE: break; // Descriptor-table limits use files->lock below.
+  default: return -22;
   }
-  if (resource!=3 && resource!=7) return -95;
-  if(resource==3) {
-    struct linux_rlimit64 next;
-    if(newaddr && copyin(p->mm->root,p->mm->sz,(char *)&next,newaddr,sizeof(next))<0)return -14;
-    if(newaddr && next.current>next.maximum)return -22;
-    proc_signal_lock();
-    limit=(struct linux_rlimit64){p->group->stack_cur,p->group->stack_max};
-    int error=0;
-    if(newaddr && (next.maximum>limit.maximum || next.maximum>(uint64)LINUX_USERSTACK*PGSIZE))error=-1;
-    // copyout's PT-only path is safe under wait_lock. This keeps snapshot,
-    // old-value output and publication atomic against another group member.
-    if(!error && oldaddr && copyout(p->mm->root,p->mm->sz,oldaddr,(char *)&limit,sizeof(limit))<0)error=-14;
-    if(!error && newaddr){p->group->stack_cur=next.current;p->group->stack_max=next.maximum;}
-    proc_signal_unlock();return error;
+  if (resource != RLIMIT_NOFILE) {
+    if (newaddr) {
+      if (copyin(p->mm->root, p->mm->sz, (char *)&next, newaddr, sizeof(next)) < 0)
+        return -14;
+      if (next.current > next.maximum) return -22;
+    }
+    if (slot) {
+      // A p3 MAP_SHARED output may need disk I/O before taking wait_lock.
+      if (oldaddr) linux_mmap_prepare_user(p, oldaddr, sizeof(limit), 2);
+      proc_signal_lock();
+      limit = *slot;
+    }
+    // Snapshot, old-value output and publication are atomic against setters
+    // in the same thread group. A failed copyout leaves the limit unchanged.
+    int error = 0;
+    if (newaddr && next.maximum > limit.maximum) error = -1;
+    if (!error && oldaddr && copyout(p->mm->root, p->mm->sz, oldaddr,
+                                    (char *)&limit, sizeof(limit)) < 0) error = -14;
+    if (slot) {
+      if (!error && newaddr) *slot = next;
+      proc_signal_unlock();
+    }
+    return error;
   }
   acquire(&p->files->lock);
   limit = (struct linux_rlimit64){p->files->nofile_cur, p->files->nofile_max};

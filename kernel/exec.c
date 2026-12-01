@@ -406,7 +406,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   entry = elf.entry + bias;
 
   if(linux_stack) {
-    proc_signal_lock();stack_bytes=p->group->stack_cur;proc_signal_unlock();
+    proc_signal_lock();stack_bytes=p->group->limits.stack.current;proc_signal_unlock();
     if(!stack_bytes){error=-7;goto bad;}
     stack_pages=PGROUNDUP(stack_bytes)/PGSIZE;
   }

@@ -132,11 +132,33 @@ static void queries_and_errors(void)
       query(identities[i], resources[j]);
       CHECK(limit(identities[i], resources[j], 0, 0) == 0);
     }
-  for (word resource = 0; resource < 16; resource++)
-    if (resource != DATA_RESOURCE && resource != STACK_RESOURCE && resource != 7) {
-      rejected(0, resource, 0, -95);
-      rejected(pid(), resource | (1UL << 32), ~0UL, -95);
-    }
+  const word defaults[] = {
+    ~0UL, ~0UL, ~0UL, CAP, 0, ~0UL, NPROC, NOFILE,
+    0, ~0UL, ~0UL, 0, 0, 0, 99, ~0UL
+  };
+  for (word resource = 0; resource < sizeof(defaults) / sizeof(defaults[0]); resource++) {
+    struct guarded g = {CANARY, {17, 23}, CANARY};
+    CHECK(limit(pid(), resource | (1UL << 32), 0, (word)&g.limit) == 0);
+    CHECK(g.limit.cur == defaults[resource] && g.limit.max == defaults[resource]);
+    CHECK(g.before == CANARY && g.after == CANARY);
+    CHECK(limit(0, resource, 0, 1) == -14);
+  }
+  const word fixed_zero[] = {4, 8, 11, 12, 13};
+  for (word i = 0; i < sizeof(fixed_zero) / sizeof(fixed_zero[0]); i++) {
+    const word resource = fixed_zero[i];
+    struct limit64 value = {0, 0};
+    CHECK(limit(0, resource, (word)&value, (word)&value) == 0);
+    CHECK(value.cur == 0 && value.max == 0);
+    value = (struct limit64){0, 1};
+    rejected(0, resource, (word)&value, -1);
+    value = (struct limit64){1, 0};
+    rejected(0, resource, (word)&value, -22);
+    rejected(0, resource, ~0UL, -14);
+  }
+  const word unlimited[] = {0, 1, 2, 9, 15};
+  struct limit64 finite = {1, 1};
+  for (word i = 0; i < sizeof(unlimited) / sizeof(unlimited[0]); i++)
+    rejected(0, unlimited[i], (word)&finite, -95);
   struct guarded data = {CANARY, {123, 456}, CANARY};
   CHECK(limit(0, DATA_RESOURCE, 0, (word)&data.limit) == 0);
   CHECK(data.limit.cur == ~0UL && data.limit.max == ~0UL);
@@ -321,6 +343,68 @@ static void stack_setting_tests(void)
   CHECK(wait_status(child)==0);unchanged();
 }
 
+// RSS and LOCKS are retained Linux ABI fields. NPROC exempts the guest's
+// fixed real uid 0. RTPRIO also constrains actual FIFO priority increases.
+static const word group_resources[] = {5, 6, 10, 14};
+static const word group_defaults[] = {~0UL, NPROC, ~0UL, 99};
+
+static void group_queries(void)
+{
+  for (word i = 0; i < sizeof(group_resources) / sizeof(group_resources[0]); i++) {
+    struct limit64 value = {17, 23};
+    CHECK(limit(0, group_resources[i], 0, (word)&value) == 0);
+    CHECK(value.cur == 0 && value.max == 2);
+  }
+}
+
+static void group_limit_tests(void)
+{
+  phase = "group-limits";
+  long child = fork_child();
+  if (!child) {
+    for (word i = 0; i < sizeof(group_resources) / sizeof(group_resources[0]); i++) {
+      word resource = group_resources[i];
+      struct limit64 value = {0, 2};
+      CHECK(limit(0, resource, (word)&value, 1) == -14);
+      CHECK(limit(0, resource, (word)&value, (word)&value) == 0);
+      CHECK(value.cur == group_defaults[i] && value.max == group_defaults[i]);
+      value = (struct limit64){1, 3};
+      CHECK(limit(0, resource, (word)&value, 0) == -1);
+    }
+    group_queries();
+    int priority = 1;
+    long result = call(119, 0, 1, (word)&priority, 0, 0, 0);
+    if (result != -95) { // FIFO admission is a single-CPU feature.
+      CHECK(result == -1);
+      struct limit64 raised = {1, 2};
+      CHECK(limit(0, 14, (word)&raised, 0) == 0);
+      CHECK(call(119, 0, 1, (word)&priority, 0, 0, 0) == 0);
+      struct limit64 lowered = {0, 2};
+      CHECK(limit(0, 14, (word)&lowered, 0) == 0);
+      CHECK(call(119, 0, 1, (word)&priority, 0, 0, 0) == 0);
+      priority = 2;
+      CHECK(call(119, 0, 1, (word)&priority, 0, 0, 0) == -1);
+      priority = 0;
+      CHECK(call(119, 0, 0, (word)&priority, 0, 0, 0) == 0);
+    }
+    long grandchild = fork_child();
+    if (!grandchild) {
+      group_queries();
+      char *argv[] = {(char *)self, "after-group-exec", 0}, *env[] = {0};
+      call(221, (word)self, (word)argv, (word)env, 0, 0, 0);
+      CHECK(0);
+    }
+    CHECK(wait_status(grandchild) == 0);
+    quit(0);
+  }
+  CHECK(wait_status(child) == 0);
+  for (word i = 0; i < sizeof(group_resources) / sizeof(group_resources[0]); i++) {
+    struct limit64 value;
+    CHECK(limit(0, group_resources[i], 0, (word)&value) == 0);
+    CHECK(value.cur == group_defaults[i] && value.max == group_defaults[i]);
+  }
+}
+
 static void nofile_query(word current, word maximum)
 {
   struct limit64 value = {~0UL, ~0UL};
@@ -397,6 +481,9 @@ void __attribute__((noreturn)) rlimit_entry(word *initial)
       if(!child){*(volatile unsigned char *)guard=7;quit(99);}
       checked_fault(child, guard, 1);quit(0);
     }
+    if (equal(argv[1], "after-group-exec")) {
+      group_queries(); quit(0);
+    }
     if (equal(argv[1], "after-nofile-exec")) {
       nofile_query(42, 42); quit(0);
     }
@@ -408,7 +495,7 @@ void __attribute__((noreturn)) rlimit_entry(word *initial)
   mask_set(blocked); CHECK(call(129, pid(), 10, 0, 0, 0, 0) == 0);
   CHECK(pending() == BIT(10));
   int retained[2]; pipe_new(retained); put_byte(retained[1]);
-  queries_and_errors(); pointer_errors();
+  queries_and_errors(); group_limit_tests(); pointer_errors();
   CHECK(mask_get() == blocked && pending() == BIT(10));
   fork_and_exec(); stack_bounds((word)initial); stack_setting_tests(); nofile_tests();
   CHECK(mask_get() == blocked && pending() == BIT(10) && marker == CANARY);

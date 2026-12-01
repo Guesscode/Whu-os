@@ -33,6 +33,11 @@ extern struct cpu cpus[NCPU];
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE, STOPPED };
 enum syscall_abi { ABI_XV6, ABI_LINUX };
 
+struct linux_rlimit64 { uint64 current, maximum; };
+struct group_limits {
+  struct linux_rlimit64 stack, rss, nproc, locks, rtprio;
+};
+
 enum group_phase { GROUP_RUNNING, GROUP_EXEC_PREPARE, GROUP_EXEC_COMMIT, GROUP_EXITING };
 // Relationship/state fields use wait_lock. Signal pending has its own inner
 // lock, ordered wait_lock -> task lock -> sig_lock -> sighand lock.
@@ -49,7 +54,7 @@ struct task_group {
   int exit_kind, exit_status, fatal_signum, zombie, notified;
   int stop_signum, stop_pending, continued_pending, stop_requested, stop_notified;
   uint64 start_clock, user_ticks, system_ticks, child_user_ticks, child_system_ticks;
-  uint64 stack_cur, stack_max; // RLIMIT_STACK, protected by wait_lock.
+  struct group_limits limits; // Shared by threads, protected by wait_lock.
   // ITIMER_REAL uses wait_lock. An expired periodic timer keeps its phase
   // until the process dequeues SIGALRM and the timer can be queued again.
   struct task_group *alarm_next;
