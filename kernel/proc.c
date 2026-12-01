@@ -474,7 +474,10 @@ proc_group_exec_prepare(struct proc *p)
   acquire(&wait_lock);
   if(g->phase!=GROUP_RUNNING) {release(&wait_lock);return -11;}
   g->phase=GROUP_EXEC_PREPARE;g->exec_owner_cookie=p->task_cookie;g->epoch++;
-  for(struct proc *q=proc;q<proc+NPROC;q++) {
+  // Members publish their slots before joining under wait_lock. No new
+  // member can join during PREPARE, even while the owner sleeps.
+  struct proc *end = proc + __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE);
+  for(struct proc *q=proc;q<end;q++) {
     acquire(&q->lock);
     if(q!=p && q->group==g && q->state!=UNUSED && q->state!=USED && q->state!=ZOMBIE) {
       q->exec_interrupt=1;q->chan=0;
@@ -487,7 +490,7 @@ proc_group_exec_prepare(struct proc *p)
   for(;;) {
     if(g->phase!=GROUP_EXEC_PREPARE || p->killed) {release(&wait_lock);return -4;}
     int ready=!g->preparing && !g->draining;
-    for(struct proc *q=proc;q<proc+NPROC && ready;q++) {
+    for(struct proc *q=proc;q<end && ready;q++) {
       acquire(&q->lock);
       if(q!=p && q->group==g && q->state!=UNUSED && !q->retired &&
          (q->state==USED || q->exiting || !q->exec_parked))ready=0;
@@ -529,7 +532,10 @@ proc_group_exec_commit(struct proc *p)
   }
   g->phase=GROUP_EXEC_COMMIT;g->epoch++;
   g->did_exec=1;
-  for(struct proc *q=proc;q<proc+NPROC;q++) {
+  // PREPARE already closed membership. Each member published its slot
+  // before it could join the group under wait_lock.
+  struct proc *end = proc + __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE);
+  for(struct proc *q=proc;q<end;q++) {
     acquire(&q->lock);
     if(q!=p && q->group==g && q->state!=UNUSED && q->state!=ZOMBIE) {
       if(!q->exec_parked)panic("exec peer outside safe point");
@@ -1948,8 +1954,8 @@ linux_load_tick(uint tick)
 uint
 linux_system_processes(uint64 loads[3])
 {
-  uint limit = boot_info.cpu_count == 1 ?
-    __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE) : NPROC;
+  // Allocation publishes the slot before the task becomes visible here.
+  uint limit = __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE);
   uint count = 0;
   for (struct proc *p = proc; p < proc + limit; p++) {
     acquire(&p->lock);
