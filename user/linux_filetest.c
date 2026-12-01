@@ -387,6 +387,37 @@ static void check_now(const struct stat64 *st,const struct timespec64 *before,
   CHECK(time_le(st->mtime,st->mtime_ns,st->ctime,st->ctime_ns));
   CHECK(time_le(st->ctime,st->ctime_ns,after->sec,after->nsec));
 }
+static void fchmod_tests(void)
+{
+  struct stat64 held, replacement;
+  file_text("chmod-fd", "old", 0600);
+  long fd = open_file("chmod-fd", RDONLY, 0);
+  long alias = call(23, fd, 0, 0, 0, 0, 0); // dup
+  CHECK(alias >= 0);
+  unlink_file("chmod-fd");
+  file_text("chmod-fd", "new", 0644);
+  CHECK(call(52, alias, 0166751, 0, 0, 0, 0) == 0);
+  stat_fd(fd, &held);
+  stat_name("chmod-fd", &replacement);
+  CHECK(held.mode == 0106751 && held.nlink == 0);
+  CHECK(replacement.ino != held.ino && replacement.mode == 0100644);
+  read_text(fd, "old");
+  close_fd(fd);
+  CHECK(call(52, fd, 0777, 0, 0, 0, 0) == -9);
+  CHECK(call(52, alias, 0, 0, 0, 0, 0) == 0);
+  stat_fd(alias, &held);
+  CHECK(held.mode == 0100000);
+  close_fd(alias);
+  unlink_file("chmod-fd");
+
+  fd = open_file("/musl/busybox", RDONLY, 0);
+  stat_fd(fd, &held);
+  CHECK(call(52, fd, 0, 0, 0, 0, 0) == -30);
+  stat_fd(fd, &replacement);
+  CHECK(replacement.ino == held.ino && replacement.mode == held.mode);
+  close_fd(fd);
+}
+
 static void metadata_tests(void)
 {
   group="metadata";print("linux_filetest: metadata\n");
@@ -480,6 +511,7 @@ static void metadata_tests(void)
   CHECK(times_at(dir,"",explicit,EMPTY_PATH)==0);stat_fd(dir,&st);check_times(&st,explicit);
   CHECK(call(48,dir,(word)".",1,~0UL,0,0)==0);
   close_fd(dir);
+  fchmod_tests();
   exclusive_create_tests();
 }
 

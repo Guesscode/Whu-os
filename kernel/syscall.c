@@ -129,6 +129,7 @@ extern uint64 sys_linux_chdir(void);
 extern uint64 sys_linux_getcwd(void);
 extern uint64 sys_linux_execve(void);
 extern uint64 sys_linux_mkdirat(void);
+extern uint64 sys_linux_fchmod(void);
 extern uint64 sys_linux_fchmodat(void);
 extern uint64 sys_linux_fchownat(void);
 extern uint64 sys_linux_umask(void);
@@ -275,6 +276,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_dup3] = sys_linux_dup3,
   [LINUX_SYS_fcntl] = sys_linux_fcntl,
   [LINUX_SYS_mkdirat] = sys_linux_mkdirat,
+  [LINUX_SYS_fchmod] = sys_linux_fchmod,
   [LINUX_SYS_fchmodat] = sys_linux_fchmodat,
   [LINUX_SYS_fchownat] = sys_linux_fchownat,
   [LINUX_SYS_fallocate] = sys_linux_fallocate,

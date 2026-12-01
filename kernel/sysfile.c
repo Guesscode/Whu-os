@@ -964,6 +964,43 @@ sys_linux_faccessat2(void)
 
 // A nonnegative mode selects chmod. chown takes two independently optional IDs.
 static int
+linux_setattr(struct file *metadata, int mode, uint uid, uint gid)
+{
+  int rc = 0;
+  if (metadata->type == FD_INODE || metadata->type == FD_DEVICE) {
+    struct inode *ip = metadata->ip;
+    begin_op();
+    ilock(ip);
+    if (mode >= 0) {
+      ip->mode = mode;
+    } else {
+      if (uid != (uint)-1) ip->uid = uid;
+      if (gid != (uint)-1) ip->gid = gid;
+      if (ip->type != T_DIR) {
+        ip->mode &= ~04000;
+        if (ip->mode & 0010) ip->mode &= ~02000;
+      }
+    }
+    iupdate(ip); // Also updates ctime when both IDs are unchanged.
+    iunlock(ip);
+    end_op();
+  } else if (metadata->type == FD_EXT4_RW) {
+    uint64 now;
+    rc = boot_realtime_ns(&now);
+    if (!rc) rc = ext4_rw_setattr(metadata, mode, uid, gid, now);
+  } else if (metadata->type == FD_EXT4 || metadata->type == FD_PROC) {
+    rc = -30;
+  } else if (metadata->type == FD_FAT) {
+    linux_mount_lock(metadata->mount);
+    rc = linux_mount_volume(metadata->mount)->io.write ? -95 : -30;
+    linux_mount_unlock(metadata->mount);
+  } else {
+    rc = -95;
+  }
+  return rc;
+}
+
+static int
 linux_setattr_at(int dirfd, int flags, int mode, uint uid, uint gid)
 {
   char path[MAXPATH];
@@ -976,39 +1013,23 @@ linux_setattr_at(int dirfd, int flags, int mode, uint uid, uint gid)
   linux_namespace_lock();
   rc = linux_metadata_at(dirfd, path, flags, &metadata);
   if (!rc) {
-    if (metadata.type == FD_INODE || metadata.type == FD_DEVICE) {
-      struct inode *ip = metadata.ip;
-      begin_op();
-      ilock(ip);
-      if (mode >= 0) {
-        ip->mode = mode;
-      } else {
-        if (uid != (uint)-1) ip->uid = uid;
-        if (gid != (uint)-1) ip->gid = gid;
-        if (ip->type != T_DIR) {
-          ip->mode &= ~04000;
-          if (ip->mode & 0010) ip->mode &= ~02000;
-        }
-      }
-      iupdate(ip); // Also updates ctime when both IDs are unchanged.
-      iunlock(ip);
-      end_op();
-    } else if (metadata.type == FD_EXT4_RW) {
-      uint64 now;
-      rc = boot_realtime_ns(&now);
-      if (!rc) rc = ext4_rw_setattr(&metadata, mode, uid, gid, now);
-    } else if (metadata.type == FD_EXT4 || metadata.type == FD_PROC) {
-      rc = -30;
-    } else if (metadata.type == FD_FAT) {
-      linux_mount_lock(metadata.mount);
-      rc = linux_mount_volume(metadata.mount)->io.write ? -95 : -30;
-      linux_mount_unlock(metadata.mount);
-    } else {
-      rc = -95;
-    }
+    rc = linux_setattr(&metadata, mode, uid, gid);
     linux_metadata_put(&metadata);
   }
   linux_namespace_unlock();
+  return rc;
+}
+
+uint64
+sys_linux_fchmod(void)
+{
+  int fd, mode;
+  argint(0, &fd);
+  argint(1, &mode);
+  struct file *f = proc_fdget(myproc(), fd);
+  if (!f) return -9;
+  int rc = linux_setattr(f, mode & 07777, 0, 0);
+  fileclose(f);
   return rc;
 }
 
