@@ -809,3 +809,32 @@ Linux 总计为 4/28。相对归档 WHU 原版的 24 个保护格全部通过，
 发布阻塞优先分架构短测。RV 记录 `link05` 运行后 p3 的目录项、空闲容量和删除耗时。
 LA 记录官方盘 x0 的首个失败读请求、完成项和后续可用状态，同时复核原生
 `/tmp` 删除所需的下层查询。专项通过后再以冻结候选执行双架构十一套件联合验收。
+
+### 2026-12-01 GitHub 联合快照
+
+GitHub `xv6-test` 的 `2fcd7c4064b4caef5d30ebad1f05156053d27c14` 纳入 SMP
+`sysinfo`、exec PREPARE 与 COMMIT 的进程槽位扫描上界。累计差分和专项证据在
+`logs/run/exec-commit-scan-H8nmuwUq/`。联合快照的双架构 4 核系统信息和多线程 exec
+回归通过。RV 十一套件闭合 22 组，用时超过本地 4200 秒预算。联合快照的 F7LY 完整发布矩阵待复验。
+[整机与推送收据](../spec/official-test-status.md#github-integration-20261201)
+
+### 2026-12-01 174 项 LTP 与进程收养联合验证
+
+联合快照纳入 `kernel/proc.c` 的 `reparent` 扫描上界。独立 A/B 中，RV 4 核
+4／16 MiB exec 与只读的回收末段中位数两组均降低 9.6%–19.2%，LA 两组的变化方向混合。
+交接见 `logs/run/exit-reap-scan-EL7541Rc/handoff.json`。同一联合源码完成双架构 4 核
+生命周期、收养回归和十一套件串行复验。[整机结果](../spec/official-test-status.md#ltp-174-reparent-integration-20261201)
+
+双架构各跑三轮 1／4 核 fork 探针和原版 `lat_proc`。四套跑分镜像的 kernel LOAD 段与
+联合十一套件产物一致。16 个优先探针格与 12 个 `lat_proc` 格共 28 格达到固定 F7LY 目标，
+6 格达到 Linux 延迟目标。相对归档 WHU 原版，24 个保护格中 23 个通过。LA 4 核 16 MiB
+写入的 P95 为 17.738 ms，归档基准为 15.105 ms，三轮有两轮高于 5% 阈值。四个 16 MiB
+fork+exec 格符合至少 10% 的中位数改进要求。逐格结果、比较命令和产物绑定见
+`logs/run/ltp-174-reparent-f7ly-20261201-z4zkE6tt/`。
+
+同一联合内核独立复跑 LA 4 核三轮，16 MiB 写入的 P95 为 16.485 ms，三轮均高于
+归档基准对应轮的 5% 阈值。该保护格在两次测量中均失守，当前发布回归判定保持 23/24。
+复测使用相同探针和源盘，结果见同目录 `la-write-recheck/result.json`。
+按探针的阶段计时，联合轮与复测的 `done` 前写入阶段 P95 分别为 16.878、15.587 ms。
+两轮 `done` 后到回收的 P95 分别为 4.410、4.156 ms，归档基准为 4.557 ms。
+逐阶段数据见 `la-write-recheck/phase-comparison.json`。
