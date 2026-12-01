@@ -1314,7 +1314,7 @@ create_mode(char *path, short type, short major, short minor,
   ip->major = major;
   ip->minor = minor;
   ip->nlink = 1;
-  ip->mode = mode & 0777;
+  ip->mode = mode & 07777;
   iupdate(ip);
 
   if (type == T_DIR) { // Create . and .. entries.
@@ -1380,7 +1380,7 @@ linux_creation_mode(uint mode)
 {
   struct fs_context *fs = myproc()->fs;
   acquire(&fs->lock);
-  uint permissions = mode & 0777 & ~fs->umask;
+  uint permissions = mode & 07777 & ~fs->umask;
   release(&fs->lock);
   return permissions;
 }
@@ -1512,7 +1512,7 @@ linux_mkdirat_impl(void)
   if (argstr(1, input, sizeof(input)) < 0) return -14;
   int rc = linux_resolve_at_flags(dirfd, input, path, 0);
   if (rc) return rc;
-  mode = linux_creation_mode(mode);
+  mode = linux_creation_mode(mode & 0777);
   int rw=ext4_rw_mkdir(path,mode);if(rw!=1)return rw;
   struct linux_mount *mount;struct fat16_node node;
   int fat=linux_fat_create(path,1,1,&mount,&node);
