@@ -1333,7 +1333,10 @@ wait_common(uint64 addr,int target,int options,int linux_status)
   acquire(&wait_lock);
   for(;;) {
     int havekids=0;
-    for(struct proc *q=proc;q<proc+NPROC;q++) {
+    // Child links are installed under wait_lock after slot publication.
+    // A child can become visible while this waiter sleeps.
+    struct proc *end = proc + __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE);
+    for(struct proc *q=proc;q<end;q++) {
       acquire(&q->lock);
       struct task_group *g=q->group;
       if(q->state==UNUSED || !g || g->anchor!=q || g->parent!=parent ||
