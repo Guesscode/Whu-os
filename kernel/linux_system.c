@@ -648,6 +648,20 @@ sys_linux_prlimit64(void)
     limit=(struct linux_rlimit64){~0UL,~0UL};
     return oldaddr && copyout(p->mm->root,p->mm->sz,oldaddr,(char *)&limit,sizeof(limit))<0 ? -14 : 0;
   }
+  if (resource == 4) {
+    // RLIMIT_CORE has a fixed hard limit of zero because the kernel
+    // cannot generate a core dump.
+    if (newaddr) {
+      struct linux_rlimit64 requested;
+      if (copyin(p->mm->root, p->mm->sz, (char *)&requested, newaddr,
+                 sizeof(requested)) < 0) return -14;
+      if (requested.current > requested.maximum) return -22;
+      if (requested.maximum != 0) return -1;
+    }
+    limit = (struct linux_rlimit64){0, 0};
+    return oldaddr && copyout(p->mm->root, p->mm->sz, oldaddr, (char *)&limit,
+                              sizeof(limit)) < 0 ? -14 : 0;
+  }
   if (resource!=3 && resource!=7) return -95;
   if(resource==3) {
     struct linux_rlimit64 next;
