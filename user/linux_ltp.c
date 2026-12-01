@@ -16,6 +16,7 @@ __asm__(".global _start\n_start:\n .option push\n .option norelax\n lla gp, __gl
 #define EINTR 4
 #define ENOENT 2
 #define EIO 5
+#define EACCES 13
 #define EEXIST 17
 #define ESRCH 3
 #define EXDEV 18
@@ -55,6 +56,13 @@ struct cleanup {
   const struct dir_identity *identity;
   int progress[2];
   long group_deadline;
+};
+
+struct library_resource {
+  const char *path;
+  const char *target; // A null target denotes a supporting directory.
+  int owned;
+  struct dir_identity identity;
 };
 
 static long
@@ -550,6 +558,73 @@ prepare_musl(void)
 #endif
 }
 
+static long
+resource_identity(const struct library_resource *resource, struct dir_identity *identity)
+{
+  if (!resource->target) return directory_identity(resource->path, identity);
+  long rc = stat_at(AT_FDCWD, resource->path, identity);
+  if (rc) return rc;
+  if ((identity->mode & 0170000) != 0120000) return -EEXIST;
+  char target[MAXPATH];
+  long n = call(LINUX_SYS_readlinkat, AT_FDCWD, (word)resource->path, (word)target,
+                sizeof(target) - 1, 0);
+  if (n < 0) return n;
+  if (n >= (long)sizeof(target) - 1) return -ESTALE;
+  target[n] = 0;
+  return equal(target, resource->target) ? 0 : -ESTALE;
+}
+
+static int
+prepare_library_resources(const char *library, struct library_resource *resources, int count)
+{
+  struct dir_identity source;
+  long rc = stat_at(AT_FDCWD, library, &source);
+  if (!rc && (source.mode & 0170000) != 0100000) rc = -EACCES;
+  if (rc) {
+    report("resource-library", library, rc);
+    return -1;
+  }
+  for (int i = 0; i < count; i++) {
+    struct library_resource *resource = &resources[i];
+    long made;
+    if (resource->target)
+      made = call(LINUX_SYS_symlinkat, (word)resource->target, AT_FDCWD,
+                  (word)resource->path, 0, 0);
+    else
+      made = call(LINUX_SYS_mkdirat, AT_FDCWD, (word)resource->path, 0755, 0, 0);
+    rc = made && made != -EEXIST ? made : resource_identity(resource, &resource->identity);
+    if (rc) {
+      report("resource-setup", resource->path, rc);
+      return -1;
+    }
+    resource->owned = made == 0;
+  }
+  return 0;
+}
+
+static int
+release_library_resources(struct library_resource *resources, int count)
+{
+  int failed = 0;
+  while (count) {
+    struct library_resource *resource = &resources[--count];
+    if (!resource->owned) continue;
+    struct dir_identity current;
+    long rc = resource_identity(resource, &current);
+    if (!rc && !same_identity(&resource->identity, &current)) rc = -ESTALE;
+    if (!rc)
+      rc = call(LINUX_SYS_unlinkat, AT_FDCWD, (word)resource->path,
+                resource->target ? 0 : AT_REMOVEDIR, 0, 0);
+    if (rc) {
+      report("resource-remove", resource->path, rc);
+      failed = 1;
+    } else {
+      resource->owned = 0;
+    }
+  }
+  return failed ? -1 : 0;
+}
+
 void __attribute__((noreturn))
 ltp_entry(word *stack)
 {
@@ -569,6 +644,25 @@ ltp_entry(word *stack)
     finish(2);
   }
 
+  // Some glibc tests exec with a replacement environment. Provide the
+  // original libc through the official loader's system search directory.
+  static const char library[] = "/glibc/lib/libc.so.6";
+  static struct library_resource resources[] = {
+#if defined(__loongarch__)
+    { .path = "/usr" },
+    { .path = "/usr/lib64" },
+    { .path = "/usr/lib64/libc.so.6", .target = library },
+#else
+    { .path = "/lib" },
+    { .path = "/lib/libc.so.6", .target = library },
+#endif
+  };
+  int resource_count = musl ? 0 : sizeof(resources) / sizeof(resources[0]);
+  if (resource_count && prepare_library_resources(library, resources, resource_count)) {
+    release_library_resources(resources, resource_count);
+    finish(2);
+  }
+
   int made_tmp = mkdir_path("/tmp", 01777);
   struct dir_identity mountpoint;
   long mount_result = made_tmp < 0 ? made_tmp : directory_identity("/tmp", &mountpoint);
@@ -576,6 +670,7 @@ ltp_entry(word *stack)
     mount_result = call(LINUX_SYS_mount, (word)"/dev/vda3", (word)"/tmp", (word)"ext4", 0, 0);
   if (mount_result < 0) {
     report("mount", "/tmp", mount_result);
+    release_library_resources(resources, resource_count);
     finish(2);
   }
   const struct dir_identity *owned_mountpoint = made_tmp ? &mountpoint : 0;
@@ -588,6 +683,7 @@ ltp_entry(word *stack)
   if (pid <= 0 || volume_empty() || mkdir_path(tmpdir, 0700) != 1 ||
       directory_identity(tmpdir, &owned)) {
     release_tmp(owned_mountpoint);
+    release_library_resources(resources, resource_count);
     print("linux-ltp: private TMPDIR setup failed\n");
     finish(2);
   }
@@ -619,6 +715,7 @@ ltp_entry(word *stack)
   }
   // Every workload has closed. Reuse the same reap contract for cleanup, and
   // keep cleanup independent of the loader that launches workload programs.
+  int resources_failed = release_library_resources(resources, resource_count);
   struct cleanup cleanup = {
     .identity = &owned,
     // Leave the existing reap windows and time to unmount before contest's
@@ -646,6 +743,7 @@ ltp_entry(word *stack)
     print("linux-ltp: /tmp cleanup failed\n");
     finish(2);
   }
+  if (resources_failed) finish(2);
   copy(copy(copy(line, "#### OS COMP TEST GROUP END ltp-"), libc), " ####\n");
   print(line);
   finish(0);
