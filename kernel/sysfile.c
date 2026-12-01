@@ -2310,7 +2310,8 @@ exec_common(int with_env)
     argaddr(2, &uenvp);
   error = exec_copystr(upath, path, sizeof(path), -36);
   if (error) goto bad;
-  for (i = 0;; i++) {
+  int linux_abi = myproc()->syscall_abi == ABI_LINUX;
+  for (i = 0; uargv || !linux_abi; i++) {
     if (i >= NELEM(argv)) {
       error = -7;
       goto bad;
@@ -2328,6 +2329,12 @@ exec_common(int with_env)
     if (argv[i] == 0) { error = -12; goto bad; }
     error = exec_copystr(uarg, argv[i], PGSIZE, -7);
     if (error) goto bad;
+  }
+  // Linux starts an image with an empty argv[0] even for a null vector.
+  if (linux_abi && !argv[0]) {
+    argv[0] = kalloc();
+    if (argv[0] == 0) { error = -12; goto bad; }
+    argv[0][0] = 0;
   }
 
   if (uenvp) {
@@ -2348,11 +2355,11 @@ exec_common(int with_env)
   }
   char absolute[MAXPATH];
   char *exec_path = path;
-  if (myproc()->syscall_abi == ABI_XV6 && path[0] != '/' && native_path_hidden(path)) {
+  if (!linux_abi && path[0] != '/' && native_path_hidden(path)) {
     error = -13;
     goto bad;
   }
-  if (myproc()->syscall_abi == ABI_LINUX || path[0] == '/') {
+  if (linux_abi || path[0] == '/') {
     error = linux_abspath(path, absolute);
     if (error) goto bad;
     exec_path = absolute;
