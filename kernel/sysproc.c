@@ -378,8 +378,11 @@ sys_linux_uname(void)
   return 0;
 }
 
-// Policies supported by the guest scheduler.
-enum { SCHED_OTHER, SCHED_FIFO };
+// Linux scheduling policy numbers from the UAPI.
+enum {
+  SCHED_OTHER = 0, SCHED_FIFO = 1, SCHED_RR = 2, SCHED_BATCH = 3,
+  SCHED_IDLE = 5, SCHED_DEADLINE = 6, SCHED_EXT = 7,
+};
 
 uint64
 sys_linux_sched_setscheduler(void)
@@ -456,22 +459,38 @@ sys_linux_sched_setaffinity(void)
   return (mask&online)==online ? 0 : -95;
 }
 
+// Priority range queries describe the Linux policy, independently of which
+// policies this kernel can install on a task.
+static int
+linux_sched_priority_limit(int realtime_limit)
+{
+  int policy;
+  argint(0, &policy);
+  switch (policy) {
+  case SCHED_FIFO:
+  case SCHED_RR:
+    return realtime_limit;
+  case SCHED_OTHER:
+  case SCHED_BATCH:
+  case SCHED_IDLE:
+  case SCHED_DEADLINE:
+  case SCHED_EXT:
+    return 0;
+  default:
+    return -22;
+  }
+}
+
 uint64
 sys_linux_sched_get_priority_max(void)
 {
-  int policy;
-  argint(0,&policy);
-  if (policy==SCHED_FIFO) return 99;
-  return policy==SCHED_OTHER ? 0 : -22;
+  return linux_sched_priority_limit(99);
 }
 
 uint64
 sys_linux_sched_get_priority_min(void)
 {
-  int policy;
-  argint(0,&policy);
-  if (policy==SCHED_FIFO) return 1;
-  return policy==SCHED_OTHER ? 0 : -22;
+  return linux_sched_priority_limit(1);
 }
 
 uint64
