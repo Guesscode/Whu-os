@@ -70,3 +70,8 @@ LTP（Linux Test Project）用测试程序检查 Linux 接口的行为。公开�
 - 旧版与新版正式入口分别见 `logs/run/submission-docker-exWNf6VJ/` 和 `logs/run/submission-docker-gSACs9KG/`。各架构目录保存了 `ltp-musl.log`、`ltp-glibc.log` 以及同名 JSON 报告。
 - 97 项诊断的选择保存在 `logs/run/ltp-compat-selection-4QRBQU8m/cases.txt`，串口和逐项分数在 `logs/run/docker-plus-DVbxOiDC/`。正式入口复测和诊断回归均使用 QEMU 9.2.1。
 - 公开评分器固定在 `d1bb3a3c4b27274e196a2648518525c1a304e339`，本机副本在 `logs/run/ltp-public-judge-453eC9FN/`。两次完整线上回执保存在本机 `ONLINE-SCORES.local.md`。
+
+
+## 2026-12-01 后续线上回执
+
+iPerf 调优期间收到了新的线上回执，LTP 四组原始分从 1619 增至 2150。相同 173 项清单的两份本地记录分别为 2192 和 2193 原始分。线上总表缺少提交号和逐项串口，现有数据只确认了分数变化。完整表格、总分折算和对照版本已记入测试状态。[最新线上回执](docs/spec/official-test-status.md#gitlab-eleven-online-1801)
