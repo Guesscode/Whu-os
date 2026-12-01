@@ -1174,7 +1174,10 @@ void
 reparent(struct proc *p)
 {
   struct task_group *g=p->group;
-  for(struct proc *q=proc;q<proc+NPROC;q++) {
+  // wait_lock serializes parent links, and allocation publishes each
+  // child's slot before its link is installed.
+  struct proc *end = proc + __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE);
+  for(struct proc *q=proc;q<end;q++) {
     acquire(&q->lock);
     if(q->group && q->group->anchor==q && q->group->parent==g)
       q->group->parent=initproc->group;
