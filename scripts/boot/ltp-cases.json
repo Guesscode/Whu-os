@@ -414,7 +414,13 @@
     "pwritev01", "pwritev02", "stat02", "lstat01", "mkdirat01", "chdir04", "fpathconf01",
     "pathconf01", "statvfs02", "getdents01", "gethostname01", "getpagesize01", "getrlimit01",
     "clock_getres01", "sched_get_priority_min01", "sched_get_priority_min02",
-    "sched_get_priority_max01", "sched_get_priority_max02"
+    "sched_get_priority_max01", "sched_get_priority_max02",
+    "getpgrp01", "setpgrp02", "waitpid04", "fork01", "sched_getparam01", "sched_getparam03",
+    "sched_getscheduler02", "tkill02", "getdomainname01", "getrandom05", "nanosleep04",
+    "symlink02", "symlink04", "unlink07", "statfs02", "pipe08", "pipe10", "pipe14", "pselect02",
+    "pselect03", "setitimer02", "socket01", "socket02", "socketpair01", "socketpair02",
+    "getsockname01", "getsockopt01", "setsockopt01", "mmap02", "fchdir01", "fchdir02", "preadv201",
+    "preadv202", "pwritev201", "pwritev202", "fchmod01"
   ],
   "deferred": [
     {
