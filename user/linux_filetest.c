@@ -475,7 +475,7 @@ static void metadata_tests(void)
   mkdir_at(CWD,"metadata-dir",0777);long dir=open_file("metadata-dir",DIRECTORY,0);
   stat_fd(dir,&st);CHECK((st.mode&0177777)==0040755);
   long nested=open_at(dir,"inside",CREAT|EXCL|RDWR,06777);CHECK(nested>=0);
-  stat_fd(nested,&st);CHECK((st.mode&07777)==0755);close_fd(nested);
+  stat_fd(nested,&st);CHECK((st.mode&07777)==06755);close_fd(nested);
   CHECK(times_at(dir,"inside",explicit,0)==0);stat_at(dir,"inside",0,&st);check_times(&st,explicit);
   CHECK(times_at(dir,"",explicit,EMPTY_PATH)==0);stat_fd(dir,&st);check_times(&st,explicit);
   CHECK(call(48,dir,(word)".",1,~0UL,0,0)==0);
