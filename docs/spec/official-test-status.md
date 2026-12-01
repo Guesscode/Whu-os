@@ -2,8 +2,9 @@
 
 > 2026-11-24：NET1公共网络接线完成规定验收，400项源的完整平台libctest为800/868；8个原socket身份新增通过，原身份和评分断言零回退。NET2原iperf仍保留启动竞态，见[网络计划](../plans/loopback-network-public-integration.md)。
 
-维护日期：2026-11-30（Asia/Shanghai）。GitLab 十一套件的线上中止和本地联合复验见
-[线上回执](#gitlab-eleven-online-20261130)与[恢复候选](#gitlab-eleven-recovery-20261130)。
+维护日期：2026-12-01（Asia/Shanghai）。01:57 归档的 GitLab 线上回执重算为 1750.173596 分，
+iperf 得 24 分，LTP 得 1619 原始分。四组 LTP 均完成回收并交接后续套件，两架构闭合 22 组。
+[最新线上回执](#gitlab-eleven-online-20261201-0157) · [本地恢复与扩容](#gitlab-2200-local-recovery)
 2026-11-28 本地组合候选的默认八套件已在双架构自然关机。
 与只读缓存基线相比，1436 个原身份和 1544 条参考评分断言逐项无变化。[完整记录](#integrated-eight-20261128)
 此前 UTF-8 候选使 libctest 从 800/868 提高到 809/868，RV glibc 新增 4 项，LA glibc 新增 5 项。八套件线上回执待测。
@@ -41,8 +42,8 @@
 线上对照使用 NET4 七套件候选，候选的本地 libctest 为 800/868、iperf 为 24/24。
 用户确认服务器与本地使用相同测试集；环境、源码绑定和原评分器仍需分别核对。
 2026-11-25 的线上回执为 1309.029130934226 分，iperf 实际运行 24/24，线上计 16 分。
-2026-11-28 的最新截图显示平台总分为 **1560.829862900718**，LTP 原始明细合计 **1546 分**。
-分组结果、折算和源码绑定边界见[最新 LTP 候选回执](#ltp-online-20261128)。
+2026-11-28 的独立 LTP 候选截图显示平台总分为 **1560.829862900718**，LTP 原始明细合计 **1546 分**。
+分组结果、折算和源码绑定边界见[独立 LTP 候选回执](#ltp-online-20261128)。
 原PR #3已在P2基线上修复并合入`xv6-test`，交付提交`aa26609`。
 此前NET1完整平台：libctest800/868、68个真实FAIL保留；iozone四组合各7项输出完成、1项原向量模式不支持；
 相对已验收NET0快照，1252个原身份及1544个原评分断言均零回退、8增益。每项原5秒预算保持，未拼接窄测成绩。
@@ -116,6 +117,9 @@ RV=RISC-V，LA=LoongArch。每个组合为一架构×一libc，各套件单位�
 | cyclictest / 4 场景和 hackbench | 单核候选的 4 场均有有效采样 | 同左 | 4 场均在调度参数查询时退出 1 | 4 场均有有效采样 | 原一秒启动间隔处于 worker 创建期，四组均已补充回收。[原启动间隔](#cyclictest-pid-cleanup-20261128) · [独立满员压力](#cyclictest-ready-pressure-20261128) |
 | LTP / 选定 14 个原程序 | 14 已运行，8 退出 0 且有 TPASS | 同左 | 同左 | 同左 | 共 520 TPASS、12 TWARN、12 TFAIL、8 TBROK。56 次均完成 p3 回收。[扩展选测](#ltp-selected-20261128) · [前期六项](#ltp-pgid-cwd) |
 | LTP / GitLab `cbbec0a` 的 169 项正式清单 | 402 分 | 405 分 | 408 分 | 389 分 | 四组各记录 169 个退出状态，按原 `Summary:` 本地重放累计 1604 分。[候选与线上分数](#ltp-online-20261128) |
+| LTP / 恢复及扩容候选的 170 项正式清单 | 409 分 | 411 分 | 415 分 | 412 分 | 四组各记录 170 个退出，合计 1647 原始分，两架构继续完成 lmbench 和 cyclictest。[整机结果](#ltp-expanded-20261201) |
+| LTP / 文件创建候选的 172 项清单 | 417 分 | 420 分 | 423 分 | 420 分 | 四组各记录 172 个退出，合计 1680 原始分。[整机结果](#ltp-create-mode-20261201) |
+| LTP / CORE 限额候选的 173 项清单 | 545 分 | 548 分 | 551 分 | 548 分 | 四组各记录 173 个退出，合计 2192 原始分。[整机结果](#ltp-core-limit-20261201) |
 
 **2026-11-23 环境切换抽查（整合前历史）。** 内核 `2d69ea4` 在 QEMU 9.2.1 上用两张官方原盘启动（1 CPU、1 GiB）。RV、LA 各自的 musl、glibc 都执行了 lmbench 的第一条 `lat_syscall -P 1 null`，均退出 0，串口均缺少 `Simple syscall` 计时行。LTP 的 `getpid01` 在准备可写 `/tmp`、对应库路径及 musl 解释器后，四组合均在初始化时打印 `TBROK: chown(...) failed: ENOSYS (38)`，退出 2，用例主体尚未执行。公共 Linux `fchownat`（54）及其权限、属主语义接入后，需要用同一原盘复测。该抽查当时未定位 lmbench 缺计时原因，只抽查两个程序，整组记录及线上成绩沿用当时完整回执。串口和命令在 `testsuits/current/evidence/2026-11-23-kernel-2d69ea4/`，环境版本见[测试资源清单](test-inventory.md)。
 
@@ -1796,9 +1800,87 @@ LTP 四组各 169 个退出，公开重放为 336／340／356／336，共 1368 �
 
 ## 最新线上回执
 
+<a id="gitlab-eleven-online-20261201-0157"></a>
+
+### 2026-12-01 01:57 归档的 GitLab 十一套件回执
+
+用户成绩表及 Windows 下载中的 RV、LA 两份串口已归档至
+`logs/run/gitlab-online-20261201-0157-TjnaXP9Z/`。串口记录双架构各 1 CPU、1 GiB，
+官方盘 x0、辅助盘 x1。测试客体时间晚于 00:47 核验的 `whu-os` 发布提交
+`82057fdde34ee4890013f0065b745ecc2ed5b5d6`，四组各 170 个命令的顺序与已发布候选
+逐项一致，含 `faccessat201`。平台回执未附构建提交、产物散列或 QEMU 版本。
+
+运行 `python3 -B logs/run/gitlab-online-20261201-0157-TjnaXP9Z/replay.py`，以公开评分规则
+`d1bb3a3` 核对两架构各 948 行成绩明细。LTP 的 musl、glibc 原始分分别为 809、810，
+折算合计 237.681932 分。其余套件合计 1512.491664 分，总分 **1750.173596**，
+比 11 月 30 日 22:00 轮增加 271.555254 分。
+
+| 回执 | RV musl LTP | RV glibc LTP | LA musl LTP | LA glibc LTP | LTP 原始合计 | lmbench | cyclictest |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 11 月 30 日 22:00 线上 | 401 | 0 | 407 | 96 | 904 | 0 | 0 |
+| 12 月 1 日 01:57 归档线上 | 395 | 399 | 414 | 411 | 1619 | 158.182501 | 13.451033 |
+
+四组各记录 170 个真实退出，LTP 启动器均退出 0。四组 `link05` 都在原 30 秒时限退出 137，
+随后清理并继续执行。RV 两组的 `times03`、RV musl 的 `umask01` 也超时。相对同源码
+本地完整轮的 1647 分，少 28 原始分，来自两项 `times03` 各 12 分、RV musl
+`umask01` 1 分，以及 RV musl、LA 双 libc 的 `link05` 各 1 分。四组 `dup202`
+和 `faccessat201` 均退出 0，原始串口无连续 `execve EIO`。
+
+两架构均记录 22 组开始、结束和关机。四组 lmbench 启动器均退出 0，LA glibc `lat_ctx`
+缺 24、32、64 档原输出，其余评分字段有正分。cyclictest 四组均完成清理，LA musl
+四场仍为零分。iperf 四组共 24 分。逐项核对、源盘串口和评分输入散列见同目录
+`comparison.json` 及 `inputs.sha256`。
+
+<a id="gitlab-eleven-online-20261130-2200"></a>
+
+### 2026-11-30 22:00 GitLab 十一套件试测
+
+附件成绩表和 Windows Downloads 中带 `(3)` 的两份原始串口已归档到
+`logs/run/gitlab-online-20261130-2200-lSsqJfLo/`。串口记录双架构各 1 CPU、1 GiB，
+官方盘在 x0，辅助盘在 x1。客体时间为北京时间 21:28，运行晚于 21:24 核对的 GitLab
+`whu-os` 发布提交 `6958a72`。新增的 LTP 诊断也与该候选吻合。GitHub
+`xv6-test` 的 `9cb6a21` 与其源码树一致。线上导出缺少平台构建 SHA、产物散列和
+QEMU 版本，实际线上构建保留待绑定。
+
+在仓库根目录用 `python3 -B logs/run/gitlab-online-20261130-2200-lSsqJfLo/replay.py` 离线重放。
+公开分派和计分规则以 `d1bb3a3` 为基准，逐项核对两架构各 946 行成绩明细，含未启动组
+的零分占位。输入散列见 `inputs.sha256`，逐项计分、启动标记和差异见 `comparison.json`。
+
+| 回执 | RV musl LTP | RV glibc LTP | LA musl LTP | LA glibc LTP | LTP 原始分 | LTP 折算分 | 总分 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 11 月 28 日独立 LTP 候选线上 | 401 | 391 | 407 | 347 | 1546 | 229.274074 | 1560.829863 |
+| 11 月 30 日 12:07 线上 | 313 | 0 | 82 | 0 | 395 | 66.049761 | 1399.523060 |
+| 11 月 30 日 22:00 线上 | 401 | 0 | 407 | 96 | 904 | 136.666193 | 1478.618342 |
+| `6958a72` 同源码本地联合重放 | 402 | 405 | 408 | 400 | 1615 | 237.229096 | 1785.420059 |
+
+线上 LTP 的 musl 808 分与 glibc 96 分分别折算后相加。其他套件合计
+1341.952148 分，本次重算总分比当天 12:07 高 79.095282 分。
+两架构均闭合前八套件的 16 个分组，basic 408、BusyBox 216、Lua 36、musl libctest 434、
+libcbench 123.368106、iozone 80。BusyBox 四组的 `kill $!` 均计分，旧清单的 `kill 10`
+仍各为 0。iozone 的向量模式回退输出也被公开评分器计分，原向量调用继续记为不支持。
+[BusyBox 评分身份](#busybox-kill-identity) · [公开总分聚合规则](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/postwork.py#L221-L256)
+
+- **RV LTP。** musl 169 条原调用均有退出。组末私有 `TMPDIR` 的回收子进程达到 15 秒时限，
+  被终止后返回 137，p3 仍有 `whu-ltp-16814`，空卷检查报 `ENOTEMPTY`。本轮还记录
+  `link05` 超时和 `linkat02` 创建测试镜像时的 `ENOSPC`。具体残留内容和回收耗时来源待取证，
+  glibc 组未启动。串口见 `riscv-serial.txt` 第 6283–6295、7364–7371 行。
+- **LA LTP。** musl 169 条原调用均有退出并闭合组。glibc 前 22 项合计 96 分，此后从
+  `dup202` 起 147 次 `execve` 连续返回 `EIO`，子进程记录 127。组末卸载成功后删除
+  原生 `/tmp` 挂载点也返回 `EIO`。该删除路径还要检查官方盘的下层同名项，现象符合
+  x0 的后续查询持续失败。首个失败的块请求及状态待取证。串口见 `loongarch-serial.txt`
+  第 7287、7682–7686、8123–8128 行。
+- **与本地逐项差异。** musl 两组均只有 `link05` 的退出及计分不同，各少 1 原始分。
+  RV glibc 未启动少 405 分，LA glibc 连续启动失败使 73 个本地正分项归零，少 304 分。
+  两架构的 LTP 启动器均返回 2 并触发主动关机。排在 LTP 后的 lmbench 和 cyclictest
+  均未启动，本地重放的两项合计 181.940210 分。
+- **网测。** iperf 四组合各 6 分，合计 24 分。两种单路 TCP 的八个接收结果从上一轮
+  314–354 Kbit/s 提高到 3.61–5.50 Mbit/s，公开评分器成功识别且各给 1 分。
+  netperf 20 场均有实际输出和正分，合计 20.584042，上一轮为 21.176570，
+  同源码本地联合重放为 26.969131。
+
 <a id="gitlab-eleven-online-20261130"></a>
 
-### 2026-11-30 GitLab 十一套件入口试测
+### 2026-11-30 12:07 GitLab 十一套件入口试测
 
 11 月 30 日 12:07 下载的两架构串口均完成前八套件的 16 个分组，随后在 musl LTP 内中止，
 记录 `runner exit=2; powering off`。远端 `whu-os` 在核对时指向 `1ff97b2`。
@@ -1827,6 +1909,158 @@ LA 记录全部 169 个退出状态。前 28 条进入用例，`execve01` 至 `w
 总分 16。8 场单路 TCP 的接收速率为 314–354 Kbit/s，超出公开评分器接受的输出单位范围。
 两组 musl libctest 仍各为 217 分，glibc libctest 沿用原线上范围。
 
+<a id="gitlab-2200-local-recovery"></a>
+
+### 22:00 回执的本地恢复验证
+
+基准为 `9cb6a2166e5707c350a9d757fb48a1249f02456f`。专项使用比赛镜像
+`sha256:85dec949df7cef41fd03d30c6ad69f952204540e18d2c62bced9d2e262fef12d`、
+QEMU 9.2.1、单核 1 GiB、原盘 x0 和独立辅助盘 x1。各轮快照、命令与宿主检查见
+`logs/run/online-recovery-20261130-QJNy4mPs/`。
+
+- RV 将私有 x1 限为每秒 60 次写入。基准的原 `link05` 在 30 秒时限触发后退出 137，
+  目录内有 1000 个硬链接名。清理在 15.164 秒内删除 455 项，之后超时，工作区残留
+  549 项。此时 p3 仍有 30702 个空闲块。原 `linkat02` 请求的测试镜像超出 p3 容量。
+  修复用成功的删除推进清理，限速复验的 musl、glibc 分别在 33.754、33.785 秒清理完成，
+  两次 `link05` 均保留原超时和退出。常速复验中两组 `link05` 均退出 0，清理均为
+  0.104 秒。两轮 p3 均恢复 30711 个空闲块、32757 个空闲 inode，根目录仅有 `lost+found`，
+  且通过 `e2fsck -fn`。强制清理停滞时，15.128 秒触发终止，清理子进程退出 137，
+  启动器报告残留并退出 2。收据为 `logs/run/ltp-rv-p3-recovery-H9xlZZhs/verification.json`。
+- LA 自然短测的 glibc 原前 28 项全部启动，`dup202` 至 `dup207` 均退出 0。在
+  `dup202` ELF 首个数据块注入单次 QEMU 后端 EIO，基准首个失败请求为扇区
+  7960576、4096 字节，完成项 ID 0、长度 4097、设备状态 1。设备仅报告一次错误，旧驱动
+  随后停用 x0。28 个实际退出逐项匹配线上同一前缀，`/tmp` 删除也返回 EIO。该对照
+  绑定本地故障扩散路径，线上首个设备请求状态待平台实测。收据为
+  `logs/run/la-x0-recovery-20261130-hotBS7Rw/read-witness.json`。
+  修复后在同一扇区复验，第一轮仅 `dup202` 保留真实 `execve` EIO 和退出 127，
+  后续用例继续执行。同客体第二轮 `dup202` 重新读入成功并退出 0。两轮启动器均退出 0，
+  客体自然关机。三个短测的逐项核验见同目录 `verification.json`。
+
+联合接力短测使用两项恢复修复，完整执行四组 169 项原 LTP，随后执行 lmbench 的首条原命令
+`./lmbench_all lat_syscall -P 1 null` 及整组原 cyclictest。四组 LTP 启动器均退出 0，
+与同源健康基准的 676 个身份逐项比较，退出、超时和公开评分无差异，四组原始分为
+402／405／408／400。四次 lmbench 命令均有计时和 p3 清理回执，两个客体均进入两组
+cyclictest 并完成清理及自然关机，RV 用时 426.339 秒、LA 用时 292.459 秒。
+两份 p3 的空闲块、空闲 inode、根目录及 `e2fsck -fn` 均恢复到基准。
+接力短测收据为 `logs/run/online-recovery-20261130-QJNy4mPs/handoff/`。
+
+### LTP 的 faccessat2 扩容
+
+双架构双 libc 短测原 `faccessat01`、`faccessat02`、`faccessat201`。
+基准的 LA glibc 前两项有 5 条 ENOSYS 断言失败，其余三个组合前两项通过。
+四组合的 `faccessat201` 均因系统调用 439 缺失退出 32。补齐 `faccessat2` 后，
+四组合三项均退出 0，分别输出 3、2、7 条 TPASS，合计由 15 增至 48。
+RV、LA 的私有 ABI 断言各 33 条全部通过。另测的原 `faccessat202` 在 bad-address
+mmap 准备阶段退出 2，继续作为专项诊断。
+
+正式清单加入 `faccessat201`，用盘内原 ELF、`faccessat201` 原参数行和 8 秒时限。
+四份盘内清单均核对原 169 项的身份、顺序、参数和时限。整组看门狗按新增项的
+8 秒执行和 2 秒回收增至 2510 秒。接口契约见[系统调用 ABI](syscall-abi.md)，窄测结果和实际
+命令见 `logs/run/ltp-faccessat2-20261130-WrB9w1s9/`，清单对照及 178 项宿主检查见
+`logs/run/online-recovery-20261130-QJNy4mPs/final/`。
+
+<a id="ltp-expanded-20261201"></a>
+
+#### 170 项清单的完整十一套件复验
+
+冻结归档 SHA-256 为 `32be79f9ab1e58bcde0fcac5d083bc5abaf698677e7510fd31635e5b4dd080f6`。
+正式入口 `WHU_SUBMISSION_JOBS=auto WHU_SUBMISSION_LMBENCH=1 bash scripts/boot/docker-submission.sh <RV盘> <LA盘>`
+实际并发为 2，固件、磁盘顺序与工作负载沿用提交画像。四个构建产物在首次和增量构建时
+散列一致。RV、LA 分别在 4196.726、3675.766 秒闭合 22 组并自然关机，QEMU 均退出 0。
+四组 LTP 各记录 170 个退出并交接 lmbench。四组 lmbench 通过原输出和清理核验，两台随后
+执行两组原 cyclictest 并回收 p3。严格驱动综合既有 glibc libctest、iozone 原向量模式及
+cyclictest 的缺口退出 1，结果导出退出 0。
+
+前八套件的 1436 个原结果身份与 1544 条参考评分断言逐项相同。LTP 公开重放从基准
+1615 分增至 1647 分。新增项贡献 28 分，LA glibc 两项旧身份恢复 5 分。RV glibc
+`link05` 在原 30 秒期限触发后退出 137，回收成功，本轮少 1 分。其余 673 个原 LTP
+身份的退出、超时和判定一致。两张官方盘的快照写入均为 0，宿主和容器底盘散列一致。
+两份 p3 通过 `e2fsck -fn`，恢复到 30711 个空闲块和 32757 个空闲 inode，根目录仅有
+`lost+found`。
+
+串行复核使用相同归档及正式轮的 RV 内核和 LTP 启动器，私有入口直接运行两组 170 项 LTP。
+两组 `link05` 在原 30 秒期限内退出 0，两组启动器均退出 0。相比并行轮的 RV 两组，
+340 个身份只有 glibc `link05` 的退出、超时和评分改变。串行原始分为 409／412，
+194.052 秒自然关机，盘面及散列核验通过。收据为
+`logs/run/ltp-rv-serial-u8icoCd0/output/verification.json`。
+
+准确环境、构建归档、逐项对照和盘面见 `logs/run/online-recovery-20261130-QJNy4mPs/final/`，
+其中 `batch.path` 指向正式验收原始目录。以上为本地复验。
+
+2026-12-01 00:47（Asia/Shanghai）比赛 GitLab `whu-os` 已快进至
+`82057fdde34ee4890013f0065b745ecc2ed5b5d6`，推送后重新核对远端分支。443 个发布构建输入
+与本地完整复验逐文件内容和可执行位一致。随后取得[01:57 归档的线上回执](#gitlab-eleven-online-20261201-0157)。
+发布收据为 `logs/run/gitlab-online-recovery-publish-20261201-zylZ5wsd/publication.json`。
+
+<a id="ltp-create-mode-20261201"></a>
+
+### 普通文件创建权限与 creat 扩容候选
+
+基准为已发布的 `82057fdde34ee4890013f0065b745ecc2ed5b5d6`。四组合的原
+`open01` 均因 `O_CREAT` 丢失 sticky 位退出 1。修复普通文件创建用的权限掩码和
+原生 inode 持久化后，四组原 ELF 均退出 0，各取得 2 条 TPASS。新增的原
+`creat01`、`creat03` 每组分别取得 6、1 条 TPASS。对照的 `chmod01`、
+`open03`、`umask01` 逐项判定一致。双架构各通过 58 条私有 native／p3 检查，
+覆盖 `umask`、特殊位、原 inode 重开与截断、访问模式、`O_EXCL` 和目录创建。
+两架构自然关机，短测 p3 恢复空闲计数并通过 fsck，官方盘无写入。
+[ABI 契约](syscall-abi.md)
+
+四份官方盘清单核对原 170 项的参数、顺序和时限。新增两项各用 8 秒用例时限和 2 秒
+回收预算，组看门狗增至 2530 秒。178 项宿主检查通过。短测命令和对照收据为
+`logs/run/ltp-extension-harness-20261201-ap32zFQW/`，冻结差分及清单核对为
+`logs/run/ltp-create-mode-20261201-EeH1TZZs/final/`。
+
+完整十一套件复验使用同一份 443 个构建输入的归档，SHA-256 为
+`f8b61d6861f4070cc4177e3a20a0baafa943faeec4b5dea6d2ef3c4d15bfc6c1`。
+正式入口并行运行双架构 1 CPU／1 GiB，RV、LA 分别用时 3486.557、3353.044 秒，
+各闭合 22 组并自然关机。四组共记录 688 个 LTP 退出，启动器均退出 0。与基准完整轮相比，
+原 680 个身份无回退，`open01` 四组共增加 4 分，两个新增项共增加 28 分，RV glibc
+`link05` 本轮完成增加 1 分。公开评分重放为 417／420／423／420，合计 1680 原始分。
+前八套件的 1436 个原结果身份和 1544 条参考评分断言逐项一致，四组 lmbench 通过
+原输出和清理核验，cyclictest 均完成交接及清理。严格驱动保留原 glibc libctest、
+iozone 向量模式及 cyclictest 缺口，退出 1，结果导出成功。两张官方盘快照写入均为零，
+两份 p3 恢复 30711 个空闲块和 32757 个空闲 inode，根目录仅有 `lost+found`，
+均通过 `e2fsck -fn`。
+
+正式命令、盘面与逐项对照见同一收据目录的 `command.log`、`overlay-evidence/p3-recovery.json`
+和 `comparison.json`。172 项候选为本地结果。
+
+<a id="ltp-core-limit-20261201"></a>
+
+### 禁用 core dump 时的限额与信号退出状态扩容
+
+基准为 172 项完整复验。线上 RV 两组的 `times03` 均在原 8 秒期限内完成前 8 条断言，
+随后在子进程计时断言及原汇总出现前超时。原用例串行执行父子两段负载，均包含
+一秒闹钟和按整秒判断的系统调用循环。本地四组均交付 12 条断言及原汇总。
+逐项对照见 `logs/run/ltp-core-limit-20261201-esdlQQf4/times03-comparison.json`。
+
+172 项本地轮及线上回执的四组原 `waitpid01` 均在查询 `RLIMIT_CORE` 时收到
+`EOPNOTSUPP` 并退出 2。当前内核禁用 core dump，`prlimit64` 将该资源的软硬上限
+报告为 0。在四组合原 ELF 短测中，`waitpid01` 执行两种发信号方式各 21 种信号，
+每组取得 126 条关于返回 PID、信号终止和实际信号的 TPASS，退出 0。每组保留两条
+原 core dump TCONF。新增原 `getrlimit02` 检查无效地址 EFAULT 和无效资源 EINVAL，
+四组各取得 2 条 TPASS。原 `waitpid03` 判定一致。双架构各通过 26 条私有限额 ABI
+检查，含别名、拒绝提高上限、错误优先级及相邻资源查询。[限额契约](syscall-abi.md)
+
+正式清单增加到 173 项。四份官方盘逐项核对原 172 个命令的参数、顺序和单项时限，
+新增项使用 8 秒执行及 2 秒回收，组看门狗增至 2540 秒。178 项宿主检查通过。
+短测及运行命令见 `logs/run/ltp-core-limit-20261201-OLHpsp3H/`，冻结差分和清单核对见
+`logs/run/ltp-core-limit-20261201-esdlQQf4/final/`。
+
+完整十一套件复验归档为 443 个构建输入，SHA-256 为
+`a5ec41d42553ae87939725aa8a2a44a9ccee4870da18a83e846b3554d0641e79`。
+QEMU 9.2.1 双架构各 1 CPU／1 GiB，并行运行原负载。RV 用时 3727.830 秒，LA 用时
+3537.439 秒，均在 4200 秒窗口内闭合 22 组并自然关机。四组共记录 692 个 LTP 退出，
+启动器均退出 0，公开评分重放为 545／548／551／548，合计 2192 原始分。相对 172 项
+基准，`waitpid01` 恢复 504 分，`getrlimit02` 新增 8 分，其余 684 个旧身份逐项一致。
+前八套件的 1436 个结果身份和 1544 条参考评分断言一致。
+
+两台均完成 lmbench、cyclictest 的接力及回收。严格驱动因既有 glibc libctest、iozone
+原向量模式和 cyclictest 缺口退出 1，结果导出成功。官方盘写入为零，源盘散列一致。
+两份 p3 恢复到 30711 个空闲块、32757 个空闲 inode 和仅含 `lost+found` 的根目录，
+通过 `e2fsck -fn`。正式命令、逐项对照及盘面见候选收据内的 `command.log`、
+`comparison.json`、`overlay-evidence/p3-recovery.json`。173 项候选为本地结果。
+
 <a id="gitlab-eleven-recovery-20261130"></a>
 
 ### 2026-11-30 十一套件恢复候选
@@ -1849,7 +2083,8 @@ LA 记录全部 169 个退出状态。前 28 条进入用例，`execve01` 至 `w
 - **网络。** 同源双架构 A/B 只提高 IPv4 TCP 的默认缓冲区。两臂各 24 场 iperf 和
   20 场 netperf 均有原输出、退出与回收。八个单路 TCP 接收速率从 285–344 Kbit/s
   提升至 4.77–5.50 Mbit/s，公开评分器本地重放由 20 升至 24，八个字段均有正分。
-  最新线上试测的 16 分是独立回执。收据为 `logs/run/loopback-window-mHlbBMFo/`。
+  12:07 的 16 分和 22:00 的 24 分分别绑定各自线上回执。专项收据为
+  `logs/run/loopback-window-mHlbBMFo/`。
 - **lmbench 管道专项。** 两轮交替执行 RV musl 盘内原
   `lat_ctx -P 1 -s 32 2 4 8 16 24 32 64 96`，管道等待计数是两臂的唯一内核差分。
   四台均有 8 档正计时、原退出及回收，盘散列一致。对照／候选的 64 进程档
@@ -2043,7 +2278,8 @@ cyclictest 在 RV 两组和 LA glibc 重放有正分，合计 13.262814 分，�
 RV musl 的原 400-worker hackbench 输出 `Time: 21.804`，八线程压力场景的实际采样数为
 1／0／0／0／0／0／0／0。两组 glibc 有四场有效采样，原 hackbench 全员就绪前收到 SIGINT。
 LA musl 仍在原 libc 调度查询退出。严格驱动记录这些缺口、原 iozone 向量模式与本地
-glibc libctest 判定，退出 1。19:44 远端核对仍为 `1ff97b2`，本次修复待 GitLab 试测。
+glibc libctest 判定，退出 1。19:44 远端核对仍为 `1ff97b2`，21:24 发布核对为 `6958a72`。
+该候选与 [22:00 线上回执](#gitlab-eleven-online-20261130-2200) 的对应依据见回执记录。
 
 相同两份精确内核的 p3 受控读错均验证到两个实际 VirtIO EIO，原进程保留、候选引用释放、
 预期 SIGBUS 和盘面恢复均通过。宿主重启发生在 LA 自然关机、盘面证据落盘之后，恢复脚本
