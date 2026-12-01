@@ -41,6 +41,7 @@ int             user_random(uchar*, uint);
 
 // sysfile.c: takes over the file reference only on successful installation.
 int             fdalloc_from(struct file*, int, int);
+int             linux_argpath(int, char*);
 
 // file.c
 struct file*    filealloc(void);

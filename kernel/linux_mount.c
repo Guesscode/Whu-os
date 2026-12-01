@@ -121,12 +121,15 @@ static int fat_time(void *unused,uint64 *now) { (void)unused;return boot_realtim
 
 static long mount_impl(void) {
   char source[MAXPATH],input[MAXPATH],path[MAXPATH],type[16];uint64 flags,data;
-  if(argstr(0,source,sizeof(source))<0||argstr(1,input,sizeof(input))<0||argstr(2,type,sizeof(type))<0)return -14;
+  int rc = linux_argpath(0, source);
+  if (!rc) rc = linux_argpath(1, input);
+  if (rc) return rc;
+  if (argstr(2, type, sizeof(type)) < 0) return -14;
   argaddr(3,&flags);argaddr(4,&data);
   if(flags&~1UL)return -22;
   if(data)return -95;
   if(strncmp(type,"vfat",5) && strncmp(type,"ext4",5))return -19;
-  int rc=linux_abspath(input,path);if(rc)return rc;
+  rc=linux_abspath(input,path);if(rc)return rc;
   if(!strncmp(type,"ext4",5))return ext4_rw_mount(source,path,flags);
   if(ext4_rw_covered(path)||ext4_rw_protected(path))return -16;
   if(!strncmp(path,"/",2)||(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/')))return -16;
@@ -174,8 +177,9 @@ uint64 sys_linux_mount(void) { linux_namespace_lock();long rc=mount_impl();linux
 static long umount_impl(void) {
   char input[MAXPATH],path[MAXPATH];int flags;argint(1,&flags);
   if(flags)return -22;
-  if(argstr(0,input,sizeof(input))<0)return -14;
-  int rc=linux_abspath(input,path);if(rc)return rc;
+  int rc = linux_argpath(0, input);
+  if (rc) return rc;
+  rc=linux_abspath(input,path);if(rc)return rc;
   int rw=ext4_rw_umount(path);if(rw!=1)return rw;
   struct linux_mount *m=&fat_mount;
   acquire(&m->ref_lock);

@@ -489,9 +489,30 @@ static long rename_at(int olddir,const char *old,int newdir,const char *new)
 { return call(38,olddir,(word)old,newdir,(word)new,0,0); }
 static long rename_flags(int olddir,const char *old,int newdir,const char *new,int flags)
 { return call(276,olddir,(word)old,newdir,(word)new,flags,0); }
+static void path_copy_tests(void)
+{
+  struct stat64 st;
+  // The NUL may be the last readable byte. The following page is unmapped.
+  word map = call(222, 0, 2 * PAGE, 3, 0x22, ~0UL, 0);
+  CHECK(map < (word)-4095);
+  CHECK(call(215, map + PAGE, PAGE, 0, 0, 0, 0) == 0);
+  char *path = (char *)(map + PAGE - 128);
+  fill(path, '/', 127);
+  path[127] = 0;
+  CHECK(call(79, CWD, (word)path, (word)&st, 0, 0, 0) == 0);
+  CHECK((st.mode & 0170000) == 0040000);
+  path[127] = '/';
+  CHECK(call(79, CWD, (word)path, (word)&st, 0, 0, 0) == -36);
+  CHECK(call(79, CWD, (word)(path + 1), (word)&st, 0, 0, 0) == -14);
+  CHECK(call(37, CWD, (word)path, CWD, ~0UL, 0, 0) == -36);
+  CHECK(call(37, CWD, (word)".", CWD, (word)path, 0, 0) == -36);
+  CHECK(call(215, map, PAGE, 0, 0, 0, 0) == 0);
+}
+
 static void namespace_tests(void)
 {
   group="namespace";print("linux_filetest: namespace\n");
+  path_copy_tests();
   mkdir_name("left");mkdir_name("right");
   long left=open_file("left",DIRECTORY,0),right=open_file("right",DIRECTORY,0);
   file_text("left/target","TARGET",0600);link_at("target",left,"relative");

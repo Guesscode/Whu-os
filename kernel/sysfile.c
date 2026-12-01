@@ -591,6 +591,36 @@ _Static_assert(__builtin_offsetof(struct linux_stat, atime) == 72, "stat time of
 #define LINUX_UTIME_NOW 1073741823L
 #define LINUX_UTIME_OMIT 1073741822L
 
+// Fast normal copy, then distinguish a missing mapping from a fully readable
+// string which exceeds the caller's capacity. Never read beyond a
+// NUL merely to validate the rest of its page.
+static int
+copy_user_string(uint64 address, char *out, uint capacity, int too_long)
+{
+  struct proc *p = myproc();
+  if (copyinstr(p->mm->root, p->mm->sz, out, address, capacity) == 0) return 0;
+  uint used = 0;
+  while (used < capacity) {
+    if (address > ~(uint64)0 - used) return -14;
+    uint64 at = address + used;
+    uint n = PGSIZE - (at & (PGSIZE - 1));
+    if (n > capacity - used) n = capacity - used;
+    if (copyin(p->mm->root, p->mm->sz, out + used, at, n) < 0) return -14;
+    for (uint i = 0; i < n; i++) if (!out[used + i]) return 0;
+    used += n;
+  }
+  return too_long;
+}
+
+// Linux filesystem syscalls use MAXPATH-byte path buffers, including the NUL.
+int
+linux_argpath(int index, char *path)
+{
+  uint64 address;
+  argaddr(index, &address);
+  return copy_user_string(address, path, MAXPATH, -36);
+}
+
 static int
 linux_metadata_error(int error)
 {
@@ -688,10 +718,11 @@ linux_truncate_impl(void)
   uint64 size;
   argaddr(1, &size);
   if (size > 0x7fffffffffffffffUL) return -22;
-  if (argstr(0, path, sizeof(path)) < 0) return -14;
+  int result = linux_argpath(0, path);
+  if (result) return result;
 
   struct file metadata;char resolved[MAXPATH];
-  int result=linux_resolve_at_flags(LINUX_AT_FDCWD,path,resolved,1);if(result)return result;
+  result=linux_resolve_at_flags(LINUX_AT_FDCWD,path,resolved,1);if(result)return result;
   if(ext4_rw_covered(resolved)) {
     memset(&metadata,0,sizeof(metadata));
     result=ext4_rw_open_path(resolved,1,0,&metadata);if(result)return result;
@@ -798,9 +829,10 @@ sys_linux_newfstatat(void)
   argint(0, &dirfd); argaddr(2, &address); argint(3, &flags);
   // AT_NO_AUTOMOUNT is accepted: this namespace has no automount triggers.
   if (flags & ~(LINUX_AT_SYMLINK_NOFOLLOW | LINUX_AT_EMPTY_PATH | 0x800)) return -22;
-  if (argstr(1, input, sizeof(input)) < 0) return -14;
+  int rc = linux_argpath(1, input);
+  if (rc) return rc;
   struct file metadata;
-  int rc = linux_metadata_at(dirfd, input, flags, &metadata);
+  rc = linux_metadata_at(dirfd, input, flags, &metadata);
   if (rc) return rc;
   struct linux_stat st;
   rc = linux_file_stat(&metadata, &st, 0);
@@ -827,7 +859,8 @@ uint64 sys_linux_statx(void)
   int dirfd,flags,mask;uint64 address;char input[MAXPATH];
   argint(0,&dirfd);argint(2,&flags);argint(3,&mask);argaddr(4,&address);
   if(flags&~(0x100|0x800|0x1000|0x6000) || (flags&0x6000)==0x6000 || (uint)mask&0x80000000U)return -22;
-  if(argstr(1,input,sizeof(input))<0)return -14;
+  int path_error = linux_argpath(1, input);
+  if (path_error) return path_error;
   struct file metadata;
   int rc=linux_metadata_at(dirfd,input,flags,&metadata);
   if(rc)return rc;
@@ -859,9 +892,10 @@ linux_faccessat(int flags)
   if ((mode & ~7) ||
       (flags & ~(LINUX_AT_SYMLINK_NOFOLLOW | LINUX_AT_EACCESS | LINUX_AT_EMPTY_PATH)))
     return -22;
-  if (argstr(1, input, sizeof(input)) < 0) return -14;
+  int rc = linux_argpath(1, input);
+  if (rc) return rc;
   struct file metadata;
-  int rc = linux_metadata_at(dirfd, input, flags, &metadata);
+  rc = linux_metadata_at(dirfd, input, flags, &metadata);
   if (rc) return rc;
   struct linux_stat st;
   rc = linux_file_stat(&metadata, &st, 0);
@@ -897,13 +931,13 @@ linux_setattr_at(int dirfd, int flags, int mode, uint uid, uint gid)
 {
   char path[MAXPATH];
   struct file metadata;
-  if (argstr(1, path, sizeof(path)) < 0)
-    return -14;
+  int rc = linux_argpath(1, path);
+  if (rc) return rc;
 
   // A path-only p3 metadata reference pins the mount. Hold the namespace
   // until the update completes so its inode number cannot be unlinked/reused.
   linux_namespace_lock();
-  int rc = linux_metadata_at(dirfd, path, flags, &metadata);
+  rc = linux_metadata_at(dirfd, path, flags, &metadata);
   if (!rc) {
     if (metadata.type == FD_INODE || metadata.type == FD_DEVICE) {
       struct inode *ip = metadata.ip;
@@ -987,7 +1021,10 @@ sys_linux_utimensat(void)
     if (flags) return -22;
     input[0] = 0;
     flags = LINUX_AT_EMPTY_PATH;
-  } else if (argstr(1, input, sizeof(input)) < 0) return -14;
+  } else {
+    int rc = linux_argpath(1, input);
+    if (rc) return rc;
+  }
   struct file metadata;
   // Path-only ext4 metadata pins the mount, not the inode. Keep the
   // resolved entry stable until the update has completed.
@@ -1249,8 +1286,9 @@ linux_unlinkat_impl(void)
   int dirfd, flags;
   argint(0, &dirfd); argint(2, &flags);
   if (flags & ~0x200) return -22;
-  if (argstr(1, input, sizeof(input)) < 0) return -14;
-  int rc = linux_resolve_at_flags(dirfd, input, path, -1);
+  int rc = linux_argpath(1, input);
+  if (rc) return rc;
+  rc = linux_resolve_at_flags(dirfd, input, path, -1);
   if (rc) return rc;
   int dot = linux_final_dot(input);
   if (dot) return !(flags & 0x200) ? -21 : dot == 1 ? -22 : -39;
@@ -1437,8 +1475,9 @@ linux_chdir_impl(void)
   char input[MAXPATH], path[MAXPATH];
   struct ext4_ro_volume volume;
   struct ext4_ro_inode inode;
-  if (argstr(0, input, sizeof(input)) < 0) return -14;
-  int rc = linux_abspath(input, path);
+  int rc = linux_argpath(0, input);
+  if (rc) return rc;
+  rc = linux_abspath(input, path);
   if (rc) return rc;
   struct file metadata;memset(&metadata,0,sizeof(metadata));
   int rw=ext4_rw_metadata(path,&metadata);
@@ -1509,8 +1548,9 @@ linux_mkdirat_impl(void)
   struct ext4_ro_volume volume;
   struct ext4_ro_inode inode;
   argint(0, &dirfd); argint(2, &mode);
-  if (argstr(1, input, sizeof(input)) < 0) return -14;
-  int rc = linux_resolve_at_flags(dirfd, input, path, 0);
+  int rc = linux_argpath(1, input);
+  if (rc) return rc;
+  rc = linux_resolve_at_flags(dirfd, input, path, 0);
   if (rc) return rc;
   mode = linux_creation_mode(mode & 0777);
   int rw=ext4_rw_mkdir(path,mode);if(rw!=1)return rw;
@@ -1597,7 +1637,8 @@ linux_openat_impl(void)
   struct ext4_ro_volume volume;
   struct ext4_ro_inode inode;
   argint(0, &dirfd); argint(2, &flags); argint(3, &permissions);
-  if (argstr(1, input, sizeof(input)) < 0) return -14;
+  int path_error = linux_argpath(1, input);
+  if (path_error) return path_error;
   if ((flags & ~(0x302c3 | LINUX_O_LARGEFILE | LINUX_O_CLOEXEC |
                  LINUX_O_APPEND | LINUX_O_NONBLOCK)) ||
       (flags & 3) == 3) return -22;
@@ -1771,10 +1812,11 @@ linux_symlinkat_impl(void)
   char target[MAXPATH], input[MAXPATH], path[MAXPATH];
   int dirfd, error;
   argint(1, &dirfd);
-  if (argstr(0, target, sizeof(target)) < 0 ||
-      argstr(2, input, sizeof(input)) < 0) return -14;
+  int rc = linux_argpath(0, target);
+  if (!rc) rc = linux_argpath(2, input);
+  if (rc) return rc;
   if (!target[0]) return -2;
-  int rc = linux_resolve_at_flags(dirfd, input, path, 0);
+  rc = linux_resolve_at_flags(dirfd, input, path, 0);
   if (rc) return rc;
   int rw = ext4_rw_symlink(target, path);
   if (rw != 1) return rw;
@@ -1814,7 +1856,8 @@ linux_readlinkat_impl(void)
   uint64 address, length;
   argint(0, &dirfd); argaddr(2, &address); argaddr(3, &length);
   if (!length || (long)length < 0) return -22;
-  if (argstr(1, input, sizeof(input)) < 0) return -14;
+  int path_error = linux_argpath(1, input);
+  if (path_error) return path_error;
   if(input[0]) {
     char path[MAXPATH];int rc=linux_resolve_at_flags(dirfd,input,path,0);if(rc)return rc;
     if(ext4_rw_covered(path)) {
@@ -2010,9 +2053,10 @@ linux_renameat_impl(int with_flags)
   argint(0, &oldfd); argint(2, &newfd);
   if (with_flags) argint(4, &flags);
   if (flags & ~1) return -22;
-  if (argstr(1, oldinput, sizeof(oldinput)) < 0 ||
-      argstr(3, newinput, sizeof(newinput)) < 0) return -14;
-  int rc = linux_resolve_at_flags(oldfd, oldinput, old, -1);
+  int rc = linux_argpath(1, oldinput);
+  if (!rc) rc = linux_argpath(3, newinput);
+  if (rc) return rc;
+  rc = linux_resolve_at_flags(oldfd, oldinput, old, -1);
   if (!rc) rc = linux_resolve_at_flags(newfd, newinput, new, -1);
   if (!rc && (linux_final_dot(oldinput) || linux_final_dot(newinput))) return -16;
   return rc ? rc : rename_path(old, new, flags);
@@ -2025,10 +2069,11 @@ linux_linkat_impl(void)
   char oldinput[MAXPATH], newinput[MAXPATH], old[MAXPATH], new[MAXPATH];
   argint(0, &oldfd); argint(2, &newfd); argint(4, &flags);
   if (flags & ~(LINUX_AT_SYMLINK_FOLLOW | LINUX_AT_EMPTY_PATH)) return -22;
-  if (argstr(1, oldinput, sizeof(oldinput)) < 0 ||
-      argstr(3, newinput, sizeof(newinput)) < 0) return -14;
+  int rc = linux_argpath(1, oldinput);
+  if (!rc) rc = linux_argpath(3, newinput);
+  if (rc) return rc;
   if (!oldinput[0] && (flags & LINUX_AT_EMPTY_PATH)) return -95;
-  int rc = linux_resolve_at_flags(oldfd, oldinput, old,
+  rc = linux_resolve_at_flags(oldfd, oldinput, old,
                                   !!(flags & LINUX_AT_SYMLINK_FOLLOW));
   if (!rc) rc = linux_resolve_at_flags(newfd, newinput, new, -1);
   if (rc) return rc;
@@ -2272,27 +2317,6 @@ native_chdir_impl(void)
   return 0;
 }
 
-// Fast normal copy, then distinguish a missing mapping from a fully readable
-// string which exceeds this exec interface's capacity. Never read beyond a
-// NUL merely to validate the rest of its page.
-static int
-exec_copystr(uint64 address, char *out, uint capacity, int too_long)
-{
-  struct proc *p = myproc();
-  if (copyinstr(p->mm->root, p->mm->sz, out, address, capacity) == 0) return 0;
-  uint used = 0;
-  while (used < capacity) {
-    if (address > ~(uint64)0 - used) return -14;
-    uint64 at = address + used;
-    uint n = PGSIZE - (at & (PGSIZE - 1));
-    if (n > capacity - used) n = capacity - used;
-    if (copyin(p->mm->root, p->mm->sz, out + used, at, n) < 0) return -14;
-    for (uint i = 0; i < n; i++) if (!out[used + i]) return 0;
-    used += n;
-  }
-  return too_long;
-}
-
 static uint64
 exec_common(int with_env)
 {
@@ -2308,7 +2332,7 @@ exec_common(int with_env)
   argaddr(1, &uargv);
   if (with_env)
     argaddr(2, &uenvp);
-  error = exec_copystr(upath, path, sizeof(path), -36);
+  error = copy_user_string(upath, path, sizeof(path), -36);
   if (error) goto bad;
   int linux_abi = myproc()->syscall_abi == ABI_LINUX;
   for (i = 0; uargv || !linux_abi; i++) {
@@ -2327,7 +2351,7 @@ exec_common(int with_env)
     }
     argv[i] = kalloc();
     if (argv[i] == 0) { error = -12; goto bad; }
-    error = exec_copystr(uarg, argv[i], PGSIZE, -7);
+    error = copy_user_string(uarg, argv[i], PGSIZE, -7);
     if (error) goto bad;
   }
   // Linux starts an image with an empty argv[0] even for a null vector.
@@ -2349,7 +2373,7 @@ exec_common(int with_env)
         break;
       envp[i] = kalloc();
       if (envp[i] == 0) { error = -12; goto bad; }
-      error = exec_copystr(uarg, envp[i], PGSIZE, -7);
+      error = copy_user_string(uarg, envp[i], PGSIZE, -7);
       if (error) goto bad;
     }
   }
@@ -2538,7 +2562,8 @@ static int linux_file_statfs(struct file *f,struct linux_statfs *out)
 uint64 sys_linux_statfs(void)
 {
   char path[MAXPATH];uint64 address;argaddr(1,&address);
-  if(argstr(0,path,sizeof(path))<0)return -14;
+  int path_error = linux_argpath(0, path);
+  if (path_error) return path_error;
   struct file metadata;int rc=linux_metadata_at(-100,path,0,&metadata);if(rc)return rc;
   struct linux_statfs out;rc=linux_file_statfs(&metadata,&out);linux_metadata_put(&metadata);
   if(rc)return rc;
