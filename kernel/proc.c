@@ -2032,7 +2032,9 @@ int linux_cwd_under(const char *path)
     acquire(&p->lock);
     if(p->state!=UNUSED && p->fs) {
       acquire(&p->fs->lock);
-      busy=(p->state!=USED || p->fs->linux_cwd_backend==3) &&
+      // clone can copy cwd before it publishes the child as runnable.
+      busy=(p->state != USED || p->fs->linux_cwd_backend == CWD_EXT4_RW ||
+            p->fs->linux_cwd_backend == CWD_EXT4_RO) &&
            (!p->fs->linux_cwd_valid || (!strncmp(p->fs->linux_cwd,path,n) &&
             (!p->fs->linux_cwd[n] || p->fs->linux_cwd[n]=='/')));
       release(&p->fs->lock);
@@ -2046,9 +2048,10 @@ int linux_native_cwd_busy(const char *path)
   uint n=strlen(path);int busy=0;
   for(struct proc *p=proc;p<proc+NPROC;p++) {
     acquire(&p->lock);
-    if(p->state!=UNUSED && p->state!=USED && p->fs) {
+    if(p->state!=UNUSED && p->fs) {
       acquire(&p->fs->lock);
-      busy=!p->fs->linux_cwd_backend &&
+      busy=((p->state != USED && p->fs->linux_cwd_backend == CWD_NATIVE) ||
+            p->fs->linux_cwd_backend == CWD_EXT4_RO) &&
        (!p->fs->linux_cwd_valid || (!strncmp(p->fs->linux_cwd,path,n)&&(!p->fs->linux_cwd[n]||p->fs->linux_cwd[n]=='/')));
       release(&p->fs->lock);
     }

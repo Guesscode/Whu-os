@@ -126,6 +126,7 @@ extern uint64 sys_linux_fcntl(void);
 extern uint64 sys_linux_pipe2(void);
 extern uint64 sys_linux_openat(void);
 extern uint64 sys_linux_chdir(void);
+extern uint64 sys_linux_fchdir(void);
 extern uint64 sys_linux_getcwd(void);
 extern uint64 sys_linux_execve(void);
 extern uint64 sys_linux_mkdirat(void);
@@ -285,6 +286,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_umask] = sys_linux_umask,
   [LINUX_SYS_unlinkat] = sys_linux_unlinkat,
   [LINUX_SYS_chdir] = sys_linux_chdir,
+  [LINUX_SYS_fchdir] = sys_linux_fchdir,
   [LINUX_SYS_openat] = sys_linux_openat,
   [LINUX_SYS_close] = sys_linux_close,
   [LINUX_SYS_pipe2] = sys_linux_pipe2,

@@ -638,7 +638,8 @@ int linux_mount_cover_busy(const char *path)
     // A native descriptor may refer to a path deeper than MAXPATH. Without a
     // canonical name, conservatively reject coverage rather than guess.
     if(f->ref && f->type==FD_INODE && !f->linux_path[0]){busy=1;break;}
-    if(f->ref && (f->type==FD_INODE||f->type==FD_DEVICE) && f->linux_path[0] &&
+    int lower_dir = f->type == FD_EXT4 && (f->ext4_inode.mode & 0170000) == 0040000;
+    if(f->ref && (f->type==FD_INODE||f->type==FD_DEVICE||lower_dir) && f->linux_path[0] &&
        !strncmp(f->linux_path,path,n)&&(!f->linux_path[n]||f->linux_path[n]=='/')){busy=1;break;}
   }
   release(&ftable.lock);return busy;

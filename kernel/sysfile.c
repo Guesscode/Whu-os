@@ -1550,6 +1550,32 @@ linux_overlay_parent(char *path)
   return linux_overlay_dirs(parent);
 }
 
+// The caller owns the namespace lock. A native cwd consumes one reference
+// inside the caller's transaction. A virtual cwd consumes its FAT mount pin.
+static void
+linux_install_cwd(const char *path, enum linux_cwd_backend backend,
+                  struct inode *ip, struct linux_mount *mount,
+                  uint64 fat_entry, uint ext4_ino)
+{
+  struct fs_context *fs = myproc()->fs;
+  struct inode *old_cwd = 0;
+  acquire(&fs->lock);
+  if (ip) {
+    old_cwd = fs->cwd;
+    fs->cwd = ip;
+  }
+  struct linux_mount *old_mount = fs->cwd_mount;
+  fs->cwd_mount = mount;
+  fs->cwd_fat_entry = fat_entry;
+  fs->cwd_ext4_ino = ext4_ino;
+  fs->linux_cwd_backend = backend;
+  fs->linux_cwd_valid = path != 0;
+  if (path) safestrcpy(fs->linux_cwd, path, MAXPATH);
+  release(&fs->lock);
+  if (old_cwd) iput(old_cwd);
+  linux_mount_put(old_mount);
+}
+
 static uint64
 linux_chdir_impl(void)
 {
@@ -1565,32 +1591,33 @@ linux_chdir_impl(void)
   if(rw!=1) {
     if(rw)return rw;
     if((metadata.rw_stat.mode&0170000)!=0040000){ext4_rw_put(&metadata);return -20;}
-    struct proc *p=myproc();acquire(&p->fs->lock);
-    struct linux_mount *old=p->fs->cwd_mount;p->fs->cwd_mount=0;p->fs->cwd_fat_entry=0;
-    p->fs->linux_cwd_backend=3;p->fs->linux_cwd_valid=1;safestrcpy(p->fs->linux_cwd,path,MAXPATH);
-    p->fs->cwd_ext4_ino=metadata.rw_stat.ino;
-    release(&p->fs->lock);linux_mount_put(old);ext4_rw_put(&metadata);return 0;
+    linux_install_cwd(path, CWD_EXT4_RW, 0, 0, 0, metadata.rw_stat.ino);
+    ext4_rw_put(&metadata);
+    return 0;
   }
   struct linux_mount *mount=0;struct fat16_node node;
-  int fat=linux_fat_lookup(path,&mount,&node),backend=0;
+  int fat=linux_fat_lookup(path,&mount,&node);
+  enum linux_cwd_backend backend = CWD_NATIVE;
   if(fat!=1) {
     if(fat)return fat;
     if(!(node.attr&FAT16_ATTR_DIRECTORY)){linux_mount_put(mount);return -20;}
-    backend=2;
+    backend=CWD_FAT;
   } else if(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/')) {
     int kind,pid;rc=linux_proc_lookup(path,&kind,&pid);if(rc)return rc;
     if(!linux_proc_is_dir(kind))return -20;
-    backend=1;
+    backend=CWD_PROC;
   }
   if(backend) {
-    struct proc *p=myproc();acquire(&p->fs->lock);
-    struct linux_mount *old=p->fs->cwd_mount;p->fs->cwd_mount=mount;
-    p->fs->cwd_fat_entry=backend==2?node.entry_offset:0;
-    p->fs->linux_cwd_backend=backend;p->fs->linux_cwd_valid=1;
-    safestrcpy(p->fs->linux_cwd,path,MAXPATH);release(&p->fs->lock);
-    linux_mount_put(old);return 0;
+    linux_install_cwd(path, backend, 0, mount, backend == CWD_FAT ? node.entry_offset : 0, 0);
+    return 0;
   }
-  if (!linux_overlay_compatible(path)) return -36;
+  if (!linux_overlay_compatible(path)) {
+    rc = linux_ext4_open(path, &volume, &inode);
+    if (rc) return rc == EXT4_RO_NOT_FOUND ? -36 : linux_metadata_error(rc);
+    if ((inode.mode & 0170000) != 0040000) return -20;
+    linux_install_cwd(path, CWD_EXT4_RO, 0, 0, 0, 0);
+    return 0;
+  }
   begin_op();
   struct inode *ip = namei(path);
   if (!ip) {
@@ -1606,17 +1633,7 @@ linux_chdir_impl(void)
   ilock(ip);
   if (ip->type != T_DIR) { iunlockput(ip); end_op(); return -20; }
   iunlock(ip);
-  struct proc *p = myproc();
-  acquire(&p->fs->lock);
-  struct inode *old_cwd=p->fs->cwd;
-  p->fs->cwd = ip;
-  struct linux_mount *old_mount=p->fs->cwd_mount;
-  p->fs->cwd_mount=0;p->fs->linux_cwd_backend=0;p->fs->cwd_fat_entry=0;
-  safestrcpy(p->fs->linux_cwd, path, MAXPATH);
-  p->fs->linux_cwd_valid = 1;
-  release(&p->fs->lock);
-  iput(old_cwd);
-  linux_mount_put(old_mount);
+  linux_install_cwd(path, CWD_NATIVE, ip, 0, 0, 0);
   end_op();
   return 0;
 }
@@ -2371,12 +2388,74 @@ native_cwd_path(struct inode *start, char *out)
   iput(ip);return -40;
 }
 
+static int
+linux_fchdir_file(struct file *f)
+{
+  char path[MAXPATH];
+  if (f->type == FD_INODE) {
+    begin_op();
+    ilock(f->ip);
+    int directory = f->ip->type == T_DIR;
+    int linked = f->ip->nlink != 0;
+    iunlock(f->ip);
+    if (directory) {
+      // Even an unlinked directory remains a valid cwd. Its held inode
+      // makes getcwd and relative creation detect the missing name.
+      int named = linked ? native_cwd_path(f->ip, path) : filegetpath(f, path);
+      linux_install_cwd(named == 0 ? path : 0, CWD_NATIVE, idup(f->ip), 0, 0, 0);
+    }
+    end_op();
+    return directory ? 0 : -20;
+  }
+  if (filegetpath(f, path) < 0) return -20;
+  if (f->type == FD_EXT4_RW) {
+    if ((f->rw_stat.mode & 0170000) != 0040000) return -20;
+    struct ext4_rw_stat st;
+    int rc = ext4_rw_stat(f, &st);
+    // A rename may have replaced this open directory. The p3 cwd model
+    // records a detached directory with inode zero and retains its mount.
+    if (rc && rc != -116 && rc != -2) return rc;
+    linux_install_cwd(path, CWD_EXT4_RW, 0, 0, 0, rc ? 0 : st.ino);
+  } else if (f->type == FD_FAT) {
+    if (!(f->fat_node.attr & FAT16_ATTR_DIRECTORY)) return -20;
+    // An open FAT entry blocks unlink. The cwd takes its own mount pin.
+    linux_mount_get(f->mount);
+    linux_install_cwd(path, CWD_FAT, 0, f->mount, f->fat_node.entry_offset, 0);
+  } else if (f->type == FD_PROC) {
+    if (!linux_proc_is_dir(f->special_kind)) return -20;
+    int kind, pid;
+    int rc = linux_proc_lookup(path, &kind, &pid);
+    if (rc) return rc;
+    if (kind != f->special_kind || pid != f->special_pid) return -2;
+    linux_install_cwd(path, CWD_PROC, 0, 0, 0, 0);
+  } else if (f->type == FD_EXT4) {
+    if ((f->ext4_inode.mode & 0170000) != 0040000) return -20;
+    linux_install_cwd(path, CWD_EXT4_RO, 0, 0, 0, 0);
+  } else {
+    return -20;
+  }
+  return 0;
+}
+
+uint64
+sys_linux_fchdir(void)
+{
+  int fd;
+  argint(0, &fd);
+  struct file *f = proc_fdget(myproc(), fd);
+  if (!f) return -9;
+  linux_namespace_lock();
+  int rc = linux_fchdir_file(f);
+  linux_namespace_unlock();
+  fileclose(f);
+  return rc;
+}
+
 static uint64
 native_chdir_impl(void)
 {
   char input[MAXPATH], path[MAXPATH];
   struct inode *ip;
-  struct proc *p = myproc();
   if (argstr(0, input, sizeof(input)) < 0 || native_path_hidden(input)) return -1;
   begin_op();
   if ((ip = namei(input)) == 0) { end_op(); return -1; }
@@ -2384,16 +2463,7 @@ native_chdir_impl(void)
   if (ip->type != T_DIR) { iunlockput(ip); end_op(); return -1; }
   iunlock(ip);
   int cached = native_cwd_path(ip, path) == 0;
-  acquire(&p->fs->lock);
-  struct inode *old_cwd=p->fs->cwd;
-  p->fs->cwd = ip;
-  struct linux_mount *old_mount=p->fs->cwd_mount;
-  p->fs->cwd_mount=0;p->fs->linux_cwd_backend=0;p->fs->cwd_fat_entry=0;
-  p->fs->linux_cwd_valid = cached;
-  if (cached) safestrcpy(p->fs->linux_cwd, path, MAXPATH);
-  release(&p->fs->lock);
-  iput(old_cwd);
-  linux_mount_put(old_mount);
+  linux_install_cwd(cached ? path : 0, CWD_NATIVE, ip, 0, 0, 0);
   end_op();
   return 0;
 }

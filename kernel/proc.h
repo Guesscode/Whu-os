@@ -88,6 +88,10 @@ struct files_context {
 };
 _Static_assert(sizeof(struct files_context) <= PGSIZE, "files context fits one page");
 
+enum linux_cwd_backend {
+  CWD_NATIVE, CWD_PROC, CWD_FAT, CWD_EXT4_RW, CWD_EXT4_RO,
+};
+
 struct fs_context {
   struct spinlock lock;
   int ref;

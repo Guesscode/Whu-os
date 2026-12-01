@@ -40,6 +40,7 @@
 #define LINUX_SYS_faccessat    48
 #define LINUX_SYS_faccessat2  439
 #define LINUX_SYS_chdir       49
+#define LINUX_SYS_fchdir      50
 #define LINUX_SYS_fchmod      52
 #define LINUX_SYS_fchmodat    53
 #define LINUX_SYS_fchownat    54

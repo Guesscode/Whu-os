@@ -623,6 +623,20 @@ static void namespace_tests(void)
   mkdir_name("left/empty");CHECK(rename_at(right,"moved-tree",left,"empty")==0);
   struct stat64 left_st;stat_fd(left,&left_st);stat_at(tree,"..",0,&st);CHECK(st.ino==left_st.ino);
   stat_name("left/empty/item",&st);CHECK(st.size==4);
+  long alias = call(23, tree, 0, 0, 0, 0, 0);
+  CHECK(alias >= 0);
+  close_fd(tree);
+  CHECK(call(50, tree, 0, 0, 0, 0, 0) == -9);
+  CHECK(call(50, alias, 0, 0, 0, 0, 0) == 0);
+  join(expected, directory, "left/empty");
+  cwd_is(expected);
+  long item = open_file("item", RDONLY, 0);
+  read_text(item, "item");
+  CHECK(call(50, item, 0, 0, 0, 0, 0) == -20);
+  cwd_is(expected);
+  close_fd(item);
+  close_fd(alias);
+  chdir_name(directory);
   // A directory fd/cwd remains tied to the replaced inode, not to a new
   // directory installed at its old pathname. Deleted bases return ENOENT.
   mkdir_name("disconnected");mkdir_name("replacement");
@@ -633,6 +647,10 @@ static void namespace_tests(void)
   CHECK(call(17,(word)text,sizeof(text),0,0,0,0)==-2);
   CHECK(open_at(CWD,"child",RDWR|CREAT,0600)==-2);
   CHECK(open_at(disconnected,"child",RDWR|CREAT,0600)==-2);
+  chdir_name(directory);
+  CHECK(call(50, disconnected, 0, 0, 0, 0, 0) == 0);
+  CHECK(call(17, (word)text, sizeof(text), 0, 0, 0, 0) == -2);
+  CHECK(open_at(CWD, "child", RDWR | CREAT, 0600) == -2);
   chdir_name(directory);close_fd(disconnected);
   // Both profiles supply this real read-only lower-layer file. Cross-backend
   // rename must reject before either namespace is changed.
@@ -640,7 +658,16 @@ static void namespace_tests(void)
   CHECK(rename_at(CWD,"/musl/busybox",CWD,"cross-backend")==-18);
   stat_name("/musl/busybox",&st);CHECK(st.ino==external_ino);
   CHECK(call(79,CWD,(word)"cross-backend",(word)&st,0,0,0)==-2);
-  close_fd(tree);close_fd(left);close_fd(right);
+  long lower = open_file("/musl", DIRECTORY, 0);
+  CHECK(call(50, lower, 0, 0, 0, 0, 0) == 0);
+  close_fd(lower);
+  cwd_is("/musl");
+  item = open_file("busybox", RDONLY, 0);
+  stat_fd(item, &st);
+  CHECK(st.ino == external_ino);
+  close_fd(item);
+  chdir_name(directory);
+  close_fd(left);close_fd(right);
 }
 
 static void persistence(int prepare)
