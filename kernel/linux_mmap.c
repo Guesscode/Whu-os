@@ -978,8 +978,10 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
              LINUX_MAP_FIXED|LINUX_MAP_DENYWRITE|LINUX_MAP_STACK|LINUX_MAP_NORESERVE))return -22;
   uint type=flags&(LINUX_MAP_PRIVATE|LINUX_MAP_SHARED);
   int anonymous=flags&LINUX_MAP_ANONYMOUS,fixed=flags&LINUX_MAP_FIXED;
+  // Anonymous mappings have no file to resolve. Keep the supported
+  // anonymous offset and mapping-type constraints.
   if((type!=LINUX_MAP_PRIVATE && type!=LINUX_MAP_SHARED) ||
-     (anonymous && type!=LINUX_MAP_PRIVATE && !shm) || (anonymous && (fd!=~0UL || off)))return -22;
+     (anonymous && type!=LINUX_MAP_PRIVATE && !shm) || (anonymous && off))return -22;
   if(len>LINUX_MAP_LIMIT && (!anonymous || type!=LINUX_MAP_PRIVATE || prot))return -22;
   uint64 size=PGROUNDUP(len),base;
   if(fixed) {

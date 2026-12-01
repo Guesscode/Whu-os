@@ -395,7 +395,8 @@ anonymous_tests(void)
   CHECK(call(233,stack+PAGE,2*PAGE,4,0,0,0)==0);
   CHECK(stack_data[0]==0 && stack_data[2*PAGE-1]==0 && unmap(stack,3*PAGE)==0);
   CHECK(call(222,0,PAGE,3,0x40022,-1,0)==-22);
-  word none=anon(PAGE,0); CHECK(valid(none));
+  CHECK(call(222,0,PAGE,0,0x22,0,PAGE)==-22);
+  word none=call(222,0,PAGE,0,0x22,0,0); CHECK(valid(none));
   CHECK(call(64,1,none,1,0,0,0)==-14); // Resident NONE must reject kernel copyin.
   CHECK(unmap(none,PAGE)==0);
   CHECK(call(222,0,PAGE,3,0x32,-1,0)==-22);
