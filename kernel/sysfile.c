@@ -470,7 +470,7 @@ sys_linux_write(void)
 // Copy every iovec descriptor before any I/O. Data pages are checked as they
 // are consumed, so a later data fault returns the actual transferred prefix.
 static long
-linux_vector_io(int writing)
+linux_vector_io(int writing, int positioned)
 {
   struct proc *p = myproc();
   struct file_iovec *pages[FILE_IOV_MAX / FILE_IOV_PER_PAGE] = {0};
@@ -481,8 +481,19 @@ linux_vector_io(int writing)
   argint(0, &fd);
   argaddr(1, &addr);
   argaddr(2, &count_arg);
+  long position = -1;
+  if (positioned) {
+    // Both supported Linux ABIs are LP64: pos_l holds the entire offset.
+    uint64 raw;
+    argaddr(3, &raw);
+    position = (long)raw;
+    if (position < 0) return -22;
+  }
   struct file *f = proc_fdget(p, fd);
   if (!f) return -9;
+  if (positioned && !fileseekable(f)) {
+    result = -29; goto out;
+  }
   if (writing ? !f->writable : !f->readable) {
     result = -9; goto out;
   }
@@ -509,11 +520,23 @@ linux_vector_io(int writing)
     if (v->len > 0x7fffffffffffffffULL - sum) {
       result = -22; goto out;
     }
+    if (positioned) {
+      // Linux validates the vector ranges before doing any IO. A fault on
+      // an in-range, inaccessible data page can still leave a short result.
+      uint64 len = v->len;
+      if (count == 1 && len > 0x7ffff000UL) len = 0x7ffff000UL;
+      if (v->base > MAXVA || len > MAXVA - v->base) {
+        result = -14; goto out;
+      }
+    }
     sum += v->len;
   }
   // Linux caps a single transfer at MAX_RW_COUNT, including vector calls.
   if (sum > 0x7ffff000ULL)
     sum = 0x7ffff000ULL;
+  if (positioned && sum > 0x7fffffffffffffffUL - (uint64)position) {
+    result = -22; goto out;
+  }
   uint64 remaining = sum;
   for (int i = 0; i < count && remaining; i++) {
     struct file_iovec *v = file_iov_at(pages, i);
@@ -521,7 +544,7 @@ linux_vector_io(int writing)
     linux_mmap_prepare_user(p, v->base, bytes, writing ? 1 : 2);
     remaining -= bytes;
   }
-  result = filevector(f, pages, count, (int)sum, writing);
+  result = filevector(f, pages, count, (int)sum, writing, position);
   if (result == -1) result = -5;
 out:
   for (int i = 0; i < allocated; i++)
@@ -533,13 +556,25 @@ out:
 uint64
 sys_linux_readv(void)
 {
-  return linux_vector_io(0);
+  return linux_vector_io(0, 0);
 }
 
 uint64
 sys_linux_writev(void)
 {
-  return linux_vector_io(1);
+  return linux_vector_io(1, 0);
+}
+
+uint64
+sys_linux_preadv(void)
+{
+  return linux_vector_io(0, 1);
+}
+
+uint64
+sys_linux_pwritev(void)
+{
+  return linux_vector_io(1, 1);
 }
 
 uint64

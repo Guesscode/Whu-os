@@ -407,9 +407,18 @@ file_write_locked(struct file *f, uint64 addr, int n)
   return ret == -1 ? -5 : ret;
 }
 
+int
+fileseekable(struct file *f)
+{
+  return f->type == FD_INODE || f->type == FD_EXT4 || f->type == FD_PROC ||
+         f->type == FD_FAT || f->type == FD_EXT4_RW ||
+         (f->type == FD_DEVICE && f->major == LINUX_BLOCK_MAJOR);
+}
+
+// A nonnegative position is private to this call. -1 uses the shared offset.
 long
 filevector(struct file *f, struct file_iovec **pages, int count, int total,
-           int writing)
+           int writing, long position)
 {
   _Static_assert(sizeof(struct file_iovec) * FILE_IOV_PER_PAGE == PGSIZE,
                  "iovec page layout");
@@ -420,13 +429,17 @@ filevector(struct file *f, struct file_iovec **pages, int count, int total,
   if (f->type == FD_PIPE)
     return pipevector(f->pipe, pages, count, total, writing,
                       !!(filegetflags(f) & LINUX_O_NONBLOCK));
-  int offset = f->type == FD_INODE || f->type == FD_EXT4 || f->type == FD_PROC || f->type == FD_FAT || f->type == FD_EXT4_RW ||
-               (f->type==FD_DEVICE && f->major==LINUX_BLOCK_MAJOR);
+  int offset = fileseekable(f);
+  uint64 saved = 0;
   if (offset) {
     if (myproc()->syscall_abi == ABI_LINUX) {
       if (acquiresleep_interruptible(&f->ext4_lock) < 0)
         return -LINUX_ERESTARTSYS;
     } else acquiresleep(&f->ext4_lock);
+    if (position >= 0) {
+      saved = f->off;
+      f->off = position;
+    }
   }
   int done = 0, error = 0;
   for (int i = 0; i < count && done < total; i++) {
@@ -436,7 +449,7 @@ filevector(struct file *f, struct file_iovec **pages, int count, int total,
     if (v->base > ~0UL - (uint)len) { error = -14; break; }
     // Device readv is outside the current contract: repeated console reads
     // can block again after progress. Scalar console reads remain supported.
-    if (!writing && f->type == FD_DEVICE && count > 1 &&
+    if (!writing && position < 0 && f->type == FD_DEVICE && count > 1 &&
         f->major != LINUX_DEVICE_URANDOM) { error = -95; break; }
     int n = writing ? file_write_locked(f, v->base, len) :
                       file_read_locked(f, v->base, len);
@@ -445,7 +458,10 @@ filevector(struct file *f, struct file_iovec **pages, int count, int total,
     done += n;
     if (n != len) break;
   }
-  if (offset) releasesleep(&f->ext4_lock);
+  if (offset) {
+    if (position >= 0) f->off = saved;
+    releasesleep(&f->ext4_lock);
+  }
   return done ? done : error;
 }
 
@@ -454,7 +470,7 @@ fileread(struct file *f, uint64 addr, int n)
 {
   if (n < 0) return -1;
   struct file_iovec v = {addr, n}, *pages[] = {&v};
-  int result = filevector(f, pages, 1, n, 0);
+  int result = filevector(f, pages, 1, n, 0, -1);
   return result < 0 && myproc()->syscall_abi != ABI_LINUX ? -1 : result;
 }
 
@@ -463,8 +479,7 @@ filepread(struct file *f, uint64 addr, int n, uint64 position)
 {
   if (!f->readable) return -9;
   if (position > 0x7fffffffffffffffUL || n < 0) return -22;
-  if (f->type != FD_INODE && f->type != FD_EXT4 && f->type != FD_PROC &&
-      f->type != FD_FAT && f->type != FD_EXT4_RW && !(f->type == FD_DEVICE && f->major == LINUX_BLOCK_MAJOR))
+  if (!fileseekable(f))
     return -29; // ESPIPE: streams have no positional-read contract.
   if (!n) return 0;
   if (acquiresleep_interruptible(&f->ext4_lock) < 0) return -LINUX_ERESTARTSYS;
@@ -565,15 +580,14 @@ filewrite(struct file *f, uint64 addr, int n)
 {
   if (n < 0) return -1;
   struct file_iovec v = {addr, n}, *pages[] = {&v};
-  int result = filevector(f, pages, 1, n, 1);
+  int result = filevector(f, pages, 1, n, 1, -1);
   return result < 0 && myproc()->syscall_abi != ABI_LINUX ? -1 : result;
 }
 
 long
 fileseek(struct file *f, long delta, int whence)
 {
-  if (f->type != FD_INODE && f->type != FD_EXT4 && f->type != FD_PROC && f->type != FD_FAT && f->type != FD_EXT4_RW &&
-      !(f->type==FD_DEVICE && f->major==LINUX_BLOCK_MAJOR)) return -29;
+  if (!fileseekable(f)) return -29;
   if (whence < 0 || whence > 2) return -22;
   acquiresleep(&f->ext4_lock);
   uint64 base = whence == 1 ? f->off : 0;

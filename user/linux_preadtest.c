@@ -74,6 +74,38 @@ static void scalar(long fd,const char *path)
   CHECK(seek(fd,0,1)==18&&call(215,memory,2*PAGE,0,0,0,0)==0);
   closefile(alias);
 }
+static void positioned_vectors(long fd)
+{
+  struct iovec input[] = {{(word)buffer, 3}, {0, 0}, {(word)(buffer + 8), 4}};
+  struct iovec output[] = {{(word)"abc", 3}, {(word)"DEFG", 4}};
+  long alias = call(23, fd, 0, 0, 0, 0, 0);
+  CHECK(alias >= 0 && seek(fd, 29, 0) == 29);
+  CHECK(call(70, alias, (word)output, 2, 5, ~0UL, 0) == 7);
+  CHECK(call(69, fd, (word)input, 3, 5, ~0UL, 0) == 7);
+  for (int i = 0; i < 3; i++) CHECK(buffer[i] == "abc"[i]);
+  for (int i = 0; i < 4; i++) CHECK(buffer[8 + i] == "DEFG"[i]);
+  CHECK(seek(alias, 0, 1) == 29);
+  CHECK(pwritefile(alias, data + 5, 7, 5) == 7);
+
+  // A range outside the address space fails during vector import. An
+  // inaccessible mapped page instead faults when its segment is consumed.
+  input[2].base = TOP;
+  CHECK(call(69, fd, (word)input, 3, 5, 0, 0) == -14);
+  word guard = call(222, 0, PAGE, 0, 0x22, ~0UL, 0);
+  CHECK(guard < (word)-4095);
+  input[2].base = guard;
+  CHECK(call(69, fd, (word)input, 3, 5, 0, 0) == 3);
+  CHECK(call(69, fd, (word)input, 3, 0x100000005UL, 0, 0) == 0);
+  CHECK(call(69, fd, (word)input, 3, MAXIMUM, 0, 0) == -22);
+  output[1].base = TOP;
+  CHECK(call(70, fd, (word)output, 2, 5, 0, 0) == -14);
+  output[1].base = guard;
+  CHECK(call(70, fd, (word)output, 2, 5, 0, 0) == 3);
+  CHECK(call(215, guard, PAGE, 0, 0, 0, 0) == 0);
+  CHECK(pwritefile(alias, data + 5, 3, 5) == 3);
+  CHECK(seek(fd, 0, 1) == 29);
+  closefile(alias);
+}
 static void large_positions(long fd)
 {
   const word positions[]={0x7fffffffUL,0x80000000UL,0xffffffffUL,0x100000001UL,0x1ffffffffUL,MAXIMUM};
@@ -122,6 +154,7 @@ static void backend_edges(const char *directory)
   int pipefd[2];CHECK(call(59,(word)pipefd,0,0,0,0,0)==0);
   CHECK(call(82,pipefd[0],0,0,0,0,0)==-22&&call(83,pipefd[1],0,0,0,0,0)==-22);
   CHECK(preadfile(pipefd[0],buffer,1,0)==-29&&preadfile(pipefd[0],buffer,0,0)==-29);
+  CHECK(call(69,pipefd[0],0,0,0,0,0)==-29 && call(70,pipefd[1],0,0,0,0,0)==-29);
   CHECK(preadfile(pipefd[1],buffer,1,0)==-9);closefile(pipefd[0]);closefile(pipefd[1]);
   long fd=openfile(directory,0x10000);CHECK(fd>=0);
   CHECK(preadfile(fd,buffer,1,0)==-21);
@@ -168,7 +201,7 @@ void __attribute__((noreturn)) pread_entry(word *stack)
   CHECK(call(64,fd,(word)data,sizeof(data),0,0,0)==sizeof(data));
   CHECK(call(82,fd,0,0,0,0,0)==0&&call(83,fd,0,0,0,0,0)==0);
   CHECK(call(82,-1,0,0,0,0,0)==-9);
-  scalar(fd,path);large_positions(fd);concurrent_position(fd);backend_edges(directory);
+  scalar(fd,path);positioned_vectors(fd);large_positions(fd);concurrent_position(fd);backend_edges(directory);
   CHECK(seek(fd,0,1)==PAGE);
   word mapping=call(222,0,PAGE,1,1,fd,0);CHECK(mapping<(word)-4095);
   CHECK(call(46,fd,128,0,0,0,0)==-16&&call(45,(word)path,128,0,0,0,0)==-16);
