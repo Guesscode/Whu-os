@@ -207,20 +207,25 @@ int
 whu_lwext4_lookup(struct whu_lwext4_volume *volume, const char *path,
                   uint32_t *inode, uint32_t *mode)
 {
-  uint8_t type;
-  int error;
+  struct ext4_inode raw_inode;
+  struct ext4_sblock *superblock;
   if (!inode || !mode) return -22;
-  error = whu_lwext4_path_validate(volume, path);
+  int error = whu_lwext4_path_validate(volume, path);
   if (error) return error;
+  // This interface looks up a named entry; mount-root metadata is queried
+  // separately. path_validate already rejects all ".." components.
+  size_t length = strlen(path);
+  if (path[length - 1] == '/' ||
+      (length >= 2 && path[length - 1] == '.' && path[length - 2] == '/'))
+    return -22;
   error = enter(volume);
   if (error) return error;
-  error = path_entry(path, inode, &type);
-  if (!error) {
-    error = ext4_mode_get(path, mode);
-    error = whu_lwext4_to_linux_errno(error);
-  }
+  // The raw lookup returns the final inode itself, including a symlink.
+  error = ext4_get_sblock(volume->mount_path, &superblock);
+  if (!error) error = ext4_raw_inode_fill(path, inode, &raw_inode);
+  if (!error) *mode = ext4_inode_get_mode(superblock, &raw_inode);
   leave(volume);
-  return error;
+  return whu_lwext4_to_linux_errno(error);
 }
 
 int
