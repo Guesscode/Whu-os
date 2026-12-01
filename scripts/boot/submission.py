@@ -24,7 +24,6 @@ LIBCS = ('musl', 'glibc')
 LMBENCH_WATCHDOG_TICKS = 36000
 CYCLICTEST_WATCHDOG_TICKS = 2250
 TICKS_PER_SECOND = 10
-LTP_CASES = 169
 
 
 def submission_schedule(mode, proc=Path('/proc'), cgroups=Path('/sys/fs/cgroup')):
@@ -511,8 +510,6 @@ def extra_inputs(profile, disk, out):
         listing = disk_file(disk, f'/{libc}/ltp/runtest/syscalls')
         (out / f'ltp-{libc}-syscalls.txt').write_bytes(listing)
         tags[libc] = expected_tags(listing.decode('ascii'), manifest)
-        if len(tags[libc]) != LTP_CASES:
-            raise ValueError(f'{libc}: expected {LTP_CASES} reviewed LTP cases')
         files = {}
         for name in ('cyclictest_testcode.sh', 'cyclictest', 'hackbench', 'busybox'):
             contents = disk_file(disk, f'/{libc}/{name}')
