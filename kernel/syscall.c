@@ -180,6 +180,7 @@ extern uint64 sys_linux_linkat(void);
 extern uint64 sys_linux_renameat(void);
 extern uint64 sys_linux_renameat2(void);
 extern uint64 sys_linux_faccessat(void);
+extern uint64 sys_linux_faccessat2(void);
 extern uint64 sys_linux_readlinkat(void);
 extern uint64 sys_linux_newfstatat(void);
 extern uint64 sys_linux_utimensat(void);
@@ -251,6 +252,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_renameat] = sys_linux_renameat,
   [LINUX_SYS_renameat2] = sys_linux_renameat2,
   [LINUX_SYS_faccessat] = sys_linux_faccessat,
+  [LINUX_SYS_faccessat2] = sys_linux_faccessat2,
   [LINUX_SYS_readlinkat] = sys_linux_readlinkat,
   [LINUX_SYS_newfstatat] = sys_linux_newfstatat,
   [LINUX_SYS_utimensat] = sys_linux_utimensat,

@@ -585,6 +585,7 @@ _Static_assert(__builtin_offsetof(struct linux_stat, atime) == 72, "stat time of
 
 #define LINUX_AT_FDCWD (-100)
 #define LINUX_AT_SYMLINK_NOFOLLOW 0x100
+#define LINUX_AT_EACCESS 0x200
 #define LINUX_AT_SYMLINK_FOLLOW 0x400
 #define LINUX_AT_EMPTY_PATH 0x1000
 #define LINUX_UTIME_NOW 1073741823L
@@ -848,17 +849,19 @@ uint64 sys_linux_statx(void)
   return copyout(p->mm->root,p->mm->sz,address,(char *)&sx,sizeof(sx))<0?-14:0;
 }
 
-uint64
-sys_linux_faccessat(void)
+static uint64
+linux_faccessat(int flags)
 {
-  // The old raw syscall has three arguments. Its unused a3 is not flags.
   int dirfd, mode;
   char input[MAXPATH];
-  argint(0, &dirfd); argint(2, &mode);
-  if (mode & ~7) return -22;
+  argint(0, &dirfd);
+  argint(2, &mode);
+  if ((mode & ~7) ||
+      (flags & ~(LINUX_AT_SYMLINK_NOFOLLOW | LINUX_AT_EACCESS | LINUX_AT_EMPTY_PATH)))
+    return -22;
   if (argstr(1, input, sizeof(input)) < 0) return -14;
   struct file metadata;
-  int rc = linux_metadata_at(dirfd, input, 0, &metadata);
+  int rc = linux_metadata_at(dirfd, input, flags, &metadata);
   if (rc) return rc;
   struct linux_stat st;
   rc = linux_file_stat(&metadata, &st, 0);
@@ -871,6 +874,21 @@ sys_linux_faccessat(void)
   if ((mode & 1) && (st.mode & 0170000) != 0040000 && !(st.mode & 0111)) return -13;
   if ((mode & 2) && readonly) return -30;
   return 0;
+}
+
+uint64
+sys_linux_faccessat(void)
+{
+  // The old raw syscall takes three arguments and ignores a3.
+  return linux_faccessat(0);
+}
+
+uint64
+sys_linux_faccessat2(void)
+{
+  int flags;
+  argint(3, &flags);
+  return linux_faccessat(flags);
 }
 
 // A nonnegative mode selects chmod. chown takes two independently optional IDs.
