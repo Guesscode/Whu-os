@@ -7,6 +7,7 @@
 | --- | --- |
 | iperf、netperf 与默认入口 | [回环网络验收](loopback-network-public-integration.md) |
 | lmbench 原负载与剩余接口 | [lmbench 计划](lmbench-original-workload.md) |
+| LTP 扩容与四组合验收 | [首批 36 个候选、组预算与批量开发步骤](ltp-batch-expansion.md) |
 | libcbench、iozone 与可写 ext4 的已交付接口 | [iozone 和文件接线证据](iozone-public-integration.md) |
 | 公共 ABI、映射与构建验收 | [系统调用契约](../spec/syscall-abi.md)、[映射契约](../spec/linux-memory-mapping.md)、[提交契约](../spec/platform-submission.md) |
 | Linux ABI 候选性能 | [Linux 参照、F7LY 底线与阶段验收](linux-candidate-performance-roadmap.md) |
