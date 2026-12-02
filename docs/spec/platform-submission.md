@@ -161,7 +161,7 @@ libcbench、iozone、iperf、netperf、LTP、lmbench 和 cyclictest，各组先 
 
 ### LTP 提交范围
 
-`linux_ltp` 按官方盘 `runtest/syscalls` 的顺序执行审核过的 236 条原命令。
+`linux_ltp` 按官方盘 `runtest/syscalls` 的顺序执行审核过的 337 条原命令。
 构建从源码清单生成启动器的参数和时限表。启动前逐条核对盘上的名称和参数，串口保留
 原 ELF 的断言、实际退出状态及装载失败的 errno。用例沿用原时限，超时后向直系子进程
 及遗留后代发送 SIGKILL。两秒回收期限耗尽时可使用每组共享的六秒回收余量。
@@ -170,8 +170,8 @@ libcbench、iozone、iperf、netperf、LTP、lmbench 和 cyclictest，各组先 
 目录设备及 inode，按目录描述符删除本组目录，再核对 p3 根目录并卸载。清理子进程向
 监督者报告已完成的删除，超过 15 秒没有进展即触发超时。持续推进时可使用组内剩余时间，
 最长清理 60 秒，并预留回收及卸载时间。构建核算各用例时限、回收时间和 15 秒清理预算，
-236 项的最坏预算为 3168 秒，组看门狗为 3170 秒。从 200 项扩展的 36 条命令各使用
-8 秒用例时限和 2 秒回收预算，200 个已有用例沿用相同参数、相对顺序及单项时限。
+337 项的最坏预算为 4178 秒，组看门狗为 4180 秒。从 265 项扩展的 72 条命令各使用
+8 秒用例时限和 2 秒回收预算。原 265 项保留相同参数、相对顺序及单项时限。
 glibc 组临时在官方动态加载器的默认目录提供官方 `libc.so.6` 的别名，供替换环境的子进程使用。
 启动器确认后代结束后核对设备、inode 和链接目标，清理本组创建的别名。回收状态无法确认时
 停止后续组，由 init 同步并关机。
@@ -194,7 +194,8 @@ glibc 组临时在官方动态加载器的默认目录提供官方 `libc.so.6` �
 输出覆盖、独立诊断验证的工作量和平台实际得分分别记录。
 `qemu-runtime.json` 记录 QEMU 墙钟时间和退出状态。每架构本地验收仍为 4200 秒。
 观察上限为基本窗口加已启用套件的组看门狗总量。lmbench 另加 7200 秒，
-LTP 和 cyclictest 合计另加 5450 秒。超出验收窗口后继续保存证据，验收判为失败。
+LTP 和 cyclictest 的观察上限按两种 libc 各加一个 LTP 组看门狗和 225 秒 cyclictest
+看门狗计算。超出验收窗口后继续保存证据，验收判为失败。
 正式启用的条件见[阶段计划](../plans/lmbench-original-workload.md#lm4-entry-candidate)。
 默认八套件后的双架构本地预算与字段覆盖见[同源码联合轮](official-test-status.md#integrated-lmbench-20261128)。
 GitLab 十一套件恢复候选的预算与字段覆盖见[单核 sysinfo 纳入后的联合复验](official-test-status.md#单核-sysinfo-纳入后的联合复验)。
@@ -206,6 +207,15 @@ GitLab 十一套件恢复候选的预算与字段覆盖见[单核 sysinfo 纳入
 进程及盘面回收。脚本退出和实际采样分开核对。需要强制回收时在同一个有界窗口内
 终止并等待脚本和遗留后代，随后核对并清理工作目录。225 秒组看门狗保持，严格验收
 报告实际采样失败和回收情况。回收无法确认时结束本轮并由 init 关机。
+
+初赛 LA musl 的 `sched_getscheduler` 和 `sched_getparam` 在库内直接返回 ENOSYS，
+导致原 cyclictest 在创建采样线程前结束。LA 的辅助盘从 `user/linux_sched.c` 构建
+`/linux-sched.so`。cyclictest 和 LTP 的 LA musl 启动环境通过 `LD_PRELOAD`
+加载它，由原 libc 的 `syscall()` 将四个调度查询与设置函数转发给内核，并设置
+`errno`。其中 `sched_setparam`（118）在目标任务锁内保留原调度策略。工作量、参数、
+原动态加载器与 libc 均来自初赛只读盘。运行环境的来源见
+[BoaROS 初赛启动脚本](https://gitlab.eduxiji.net/T2026104879913135/boaros/-/blob/3b7d665eb683a9421f1b77556c1b12c5760e73ff/tests/oscomp/init.sh#L53-102)。
+[LA musl 故障定位与原盘复测](la-musl-cyclictest.md)
 
 ### 提交模式的 syscall 诊断
 
