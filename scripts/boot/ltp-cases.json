@@ -420,7 +420,25 @@
     "symlink02", "symlink04", "unlink07", "statfs02", "pipe08", "pipe10", "pipe14", "pselect02",
     "pselect03", "setitimer02", "socket01", "socket02", "socketpair01", "socketpair02",
     "getsockname01", "getsockopt01", "setsockopt01", "mmap02", "fchdir01", "fchdir02", "preadv201",
-    "preadv202", "pwritev201", "pwritev202", "fchmod01"
+    "preadv202", "pwritev201", "pwritev202", "fchmod01",
+    "accept01", "accept4_01", "clone01", "clone06", "fcntl08", "fcntl13", "fork08", "fork10",
+    "getpeername01", "mmap05", "mmap06", "mmap13", "nanosleep02", "poll01", "readdir01",
+    "rt_sigsuspend01", "sched_setscheduler01", "sched_getaffinity01", "signal01", "signal02",
+    "signal03", "signal04", "signal05", "sigpending02", "time01", "tkill01", "utime07", "statx02",
+    "statx03",
+    "alarm05", "alarm06", "alarm07", "chown05", "clock_nanosleep04", "execle01", "execlp01",
+    "execv01", "execvp01", "fcntl02_64", "fcntl03_64", "fcntl04_64", "fcntl05_64", "fcntl08_64",
+    "fcntl15", "fcntl15_64", "fcntl29", "fcntl29_64", "fork03", "fork04", "fstat02_64",
+    "fstat03_64", "fstatfs02_64", "ftruncate01_64", "ftruncate03_64", "getegid01_16",
+    "getrandom04", "ioctl_ns07", "llseek02", "llseek03", "lstat01_64", "memset01", "memcmp01",
+    "memcpy01", "madvise03", "newuname01", "pause01", "ppoll01", "pread01_64", "pread02_64",
+    "preadv01_64", "preadv02_64", "preadv201_64", "preadv202_64", "pselect02_64",
+    "pselect03_64", "pwrite01_64", "pwrite02_64", "pwrite03_64", "pwrite04_64", "pwritev01_64",
+    "pwritev02_64", "pwritev201_64", "pwritev202_64", "rt_sigaction03", "rt_sigprocmask02",
+    "set_tid_address01", "sigsuspend01", "sigwait01", "stat02_64", "statfs02_64", "syscall01",
+    "tgkill03", "waitpid09", "futex_wait01", "futex_wait03", "futex_wait04", "futex_wake01",
+    "futex_wait_bitset01",
+    "sched_setparam01", "sched_setparam03", "sched_setparam04"
   ],
   "deferred": [
     {
