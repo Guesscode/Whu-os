@@ -67,7 +67,7 @@ NET3 时为 99 个入口（新增setitimer103，NET1/NET2新增13个socket入口
 | 113、169 | `clock_gettime`、`gettimeofday` | 使用启动时钟服务；`clock_gettime` 支持 realtime(0)、monotonic(1)、realtime_coarse(5)；5读取同一真实realtime源，睡眠仍仅0/1 |
 | 114 | `clock_getres` | 支持时钟 0、1、5，返回实际计数器周期向上取整到纳秒。结果指针可为空。 |
 | 116、179 | `syslog`、`sysinfo` | 真实printk ring、进程/内存/时钟/负载；syslog仅READ_ALL3与SIZE_BUFFER10 |
-| 119—121、125、126 | `sched_setscheduler`、`sched_getscheduler`、`sched_getparam`、`sched_get_priority_max`、`sched_get_priority_min` | 查询 FIFO、RR 的范围为 1–99，OTHER、BATCH、IDLE、DEADLINE、EXT 为 0，非法策略返回 EINVAL。可设置 OTHER，以及单核客体上的 FIFO；提高 FIFO 优先级受目标线程组 RTPRIO soft 限制。任务按优先级调度，同优先级按就绪顺序。 |
+| 118—121、125、126 | `sched_setparam`、`sched_setscheduler`、`sched_getscheduler`、`sched_getparam`、`sched_get_priority_max`、`sched_get_priority_min` | 查询 FIFO、RR 的范围为 1–99，OTHER、BATCH、IDLE、DEADLINE、EXT 为 0，非法策略返回 EINVAL。可设置 OTHER，以及单核客体上的 FIFO。`sched_setparam` 在目标任务锁内保留调度策略，OTHER 要求优先级 0，FIFO 要求 1–99。提高 FIFO 优先级受目标线程组 RTPRIO soft 限制。任务按优先级调度，同优先级按就绪顺序。 |
 | 122、123 | `sched_setaffinity`、`sched_getaffinity` | 查询实际在线 CPU 掩码。设置接受包含全部在线 CPU 的掩码，部分在线 CPU 的约束暂不支持。 |
 | 124 | `sched_yield` | 交出当前 CPU |
 | 129—131、133—136、139 | `kill`、`tkill`、`tgkill`、`rt_sigsuspend/action/procmask/pending/return` | 普通信号1—31、libc定向32/33、组pending与task定向pending、真实用户帧与FP/TLS、组STOP/CONT和阻塞中断；无完整实时队列 |
@@ -86,7 +86,7 @@ NET3 时为 99 个入口（新增setitimer103，NET1/NET2新增13个socket入口
 | 226 | `mprotect` | 真实修改已有用户页的NONE/R/RW/RX/RWX，预检、共享写回、VMA拆分及架构同步；契约见[页保护](elf-and-page-protection.md) |
 | 227 | `msync` | 校验地址、范围和 flags，支持同页一致性的 MS_INVALIDATE / 异步提示及 p3 SHARED 的 MS_SYNC 范围写回；见[p3 映射契约](linux-memory-mapping.md#p3-shared-mapping) |
 | 233 | `madvise` | 仅匿名PRIVATE的DONTNEED(4)：真实回收数据页/RSS，保留VMA与权限，后续合法访问补零；其他advice及文件范围EINVAL，空洞ENOMEM；见[映射契约](linux-memory-mapping.md) |
-| 260 | `wait4` | 支持正pid/-1、WNOHANG/WUNTRACED/WCONTINUED、真实signal/stop/continue状态；不支持进程组或非空rusage |
+| 260 | `wait4` | 正 PID 选择指定子进程，−1 选择任意子进程，0 选择调用时的进程组，小于 −1 选择相应 PGID。支持 WNOHANG、WUNTRACED、WCONTINUED 和真实的信号终止、停止、继续状态。非空 rusage 返回 ENOSYS。 |
 | 261 | `prlimit64` | 当前组支持查询全部 16 个资源号。STACK、NOFILE、RSS、NPROC、LOCKS、RTPRIO 可以有界设置，其他资源的设置边界见下文。跨组操作返回 EOPNOTSUPP |
 | 278 | `getrandom` | 真实DTB种子/ChaCha20独立public域，支持flags0/1，单次最多256字节，按页返回真实copyout前缀；不含熵池/重播种，详见下节 |
 
@@ -512,10 +512,11 @@ bias=0x200000；解释器置于主程序之后的独立 2 MiB 对齐区域，进
 装载细节与路径别名见[动态 ELF 契约](linux-dynamic-elf.md)。
 
 标准 Linux 默认预留 512 KiB 用户栈并保留 guard，初始 sp 16 字节对齐，依次为 argc、argv、
-NULL、envp、NULL、auxv。当前提供 `AT_PHDR/PHENT/PHNUM/PAGESZ/BASE/ENTRY/RANDOM/EXECFN`
-及 `AT_NULL`。AT_RANDOM 指向新栈中 16 字节数据，源自实际 DTB seed 和每 exec 唯一的
-ChaCha20 block；缺失随机源时标准 Linux exec 失败。尚无完整身份和硬件能力项，
-详见[初始栈与随机源契约](linux-dynamic-elf.md)。
+NULL、envp、NULL、auxv。当前提供 `AT_PHDR/PHENT/PHNUM/PAGESZ/BASE/ENTRY`、
+`AT_UID/EUID/GID/EGID/SECURE`、`AT_RANDOM/EXECFN` 及 `AT_NULL`。四个身份值与本内核的
+UID、GID 查询一致，均为 0。当前 exec 不产生 set-id 或 capability 身份转换，`AT_SECURE`
+为 0。AT_RANDOM 指向新栈中的 16 字节数据，源自实际 DTB seed 和每次 exec 唯一的
+ChaCha20 block。缺失随机源时标准 Linux exec 失败。详见[初始栈与随机源契约](linux-dynamic-elf.md)。
 
 fork 继承 ABI；exec 在新镜像成功提交时切换 ABI、页表、入口和 sp，失败保留旧镜像。
 标量浮点状态在 exec 时初始化，具体保存 / 恢复由各架构处理。原生 xv6 用户栈不因

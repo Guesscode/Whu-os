@@ -114,7 +114,14 @@ RV=RISC-V，LA=LoongArch。每个组合为一架构×一libc，各套件单位�
 | netperf-ready / 同步诊断，5场景×2轮 | 10/10 | 10/10 | 10/10 | 10/10 | NET3-R 新身份40/40，首场 UDP_STREAM 四组合两轮均有双端消息数及正吞吐 |
 | netperf-submit / 单组提交候选，5场景×2轮 | 10/10 | 10/10 | 10/10 | 10/10 | NET4 独立身份40/40，私有无人值守入口另验20/20 |
 | iperf、netperf / 默认联合入口 | 6/6、5/5 | 6/6、5/5 | 6/6、5/5 | 6/6、5/5 | 已复核四组合真实输出、退出与回收。线上回执待取证。[阶段 1](#eight-suite-f40c781) · [组合候选](#integrated-eight-20261128) |
-| cyclictest / 4 场景和 hackbench | 单核候选的 4 场均有有效采样 | 同左 | 4 场均在调度参数查询时退出 1 | 4 场均有有效采样 | 原一秒启动间隔处于 worker 创建期，四组均已补充回收。[原启动间隔](#cyclictest-pid-cleanup-20261128) · [独立满员压力](#cyclictest-ready-pressure-20261128) |
+| cyclictest / LA 调度修复原盘专项 | — | — | 4/4，hackbench 计时并自然回收 | 4/4 有样本，需回收 | 原脚本，两组各 18 行有效线程采样。[调度修复](#ltp-batch-337) |
+| LTP / 337 项十一套件轮本地原始分 | 1278 | 1279 | 1283 | 1279 | 共 5119 分，四组均完成并交接 lmbench。两个 glibc 组的旧 `write01` 仍超时。[337 项验收](#ltp-batch-337) |
+| LTP / 337 项独立轮本地原始分 | 1278 | 1267 | 1283 | 1279 | 共 5107 分。与 265 项独立轮相比净增 1018 分，RV glibc 的旧 `times03` 少计 12 分。[337 项验收](#ltp-batch-337) |
+| cyclictest / 调度修复前的 4 场景和 hackbench | 单核候选的 4 场均有有效采样 | 同左 | 4 场均在调度参数查询时退出 1 | 4 场均有有效采样 | 原一秒启动间隔处于 worker 创建期，四组均已补充回收。[原启动间隔](#cyclictest-pid-cleanup-20261128) · [独立满员压力](#cyclictest-ready-pressure-20261128) |
+| LTP / 334 项独立首轮本地原始分 | 1266 | 1267 | 1249 | 1267 | 共 5049 分。69 个新增项每组贡献 243 分。旧 LA musl `times03` 超时，原 Summary 截断。[334 项结果](#ltp-batch-334) |
+| LTP / 334 项调度修复前整机本地原始分 | 1254 | 1267 | 1261 | 1255 | 共 5037 分。每组 334 个退出，均交接至 lmbench 和 cyclictest。三处相对独立轮的差异集中在 `times03`。[334 项整机](#ltp-batch-334) |
+| LTP / 265 项独立轮本地原始分 | 1023 | 1024 | 1018 | 1024 | 共 4089 分，1060 次原调用。新增 29 项贡献 712 分，旧 236 项四组合逐项一致。[265 项结果](#ltp-batch-265) |
+| LTP / 同一 265 项源码的本地十一套件 | 1023 | 1024 | 1018 | 1024 | 共 4089 分，比上轮整机增加 724 分。新增项贡献 712 分，RV musl 的旧项 `times03` 本轮多得 12 分。[265 项结果](#ltp-batch-265) |
 | LTP / 236 项独立轮本地原始分 | 843 | 846 | 842 | 846 | 共 3377 分，944 次原调用，对照 200 项无旧断言回退。[236 项结果](#ltp-batch-236) |
 | LTP / 同一 236 项源码的本地十一套件 | 831 | 846 | 842 | 846 | 共 3365 分，四个启动器均退出 0 并交接给 lmbench。RV 两组 `times03` 触及原时限。[236 项结果](#ltp-batch-236) |
 | LTP / 选定 14 个原程序 | 14 已运行，8 退出 0 且有 TPASS | 同左 | 同左 | 同左 | 共 520 TPASS、12 TWARN、12 TFAIL、8 TBROK。56 次均完成 p3 回收。[扩展选测](#ltp-selected-20261128) · [前期六项](#ltp-pgid-cwd) |
@@ -2220,6 +2227,55 @@ exec 错误码、解释器和挂载各 5 项全部通过。实际创建参数为
 200 项整机的四组 LTP 启动器均返回 0，四组各 200 个退出、原生通过断言位置及公开重放分数与同源独立轮一致。两架构均闭合十一套件的 22 个组并自然关机。前置 1436 个既有身份和 1544 条参考评分断言逐项一致，两张 x0 零写入，两个 p3 均恢复并通过文件系统检查。
 
 整机仍有两处偏差。RV 墙钟 4259.495 秒，超过 4200 秒窗口 59.495 秒。与 174 项相比，RV 两个 LTP 组合共增加 27.3 客体秒，两个 lmbench 组合共增加 1946.3 客体秒。LA 墙钟 3439.839 秒，musl cyclictest 清理返回 0，但原 hackbench 在 SIGINT 后输出 `No measurements available`，缺原测量值。原运行器退出 1，收据完整导出。逐项结论和原命令在 `logs/run/ltp-batch2-full200-audit-dC4TLaXD/verdict.md`。两次 LA musl 均已创建 400 个 worker。官方 ELF 在父进程读完全部 ready 通知后才开始计时。串口未记录 SIGINT 时读到第几个通知，归因边界及两次原输出在 `logs/run/ltp-hackbench-la-20261201-fjw2dXIv/report.md`。
+
+<a id="ltp-batch-337"></a>
+
+### LA musl cyclictest 修复与 337 项 LTP
+
+初赛只读盘 LA musl libc 的调度查询直接返回 ENOSYS。参照 BoaROS 的初赛启动方式，在辅助盘提供从源码构建的调度运行库，转发 118–121 号系统调用。首版内核直接调用检查通过，但原 libc 仍忽略预载库，四场均无样本。补齐 Linux 初始栈的 UID、EUID、GID、EGID 和 AT_SECURE 后，原始栈、两套调用对照和原 cyclictest 通过核验。双架构单核、四核裸调用合计通过 162 个检查。运行环境及身份语义见[提交契约](platform-submission.md#cyclictest-提交入口)和[系统调用表](syscall-abi.md)。
+
+LA musl 的无压力单线程、八线程及有压力单线程、八线程分别产生 1、8、1、8 行有效样本。本地重放归档的公开评分器分别为 1.670784、1.326835、1.400000、1.861895。hackbench 收到 SIGINT，输出 `Time: 98.101`，启动器退出 0。LA glibc 的四场也有有效样本，hackbench 缺最终计时，启动器回收后退出 1。x0 零写入，p3 前后均有 30711 个空闲块、32757 个空闲 inode。源码绑定、原始串口、探针和判分位于 `logs/run/cyclic-la-musl-sched-kRKW7wSd/auxv/verdict.json`。
+
+15 条调度专项原命令在四组各获 49 分。新纳入的 `sched_setparam01/03/04` 每组增加 12 分，四组合计 48 分。LA musl 原有四项调度用例恢复另外 10 条通过断言。337 项冻结产品 SHA-256 为 `a8ce0b802db7253e7b758afe21e44d8cfa8844ff231b7c51d23aa95b66585d67`，沿用 334 项全部单项时限和盘内原参数。专项逐项断言在 `logs/run/ltp-sched-setparam-wave-9aIEXZnb/arms/auxv/native-summary.json`，337 项的归档、命令和本机验收收据在 `logs/run/ltp-cyclic-sched-hO1EEQmv/combined/`。
+
+独立轮中四组各记录 337 个退出，启动器均返回 0。RV musl、RV glibc、LA musl、LA glibc 的公开重放分别为 1278、1267、1283、1279，共 5107 分。对照 265 项独立轮，72 个新用例每组增加 255 分，四组共 1020 分。LA musl 旧调度项增加 10 分，RV glibc 的旧 `times03` 少计 12 分，其余旧项逐项一致。两架构均自然关机，178 项宿主检查通过。逐项差异在 `combined/compare-ltp-expand265-MKrNrsm1.json`，新增用例的四组原生断言和分数在 `combined/independent-added.json`。
+
+十一套件轮已完成四组 LTP，各记录 337 个用例退出，启动器均返回 0，四组均交接给 lmbench。
+本地重放依次为 1278、1279、1283、1279，共 5119 分，较 334 项整机增加 82 分。
+增量包括 3 个新调度用例共 48 分、LA musl 原 4 个调度用例恢复 10 分，
+以及 RV musl、LA glibc 的旧 `times03` 在本轮得到完整 Summary 共 24 分。已有原生通过断言无回退。
+新增的 72 个用例每组 255 分，逐项结果复现入选前短测。`link05` 与 `dup202` 四组均退出 0，
+整段未出现 exec 退出 127。两个 glibc 组的旧 `write01` 仍超时。四组原串口及对照在
+`logs/run/ltp-cyclic-sched-hO1EEQmv/combined/checkpoint/ltp-four-combinations.json`。
+RV 两组 lmbench 各完成 24 条原负载及 36 个计分字段，随后两组 cyclictest 各取得四场有效采样。
+RV musl 的 hackbench 输出计时并自然结束，RV glibc 的启动器在清理遗留进程后返回 1。
+双架构整轮关机、盘面和严格验收结果仍待归档。
+
+<a id="ltp-batch-334"></a>
+
+### 334 项 LTP 扩容
+
+在 265 项冻结源码上，按三批短测验证了 69 个四组合均原生通过的新增项。官方 ELF、原参数以及 265 个旧项的相对顺序和时限均已核对。334 项正式产品归档 SHA-256 为 `07de1194897ca3bc9344e7afdc71513a2fa77abac0f0077128a8fe1c2c73f3fe`，444 个构建输入中仅清单与组预算有变更。每组理论最坏 4148 秒，看门狗 4150 秒。正式候选的四组合共 276 份新增 ELF 身份见 `logs/run/ltp-supported-release-EwNLLlce/formal-334/identities.json`，三批原命令、串口和盘面收据见 `logs/run/ltp-supported-screen-7YJ7I6UF/replay.md`。
+
+独立轮各记录 334 个退出，RV musl、RV glibc、LA musl、LA glibc 分别为 1266、1267、1249、1267 分，共 5049 分。69 个新增项四组合均逐项复现短测，合计新增 972 分。对照 265 项独立轮，旧 LA musl `times03` 已打印 12 个 TPASS，随后在 Summary 之前触及原 8 秒时限，退出 137，公开重放少计 12 分。这一组合在历史 169 项整机也曾出现同样截断。本次首轮保存在 `formal-334/compare265.json`，新增项在 `formal-334/independent-added.json`。
+
+同源十一套件整机的四组 LTP 分别为 1254、1267、1261、1255，共 5037 原始分。相比上述独立轮，RV musl 和 LA glibc 的 `times03` 各少计 12 分，LA musl 的同项恢复 12 分。其余逐项结果一致。四组 LTP 均有 334 个退出，启动器均返回 0。之后四组 lmbench 均执行 24 条命令并产生 36 个字段。两架构各完成 22 组并自然关机，RV 用时 3607.084 秒，LA 用时 3862.995 秒。两张 x0 顶层快照各写入 0 字节，两个 p3 均恢复。
+
+本轮仍使用原 LA musl 调度库，cyclictest 四场无有效样本。相比 265 项整机，LA musl 的原 hackbench 缺少 SIGINT 后的有效计时，脚本需要启动器回收。严格驱动退出 1。宿主会话中断后从原容器导出两架构串口，并通过 Docker Engine 取回原进程退出码。逐项、盘面与计时见 `logs/run/ltp-supported-release-EwNLLlce/formal-334/audit/verdict.json`。
+
+<a id="ltp-batch-265"></a>
+
+### 265 项 LTP 扩容
+
+以 `xv6-test` 提交 `976b3d4945033068f5974c032bed98b68d3e0cb7` 为基线。从第三批实际执行的 34 个候选中纳入 29 项。23 项在四组合完整通过，另外 6 项（`accept01`、`accept4_01`、`fcntl13`、`mmap06`、`sched_setscheduler01`、`sigpending02`）保留部分失败或配置跳过。`clone03`、`clone04`、`getitimer02`、`getrusage01`、`mmap08` 继续留在专项中。四组合逐一核对 116 份新增官方 ELF，原 236 项的参数、盘上相对顺序及单项时限全部保持。候选源码归档 SHA-256 为 `9ef11174229ee1cefbcfb436ba09477eb977580ff62649bea17ca178c2630620`，444 个构建输入中仅正式清单与组预算发生变化。
+
+独立轮四个启动器各记录 265 个退出。RV musl、RV glibc、LA musl、LA glibc 的新增分分别为 180、178、176、178，共 712 分。各组新增项的退出、超时、原生断言及公开评分和短测相同。四组旧项对照 236 项独立轮也逐项相同。RV 和 LA 分别在 247.510 秒和 222.723 秒自然关机。本机收据为 `logs/run/ltp-expand265-MKrNrsm1/`，其中 `compare236.json` 对照旧项，`independent-added.json` 对照新增项，`original-elf-audit.json` 记录原盘只读核验。
+
+同源十一套件的四组 LTP 与独立轮逐项一致，公开规则本地重放共 4089 分。对照 236 项整机的 3365 分，新增 29 项贡献 712 分，RV musl 的旧项 `times03` 从超时 0 分变为正常退出 12 分。RV glibc 的同项也在原时限内正常退出，仍为 12 分。两套 glibc 的旧项 `write01` 仍超时。四组均记录 265 个退出，启动器均退出 0，未见 exec 失败。两架构各按顺序完成 22 组并自然关机，RV 用时 1968.191 秒，LA 用时 1721.538 秒，距 4200 秒上限分别余 2231.809 和 2478.462 秒。
+
+前八套件的 1436 个身份与 1544 条公开参考断言顺序一致。四组 lmbench 均完成原 24 条命令并取得 36 个字段，随后进入 cyclictest。RV musl 四种模式均有样本，两套 glibc 的四种模式也有样本，但脚本仍需回收。LA musl 四种模式仍无有效样本，本轮已观察到 hackbench 在 SIGINT 后完成。相对 236 项整机，两架构均无新增严格错误；glibc libctest、iozone 向量模式及 cyclictest 的上述缺口使严格驱动仍退出 1。双架构 x0 顶层快照均写入 0 字节。p3 根目录及空闲量恢复至运行前状态，空闲块 30711、空闲 inode 32757，前后 `e2fsck -fn` 均退出 0。
+
+同目录的 `replay.md` 记录实际命令，`audit/verdict.json` 汇总整机验收，`formal-added.json` 对照新增项，`checkpoint-hashes.txt` 核对四段运行中保存的 LTP 输出与最终串口分段。首次整机因宿主重启中断，原串口保存在 `interrupted-first-run/`。上述整机数据全部来自同一份冻结源码的完整重跑。
 
 <a id="ltp-batch-236"></a>
 

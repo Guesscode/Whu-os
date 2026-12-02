@@ -40,9 +40,27 @@
 
 ## 第三轮已完成四组合首扫
 
-以 236 项最终冻结源码为基线，34 个新候选连同 4 个已有对照各执行四次，共 152 次原调用，单项沿用原 8 秒。两架构均自然关机，无超时，四个对照每组分别保持 3、1、6、8 分。34 个候选的公开原分为 180／179／177／179。23 个候选在四组合完整通过，6 个仍有失败或配置跳过，5 个暂缓。该批属独立诊断，正式清单仍为 236 项。四组合逐例表、源码绑定、计分和执行命令在 `logs/run/ltp-wave3-scan-20261202-gzclEunm/{report.md,score.json,replay.md}`。
+以 236 项最终冻结源码为基线，34 个新候选连同 4 个已有对照各执行四次，共 152 次原调用，单项沿用原 8 秒。两架构均自然关机，无超时，四个对照每组分别保持 3、1、6、8 分。34 个候选的公开原分为 180／179／177／179。23 个候选在四组合完整通过，6 个仍有失败或配置跳过，5 个暂缓。首扫时的正式清单为 236 项。四组合逐例表、源码绑定、计分和执行命令在 `logs/run/ltp-wave3-scan-20261202-gzclEunm/{report.md,score.json,replay.md}`。
 
 6 个部分通过项是 `accept01`、`accept4_01`、`fcntl13`、`mmap06`、`sched_setscheduler01` 和 `sigpending02`。5 个暂缓项中，`clone03` 的共享匿名映射准备在四组均返回 EINVAL，`clone04` 仅 RV musl 子进程触发 SIGSEGV。四组合 `getitimer02` 均因缺少系统调用而跳过，`getrusage01` 返回 ENOSYS，`mmap08` 的无效 fd 收到 EINVAL，原用例要求 EBADF。各项保留此次原始结果用于下一次修复前后对照。
+
+第三轮已将 23 个完整通过项和 6 个部分通过项纳入正式清单，清单从 236 项增至 265 项。每组理论最坏预算为 3458 秒，组看门狗为 3460 秒。四组合独立轮新增 712 原始分，旧 236 项的退出、超时、判分和原生通过位置一致。同源十一套件得到 4089 分，比 236 项整机增加 724 分。两架构均在原窗口完成 22 组，严格驱动仍返回 1；后续以此次整机的逐项收据为基线。[265 项实测](../spec/official-test-status.md#ltp-batch-265)
+
+四组均复现三处 Linux 接口差异，可据此安排后续修复。
+
+| 用例 | 触发条件 | Linux 期望 | 当前返回 |
+| --- | --- | --- | --- |
+| `accept01` | 对已绑定的 IPv4 UDP socket 调用 `accept` | `EOPNOTSUPP` | `EINVAL` |
+| `fcntl13` | 在标准输出上执行 `F_SETLK`，`l_whence=-1` | `EINVAL` | `EOPNOTSUPP` |
+| `mmap06` | 仅用 `PROT_WRITE` 映射只写 fd，分别使用 `MAP_PRIVATE` 和 `MAP_SHARED` | 两次均为 `EACCES` | 两次均为 `EOPNOTSUPP` |
+
+## 现有内核支持项批量筛查
+
+以 265 项冻结产品为基线，按四份官方 `runtest/syscalls` 的 1411 个 tag 盘点其余 1146 项。242 项进入短测，另 904 项按接口或环境前置、专项资源、架构、既有实测和原程序缺失登记。`logs/run/ltp-supported-inventory-oGmDyy1B/ledger.tsv` 逐项区分实测与静态判断。
+
+242 个候选中，241 项跑完四组合，69 项均在原限内退出 0、有原生 TPASS，且无失败、跳过或警告。其余 172 项至少有一组未达标。另一个候选 `mmap09` 在 RV musl 留下 `/tmp/mmaptest`，回收校验终止了该轮；同片其他 99 项已用干净快照重测。69 项已统一加入正式清单，四组各新增 243 原始分，其中 4 项按旧格式输出 TPASS，公开评分器计 0 分。筛查使用原 ELF 和 argv，按官方顺序执行，保留 8 秒单项时限和 2 秒回收预算。[334 项实测](../spec/official-test-status.md#ltp-batch-334)
+
+修复 LA musl 的调度库调用和 Linux 启动辅助向量后，按同样条件一次筛查 9 个调度候选，另带 6 项旧用例对照。`sched_setparam01`、`sched_setparam03`、`sched_setparam04` 的 2、2、8 项断言在四组全部通过，清单增至 337 项。余下 6 项中有 2 项需要 SCHED_RR，4 项在取得 nobody 用户身份时终止。该轮核验原 ELF、路径、参数及单项时限，四组合的 15 条原命令各重放 49 分。[337 项调度专项](../spec/official-test-status.md#ltp-batch-337)
 
 ## 一个开发周期
 
@@ -70,3 +88,14 @@ python3 -B "$harness/verify.py" "$batch/first-scan" \
 `inventory.json` 记录首批原输入，`audit.log` 和 `prepare.log` 记录本次盘点结果与冻结命令，`scan-binding.json` 绑定产品与短测快照。运行后逐项结果在 `first-scan/verification.json`，两架构原串口与盘面收据在 `first-scan/results/`。修复后使用新收据目录。跨清单比较使用基线的已解析 `results/`，同时保留 175 项首轮和 RV 同产物复测的差异。`verify.py` 的两个专项快照对照模式要求清单完全相同，适用于单一修复的 A/B。正式入口从冻结产品根目录按 174 项收据的容器和官方盘配置运行 `WHU_SUBMISSION_JOBS=1 WHU_SUBMISSION_LMBENCH=1 bash scripts/boot/docker-submission.sh "$rv" "$la"`。
 
 每轮交接记录候选数、四组合均有结果的身份数、正式新增数、已有用例恢复的断言和原始分、四组合旧项回退、等锁/构建/QEMU/整轮墙钟，以及每架构距 4200 秒的余量。若首轮未达 20 项，按数据区分是候选命中率低、共有接口缺失，还是整机余量不足，再决定下一轮扩多少或先修哪个接口。
+
+下一批按原串口的共同首错排期。11 个 tag 在四种组合都因匿名共享映射返回 EINVAL；其中 7 个 waitpid 用例和 `exit_group01` 可合用父子进程共享可见性的专项，另 3 个 futex 用例还依赖跨地址空间的等待键。另有 77 个 tag 首先在安装 48 号信号的处理器时告警。29 个在四组合已有原生 TPASS 且只剩这一条警告，使用旧格式，当前公开评分器计 0 分。这些数量表示待复测的用例。原 tag、首错及第二处前置见 `logs/run/ltp-sched-setparam-wave-9aIEXZnb/next-batches.md`。
+
+匿名共享映射沿用 SysV 后备页的引用持有，普通映射不占用 SysV 段表。
+源码核对发现 `waitpid10/11/12/13` 另依赖 `wait4` 的 0 或负进程组选择，旧 `waitpid04`
+也实际要求 `INT_MIN` 返回 ESRCH。两个修复层分别冻结，均通过 RV 和 LA 交叉编译。
+两轮四组合短测已排队，各有 8 个候选、3 个 futex 诊断和 5 个已有对照，使用官方 ELF、原参数、
+8 秒执行及 2 秒回收时限。候选客体验证结果待归档，提交入口的正式清单为 337 项。
+准备与执行命令见 `logs/run/ltp-shared-anon-screen-zPz0hqHW/` 和
+`logs/run/ltp-shared-pgid-screen-cVoA1vWa/`。新接口与 Linux 实际进程组行为的对照见
+`logs/run/ltp-wait4-pgid-WO8m5zpR/report.md`。
