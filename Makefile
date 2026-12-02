@@ -151,6 +151,14 @@ UPROGS := $(addprefix $(B)/user/_,$(NAMES))
 ULIB := $(addprefix $(B)/user/,ulib.o usys.o printf.o umalloc.o)
 KERNEL_HEADERS := $(shell find kernel -type f -name '*.h' | sort)
 USER_INPUTS := $(filter-out user/usys.S,$(wildcard user/*.c user/*.h user/*.S user/*.pl user/*.ld))
+ifeq ($(ARCH),loongarch)
+ifneq ($(filter linux_cyclictest linux_ltp,$(NAMES)),)
+SCHED_RUNTIME := $(B)/runtime/linux-sched.so
+$(SCHED_RUNTIME): user/linux_sched.c kernel/syscall.h $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -fPIC -shared -nostdlib -Wl,-soname,linux-sched.so,-z,max-page-size=4096,--build-id=none -o $@ $<
+endif
+endif
 # The complete libctest launcher consumes a real source-built unwind library.
 # Keep it outside NAMES/UPROGS: native-program rules rewrite the ELF OSABI.
 UNWIND_FILES :=
@@ -295,9 +303,9 @@ $(B)/user/_dyninterp: $(B)/user/dyninterp.o user/dyninterp.ld
 $(B)/host/mkfs: mkfs/mkfs.c kernel/fs.h kernel/param.h
 	@mkdir -p $(@D)
 	gcc -Wno-unknown-attributes -I. -o $@ $<
-$(NATIVE_FS_IMAGE): $(B)/host/mkfs README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE)
+$(NATIVE_FS_IMAGE): $(B)/host/mkfs README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE) $(SCHED_RUNTIME)
 	@mkdir -p $(@D)
-	@test -e $@ || $(B)/host/mkfs $@ README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE)
+	@test -e $@ || $(B)/host/mkfs $@ README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE) $(SCHED_RUNTIME)
 $(FS_IMAGE): $(NATIVE_FS_IMAGE) scripts/mkaux.py
 	@mkdir -p $(@D)
 ifeq ($(origin FS_IMAGE),file)

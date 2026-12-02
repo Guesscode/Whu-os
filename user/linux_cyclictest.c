@@ -359,7 +359,11 @@ entry(word *stack)
       if (call(LINUX_SYS_chdir, (word)directory, 0, 0, 0, 0) < 0) finish(126);
       char *argv[] = {"busybox", "sh", "./cyclictest_testcode.sh", 0};
       char *env[] = {musl ? "PATH=" APPLETS ":/musl/bin:/musl" : "PATH=" APPLETS ":/glibc/bin:/glibc",
-                     musl ? "LD_LIBRARY_PATH=/musl/lib" : "LD_LIBRARY_PATH=/glibc/lib", "LC_ALL=C", 0};
+                     musl ? "LD_LIBRARY_PATH=/musl/lib" : "LD_LIBRARY_PATH=/glibc/lib", "LC_ALL=C",
+#if defined(__loongarch__)
+                     musl ? "LD_PRELOAD=/linux-sched.so" : 0,
+#endif
+                     0};
       call(LINUX_SYS_execve, (word)busybox, (word)argv, (word)env, 0, 0);
       finish(127);
     }

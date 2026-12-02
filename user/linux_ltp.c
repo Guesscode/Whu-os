@@ -693,7 +693,11 @@ ltp_entry(word *stack)
          : "PATH=/glibc/ltp/testcases/bin:/glibc/bin:/glibc:/bin",
     musl ? "LD_LIBRARY_PATH=/musl/lib" : "LD_LIBRARY_PATH=/glibc/lib",
     musl ? "LTPROOT=/musl/ltp" : "LTPROOT=/glibc/ltp",
-    tmpdir_env, "LC_ALL=C", "TERM=vt100", 0
+    tmpdir_env, "LC_ALL=C", "TERM=vt100",
+#if defined(__loongarch__)
+    musl ? "LD_PRELOAD=/linux-sched.so" : 0,
+#endif
+    0
   };
   char line[128];
   copy(copy(copy(line, "#### OS COMP TEST GROUP START ltp-"), libc), " ####\n");
