@@ -92,11 +92,43 @@ static void execution(void)
  waitzero(child);CHECK(*(volatile char*)p==44 && detach(p)==0 && attach(id,0)==(word)-22);
  print("linux_shmtest: exec/exit/last reference PASS\n");
 }
+static word shared_map(word addr,word size,word prot)
+{
+ return call(222,addr,size,prot,0x21|(addr?0x10:0),123456,0);
+}
+static void anonymous_mapping(void)
+{
+ word p=shared_map(0,3*PAGE,0);CHECK(valid(p));
+ volatile unsigned char *bytes=(void*)p;
+ CHECK(call(226,p,3*PAGE,3,0,0,0)==0);
+ CHECK(bytes[0]==0 && bytes[PAGE]==0 && bytes[2*PAGE]==0);
+ bytes[0]=11;bytes[PAGE]=22;
+ CHECK(detach(p)==-22 && detach(p+PAGE)==-22);
+ CHECK(call(222,p,3*PAGE,3,0x31,-1,PAGE)==-22 && bytes[0]==11);
+ int child=fork();CHECK(child>=0);
+ if(!child){
+  CHECK(bytes[0]==11 && bytes[PAGE]==22);
+  bytes[0]=44;bytes[2*PAGE]=55;
+  CHECK(shared_map(p+PAGE,PAGE,3)==p+PAGE && bytes[PAGE]==0);
+  bytes[PAGE]=66;
+  CHECK(call(215,p,PAGE,0,0,0,0)==0 && bytes[2*PAGE]==55);
+  quit(0);
+ }
+ waitzero(child);
+ CHECK(bytes[0]==44 && bytes[PAGE]==22 && bytes[2*PAGE]==55);
+ CHECK(call(215,p+PAGE,PAGE,0,0,0,0)==0);
+ CHECK(bytes[0]==44 && bytes[2*PAGE]==55);
+ CHECK(call(215,p,3*PAGE,0,0,0,0)==0);
+ print("linux_shmtest: shared anonymous protection/fork/split/FIXED PASS\n");
+}
 static void capacity(void)
 {
  int ids[64];
  for(int i=0;i<64;i++){ids[i]=get(1);CHECK(ids[i]>0);}
  CHECK(get(1)==-28);
+ word anon=shared_map(0,PAGE,3);
+ CHECK(valid(anon) && *(volatile unsigned char *)anon==0);
+ CHECK(call(215,anon,PAGE,0,0,0,0)==0);
  for(int i=0;i<64;i++)CHECK(rmid(ids[i])==0);
  for(int i=0;i<80;i++){int id=get(PAGE);CHECK(id>0);word p=attach(id,0);CHECK(valid(p)&&*(volatile int*)p==0);*(volatile int*)p=100+i;CHECK(rmid(id)==0 && detach(p)==0 && attach(id,0)==(word)-22);}
  print("linux_shmtest: capacity/reuse/zero PASS\n");
@@ -143,6 +175,8 @@ static void exhaustion(void)
 {
  // Separate 128MiB guest: consume real pages, including partial-allocation
  // rollback. No allocator hooks or changes to the normal allocation policy.
+ word anon=shared_map(0,PAGE,3);CHECK(valid(anon));
+ *(volatile unsigned char *)anon=77;
  int ids[64],count=0;word before=freepages();
  for(word size=4UL*1024*1024;size>=PAGE;size/=2){
   long id;
@@ -150,10 +184,12 @@ static void exhaustion(void)
   CHECK(id==-12);
  }
  CHECK(count>0 && get(PAGE)==-12);
+ CHECK(shared_map(anon,2*PAGE,3)==(word)-12 && *(volatile unsigned char *)anon==77);
  CHECK(attach(ids[0],0)==(word)-12); // Failed attach must not publish a VMA/pin.
  CHECK(fork()==-12);
  for(int i=0;i<count;i++)CHECK(rmid(ids[i])==0);
  CHECK(freepages()==before);
+ CHECK(call(215,anon,PAGE,0,0,0,0)==0);
  int id=get(PAGE);CHECK(id>0);word p=attach(id,0);CHECK(valid(p)&&*(volatile int*)p==0);
  CHECK(rmid(id)==0 && detach(p)==0);
  print("linux_shmtest: OOM get/attach/fork rollback/recovery PASS\n");
@@ -165,5 +201,5 @@ void entry(word *s)
   int id=0;for(char*p=(char*)s[3];*p;p++){CHECK(*p>='0'&&*p<='9');id=id*10+*p-'0';}
   word p=attach(id,0);CHECK(valid(p)&&*(volatile char*)p==33);*(volatile char*)p=44;CHECK(detach(p)==0);quit(0);
  }
- errors();sharing();execution();capacity();accounting();print("linux_shmtest: PASS\n");quit(0);
+ errors();sharing();anonymous_mapping();execution();capacity();accounting();print("linux_shmtest: PASS\n");quit(0);
 }

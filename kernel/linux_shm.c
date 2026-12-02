@@ -1,4 +1,4 @@
-// Minimal SysV IPC_PRIVATE segments. Pages belong to the segment, never a PTE.
+// SysV IPC_PRIVATE and shared anonymous mappings own their backing pages.
 #include "types.h"
 #include "param.h"
 #include "arch.h"
@@ -39,6 +39,24 @@ static void segment_free(struct shm_segment *s)
   }
   kfree(s);
 }
+static struct shm_segment *segment_alloc(uint64 size)
+{
+  struct shm_segment *s=(void *)kalloc();
+  if(!s)return 0;
+  memset(s,0,PGSIZE);s->size=size;s->pages=PGROUNDUP(size)/PGSIZE;
+  for(uint i=0;i<s->pages;i++) {
+    uint chunk=i/SHM_POINTERS;
+    if(!s->chunk[chunk]) {
+      s->chunk[chunk]=(void *)kalloc();
+      if(!s->chunk[chunk]){segment_free(s);return 0;}
+      memset(s->chunk[chunk],0,PGSIZE);
+    }
+    char *p=kalloc();
+    if(!p){segment_free(s);return 0;}
+    memset(p,0,PGSIZE);s->chunk[chunk][i%SHM_POINTERS]=p;
+  }
+  return s;
+}
 // The table holds one reference until RMID and the last attachment/temp pin.
 static int retire_locked(struct shm_segment *s)
 {
@@ -48,6 +66,8 @@ static int retire_locked(struct shm_segment *s)
 }
 static void segment_put(struct shm_segment *s)
 {
+  // An anonymous segment has one attachment and never enters the SysV table.
+  if(!s->id){segment_free(s);return;}
   acquire(&shm.lock);
   if(s->refs<=1)panic("shm reference underflow");
   s->refs--;
@@ -59,6 +79,18 @@ static struct shm_segment *segment_find(int id)
 {
   for(uint i=0;i<SHM_SLOTS;i++)if(shm.slot[i] && shm.slot[i]->id==id)return shm.slot[i];
   return 0;
+}
+static struct linux_shm_attachment *attachment_alloc(struct shm_segment *s,uint prot)
+{
+  struct linux_shm_attachment *a=(void *)kalloc();
+  if(!a){segment_put(s);return 0;}
+  memset(a,0,sizeof(*a));a->segment=s;a->refs=1;a->prot=prot;
+  return a;
+}
+struct linux_shm_attachment *linux_shm_anon(uint64 size)
+{
+  struct shm_segment *s=segment_alloc(size);
+  return s ? attachment_alloc(s,7) : 0;
 }
 void linux_shm_get(struct linux_shm_attachment *a)
 { if(!__atomic_fetch_add(&a->refs,1,__ATOMIC_RELAXED))panic("shm dead attachment"); }
@@ -86,20 +118,8 @@ uint64 sys_linux_shmget(void)
   if(!size || size>LINUX_MAP_LIMIT)return -22;
   if((uint)flags&~(0777U|01000U|02000U))return -22;
   if(key)return -95; // No named keys, IPC namespaces, huge pages or metadata ABI.
-  struct shm_segment *s=(void *)kalloc();
+  struct shm_segment *s=segment_alloc(size);
   if(!s)return -12;
-  memset(s,0,PGSIZE);s->size=size;s->pages=PGROUNDUP(size)/PGSIZE;
-  for(uint i=0;i<s->pages;i++) {
-    uint chunk=i/SHM_POINTERS;
-    if(!s->chunk[chunk]) {
-      s->chunk[chunk]=(void *)kalloc();
-      if(!s->chunk[chunk]){segment_free(s);return -12;}
-      memset(s->chunk[chunk],0,PGSIZE);
-    }
-    char *p=kalloc();
-    if(!p){segment_free(s);return -12;}
-    memset(p,0,PGSIZE);s->chunk[chunk][i%SHM_POINTERS]=p;
-  }
   acquire(&shm.lock);
   uint slot=0;while(slot<SHM_SLOTS && shm.slot[slot])slot++;
   if(slot==SHM_SLOTS || shm.next_id>0x7fffffffU) {
@@ -119,9 +139,8 @@ uint64 sys_linux_shmat(void)
   if(s)s->refs++;
   release(&shm.lock);
   if(!s)return -22;
-  struct linux_shm_attachment *a=(void *)kalloc();
-  if(!a){segment_put(s);return -12;}
-  memset(a,0,sizeof(*a));a->segment=s;a->refs=1;a->prot=(flags&010000U)?1:3;
+  struct linux_shm_attachment *a=attachment_alloc(s,(flags&010000U)?1:3);
+  if(!a)return -12;
   uint64 result=linux_shm_map(myproc(),a,s->size,a->prot);
   linux_shm_put(a);return result;
 }

@@ -25,7 +25,7 @@ struct linux_vma {
   struct file *file;
   uint prot;
   uint flags:31, discarded:1; // Anonymous demand-zero holes: DONTNEED or PROT_NONE reservation.
-  struct linux_shm_attachment *shm; // SysV attachment, independent of an OFD.
+  struct linux_shm_attachment *shm; // Backing for shared anonymous mmap or SysV shmat.
   struct ext4_rw_mapping *rw_mapping; // Original PRIVATE source range pin.
 };
 _Static_assert(sizeof(struct linux_vma) == 56, "VMA layout stays bounded");

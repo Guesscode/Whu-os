@@ -4,13 +4,13 @@
 实际 Docker 验收结果与被测源码快照另行记录，不能用契约代替运行结果。
 
 - 每mm最多8192个VMA。普通单次映射最多32MiB；匿名PRIVATE/NONE允许最多128MiB的非驻留保留，
-  初始有权限映射的驻留页立即分配。支持匿名PRIVATE、
+  初始有权限映射的驻留页立即分配。支持匿名 PRIVATE 和 SHARED、
   原生普通文件的 PRIVATE/SHARED，以及只读ext4普通文件的PRIVATE和只读SHARED。
   全局原生与官方只读源各有独立128页共享表（各512KiB）。阶段10新增映射已完成双架构专项、
   故障回滚及完整清单验证；libctest仍有其他失败，成绩另见阶段计划。
 - 非固定mmap地址参数仍是可忽略提示；MAP_FIXED限mmap arena内真实替换。
-  PROT_NONE和含R的1/3/5/7保护可用；不支持仅写/仅执行保护、
-  匿名 SHARED。CLONE_VM共享同一mm，THREAD另决定组身份，不合并各task的trapframe。
+  PROT_NONE 和含 R 的 1/3/5/7 保护可用。仅写、仅执行保护返回 EOPNOTSUPP。
+  CLONE_VM共享同一mm，THREAD另决定组身份，不合并各task的trapframe。
   MAP_DENYWRITE作已废弃兼容位忽略；MAP_STACK按Linux无操作提示接收，
   不提供栈自动增长。MAP_NORESERVE作为提示接收，不承诺后续物理内存；
   普通映射的32MiB限制保持，NONE保留见下节。其他未知flags拒绝。
@@ -22,6 +22,11 @@
 - fork 按本契约的私有页规则继承映射。失败 exec 保留旧映射，成功 exec 和退出清理 VMA。
   Linux任意空洞不会触发原生lazy sbrk补页；显式DONTNEED匿名洞的恢复见下节。
   活动页表的批量撤销通过 TLB gather 完成。
+
+普通 `MAP_SHARED|MAP_ANONYMOUS` 在 mmap 时分配清零的后备页，单次上限 32 MiB，
+忽略 fd，要求偏移为零。fork 后父子映射同一组页，部分 munmap、mprotect 和 MAP_FIXED
+保留其他片段的偏移和引用。最后一个片段释放时归还页。该映射独立于 SysV 段 ID 表，
+传给 shmdt 返回 EINVAL。跨 mm 的匿名共享 futex 等待键仍待实现。
 
 ## 普通 Linux 私有页的 fork 继承
 

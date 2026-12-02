@@ -3,6 +3,7 @@
 struct linux_shm_attachment;
 struct proc;
 void linux_shm_init(void);
+struct linux_shm_attachment *linux_shm_anon(uint64);
 void linux_shm_get(struct linux_shm_attachment *);
 void linux_shm_put(struct linux_shm_attachment *);
 void *linux_shm_page(struct linux_shm_attachment *, uint64);

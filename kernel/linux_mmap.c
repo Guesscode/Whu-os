@@ -978,10 +978,7 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
              LINUX_MAP_FIXED|LINUX_MAP_DENYWRITE|LINUX_MAP_STACK|LINUX_MAP_NORESERVE))return -22;
   uint type=flags&(LINUX_MAP_PRIVATE|LINUX_MAP_SHARED);
   int anonymous=flags&LINUX_MAP_ANONYMOUS,fixed=flags&LINUX_MAP_FIXED;
-  // Anonymous mappings have no file to resolve. Keep the supported
-  // anonymous offset and mapping-type constraints.
-  if((type!=LINUX_MAP_PRIVATE && type!=LINUX_MAP_SHARED) ||
-     (anonymous && type!=LINUX_MAP_PRIVATE && !shm) || (anonymous && off))return -22;
+  if((type!=LINUX_MAP_PRIVATE && type!=LINUX_MAP_SHARED) || (anonymous && off))return -22;
   if(len>LINUX_MAP_LIMIT && (!anonymous || type!=LINUX_MAP_PRIVATE || prot))return -22;
   uint64 size=PGROUNDUP(len),base;
   if(fixed) {
@@ -989,13 +986,18 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
     base=hint;
   } else {base=find_hole(p,size);if(!base)return -12;}
   struct linux_vma v={.start=base,.end=base+size,.offset=off,.prot=prot,
-    .shm=shm,.flags=type|(anonymous?LINUX_MAP_ANONYMOUS:0),.discarded=anonymous && !prot && !shm};
+    .shm=shm,.flags=type|(anonymous?LINUX_MAP_ANONYMOUS:0),.discarded=anonymous && type==LINUX_MAP_PRIVATE && !prot};
   struct linux_vma_table next,old;
   int result=alloc_vma_snapshots(p,&next,&old),held=0;
   if(result)return result;
   result=replacement_vmas(p,&next,&v);
   if(result)goto done;
   if(shm){linux_shm_set_start(shm,base);linux_shm_get(shm);}
+  else if(anonymous && type==LINUX_MAP_SHARED) {
+    // A SysV attachment has a nonzero shmdt address; ordinary mmap has none.
+    v.shm=linux_shm_anon(size);
+    if(!v.shm){result=-12;goto done;}
+  }
   if(!anonymous) {
     struct file *f=fd<NOFILE?proc_fdget(p,(int)fd):0;
     if(!f) {result=-9;goto done;}
