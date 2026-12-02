@@ -92,15 +92,20 @@ proc_sched_priority(int tid)
 }
 
 int
-proc_sched_set_priority(int tid,int priority)
+proc_sched_set_priority(int tid, int priority, int keep_policy)
 {
   if (tid<0) return -22;
-  if (priority && boot_info.cpu_count!=1) return -95;
+  if (!keep_policy && priority && boot_info.cpu_count!=1) return -95;
   proc_signal_lock();
   struct proc *p = lock_task_by_tid(tid);
   int error = -3;
   if (p) {
-    if (priority > p->fifo_priority && (uint64)priority > p->group->limits.rtprio.current) {
+    // Priority zero denotes OTHER. setparam must preserve the policy that
+    // is current when the change is applied, including for a remote TID.
+    if (keep_policy && ((priority != 0) != (p->fifo_priority != 0) ||
+                        priority < 0 || priority > 99)) {
+      error = -22;
+    } else if (priority > p->fifo_priority && (uint64)priority > p->group->limits.rtprio.current) {
       error = -1;
     } else {
       set_fifo_priority_locked(p, priority);

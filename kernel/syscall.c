@@ -145,6 +145,7 @@ extern uint64 sys_linux_setpgid(void);
 extern uint64 sys_linux_getpgid(void);
 extern uint64 sys_linux_getsid(void);
 extern uint64 sys_linux_sched_yield(void);
+extern uint64 sys_linux_sched_setparam(void);
 extern uint64 sys_linux_sched_setscheduler(void);
 extern uint64 sys_linux_sched_getscheduler(void);
 extern uint64 sys_linux_sched_getparam(void);
@@ -316,6 +317,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_clock_gettime] = sys_linux_clock_gettime,
   [LINUX_SYS_clock_getres] = sys_linux_clock_getres,
   [LINUX_SYS_sched_yield] = sys_linux_sched_yield,
+  [LINUX_SYS_sched_setparam] = sys_linux_sched_setparam,
   [LINUX_SYS_sched_setscheduler] = sys_linux_sched_setscheduler,
   [LINUX_SYS_sched_getscheduler] = sys_linux_sched_getscheduler,
   [LINUX_SYS_sched_getparam] = sys_linux_sched_getparam,

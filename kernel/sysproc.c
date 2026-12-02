@@ -383,21 +383,42 @@ enum {
   SCHED_OTHER = 0, SCHED_FIFO = 1, SCHED_RR = 2, SCHED_BATCH = 3,
   SCHED_IDLE = 5, SCHED_DEADLINE = 6, SCHED_EXT = 7,
 };
+// Internal to sched_setparam; sched_setscheduler accepts only a named policy.
+enum { KEEP_SCHED_POLICY = -1 };
 
-uint64
-sys_linux_sched_setscheduler(void)
+static uint64
+linux_sched_set(int tid, int policy, uint64 address)
 {
-  int tid, policy, priority;
-  uint64 address;
-  argint(0,&tid);argint(1,&policy);argaddr(2,&address);
-  if (tid<0 || !address || (policy!=SCHED_OTHER && policy!=SCHED_FIFO))
-    return -22;
+  int priority;
+  if (tid < 0 || !address) return -22;
   struct proc *p=myproc();
   if (copyin(p->mm->root,p->mm->sz,(char *)&priority,address,sizeof(priority)) < 0)
     return -14;
   if ((policy==SCHED_OTHER && priority) || (policy==SCHED_FIFO && (priority<1 || priority>99)))
     return -22;
-  return proc_sched_set_priority(tid,priority);
+  return proc_sched_set_priority(tid, priority, policy == KEEP_SCHED_POLICY);
+}
+
+uint64
+sys_linux_sched_setparam(void)
+{
+  int tid;
+  uint64 address;
+  argint(0, &tid);
+  argaddr(1, &address);
+  return linux_sched_set(tid, KEEP_SCHED_POLICY, address);
+}
+
+uint64
+sys_linux_sched_setscheduler(void)
+{
+  int tid, policy;
+  uint64 address;
+  argint(0, &tid);
+  argint(1, &policy);
+  argaddr(2, &address);
+  if (policy != SCHED_OTHER && policy != SCHED_FIFO) return -22;
+  return linux_sched_set(tid, policy, address);
 }
 
 uint64

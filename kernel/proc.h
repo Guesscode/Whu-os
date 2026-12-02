@@ -185,7 +185,7 @@ int proc_new_session(void);
 int proc_setpgid(int pid, int pgid);
 int proc_get_group_id(int pid, int session);
 int proc_sched_priority(int tid);
-int proc_sched_set_priority(int tid, int priority);
+int proc_sched_set_priority(int tid, int priority, int keep_policy);
 void proc_sched_rotate(void);
 int proc_sched_preempt(void);
 void proc_make_runnable_locked(struct proc *);

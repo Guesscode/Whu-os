@@ -78,6 +78,7 @@
 #define LINUX_SYS_clock_getres 114
 #define LINUX_SYS_clock_nanosleep 115
 #define LINUX_SYS_sched_yield 124
+#define LINUX_SYS_sched_setparam 118
 #define LINUX_SYS_sched_setscheduler 119
 #define LINUX_SYS_sched_getscheduler 120
 #define LINUX_SYS_sched_getparam 121
