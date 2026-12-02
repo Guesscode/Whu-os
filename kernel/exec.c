@@ -593,13 +593,19 @@ kexec(char *path, char **argv, char **envp, char *execfn)
     words[n++] = 0;
     for (i = 0; i < envc; i++) words[n++] = work.envp[i];
     words[n++] = 0;
-    // Only values backed by actual mappings and the firmware seed are supplied.
     words[n++] = 3; words[n++] = phdr;             // AT_PHDR
     words[n++] = 4; words[n++] = sizeof(ph);       // AT_PHENT
     words[n++] = 5; words[n++] = elf.phnum;        // AT_PHNUM
     words[n++] = 6; words[n++] = PGSIZE;           // AT_PAGESZ
     words[n++] = 7; words[n++] = interp_base;      // AT_BASE
     words[n++] = 9; words[n++] = program_entry;     // AT_ENTRY
+    // Linux identity queries return root. Exec has no set-id or capability
+    // transition, so the real and effective IDs match across exec.
+    words[n++] = 11; words[n++] = 0;               // AT_UID
+    words[n++] = 12; words[n++] = 0;               // AT_EUID
+    words[n++] = 13; words[n++] = 0;               // AT_GID
+    words[n++] = 14; words[n++] = 0;               // AT_EGID
+    words[n++] = 23; words[n++] = 0;               // AT_SECURE
     words[n++] = 25; words[n++] = random_addr;      // AT_RANDOM (16 bytes)
     words[n++] = 31; words[n++] = execfn;          // AT_EXECFN
     words[n++] = 0; words[n++] = 0;                // AT_NULL
