@@ -1336,6 +1336,10 @@ wait_common(uint64 addr,int target,int options,int linux_status)
 {
   struct proc *p=myproc();struct task_group *parent=p->group;
   acquire(&wait_lock);
+  // wait4(0) selects the caller's process group at syscall entry.
+  int pgid=0;
+  if(target==0)pgid=parent->pgid;
+  else if(target < -1)pgid=-target;
   for(;;) {
     int havekids=0;
     // Child links are installed under wait_lock after slot publication.
@@ -1345,7 +1349,7 @@ wait_common(uint64 addr,int target,int options,int linux_status)
       acquire(&q->lock);
       struct task_group *g=q->group;
       if(q->state==UNUSED || !g || g->anchor!=q || g->parent!=parent ||
-         (target!=-1 && g->tgid!=target)) {release(&q->lock);continue;}
+         (target>0 && g->tgid!=target) || (pgid && g->pgid!=pgid)) {release(&q->lock);continue;}
       havekids=1;
       int exited=g->zombie,stopped=linux_status && (options&2) && g->stop_pending;
       int continued=linux_status && (options&8) && g->continued_pending;
@@ -1378,8 +1382,8 @@ wait_common(uint64 addr,int target,int options,int linux_status)
 int kwait(uint64 addr) {return wait_common(addr,-1,0,0);}
 int linux_wait4(int pid,uint64 addr,int options)
 {
-  if(pid!=-1 && pid<=0)return -38;
   if(options&~(1|2|8))return -22;
+  if(pid==(-2147483647-1))return -3; // Negating the minimum signed pid_t is undefined.
   return wait_common(addr,pid,options,1);
 }
 void

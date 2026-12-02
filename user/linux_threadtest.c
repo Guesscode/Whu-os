@@ -1117,7 +1117,7 @@ static void stack_limit_tests(void)
   // The blocked thread and mapped user stacks retire with the real group exit.
 }
 // Read pgrp and session from the Linux /proc/PID/stat record for that process.
-static void group_ids(long process, long pgrp, long session)
+static char group_ids(long process, long pgrp, long session)
 {
   char path[48]="/proc/", text[512];
   decimal(path+6,process);
@@ -1142,6 +1142,7 @@ static void group_ids(long process, long pgrp, long session)
     if(field==5) CHECK(value==pgrp);
     if(field==6) CHECK(value==session);
   }
+  return right[2];
 }
 
 static long set_group(long process,long pgrp)
@@ -1243,6 +1244,36 @@ static long pgid_fork(struct pgid_pipes *io,long parent,long anchor)
   return child;
 }
 
+// Move the waiter after it sleeps. Its child stays in the original PGID.
+static void wait_pgid_snapshot(void)
+{
+  long group=call(155,0,0,0,0,0,0),session=call(156,0,0,0,0,0,0);
+  int ready[2],gate[2];
+  CHECK(call(59,(word)ready,0,0,0,0,0)==0 && call(59,(word)gate,0,0,0,0,0)==0);
+  long waiter=call(220,17,0,0,0,0,0);
+  CHECK(waiter>=0);
+  if(!waiter){
+    long child=call(220,17,0,0,0,0,0);
+    CHECK(child>=0);
+    if(!child){receive(gate[0]);finish(23);}
+    sendword(ready[1],child);
+    int status=-1;
+    CHECK(call(260,0,(word)&status,0,0,0,0)==child && status==(23<<8));
+    finish(0);
+  }
+  long grandchild=receive(ready[0]);
+  int tries;
+  for(tries=0;tries<100;tries++){
+    if(group_ids(waiter,group,session)=='S')break;
+    pause_briefly();
+  }
+  CHECK(tries<100 && set_group(waiter,0)==0);
+  CHECK(call(260,grandchild,0,1,0,0,0)==-10);
+  sendword(gate[1],1);
+  wait_child(waiter);
+  closefd(ready[0]);closefd(ready[1]);closefd(gate[0]);closefd(gate[1]);
+}
+
 static void pgid_tests(void)
 {
   phase="pgid";
@@ -1271,17 +1302,26 @@ static void pgid_tests(void)
   int status=-1;
   CHECK(call(260,other,(word)&status,1,0,0,0)==0);
   CHECK(call(129,-anchor,0,0,0,0,0)==-38);
-  CHECK(call(260,-anchor,(word)&status,1,0,0,0)==-38);
+  CHECK(call(260,-anchor,(word)&status,1,0,0,0)==0);
+  CHECK(call(260,0,(word)&status,1,0,0,0)==0);
+  CHECK(call(260,-0x70000000,0,1,0,0,0)==-10);
+  CHECK(call(260,-2147483648L,0,0,0,0,0)==-3);
+  CHECK(call(260,-2147483648L,0,-1,0,0,0)==-22);
   CHECK(call(129,other,19,0,0,0,0)==0);
-  CHECK(signal_wait(other,2)==((19<<8)|0x7f));
-  CHECK(call(129,other,18,0,0,0,0)==0 && signal_wait(other,8)==0xffff);
+  CHECK(call(260,-anchor,(word)&status,2,0,0,0)==other && status==((19<<8)|0x7f));
+  CHECK(call(129,other,18,0,0,0,0)==0);
+  CHECK(call(260,-anchor,(word)&status,8,0,0,0)==other && status==0xffff);
   sendword(b.request[1],2);CHECK(receive(b.reply[0])==3);
   sendword(a.request[1],2);CHECK(receive(a.reply[0])==3);
   CHECK(set_group(anchor,parent)==-1); // our child has created a different session
   group_ids(anchor,anchor,anchor);
   closefd(a.reply[0]);closefd(b.reply[0]);
-  sendword(a.request[1],3);closefd(a.request[1]);wait_child(anchor);
-  sendword(b.request[1],3);closefd(b.request[1]);wait_child(other);
+  sendword(a.request[1],3);closefd(a.request[1]);
+  CHECK(call(260,-anchor,(word)&status,0,0,0,0)==anchor && status==0);
+  sendword(b.request[1],3);closefd(b.request[1]);
+  CHECK(call(260,0,(word)&status,0,0,0,0)==other && status==0);
+  wait_pgid_snapshot();
+  print("linux_threadtest: wait4 PGID selection/status/snapshot PASS\n");
   CHECK(call(260,-1,(word)&status,1,0,0,0)==-10);
 }
 
