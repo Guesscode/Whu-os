@@ -85,6 +85,8 @@ static void disk_irq(void *context) {(void)context;virtio_disk_intr();}
 // first page, used begins on the second. Modern MMIO/PCI accept this layout too.
 static char disk_queue[2*PGSIZE] __attribute__((aligned(PGSIZE)));
 static uchar disk_bounce[PGSIZE] __attribute__((aligned(PGSIZE)));
+#define DISK_WRITE_BATCH_BYTES (64U * 1024)
+static uchar disk_write_bounce[DISK_WRITE_BATCH_BYTES] __attribute__((aligned(PGSIZE)));
 _Static_assert(NUM && !(NUM&(NUM-1)), "virtqueue size must be a power of two");
 _Static_assert(NUM >= 3, "virtqueue must hold a data descriptor chain");
 _Static_assert(NUM*sizeof(struct virtq_desc)+sizeof(struct virtq_avail)<=PGSIZE &&
@@ -306,6 +308,165 @@ disk_readonly(uint minor)
   return rc;
 }
 
+// The writeback window and its DMA buffer are protected by disk.io_lock.
+// Blocks are indexed relative to p3, independently of the MBR alignment.
+#define WRITEBACK_SLOTS 64U
+#define WRITEBACK_SECTORS (PGSIZE / DISK_SECTOR_SIZE)
+_Static_assert(WRITEBACK_SECTORS == 8, "p3 dirty mask represents one 4 KiB block");
+
+struct writeback_page {
+  uint64 block;
+  uchar data[PGSIZE];
+  uchar mask;
+};
+_Static_assert(__builtin_offsetof(struct writeback_page, data) % sizeof(uint64) == 0,
+               "p3 writeback data must support aligned word copies");
+
+static struct {
+  int enabled;
+  uint used;
+  uchar order[WRITEBACK_SLOTS];
+  struct writeback_page pages[WRITEBACK_SLOTS];
+} writeback;
+
+static uint
+writeback_position(uint64 block)
+{
+  uint lo = 0, hi = writeback.used;
+  while (lo < hi) {
+    uint mid = (lo + hi) / 2;
+    if (writeback.pages[writeback.order[mid]].block < block)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return lo;
+}
+
+static struct writeback_page *
+writeback_lookup(uint64 block, uint position)
+{
+  if (position == writeback.used)
+    return 0;
+  struct writeback_page *page = &writeback.pages[writeback.order[position]];
+  return page->block == block ? page : 0;
+}
+
+static int
+writeback_drain(void)
+{
+  if (!writeback.used)
+    return 0;
+
+  uint64 p3 = disk.slice[DISK_EXT4].start / DISK_SECTOR_SIZE;
+  uint64 first = 0;
+  uint bytes = 0;
+  for (uint i = 0; i < writeback.used; ++i) {
+    const struct writeback_page *page = &writeback.pages[writeback.order[i]];
+    for (uint j = 0; j < WRITEBACK_SECTORS; ++j) {
+      if (!(page->mask & (1U << j)))
+        continue;
+      uint64 sector = p3 + page->block * WRITEBACK_SECTORS + j;
+      if (bytes && (sector != first + bytes / DISK_SECTOR_SIZE ||
+                    bytes == sizeof(disk_write_bounce))) {
+        int rc = disk_request(first, disk_write_bounce, bytes, 1);
+        if (rc)
+          return rc;
+        bytes = 0;
+      }
+      if (!bytes)
+        first = sector;
+      memmove(disk_write_bounce + bytes, page->data + j * DISK_SECTOR_SIZE,
+              DISK_SECTOR_SIZE);
+      bytes += DISK_SECTOR_SIZE;
+    }
+  }
+  // A failed DMA may have changed a prefix. Keep every source sector until
+  // the whole window succeeds, so the next drain can replay it idempotently.
+  int rc = disk_request(first, disk_write_bounce, bytes, 1);
+  if (!rc)
+    writeback.used = 0;
+  return rc;
+}
+
+static int
+writeback_record(uint64 offset, const uchar *data, uint length)
+{
+  uint64 first = offset / PGSIZE, last = (offset + length - 1) / PGSIZE;
+  uint needed = 0;
+  for (uint64 block = first; block <= last; ++block)
+    needed += writeback_lookup(block, writeback_position(block)) == 0;
+  if (needed > WRITEBACK_SLOTS - writeback.used) {
+    int rc = writeback_drain();
+    if (rc)
+      return rc;
+  }
+
+  // Reserve space for this complete adapter request before changing its
+  // logical bytes. A failed pressure drain leaves the new request untouched.
+  while (length) {
+    uint64 block = offset / PGSIZE;
+    uint inside = offset % PGSIZE;
+    uint copied = PGSIZE - inside;
+    if (copied > length)
+      copied = length;
+
+    uint pos = writeback_position(block);
+    struct writeback_page *page = writeback_lookup(block, pos);
+    if (!page) {
+      memmove(writeback.order + pos + 1, writeback.order + pos,
+              writeback.used - pos);
+      writeback.order[pos] = writeback.used;
+      page = &writeback.pages[writeback.used++];
+      page->block = block;
+      page->mask = 0;
+    }
+
+    memmove(page->data + inside, data, copied);
+    uint mask = (1U << (copied / DISK_SECTOR_SIZE)) - 1;
+    page->mask |= mask << (inside / DISK_SECTOR_SIZE);
+    data += copied;
+    offset += copied;
+    length -= copied;
+  }
+  return 0;
+}
+
+static int
+disk_read_sectors(uint64 sector, uchar *data, uint length)
+{
+  if (!writeback.used)
+    return disk_request(sector, data, length, 0);
+
+  uint64 p3 = disk.slice[DISK_EXT4].start / DISK_SECTOR_SIZE;
+  uint64 sectors = disk.slice[DISK_EXT4].size / DISK_SECTOR_SIZE;
+  uint count = length / DISK_SECTOR_SIZE;
+  if (sector < p3 || sector - p3 >= sectors || count > sectors - (sector - p3))
+    return disk_request(sector, data, length, 0);
+
+  const uchar *overlays[WRITEBACK_SECTORS] = {0};
+  uint hits = 0;
+  for (uint i = 0; i < count; ++i) {
+    uint64 relative = sector - p3 + i;
+    uint64 block = relative / WRITEBACK_SECTORS;
+    uint index = relative % WRITEBACK_SECTORS;
+    struct writeback_page *page = writeback_lookup(block, writeback_position(block));
+    if (page && (page->mask & (1U << index))) {
+      overlays[i] = page->data + index * DISK_SECTOR_SIZE;
+      ++hits;
+    }
+  }
+  if (hits != count) {
+    int rc = disk_request(sector, data, length, 0);
+    if (rc)
+      return rc;
+  }
+  for (uint i = 0; i < count; ++i)
+    if (overlays[i])
+      memmove(data + i * DISK_SECTOR_SIZE, overlays[i], DISK_SECTOR_SIZE);
+  return 0;
+}
+
 // io_lock is held throughout the operation, including read-modify-write.
 static int
 disk_bytes(uint minor, uint64 offset, void *data, uint length, int write)
@@ -317,6 +478,10 @@ disk_bytes(uint minor, uint64 offset, void *data, uint length, int write)
     return -22;
   if (!length) return 0;
   if (write && disk.transport.readonly) return -30;
+  if (write && minor == DISK_EXT4) {
+    rc = writeback_drain();
+    if (rc) return rc;
+  }
   offset += disk.slice[minor].start;
   uchar *bytes = data;
   while (length) {
@@ -333,7 +498,7 @@ disk_bytes(uint minor, uint64 offset, void *data, uint length, int write)
     }
     uint64 sector = offset / DISK_SECTOR_SIZE;
     if (!write || inside || n != transfer) {
-      rc = disk_request(sector, disk_bounce, transfer, 0);
+      rc = disk_read_sectors(sector, disk_bounce, transfer);
       if (rc) return rc;
     }
     if (write) {
@@ -366,6 +531,33 @@ disk_write(uint minor, uint64 offset, const void *data, uint length)
   return rc;
 }
 
+// Called after lwext4 writes the dirty superblock, before the mount is visible.
+void
+disk_enable_writeback(uint minor)
+{
+  acquiresleep(&disk.io_lock);
+  if (minor == DISK_EXT4 && (disk.claimed & (1U << minor)) &&
+      !disk.transport.readonly && !writeback.enabled && disk_flush_request() == 0)
+    writeback.enabled = 1;
+  releasesleep(&disk.io_lock);
+}
+
+int
+disk_buffered_write(uint minor, uint64 offset, const void *data, uint length)
+{
+  acquiresleep(&disk.io_lock);
+  int rc;
+  if (minor == DISK_EXT4 && writeback.enabled && data &&
+      length && length <= PGSIZE && offset >= PGSIZE &&
+      !(offset % DISK_SECTOR_SIZE) && !(length % DISK_SECTOR_SIZE) &&
+      offset <= disk.slice[minor].size && length <= disk.slice[minor].size - offset)
+    rc = writeback_record(offset, data, length);
+  else
+    rc = disk_bytes(minor, offset, (void *)data, length, 1);
+  releasesleep(&disk.io_lock);
+  return rc;
+}
+
 int disk_claim(uint minor)
 {
   acquiresleep(&disk.io_lock);
@@ -379,6 +571,8 @@ void disk_release(uint minor)
 {
   acquiresleep(&disk.io_lock);
   if(minor!=DISK_EXT4 || !(disk.claimed&(1U<<minor)))panic("disk lease");
+  if (writeback.used) panic("release dirty p3 writeback");
+  writeback.enabled = 0;
   disk.claimed&=~(1U<<minor);
   releasesleep(&disk.io_lock);
 }
@@ -396,6 +590,7 @@ disk_flush(uint minor)
 {
   acquiresleep(&disk.io_lock);
   int rc = slice_valid(minor);
+  if (!rc && minor == DISK_EXT4) rc = writeback_drain();
   if (!rc) rc = disk_flush_request();
   releasesleep(&disk.io_lock);
   return rc;

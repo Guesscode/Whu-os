@@ -7,6 +7,8 @@
 struct whu_lwext4_disk_bridge {
   uint minor;
   uint64 capacity_bytes;
+  // Optional submission for a buffered write, protected by the volume lock.
+  int (*buffered_write)(uint minor, uint64 offset, const void *data, uint length);
   struct whu_lwext4_sector_ops sector_ops;
 };
 

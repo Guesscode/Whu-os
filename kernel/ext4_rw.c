@@ -503,10 +503,16 @@ long ext4_rw_write_at(struct file *f,uint64 pos,const void *buffer,uint n,int ap
   if(!f->rw_handle||!f->rw_handle->file)return -21;
   lock(0);
   uint64 size;
-  if(n && size_frozen(f->rw_handle->file,&size) &&
-     (append || pos>size || n>size-pos)){unlock(0);return -16;}
+  int frozen_size = n && size_frozen(f->rw_handle->file, &size);
+  if (frozen_size && (append || pos > size || n > size - pos)) {
+    unlock(0);
+    return -16;
+  }
+  if (!append && !frozen_size)
+    rw.volume.disk_bridge.buffered_write = disk_buffered_write;
   long rc=append?whu_lwext4_append(f->rw_handle->file,buffer,n,start):
     whu_lwext4_write_at(f->rw_handle->file,pos,buffer,n);
+  rw.volume.disk_bridge.buffered_write = 0;
   if(rc>0)shared_bytes(whu_lwext4_open_object(f->rw_handle->file),
                        append?*start:pos,buffer,0,(uint)rc);
   // lwext4 may report zero progress as ENOSPC after a cache write failed.
@@ -648,7 +654,11 @@ int ext4_rw_mount(const char *source,const char *path,uint64 flags)
     rw.leased=1;rw.covered=covered;
     safestrcpy(rw.path,path,MAXPATH);safestrcpy(rw.source,device,MAXPATH);
     rc=whu_lwext4_volume_mount_disk(&rw.volume,minor,"aux-ext4","/rw/",&locks,0);
-    if(!rc)rw.active=1;
+    if (!rc) {
+      if (rw.volume.block_size == PGSIZE)
+        disk_enable_writeback(minor);
+      rw.active = 1;
+    }
     else if(rw.volume.state==WHU_LWEXT4_VOLUME_EMPTY){disk_release(minor);rw.leased=0;rw.covered=0;}
   }
   if(rc && !rw.leased && covered){begin_op();iput(covered);end_op();}

@@ -10,7 +10,7 @@ static int readonly_error;
 static uint seen_minor;
 static uint64_t seen_offset;
 static uint seen_length;
-static unsigned flush_count;
+static unsigned flush_count, buffered_count;
 static unsigned char disk_bytes[4096];
 
 int disk_capacity(uint minor, uint64 *bytes)
@@ -45,6 +45,12 @@ int disk_write(uint minor, uint64 offset, const void *data, uint length)
   return 0;
 }
 
+static int buffered_write(uint minor, uint64 offset, const void *data, uint length)
+{
+  ++buffered_count;
+  return disk_write(minor, offset, data, length);
+}
+
 int disk_flush(uint minor)
 {
   seen_minor = minor;
@@ -72,6 +78,13 @@ int main(void)
                   seen_length == sizeof(input) &&
                   memcmp(disk_bytes + 512, input, sizeof(input)) == 0,
                   "convert sector write to exact byte range");
+  failed |= check(buffered_count == 0, "default submission is synchronous");
+  bridge.buffered_write = buffered_write;
+  failed |= check(bridge.sector_ops.write(&bridge, 1, input, 2) == 0 &&
+                  buffered_count == 1 && seen_minor == 2 &&
+                  seen_offset == 512 && seen_length == sizeof(input),
+                  "scoped buffered write uses the same range");
+  bridge.buffered_write = 0;
   memset(output, 0, sizeof(output));
   failed |= check(bridge.sector_ops.read(&bridge, 1, output, 2) == 0 &&
                   seen_offset == 512 && seen_length == sizeof(output) &&
