@@ -159,6 +159,8 @@ int ext4_block_flush_buf(struct ext4_blockdev *bdev, struct ext4_buf *buf)
 			return r;
 		}
 
+		if (bc->deferred_inode_lba == buf->lba)
+			bc->deferred_inode_lba = 0;
 		ext4_bcache_remove_dirty_node(bc, buf);
 		ext4_bcache_clear_flag(buf, BC_DIRTY);
 		if (buf->end_write) {
@@ -306,12 +308,34 @@ int ext4_blocks_set_direct(struct ext4_blockdev *bdev, const void *buf,
 	return ext4_bdif_bwrite(bdev, buf, pba, pb_cnt * cnt);
 }
 
-int ext4_block_writebytes(struct ext4_blockdev *bdev, uint64_t off,
-			  const void *buf, uint32_t len)
+static int ext4_bdif_bwrite_partial(struct ext4_blockdev *bdev,
+                                     const uint8_t *data, uint64_t block,
+                                     uint32_t offset, uint32_t length,
+                                     bool zero_tail)
+{
+	if (bdev->bdif->bwrite_partial) {
+		ext4_bdif_lock(bdev);
+		int r = bdev->bdif->bwrite_partial(bdev, data, block, offset, length,
+						  zero_tail);
+		ext4_bdif_unlock(bdev);
+		return r;
+	}
+
+	uint8_t *scratch = bdev->bdif->ph_bbuf;
+	int r = ext4_bdif_bread(bdev, scratch, block, 1);
+	if (r != EOK)
+		return r;
+	memcpy(scratch + offset, data, length);
+	return ext4_bdif_bwrite(bdev, scratch, block, 1);
+}
+
+int ext4_block_write_filebytes(struct ext4_blockdev *bdev, uint64_t off,
+			      const void *buf, uint32_t len, bool zero_tail)
 {
 	uint64_t block_idx;
 	uint32_t blen;
 	uint32_t unalg;
+	uint32_t sector;
 	int r = EOK;
 
 	const uint8_t *p = (void *)buf;
@@ -324,22 +348,25 @@ int ext4_block_writebytes(struct ext4_blockdev *bdev, uint64_t off,
 	if (off + len > bdev->part_size)
 		return EINVAL; /*Ups. Out of range operation*/
 
-	block_idx = ((off + bdev->part_offset) / bdev->bdif->ph_bsize);
+	sector = bdev->bdif->ph_bsize;
+	block_idx = (off + bdev->part_offset) / sector;
 
-	/*OK lets deal with the first possible unaligned block*/
-	unalg = (off & (bdev->bdif->ph_bsize - 1));
+	unalg = off & (sector - 1);
+	/* Build at most one logical block, including the partial edges. */
+	if (len && (unalg || len % sector) && bdev->bdif->bwrite_partial &&
+	    (uint64_t)unalg + len <= (uint64_t)bdev->bdif->partial_write_blocks * sector &&
+	    bdev->lg_bsize && bdev->part_offset % bdev->lg_bsize == 0 &&
+	    len <= bdev->lg_bsize - off % bdev->lg_bsize)
+		return ext4_bdif_bwrite_partial(bdev, p, block_idx, unalg, len,
+					       zero_tail);
+
 	if (unalg) {
 
 		uint32_t wlen = (bdev->bdif->ph_bsize - unalg) > len
 				    ? len
 				    : (bdev->bdif->ph_bsize - unalg);
 
-		r = ext4_bdif_bread(bdev, bdev->bdif->ph_bbuf, block_idx, 1);
-		if (r != EOK)
-			return r;
-
-		memcpy(bdev->bdif->ph_bbuf + unalg, p, wlen);
-		r = ext4_bdif_bwrite(bdev, bdev->bdif->ph_bbuf, block_idx, 1);
+		r = ext4_bdif_bwrite_partial(bdev, p, block_idx, unalg, wlen, false);
 		if (r != EOK)
 			return r;
 
@@ -362,18 +389,16 @@ int ext4_block_writebytes(struct ext4_blockdev *bdev, uint64_t off,
 	}
 
 	/*Rest of the data*/
-	if (len) {
-		r = ext4_bdif_bread(bdev, bdev->bdif->ph_bbuf, block_idx, 1);
-		if (r != EOK)
-			return r;
-
-		memcpy(bdev->bdif->ph_bbuf, p, len);
-		r = ext4_bdif_bwrite(bdev, bdev->bdif->ph_bbuf, block_idx, 1);
-		if (r != EOK)
-			return r;
-	}
+	if (len)
+		return ext4_bdif_bwrite_partial(bdev, p, block_idx, 0, len, false);
 
 	return r;
+}
+
+int ext4_block_writebytes(struct ext4_blockdev *bdev, uint64_t off,
+			  const void *buf, uint32_t len)
+{
+	return ext4_block_write_filebytes(bdev, off, buf, len, false);
 }
 
 int ext4_block_readbytes(struct ext4_blockdev *bdev, uint64_t off, void *buf,

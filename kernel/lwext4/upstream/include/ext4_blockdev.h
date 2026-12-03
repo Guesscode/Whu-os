@@ -100,6 +100,14 @@ struct ext4_blockdev_iface {
 
 	/**@brief   User data pointer*/
 	void* p_user;
+
+	/* Max physical blocks supported by bwrite_partial (zero means one). */
+	uint32_t partial_write_blocks;
+
+	/* Optional partial write, with the same serialization as other I/O. */
+	int (*bwrite_partial)(struct ext4_blockdev *bdev, const void *buf,
+			      uint64_t blk_id, uint32_t offset, uint32_t len,
+			      bool zero_tail);
 };
 
 /**@brief   Definition of the simple block device.*/
@@ -232,6 +240,10 @@ int ext4_blocks_set_direct(struct ext4_blockdev *bdev, const void *buf,
  * @return  standard error code*/
 int ext4_block_writebytes(struct ext4_blockdev *bdev, uint64_t off,
 			  const void *buf, uint32_t len);
+
+/* zero_tail permits padding the final physical sector past the file's EOF. */
+int ext4_block_write_filebytes(struct ext4_blockdev *bdev, uint64_t off,
+			      const void *buf, uint32_t len, bool zero_tail);
 
 /**@brief   Read freom block device (by direct address).
  * @param   bdev block device descriptor

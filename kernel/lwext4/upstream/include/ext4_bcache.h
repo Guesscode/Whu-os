@@ -144,6 +144,9 @@ struct ext4_bcache {
 	/**@brief   A tree holding unreferenced bufs*/
 	RB_HEAD(ext4_buf_lru, ext4_buf) lru_root;
 
+	/* At most one inode-table block may remain dirty at writeback depth zero. */
+	uint64_t deferred_inode_lba;
+
 	/**@brief   A singly-linked list holding dirty buffers*/
 	SLIST_HEAD(ext4_buf_dirty, ext4_buf) dirty_list;
 };

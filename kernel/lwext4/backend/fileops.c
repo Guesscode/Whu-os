@@ -475,6 +475,7 @@ whu_lwext4_write_at(struct whu_lwext4_open *open_file, uint64_t offset,
                     const void *buffer, size_t length)
 {
   struct whu_lwext4_volume *volume;
+  struct ext4_inode inode;
   uint64_t saved_position, old_size;
   size_t written = 0;
   int error;
@@ -489,13 +490,19 @@ whu_lwext4_write_at(struct whu_lwext4_open *open_file, uint64_t offset,
   error = enter_volume(volume);
   if (error) return error;
   saved_position = open_file->file.fpos;
-  error = refresh_size(&open_file->file);
+  // Check the live inode size while holding the same lock as the write.
+  error = ext4_raw_inode_fill_file(&open_file->file, &inode);
+  if (error == EOK)
+    open_file->file.fsize = ext4_inode_get_size(&volume->blockdev.device.fs->sb, &inode);
   old_size = open_file->file.fsize;
   if (error == EOK && offset > old_size)
     error = write_zeroes(&open_file->file, old_size, offset);
   if (error == EOK) {
     open_file->file.fpos = offset;
-    error = ext4_fwrite(&open_file->file, buffer, length, &written);
+    if (offset <= old_size)
+      error = ext4_fwrite_defer_inode(&open_file->file, buffer, length, &written);
+    else
+      error = ext4_fwrite(&open_file->file, buffer, length, &written);
     if (error == EOK && !written) error = ENOSPC;
   }
   open_file->file.fpos = saved_position;

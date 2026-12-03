@@ -789,10 +789,22 @@ int ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
 	return __ext4_fs_get_inode_ref(fs, index, ref, true);
 }
 
-int ext4_fs_put_inode_ref(struct ext4_inode_ref *ref)
+int ext4_fs_put_inode_ref_after_write(struct ext4_inode_ref *ref,
+                                     bool defer_inode)
 {
-	/* Check if reference modified */
 	if (ref->dirty) {
+		struct ext4_buf *buf = ref->block.buf;
+		struct ext4_bcache *bc = buf->bc;
+		if (defer_inode && !bc->bdev->journal && !bc->bdev->cache_write_back &&
+		    buf->refctr == 1 && !ext4_bcache_test_flag(buf, BC_FLUSH) &&
+		    !ext4_bcache_test_flag(buf, BC_TMP) &&
+		    (bc->deferred_inode_lba == buf->lba ||
+		     (!bc->deferred_inode_lba && !ext4_bcache_test_flag(buf, BC_DIRTY)))) {
+			bc->deferred_inode_lba = buf->lba;
+		} else if (bc->deferred_inode_lba == buf->lba) {
+			/* A regular metadata mutation uses the normal release path. */
+			bc->deferred_inode_lba = 0;
+		}
 		/* Mark block dirty for writing changes to physical device */
 		ext4_fs_set_inode_checksum(ref);
 		ext4_trans_set_block_dirty(ref->block.buf);
@@ -800,6 +812,11 @@ int ext4_fs_put_inode_ref(struct ext4_inode_ref *ref)
 
 	/* Put back block, that contains i-node */
 	return ext4_block_set(ref->fs->bdev, &ref->block);
+}
+
+int ext4_fs_put_inode_ref(struct ext4_inode_ref *ref)
+{
+	return ext4_fs_put_inode_ref_after_write(ref, false);
 }
 
 void ext4_fs_inode_blocks_init(struct ext4_fs *fs,

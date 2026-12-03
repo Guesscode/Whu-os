@@ -170,6 +170,9 @@ void ext4_bcache_drop_buf(struct ext4_bcache *bc, struct ext4_buf *buf)
 
 	RB_REMOVE(ext4_buf_lba, &bc->lba_root, buf);
 
+	if (bc->deferred_inode_lba == buf->lba)
+		bc->deferred_inode_lba = 0;
+
 	/*Forcibly drop dirty buffer.*/
 	if (ext4_bcache_test_flag(buf, BC_DIRTY))
 		ext4_bcache_remove_dirty_node(bc, buf);
@@ -183,6 +186,9 @@ void ext4_bcache_invalidate_buf(struct ext4_bcache *bc,
 {
 	buf->end_write = NULL;
 	buf->end_write_arg = NULL;
+
+	if (bc->deferred_inode_lba == buf->lba)
+		bc->deferred_inode_lba = 0;
 
 	/* Clear both dirty and up-to-date flags. */
 	if (ext4_bcache_test_flag(buf, BC_DIRTY))
@@ -291,7 +297,8 @@ int ext4_bcache_free(struct ext4_bcache *bc, struct ext4_block *b)
 		/* This buffer is ready to be flushed. */
 		if (ext4_bcache_test_flag(buf, BC_DIRTY) &&
 		    ext4_bcache_test_flag(buf, BC_UPTODATE)) {
-			if (bc->bdev->cache_write_back &&
+			if ((bc->bdev->cache_write_back ||
+			     bc->deferred_inode_lba == buf->lba) &&
 			    !ext4_bcache_test_flag(buf, BC_FLUSH) &&
 			    !ext4_bcache_test_flag(buf, BC_TMP))
 				ext4_bcache_insert_dirty_node(bc, buf);

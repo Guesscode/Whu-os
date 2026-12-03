@@ -186,6 +186,10 @@ void ext4_fs_inode_blocks_init(struct ext4_fs *fs,
  */
 int ext4_fs_put_inode_ref(struct ext4_inode_ref *ref);
 
+/* Release a successful data write's inode, optionally retaining it dirty. */
+int ext4_fs_put_inode_ref_after_write(struct ext4_inode_ref *ref,
+                                    bool defer_inode);
+
 /**@brief Convert filetype to inode mode.
  * @param filetype File type
  * @return inode mode

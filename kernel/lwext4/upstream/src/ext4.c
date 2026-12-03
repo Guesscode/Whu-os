@@ -1828,7 +1828,8 @@ Finish:
 	return r;
 }
 
-int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
+static int ext4_fwrite_internal(ext4_file *file, const void *buf, size_t size,
+                                size_t *wcnt, bool defer_inode)
 {
 	uint32_t unalg;
 	uint32_t iblk_idx;
@@ -1875,6 +1876,10 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 	file->fsize = ext4_inode_get_size(sb, ref.inode);
 	block_size = ext4_sb_get_block_size(sb);
 
+	/* The volume lock protects the old EOF from concurrent changes. */
+	bool zero_tail = defer_inode && !fs->bdev->journal &&
+			 file->fpos <= file->fsize && size > file->fsize - file->fpos;
+
 	iblock_last = (uint32_t)((file->fpos + size) / block_size);
 	iblk_idx = (uint32_t)(file->fpos / block_size);
 	ifile_blocks = (uint32_t)((file->fsize + block_size - 1) / block_size);
@@ -1892,7 +1897,8 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 			goto Finish;
 
 		off = fblk * block_size + unalg;
-		r = ext4_block_writebytes(file->mp->fs.bdev, off, u8_buf, len);
+		r = ext4_block_write_filebytes(fs->bdev, off, u8_buf, len,
+					      zero_tail && len == size);
 		if (r != EOK)
 			goto Finish;
 
@@ -1988,7 +1994,7 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 		}
 
 		off = fblk * block_size;
-		r = ext4_block_writebytes(file->mp->fs.bdev, off, u8_buf, size);
+		r = ext4_block_write_filebytes(fs->bdev, off, u8_buf, size, zero_tail);
 		if (r != EOK)
 			goto Finish;
 
@@ -2006,7 +2012,7 @@ out_fsize:
 	}
 
 Finish:
-	r = ext4_fs_put_inode_ref(&ref);
+	r = ext4_fs_put_inode_ref_after_write(&ref, defer_inode && r == EOK);
 
 	if (r != EOK)
 		ext4_trans_abort(file->mp);
@@ -2015,6 +2021,17 @@ Finish:
 
 	EXT4_MP_UNLOCK(file->mp);
 	return r;
+}
+
+int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
+{
+	return ext4_fwrite_internal(file, buf, size, wcnt, false);
+}
+
+int ext4_fwrite_defer_inode(ext4_file *file, const void *buf, size_t size,
+                           size_t *wcnt)
+{
+	return ext4_fwrite_internal(file, buf, size, wcnt, true);
 }
 
 int ext4_fseek(ext4_file *file, int64_t offset, uint32_t origin)

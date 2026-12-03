@@ -22,7 +22,9 @@ struct whu_lwext4_sector_ops {
 struct whu_lwext4_blockdev {
   struct ext4_blockdev device;
   struct ext4_blockdev_iface iface;
-  uint8_t physical_buffer[WHU_LWEXT4_SECTOR_SIZE];
+  uint8_t physical_buffer[WHU_LWEXT4_RETRY_BYTES];
+  uint8_t rmw_data[WHU_LWEXT4_SECTOR_SIZE];
+  uint64_t rmw_sector;
   const struct whu_lwext4_sector_ops *ops;
   void *context;
   uint64_t sector_count;
