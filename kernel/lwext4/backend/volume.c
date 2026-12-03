@@ -55,6 +55,7 @@ static int cleanup_failed_mount(struct whu_lwext4_volume *volume,
 {
   int cleanup_error;
   if (volume->state == WHU_LWEXT4_VOLUME_MOUNTED) {
+    volume->state = WHU_LWEXT4_VOLUME_UNMOUNTING;
     cleanup_error = ext4_umount(volume->mount_path);
     if (cleanup_error != EOK)
       return whu_lwext4_to_linux_errno(cleanup_error);
@@ -219,6 +220,14 @@ whu_lwext4_volume_unmount(struct whu_lwext4_volume *volume)
     volume->sleep_locks->unlock(volume->lock_context);
     return whu_lwext4_to_linux_errno(error);
   }
+  if (volume->state == WHU_LWEXT4_VOLUME_UNMOUNTING) {
+    error = whu_lwext4_blockdev_retry_pending(&volume->blockdev);
+    if (error) {
+      volume->sleep_locks->unlock(volume->lock_context);
+      return whu_lwext4_to_linux_errno(error);
+    }
+    goto unmount;
+  }
   if (volume->state != WHU_LWEXT4_VOLUME_MOUNTED) {
     volume->sleep_locks->unlock(volume->lock_context);
     return -22;
@@ -237,6 +246,10 @@ whu_lwext4_volume_unmount(struct whu_lwext4_volume *volume)
     volume->sleep_locks->unlock(volume->lock_context);
     return error;
   }
+  // The clean superblock may reach media even when the write reports EIO.
+  // Keep the volume closed to new operations and let unmount retry the write.
+  volume->state = WHU_LWEXT4_VOLUME_UNMOUNTING;
+unmount:
   error = ext4_umount(volume->mount_path);
   if (error) {
     volume->sleep_locks->unlock(volume->lock_context);

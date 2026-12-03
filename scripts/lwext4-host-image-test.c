@@ -28,7 +28,7 @@
 struct disk_context {
   int fd;
   uint64_t bytes;
-  int fail_next_write;
+  unsigned fail_writes;
   int fail_next_flush;
   unsigned writes;
   unsigned flushes;
@@ -166,8 +166,8 @@ static int disk_sector_write(void *context, uint64_t sector, const void *buffer,
   size_t bytes = (size_t)count * 512;
   ssize_t put;
   disk->writes++;
-  if (disk->fail_next_write) {
-    disk->fail_next_write = 0;
+  if (disk->fail_writes) {
+    disk->fail_writes--;
     return -1;
   }
   if (sector > UINT64_MAX / 512) return -1;
@@ -1323,10 +1323,10 @@ static int workload(struct whu_lwext4_volume *volume)
   error = whu_lwext4_open(volume, "/whu/device-write-fault",
                           O_CREAT | O_RDWR, &reserved_probe);
   if (error) { fprintf(stderr, "open device-write fault file: %d\n", error); return EIO; }
-  kernel_disk->fail_next_write = 1;
+  kernel_disk->fail_writes = 1;
   injected_write_result = whu_lwext4_write_at(reserved_probe, 0,
                                                "block-write", 11);
-  if (kernel_disk->fail_next_write ||
+  if (kernel_disk->fail_writes ||
       injected_write_result > 11 ||
       (injected_write_result < 0 && injected_write_result != -5)) {
     fprintf(stderr, "device write fault not reached/mapped: result=%lld\n",
@@ -1638,7 +1638,7 @@ int main(int argc, char **argv)
   disk.fd = open(image_path, O_RDWR);
   if (disk.fd < 0 || fstat(disk.fd, &st) != 0) return 2;
   disk.bytes = (uint64_t)st.st_size;
-  disk.fail_next_write = 0;
+  disk.fail_writes = 0;
   disk.fail_next_flush = 0;
   disk.writes = 0;
   disk.flushes = 0;
@@ -1692,6 +1692,17 @@ int main(int argc, char **argv)
         check(whu_lwext4_open_put(busy_open) == 0,
               "live open handle released");
       }
+      check(whu_lwext4_volume_sync(&volume) == 0,
+            "flush dirty blocks before unmount fault check");
+      disk.fail_writes = 3;
+      check(whu_lwext4_volume_unmount(&volume) == -EIO &&
+                volume.state == WHU_LWEXT4_VOLUME_UNMOUNTING,
+            "failed unmount keeps the volume closed to file operations");
+      check(whu_lwext4_volume_sync(&volume) == -EINVAL,
+            "data sync rejects a volume during unmount");
+      check(whu_lwext4_volume_unmount(&volume) == -EIO &&
+                volume.state == WHU_LWEXT4_VOLUME_UNMOUNTING,
+            "pending write failure leaves unmount retryable");
       fail_next_unregister = 1;
       error = whu_lwext4_volume_unmount(&volume);
       check(error == -EIO &&
