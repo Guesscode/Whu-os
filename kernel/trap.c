@@ -101,7 +101,9 @@ usertrap(void)
     kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2 || proc_sched_preempt())
+  if (which_dev == 2)
+    proc_sched_timer_yield();
+  else if (proc_sched_preempt())
     yield();
 
   prepare_return();
@@ -179,7 +181,9 @@ kerneltrap()
   }
 
   // give up the CPU if this is a timer interrupt.
-  if ((which_dev == 2 && myproc() != 0) || proc_sched_preempt())
+  if (which_dev == 2 && myproc() != 0)
+    proc_sched_timer_yield();
+  else if (proc_sched_preempt())
     yield();
 
   // the yield() may have caused some traps to occur,

@@ -10,6 +10,8 @@
 
 #define KTIME_MAX_NS 0x7fffffffffffffffUL
 
+enum { ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF };
+
 struct itimer_timeval { long sec, usec; };
 struct itimerval64 {
   struct itimer_timeval interval, value;
@@ -61,11 +63,19 @@ disarm_locked(struct task_group *g)
   publish_deadline_locked();
 }
 
-void
-linux_itimer_cancel_locked(struct task_group *g)
+static void
+cancel_real_locked(struct task_group *g)
 {
   disarm_locked(g);
   g->alarm_deadline = g->alarm_interval = 0;
+}
+
+void
+linux_itimer_cancel_locked(struct task_group *g)
+{
+  cancel_real_locked(g);
+  memset(g->cpu_itimer, 0, sizeof(g->cpu_itimer));
+  __atomic_store_n(&g->cpu_itimer_active, 0, __ATOMIC_RELEASE);
 }
 
 // Preserve the phase, skipping periods that elapsed while SIGALRM was pending.
@@ -91,8 +101,42 @@ linux_itimer_clock_tick(uint64 now)
   while (alarms && alarms->alarm_deadline <= now) {
     struct task_group *g = alarms;
     disarm_locked(g);
-    wake |= proc_group_alarm_locked(g);
+    wake |= proc_group_timer_locked(g, LINUX_SIGALRM);
   }
+  proc_signal_unlock();
+  if (wake) proc_group_kick();
+}
+
+static void
+publish_cpu_timers_locked(struct task_group *g)
+{
+  uint active = (g->cpu_itimer[0].remaining != 0) |
+                ((g->cpu_itimer[1].remaining != 0) << 1);
+  __atomic_store_n(&g->cpu_itimer_active, active, __ATOMIC_RELEASE);
+}
+
+void
+linux_itimer_cpu_tick(struct task_group *g, int user, uint64 elapsed)
+{
+  unsigned int eligible = user ? 3 : 2;
+  if (!(__atomic_load_n(&g->cpu_itimer_active, __ATOMIC_ACQUIRE) & eligible))
+    return;
+
+  int wake = 0;
+  proc_signal_lock();
+  for (int index = user ? 0 : 1; index < 2; index++) {
+    struct linux_cpu_itimer *timer = &g->cpu_itimer[index];
+    if (!timer->remaining) continue;
+    if (elapsed < timer->remaining) {
+      timer->remaining -= elapsed;
+      continue;
+    }
+    // Standard signals coalesce; skip completed periods while preserving phase.
+    uint64 late = elapsed - timer->remaining;
+    timer->remaining = timer->interval ? timer->interval - late % timer->interval : 0;
+    wake |= proc_group_timer_locked(g, index == 0 ? LINUX_SIGVTALRM : LINUX_SIGPROF);
+  }
+  publish_cpu_timers_locked(g);
   proc_signal_unlock();
   if (wake) proc_group_kick();
 }
@@ -120,6 +164,54 @@ timeval_from_ticks(uint64 ticks)
   return (struct itimer_timeval){ns / 1000000000UL, ns % 1000000000UL / 1000};
 }
 
+static struct itimerval64
+snapshot_real_locked(struct task_group *g, uint64 now)
+{
+  struct itimerval64 value = { .interval = timeval_from_ticks(g->alarm_interval) };
+  if (g->alarm_armed) {
+    if (g->alarm_deadline > now)
+      value.value = timeval_from_ticks(g->alarm_deadline - now);
+    if (!value.value.sec && !value.value.usec) value.value.usec = 1;
+  }
+  return value;
+}
+
+static struct itimerval64
+snapshot_cpu_locked(struct task_group *g, int which)
+{
+  struct linux_cpu_itimer *timer = &g->cpu_itimer[which - ITIMER_VIRTUAL];
+  return (struct itimerval64) {
+    .interval = timeval_from_ticks(timer->interval),
+    .value = timeval_from_ticks(timer->remaining),
+  };
+}
+
+static int
+copy_value(struct proc *p, uint64 addr, struct itimerval64 *value)
+{
+  if (addr >= TF_BANK_BASE || sizeof(*value) > TF_BANK_BASE - addr ||
+      copyout(p->mm->root, p->mm->sz, addr, (char *)value, sizeof(*value)))
+    return -14;
+  return 0;
+}
+
+uint64
+sys_linux_getitimer(void)
+{
+  int which;
+  uint64 addr;
+  argint(0, &which);
+  argaddr(1, &addr);
+  if (which < ITIMER_REAL || which > ITIMER_PROF) return -22;
+
+  struct proc *p = myproc();
+  proc_signal_lock();
+  struct itimerval64 value = which == ITIMER_REAL ? snapshot_real_locked(p->group, r_time()) :
+                                                    snapshot_cpu_locked(p->group, which);
+  proc_signal_unlock();
+  return copy_value(p, addr, &value);
+}
+
 uint64
 sys_linux_setitimer(void)
 {
@@ -128,7 +220,7 @@ sys_linux_setitimer(void)
   argint(0, &which);
   argaddr(1, &addr);
   argaddr(2, &oldaddr);
-  if (which) return which == 1 || which == 2 ? -95 : -22;
+  if (which < ITIMER_REAL || which > ITIMER_PROF) return -22;
   struct proc *p = myproc();
   struct itimerval64 value = {0}, old;
   if (addr && (addr >= TF_BANK_BASE || sizeof(value) > TF_BANK_BASE - addr ||
@@ -136,7 +228,7 @@ sys_linux_setitimer(void)
     return -14;
   if (!valid_time(value.value) || !valid_time(value.interval)) return -22;
   uint64 delay = duration_ticks(value.value);
-  uint64 interval = delay ? duration_ticks(value.interval) : 0;
+  uint64 interval = duration_ticks(value.interval);
 
   proc_signal_lock();
   struct task_group *g = p->group;
@@ -144,15 +236,18 @@ sys_linux_setitimer(void)
     proc_signal_unlock();
     return -4;
   }
-  uint64 now = r_time();
-  old.interval = timeval_from_ticks(g->alarm_interval);
-  old.value = (struct itimer_timeval){0, 0};
-  if (g->alarm_armed) {
-    if (g->alarm_deadline > now)
-      old.value = timeval_from_ticks(g->alarm_deadline - now);
-    if (!old.value.sec && !old.value.usec) old.value.usec = 1;
+  if (which != ITIMER_REAL) {
+    old = snapshot_cpu_locked(g, which);
+    uint64 tick = clock_tick_interval(), limit = clock_ns_to_ticks(KTIME_MAX_NS);
+    if (delay) delay += tick < limit - delay ? tick : limit - delay;
+    g->cpu_itimer[which - ITIMER_VIRTUAL] = (struct linux_cpu_itimer){delay, interval};
+    publish_cpu_timers_locked(g);
+    proc_signal_unlock();
+    return oldaddr ? copy_value(p, oldaddr, &old) : 0;
   }
-  linux_itimer_cancel_locked(g);
+  uint64 now = r_time();
+  old = snapshot_real_locked(g, now);
+  cancel_real_locked(g);
   if (delay) {
     uint64 limit = clock_ns_to_ticks(KTIME_MAX_NS);
     g->alarm_interval = interval;
@@ -164,8 +259,5 @@ sys_linux_setitimer(void)
   if (delay) boot_clock_rearm();
 
   // Like Linux, the change takes effect before copying the old value out.
-  if (oldaddr && (oldaddr >= TF_BANK_BASE || sizeof(old) > TF_BANK_BASE - oldaddr ||
-                  copyout(p->mm->root, p->mm->sz, oldaddr, (char *)&old, sizeof(old))))
-    return -14;
-  return 0;
+  return oldaddr ? copy_value(p, oldaddr, &old) : 0;
 }

@@ -5,7 +5,7 @@
 struct file;
 
 struct linux_process_info {
-  int pid, ppid, pgid, sid;
+  int pid, ppid, pgid, sid, tgid;
   uint num_threads;
   char state, name[16];
   uint64 user_ticks, system_ticks, child_user_ticks, child_system_ticks;
@@ -13,12 +13,18 @@ struct linux_process_info {
 };
 int linux_process_info(int, struct linux_process_info *);
 int linux_process_next(int);
+int linux_task_info(int tgid, int tid, struct linux_process_info *);
+int linux_task_snapshot(int tgid, int *tids);
+int linux_fd_snapshot(int tgid, uchar *published);
 void linux_load_tick(uint);
 uint linux_system_processes(uint64 loads[3]);
 uint linux_cached_pages(void);
 
 enum { PROC_ROOT=1, PROC_PID, PROC_STAT, PROC_MEMINFO, PROC_MOUNTS,
-       PROC_SELF, PROC_EXE, PROC_SYS, PROC_SYS_KERNEL, PROC_PID_MAX, PROC_STATUS };
+       PROC_SELF, PROC_EXE, PROC_SYS, PROC_SYS_KERNEL, PROC_PID_MAX, PROC_STATUS,
+       PROC_TASKS, PROC_TASK, PROC_TASK_STAT, PROC_TASK_COMM, PROC_COMM,
+       PROC_SCHED_RR_MS, PROC_SYS_FS, PROC_PIPE_MAX_SIZE, PROC_SHMMAX, PROC_SHMMNI, PROC_SHMALL,
+       PROC_FDS, PROC_MAPS };
 // Proc file contents are bounded per-open snapshots. SELF is a dynamic link;
 // EXE follows the current task's pinned object, never its displayed pathname.
 int linux_proc_lookup(const char*, int*, int*);
@@ -27,6 +33,7 @@ int linux_proc_exe_get(int, struct file**);
 int linux_proc_exe_copy(struct file*, int);
 int linux_proc_readlink(int, int, char*, uint);
 int linux_proc_open(struct file*, int, int);
+void linux_proc_close(struct file*);
 int linux_proc_read(struct file*, uint64, int);
 int linux_proc_getdents(struct file*, uint64, uint64);
 int linux_proc_stat(struct file*, uint64*, uint*, uint64*);

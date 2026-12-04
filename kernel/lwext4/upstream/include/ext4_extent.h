@@ -54,6 +54,12 @@ void ext4_extent_tree_init(struct ext4_inode_ref *inode_ref);
 int ext4_extent_get_blocks(struct ext4_inode_ref *inode_ref, ext4_lblk_t iblock,
 			   uint32_t max_blocks, ext4_fsblk_t *result, bool create,
 			   uint32_t *blocks_count);
+int ext4_extent_write_partial(struct ext4_inode_ref *inode, ext4_lblk_t block,
+                               ext4_fsblk_t *physical);
+int ext4_extent_data_span(struct ext4_inode_ref *inode, ext4_lblk_t first,
+                          uint32_t length, ext4_fsblk_t *block, uint32_t *span);
+int ext4_extent_reserve(struct ext4_inode_ref *inode_ref, ext4_lblk_t first,
+                        uint32_t blocks_count);
 
 
 /**@brief Release all data blocks starting from specified logical block.

@@ -4,11 +4,13 @@
 #include "types.h"
 
 #define LINUX_NSIG 64
-#define LINUX_INTERNAL_SIGNAL_MAX 33 // libc-directed 32/33; no realtime queue.
+#define LINUX_RT_SIGNAL_MIN 34 // 32/33 retain their directed libc semantics.
 #define LINUX_SIGKILL 9
 #define LINUX_SIGSEGV 11
 #define LINUX_SIGPIPE 13
 #define LINUX_SIGALRM 14
+#define LINUX_SIGVTALRM 26
+#define LINUX_SIGPROF 27
 #define LINUX_SIGCHLD 17
 #define LINUX_SIGCONT 18
 #define LINUX_SIGSTOP 19
@@ -43,11 +45,19 @@ struct linux_signal_info {
   uint64 address, utime, stime;
 };
 
-struct linux_sighand;
+struct linux_sigstack {
+  uint64 sp;
+  uint flags, padding;
+  uint64 size;
+};
 
-// 跨进程可访问的任务状态由 proc.lock 保护。普通信号合并，尚不提供实时队列。
+struct linux_sighand;
+struct linux_rt_pending;
+
+// Cross-task access to private pending signals takes p.lock.
 struct linux_signals {
   struct linux_sighand *sighand;
+  struct linux_rt_pending *rt_pending; // More than one instance of a realtime signal.
   struct linux_signal_info info[LINUX_NSIG];
   uint64 blocked, pending;
   int legacy32;
@@ -57,6 +67,7 @@ struct linux_signals {
   int syscall_active;
   uint64 saved_mask;
   int mask_active, restore_mask;
+  struct linux_sigstack altstack;
 };
 
 struct proc;
@@ -65,7 +76,7 @@ void linux_signal_init(void);
 uint64 linux_signal_page(void);
 int linux_signal_proc_init(struct proc *);
 void linux_signal_proc_destroy(struct proc *);
-void linux_signal_fork(struct proc *, struct proc *, int share_sighand);
+void linux_signal_fork(struct proc *, struct proc *, uint64 clone_flags);
 int linux_signal_exec_prepare(struct proc *, struct linux_sighand **);
 void linux_signal_exec_discard(struct linux_sighand *);
 void linux_signal_exec(struct proc *, int new_linux_abi, struct linux_sighand *);
@@ -80,6 +91,7 @@ int linux_signal_can_queue_locked(struct proc *, int);
 // wait_lock and representative p.lock held. Pending belongs to the group;
 // caller wakes all members after enqueue so any eligible task can consume it.
 int linux_signal_group_queue_locked(struct proc *, int, int, int, int);
+void linux_signal_discard_realtime(struct linux_rt_pending **, uint64);
 // 调用者持 wait_lock；返回是否应自动回收，实际回收由 proc 生命周期负责。
 int linux_signal_notify_parent(struct proc *, int, int);
 void linux_signal_force(struct proc *, int, int, uint64);
@@ -104,6 +116,7 @@ uint64 sys_linux_rt_sigpending(void);
 uint64 sys_linux_rt_sigsuspend(void);
 uint64 sys_linux_rt_sigtimedwait(void);
 uint64 sys_linux_rt_sigreturn(void);
+uint64 sys_linux_sigaltstack(void);
 uint64 sys_linux_kill(void);
 uint64 sys_linux_tkill(void);
 uint64 sys_linux_tgkill(void);

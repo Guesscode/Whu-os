@@ -8,6 +8,7 @@
 #include "file.h"
 #include "proc.h"
 #include "mm.h"
+#include "page.h"
 #include "defs.h"
 #include "syscall.h"
 #include "boot/boot.h"
@@ -17,6 +18,7 @@
 #define FUTEX_WAIT 0
 #define FUTEX_WAKE 1
 #define FUTEX_REQUEUE 3
+#define FUTEX_CMP_REQUEUE 4
 #define FUTEX_WAIT_BITSET 9
 #define FUTEX_WAKE_BITSET 10
 #define FUTEX_PRIVATE_FLAG 128U
@@ -26,7 +28,9 @@
 #define FUTEX_WAIT_PENDING 0x7fffffff
 
 struct futex_timespec { long sec, nsec; };
-enum futex_key_kind { FUTEX_PRIVATE_MM, FUTEX_SHARED_MM, FUTEX_SHARED_INODE };
+enum futex_key_kind {
+  FUTEX_PRIVATE_MM, FUTEX_SHARED_MM, FUTEX_SHARED_INODE, FUTEX_SHARED_PAGE
+};
 struct futex_key {
   void *owner;
   uint64 word;
@@ -42,6 +46,7 @@ struct futex_waiter {
   struct futex_key key;
   struct file *file_pin;
   struct mm_context *mm_pin;
+  void *page_pin;
   uint64 address, deadline;
   uint operation, expected, bitset;
   int queued, enrolled, result, timed, realtime;
@@ -72,7 +77,7 @@ static int address_error(uint64 address)
 
 // Published VMA/PTE changes use the PT lock. No returned user pointer may
 // escape that lock. Private WAKE needs only access_ok, not a resident PTE.
-// A WAIT pins the key's file outside PT while holding its short VM transaction;
+// A WAIT pins the key's backing outside PT while holding its VM transaction;
 // WAKE selects existing pinned entries before dropping PT and needs no pin.
 static int key_locked(struct mm_context *mm, uint64 address, int private,
                       int read_word, struct futex_key *key,
@@ -91,13 +96,20 @@ static int key_locked(struct mm_context *mm, uint64 address, int private,
   if (!pte || !(*pte & PTE_V) || !pte_is_leaf(*pte) ||
       !pte_is_user(*pte) || !(*pte & PTE_R) || (*pte & PTE_NONE))
     return -14;
-  *word = (uint32 *)(pa_to_kva(PTE2PA(*pte)) + address % PGSIZE);
+  uint64 page = pa_to_kva(PTE2PA(*pte));
+  uint64 offset = address % PGSIZE;
+  *word = (uint32 *)(page + offset);
   if (private) return 0;
   for (int i = 0; i < mm->vma.count; i++) {
     struct linux_vma *v = linux_vma_at(&mm->vma,i);
-    if(v->shm && address>=v->start && address<v->end)return -95; // SysV cross-mm futex keys are not opened yet.
-    if (!v->end || address < v->start || address >= v->end ||
-        !v->file || v->flags != LINUX_MAP_SHARED) continue;
+    if (address < v->start || address >= v->end) continue;
+    if (v->shm) {
+      // Shared anonymous mmap and SysV aliases retain the same backing page
+      // across fork, attachment addresses and VMA splits.
+      *key = (struct futex_key){(void *)page, offset, FUTEX_SHARED_PAGE};
+      break;
+    }
+    if (!v->file || v->flags != LINUX_MAP_SHARED) continue;
     if (v->file->type != FD_INODE) return -95;
     *key = (struct futex_key){v->file->ip,
                              v->offset + address - v->start,
@@ -114,6 +126,37 @@ static int key_locked(struct mm_context *mm, uint64 address, int private,
 static int same_key(struct futex_key a, struct futex_key b)
 {
   return a.kind == b.kind && a.owner == b.owner && a.word == b.word;
+}
+
+static void *pin_key(struct futex_key key, struct file *file)
+{
+  if (key.kind == FUTEX_SHARED_INODE) return filedup(file);
+  if (key.kind == FUTEX_SHARED_PAGE) page_get(key.owner);
+  else mm_get(key.owner);
+  return key.owner;
+}
+
+static void drop_pin(enum futex_key_kind kind, void *pin)
+{
+  if (!pin) return;
+  if (kind == FUTEX_SHARED_INODE) fileclose(pin);
+  else if (kind == FUTEX_SHARED_PAGE) kfree(pin);
+  else mm_put(pin);
+}
+
+static void set_waiter_pin(struct futex_waiter *waiter, void *pin)
+{
+  enum futex_key_kind kind = waiter->key.kind;
+  waiter->file_pin = kind == FUTEX_SHARED_INODE ? pin : 0;
+  waiter->page_pin = kind == FUTEX_SHARED_PAGE ? pin : 0;
+  waiter->mm_pin = kind == FUTEX_PRIVATE_MM || kind == FUTEX_SHARED_MM ? pin : 0;
+}
+
+static void *waiter_pin(struct futex_waiter *waiter)
+{
+  if (waiter->key.kind == FUTEX_SHARED_INODE) return waiter->file_pin;
+  if (waiter->key.kind == FUTEX_SHARED_PAGE) return waiter->page_pin;
+  return waiter->mm_pin;
 }
 
 static void unlink_waiter(struct futex_waiter *waiter)
@@ -141,12 +184,9 @@ void futex_wait_reset(struct proc *p)
   acquire(&futex_lock);
   unlink_waiter(waiter);
   release(&futex_lock);
-  struct file *file = waiter->file_pin;
-  struct mm_context *mm = waiter->mm_pin;
-  waiter->file_pin = 0;
-  waiter->mm_pin = 0;
-  if (file) fileclose(file);
-  if (mm) mm_put(mm);
+  void *pin = waiter_pin(waiter);
+  set_waiter_pin(waiter, 0);
+  drop_pin(waiter->key.kind, pin);
 }
 
 static int expired(struct futex_waiter *waiter, uint64 now,
@@ -263,8 +303,8 @@ static int futex_wake(struct mm_context *mm, uint64 address, int count,
   return woke;
 }
 
-// The caller holds its VM transaction, so the VMA owns the returned file
-// until target pins have been obtained outside the PT/futex locks.
+// The caller's VM transaction keeps the VMA's backing alive while target
+// pins are obtained outside the PT/futex locks.
 static int requeue_key(struct mm_context *mm, uint64 address, int private,
                        struct futex_key *key, struct file **file)
 {
@@ -282,8 +322,9 @@ static int requeue_key(struct mm_context *mm, uint64 address, int private,
   return error;
 }
 
-static int futex_requeue(struct mm_context *mm, uint64 source, uint64 target,
-                         int nr_wake, int nr_requeue, int private)
+static int futex_requeue_common(struct mm_context *mm, uint64 source, uint64 target,
+                                int nr_wake, int nr_requeue, int private,
+                                const uint32 *compare)
 {
   // Unlike WAKE, zero selects no waiter. Counts precede address validation;
   // a3 is an integer here, never a pointer to a timeout.
@@ -293,6 +334,11 @@ static int futex_requeue(struct mm_context *mm, uint64 source, uint64 target,
   mm_vm_lock(mm);
   int error = requeue_key(mm, source, private, &from, &source_file);
   if (!error) error = requeue_key(mm, target, private, &to, &target_file);
+  if (!error && compare && private) {
+    uint32 ignored;
+    if (copyin(mm->root, mm->sz, (char *)&ignored, source, sizeof(ignored)))
+      error = -14;
+  }
   if (error) {
     mm_vm_unlock(mm);
     return error;
@@ -304,27 +350,25 @@ static int futex_requeue(struct mm_context *mm, uint64 source, uint64 target,
   // waiter pointers, since another CPU may retire a node once unlocked.
   _Static_assert(NPROC * sizeof(void *) <= PGSIZE, "retired futex pins fit one page");
   void **retired = credits ? kalloc() : 0;
-  if (credits && !retired) {
-    mm_vm_unlock(mm);
-    return -12;
-  }
-  for (int i = 0; i < credits; i++) {
-    if (target_file) filedup(target_file);
-    else mm_get(mm);
-  }
+  void *target_pin = 0;
+  if (retired)
+    for (int i = 0; i < credits; i++) target_pin = pin_key(to, target_file);
   int retired_count = 0, woke = 0, moved = 0;
   struct futex_waiter *ready = 0;
   struct file *ignored_file;
-  uint32 *ignored_word;
+  uint32 *source_word, *ignored_word;
   struct futex_key actual_from, actual_to;
   acquire(&futex_lock);
   mm_pt_lock(mm);
-  error = key_locked(mm, source, private, 0, &actual_from,
-                     &ignored_file, &ignored_word);
+  error = key_locked(mm, source, private, compare != 0, &actual_from,
+                     &ignored_file, &source_word);
   if (!error) error = key_locked(mm, target, private, 0, &actual_to,
                                  &ignored_file, &ignored_word);
   if (!error && (!same_key(from, actual_from) || !same_key(to, actual_to)))
     panic("futex requeue VM key changed");
+  if (!error && compare && __atomic_load_n(source_word, __ATOMIC_ACQUIRE) != *compare)
+    error = -11;
+  if (!error && credits && !retired) error = -12;
   if (!error) {
     struct futex_waiter **link = &waiters;
     while (*link && (woke < nr_wake || moved < nr_requeue)) {
@@ -344,11 +388,9 @@ static int futex_requeue(struct mm_context *mm, uint64 source, uint64 target,
       }
       if (different) {
         if (!credits || retired_count == NPROC) panic("futex requeue pins");
-        retired[retired_count++] = from.kind == FUTEX_SHARED_INODE ?
-          (void *)waiter->file_pin : (void *)waiter->mm_pin;
-        waiter->file_pin = target_file;
-        waiter->mm_pin = target_file ? 0 : mm;
+        retired[retired_count++] = waiter_pin(waiter);
         waiter->key = to;
+        set_waiter_pin(waiter, target_pin);
         credits--;
       }
       // Original WAIT arguments, channel, mask and deadline survive migration,
@@ -361,16 +403,18 @@ static int futex_requeue(struct mm_context *mm, uint64 source, uint64 target,
   wake_selected(ready);
   release(&futex_lock);
   mm_vm_unlock(mm);
-  for (int i = 0; i < retired_count; i++) {
-    if (from.kind == FUTEX_SHARED_INODE) fileclose(retired[i]);
-    else mm_put(retired[i]);
-  }
-  if (retired) kfree(retired);
-  for (; credits > 0; credits--) {
-    if (target_file) fileclose(target_file);
-    else mm_put(mm);
+  if (retired) {
+    for (int i = 0; i < retired_count; i++) drop_pin(from.kind, retired[i]);
+    for (int i = 0; i < credits; i++) drop_pin(to.kind, target_pin);
+    kfree(retired);
   }
   return error ? error : woke + moved;
+}
+
+static int futex_requeue(struct mm_context *mm, uint64 source, uint64 target,
+                         int nr_wake, int nr_requeue, int private)
+{
+  return futex_requeue_common(mm, source, target, nr_wake, nr_requeue, private, 0);
 }
 
 int linux_futex_clear_tid(struct mm_context *mm, uint64 address)
@@ -541,8 +585,7 @@ static int enroll(struct proc *p, struct futex_waiter *waiter)
     mm_vm_unlock(mm);
     return error;
   }
-  if (file) waiter->file_pin = filedup(file);
-  else { mm_get(mm); waiter->mm_pin = mm; }
+  set_waiter_pin(waiter, pin_key(waiter->key, file));
 
   acquire(&futex_lock);
   mm_pt_lock(mm);
@@ -618,13 +661,19 @@ uint64 sys_linux_futex(void)
   uint command = operation & FUTEX_CMD_MASK;
   uint allowed = FUTEX_PRIVATE_FLAG;
   if (command == FUTEX_WAIT_BITSET) allowed |= FUTEX_CLOCK_REALTIME;
-  if (command == FUTEX_REQUEUE && (flags & FUTEX_CLOCK_REALTIME) &&
+  if ((command == FUTEX_REQUEUE || command == FUTEX_CMP_REQUEUE) &&
+      (flags & FUTEX_CLOCK_REALTIME) &&
       !(flags & ~(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME))) return -38;
   if (flags & ~allowed) return -22;
   int private = !!(flags & FUTEX_PRIVATE_FLAG);
   if (command == FUTEX_REQUEUE)
     return futex_requeue(p->mm, address, address2, (int)(uint)value,
                          (int)(uint)timeout, private);
+  if (command == FUTEX_CMP_REQUEUE) {
+    uint32 compare = (uint32)value3;
+    return futex_requeue_common(p->mm, address, address2, (int)(uint)value,
+                                (int)(uint)timeout, private, &compare);
+  }
   if (command == FUTEX_WAKE || command == FUTEX_WAKE_BITSET) {
     uint bitset = command == FUTEX_WAKE_BITSET ? (uint)value3 : FUTEX_BITSET_MATCH_ANY;
     if (!bitset) return -22;

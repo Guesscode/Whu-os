@@ -8,11 +8,13 @@
 #define LINUX_RESERVE_LIMIT (128ULL * 1024 * 1024)
 #define LINUX_MAP_SHARED 1
 #define LINUX_MAP_PRIVATE 2
+#define LINUX_MAP_SHARED_VALIDATE 3
 #define LINUX_MAP_FIXED 0x10
 #define LINUX_MAP_ANONYMOUS 0x20
 #define LINUX_MAP_DENYWRITE 0x800 // ignored by Linux; it grants no write denial
 #define LINUX_MAP_NORESERVE 0x4000 // Advisory; allocation still fails honestly on fault/OOM.
 #define LINUX_MAP_STACK 0x20000 // Linux advisory no-op; not automatic stack growth.
+#define LINUX_MAP_FIXED_NOREPLACE 0x100000
 struct file;
 struct linux_shm_attachment;
 struct ext4_rw_mapping;
@@ -24,7 +26,7 @@ struct linux_vma {
   uint64 start, end, offset;
   struct file *file;
   uint prot;
-  uint flags:31, discarded:1; // Anonymous demand-zero holes: DONTNEED or PROT_NONE reservation.
+  uint flags:29, fork_flags:2, discarded:1; // Anonymous demand-zero holes use discarded.
   struct linux_shm_attachment *shm; // Backing for shared anonymous mmap or SysV shmat.
   struct ext4_rw_mapping *rw_mapping; // Original PRIVATE source range pin.
 };
@@ -55,6 +57,7 @@ int linux_mmap_flush(struct proc *);
 // all address spaces. Caller pins the inode; no VM/PT/inode lock may be held.
 // Retains mappings and releases temporary cache pins on success and failure.
 int linux_mmap_sync_inode(struct inode *);
+int linux_mmap_sync_inode_range(struct inode *, uint64, uint64);
 // Exec holds the VM transaction and pauses user execution across both calls.
 // Prepare retains all mappings and may fail. Commit uses only existing native
 // blocks after irreversible peer termination/clear-TID; it cannot return errno.

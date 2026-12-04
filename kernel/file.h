@@ -3,13 +3,22 @@
 #include "fat16.h"
 #include "ext4_rw.h"
 struct linux_mount;
+struct task_group;
 
 struct file {
-  enum { FD_NONE, FD_PIPE, FD_INODE, FD_DEVICE, FD_EXT4, FD_PROC, FD_FAT, FD_EXT4_RW, FD_SOCKET } type;
+  enum { FD_NONE, FD_PIPE, FD_INODE, FD_DEVICE, FD_EXT4, FD_PROC, FD_FAT, FD_EXT4_RW,
+         FD_SOCKET, FD_EPOLL, FD_TIMERFD, FD_EVENTFD, FD_PIDFD } type;
   int ref; // reference count
+  uint64 generation; // current lifetime of the file table slot
+  struct linux_epoll *epoll;
   char readable;
   char writable;
+  char path_only; // Immutable after the file is published in a descriptor slot.
   uint status_flags; // Linux access/status bits, shared by dup/fork; ftable.lock
+  uint ofd_record_count; // Linux OFD byte-range records; record lock table.
+  struct linux_timerfd *timerfd;
+  struct linux_eventfd *eventfd;
+  struct task_group *pidfd_group;
   struct linux_socket *socket; // FD_SOCKET; owned by the open description
   struct pipe *pipe; // FD_PIPE
   struct inode *ip;  // FD_INODE and FD_DEVICE
@@ -74,5 +83,9 @@ struct devsw {
 };
 
 extern struct devsw devsw[];
+
+uint64 file_generation(struct file *);
+struct file *filedup_live(struct file *, uint64);
+int pipepoll_sequence(struct pipe *, int, int, uint64 *);
 
 #define CONSOLE 1

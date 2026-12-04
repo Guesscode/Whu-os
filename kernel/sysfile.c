@@ -8,6 +8,7 @@
 #include "arch.h"
 #include "defs.h"
 #include "param.h"
+#include "memlayout.h"
 #include "stat.h"
 #include "spinlock.h"
 #include "proc.h"
@@ -54,7 +55,7 @@ sys_dup(void)
 {
   int oldfd;
   argint(0, &oldfd);
-  struct file *f = proc_fdget(myproc(), oldfd);
+  struct file *f = proc_fdget_any(myproc(), oldfd);
   if (!f) return -1;
   int fd = fdalloc(f);
   if (fd < 0) { fileclose(f); return -1; }
@@ -117,7 +118,7 @@ linux_getdents64_file(struct file *f, uint64 addr, uint64 count)
     if(count>0x7ffff000ULL)count=0x7ffff000ULL;
     if(addr>~0UL-count)return -14;
     int done=0,error=0;acquiresleep(&f->ext4_lock);
-    while((uint64)done<count) {
+    do {
       struct ext4_rw_dirent de;int rc=ext4_rw_readdir(f,f->off,&de);
       if(!rc)break;
       if(rc<0){error=rc;break;}
@@ -127,7 +128,7 @@ linux_getdents64_file(struct file *f, uint64 addr, uint64 count)
       if(out.reclen>count-done){if(!done)error=-22;break;}
       if(copyout(myproc()->mm->root,myproc()->mm->sz,addr+done,(char *)&out,out.reclen)<0){error=-14;break;}
       f->off=de.next;done+=out.reclen;
-    }
+    } while ((uint64)done < count);
     releasesleep(&f->ext4_lock);return done?done:error;
   }
   if(f->type==FD_FAT) {
@@ -230,6 +231,32 @@ linux_getdents64_file(struct file *f, uint64 addr, uint64 count)
 }
 
 uint64
+sys_linux_pidfd_open(void)
+{
+  int pid, flags;
+  argint(0, &pid);
+  argint(1, &flags);
+  if (pid <= 0 || (flags & ~LINUX_O_NONBLOCK)) return -22;
+  struct task_group *target = linux_pidfd_get_group(pid);
+  if (!target) return -3;
+  struct file *file = filealloc();
+  if (!file) {
+    linux_pidfd_close(target);
+    return -23;
+  }
+  file->type = FD_PIDFD;
+  file->pidfd_group = target;
+  file->status_flags = O_RDWR | flags;
+  file->readable = file->writable = 1;
+  int fd = fdalloc_from(file, 0, 1);
+  if (fd < 0) {
+    fileclose(file);
+    return -24;
+  }
+  return fd;
+}
+
+uint64
 sys_linux_getdents64(void)
 {
   int fd;
@@ -253,7 +280,12 @@ sys_linux_read(void)
   argaddr(1, &addr); argaddr(2, &count);
   if ((f = proc_fdget(myproc(), fd)) == 0) return -9;
   if (!f->readable) { fileclose(f); return -9; }
+  if (f->type == FD_EPOLL || f->type == FD_PIDFD) { fileclose(f); return -22; }
   if (count > 0x7ffff000ULL) count = 0x7ffff000ULL;
+  if ((f->type == FD_TIMERFD || f->type == FD_EVENTFD) && count < sizeof(uint64)) {
+    fileclose(f);
+    return -22;
+  }
   if (!count) { fileclose(f); return 0; }
   if (addr > ~(uint64)0 - count) { fileclose(f); return -14; }
   linux_mmap_prepare_user(myproc(), addr, count, 2);
@@ -272,6 +304,7 @@ sys_linux_pread64(void)
   argaddr(1, &address); argaddr(2, &count); argaddr(3, &position);
   if ((f = proc_fdget(myproc(), fd)) == 0) return -9;
   if (!f->readable) { fileclose(f); return -9; }
+  if (f->type == FD_PIDFD) { fileclose(f); return -29; }
   if (position > 0x7fffffffffffffffUL) { fileclose(f); return -22; }
   if (count > 0x7ffff000UL) count = 0x7ffff000UL;
   if (address > ~0UL - count) { fileclose(f); return -14; }
@@ -291,11 +324,62 @@ sys_linux_pwrite64(void)
   argaddr(1, &address); argaddr(2, &count); argaddr(3, &position);
   if ((f = proc_fdget(myproc(), fd)) == 0) return -9;
   if (!f->writable) { fileclose(f); return -9; }
+  if (f->type == FD_PIDFD) { fileclose(f); return -29; }
   if (position > 0x7fffffffffffffffUL) { fileclose(f); return -22; }
   if (count > 0x7ffff000UL) count = 0x7ffff000UL;
   if (address > ~0UL - count) { fileclose(f); return -14; }
   linux_mmap_prepare_user(myproc(), address, count, 1);
   int result = filepwrite(f, address, (int)count, position);
+  fileclose(f);
+  return result;
+}
+
+uint64
+sys_linux_sendfile(void)
+{
+  int out_fd, in_fd;
+  uint64 address, count;
+  long offset;
+  struct proc *p = myproc();
+  argint(0, &out_fd);
+  argint(1, &in_fd);
+  argaddr(2, &address);
+  argaddr(3, &count);
+  if (address) {
+    if (address > MAXVA - sizeof(offset)) return -14;
+    linux_mmap_prepare_user(p, address, sizeof(offset), 1);
+    if (copyin(p->mm->root, p->mm->sz, (char *)&offset, address, sizeof(offset)) < 0)
+      return -14;
+  }
+
+  struct file *in = proc_fdget(p, in_fd);
+  struct file *out = proc_fdget(p, out_fd);
+  long result = filesendfile(out, in, address ? &offset : 0, count);
+  if (out) fileclose(out);
+  if (in) fileclose(in);
+
+  // Linux copies the position back even on EOF or a failed transfer. A
+  // write fault here does not undo bytes already committed to the output.
+  if (address && result != -LINUX_EQUIESCE) {
+    linux_mmap_prepare_user(p, address, sizeof(offset), 2);
+    if (copyout(p->mm->root, p->mm->sz, address, (char *)&offset, sizeof(offset)) < 0)
+      return -14;
+  }
+  return result;
+}
+
+uint64
+sys_linux_fadvise64(void)
+{
+  int fd, advice;
+  uint64 offset, length;
+  argint(0, &fd);
+  argaddr(1, &offset);
+  argaddr(2, &length);
+  argint(3, &advice);
+  struct file *f = proc_fdget(myproc(), fd);
+  if (!f) return -9;
+  int result = filefadvise(f, (long)offset, (long)length, advice);
   fileclose(f);
   return result;
 }
@@ -338,13 +422,12 @@ sys_linux_fallocate(void)
     struct ext4_rw_space space;
     rc = ext4_rw_space(&space);
     if (!rc) {
-      // The total block count bounds reservations even for an empty volume.
-      // In-range allocation still requires backend preallocation support.
+      // Preserve early ENOSPC for reservations larger than the entire volume.
       if (!space.block_size)
         rc = -5;
       else {
         uint64 blocks = length / space.block_size + !!(length % space.block_size);
-        rc = blocks > space.blocks ? -28 : -95;
+        rc = blocks > space.blocks ? -28 : ext4_rw_fallocate(f, offset, length, mode == 1);
       }
     }
   }
@@ -365,6 +448,22 @@ sys_linux_fsync(void)
 }
 
 uint64
+sys_linux_sync_file_range(void)
+{
+  uint64 offset, length;
+  int fd, flags;
+  argint(0, &fd);
+  argaddr(1, &offset);
+  argaddr(2, &length);
+  argint(3, &flags);
+  struct file *f = proc_fdget(myproc(), fd);
+  if (!f) return -9;
+  int result = filesyncrange(f, offset, length, flags);
+  fileclose(f);
+  return result;
+}
+
+uint64
 sys_linux_close(void)
 {
   int fd;
@@ -375,11 +474,25 @@ sys_linux_close(void)
 }
 
 uint64
+sys_linux_close_range(void)
+{
+  enum { CLOSE_RANGE_UNSHARE = 2, CLOSE_RANGE_CLOEXEC = 4 };
+  int first, last, flags;
+  argint(0, &first);
+  argint(1, &last);
+  argint(2, &flags);
+  if ((uint)first > (uint)last || (flags & ~(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC)))
+    return -22;
+  return proc_fd_close_range(myproc(), (uint)first, (uint)last,
+                             !!(flags & CLOSE_RANGE_UNSHARE), !!(flags & CLOSE_RANGE_CLOEXEC));
+}
+
+uint64
 sys_linux_dup(void)
 {
   int oldfd;
   argint(0, &oldfd);
-  struct file *f = proc_fdget(myproc(), oldfd);
+  struct file *f = proc_fdget_any(myproc(), oldfd);
   if (!f) return -9;
   int fd = fdalloc(f);
   if (fd < 0) { fileclose(f); return -24; }
@@ -405,10 +518,11 @@ sys_linux_dup3(void)
   }
   struct file *f = filedup(p->files->ofile[oldfd]);
   struct file *old = p->files->ofile[newfd];
-  if (old) record_close(p->files, old);
+  int records_released = old && record_close(p->files, old);
   p->files->ofile[newfd] = f;
   p->files->cloexec[newfd] = !!(flags & LINUX_O_CLOEXEC);
   release(&p->files->lock);
+  if (records_released) record_wake();
   if (old) fileclose(old);
   return newfd;
 }
@@ -420,9 +534,13 @@ sys_linux_fcntl(void)
   uint64 arg;
   argint(0, &fd);
   struct proc *p = myproc();
-  struct file *f = proc_fdget(p, fd);
+  struct file *f = proc_fdget_any(p, fd);
   if (!f) return -9;
   argint(1, &cmd); argaddr(2, &arg);
+  if (f->path_only && cmd != 0 && cmd != 1 && cmd != 2 && cmd != 3 && cmd != 1030) {
+    fileclose(f);
+    return -9;
+  }
   long result;
   if (cmd == 1 || cmd == 2) {
     acquire(&p->files->lock);
@@ -432,8 +550,14 @@ sys_linux_fcntl(void)
     release(&p->files->lock);
   } else if (cmd == 3) result = filegetflags(f);
   else if (cmd == 4) result = filesetflags(f, arg);
-  else if (cmd == 5 || cmd == 6) result = record_fcntl(p, fd, f, cmd, arg);
-  else if (cmd == 0 || cmd == 1030) {
+  else if ((cmd >= LINUX_F_GETLK && cmd <= LINUX_F_SETLKW) ||
+           (cmd >= LINUX_F_OFD_GETLK && cmd <= LINUX_F_OFD_SETLKW))
+    result = record_fcntl(p, fd, f, cmd, arg);
+  else if (cmd == LINUX_F_GETPIPE_SZ || cmd == LINUX_F_SETPIPE_SZ) {
+    if (f->type != FD_PIPE) result = -9;
+    else if (cmd == LINUX_F_GETPIPE_SZ) result = pipe_get_capacity(f->pipe);
+    else result = pipe_set_capacity(f->pipe, (uint)arg);
+  } else if (cmd == 0 || cmd == 1030) {
     acquire(&p->files->lock);
     int valid = arg < p->files->nofile_cur;
     release(&p->files->lock);
@@ -460,7 +584,12 @@ sys_linux_write(void)
   argaddr(2, &count);
   if ((f = proc_fdget(myproc(), fd)) == 0) return -9;
   if (!f->writable) { fileclose(f); return -9; }
+  if (f->type == FD_EPOLL || f->type == FD_TIMERFD || f->type == FD_PIDFD) {
+    fileclose(f);
+    return -22;
+  }
   if (count > 0x7ffff000ULL) count = 0x7ffff000ULL;
+  if (f->type == FD_EVENTFD && count != sizeof(uint64)) { fileclose(f); return -22; }
   if (!count && f->type != FD_SOCKET) { fileclose(f); return 0; }
   if (addr > ~(uint64)0 - count) { fileclose(f); return -14; }
   linux_mmap_prepare_user(myproc(), addr, count, 1);
@@ -486,6 +615,7 @@ linux_vector_io(int writing, long position, int flags)
   int positioned = position >= 0;
   struct file *f = proc_fdget(p, fd);
   if (!f) return -9;
+  if (!positioned && (f->type == FD_EPOLL || f->type == FD_PIDFD)) { result = -22; goto out; }
   if (positioned && !fileseekable(f)) {
     result = -29; goto out;
   }
@@ -643,11 +773,8 @@ _Static_assert(__builtin_offsetof(struct linux_stat, size) == 48, "stat size off
 _Static_assert(__builtin_offsetof(struct linux_stat, blocks) == 64, "stat blocks offset");
 _Static_assert(__builtin_offsetof(struct linux_stat, atime) == 72, "stat time offset");
 
-#define LINUX_AT_FDCWD (-100)
-#define LINUX_AT_SYMLINK_NOFOLLOW 0x100
 #define LINUX_AT_EACCESS 0x200
 #define LINUX_AT_SYMLINK_FOLLOW 0x400
-#define LINUX_AT_EMPTY_PATH 0x1000
 #define LINUX_UTIME_NOW 1073741823L
 #define LINUX_UTIME_OMIT 1073741822L
 
@@ -699,7 +826,7 @@ linux_metadata_at(int dirfd, const char *input, int flags, struct file *metadata
   if (!input[0]) {
     if (!(flags & LINUX_AT_EMPTY_PATH)) return -2;
     if (dirfd != LINUX_AT_FDCWD) {
-      struct file *f = proc_fdget(myproc(), dirfd);
+      struct file *f = proc_fdget_any(myproc(), dirfd);
       if (!f) return -9;
       metadata->type = f->type;
       if (f->type == FD_INODE || f->type == FD_DEVICE) metadata->ip = idup(f->ip);
@@ -718,7 +845,7 @@ linux_metadata_at(int dirfd, const char *input, int flags, struct file *metadata
         // Snapshot immutable inode under an OFD pin. No endpoint alias
         // survives this metadata handle; off is not an IO position here.
         metadata->off = linux_socket_inode(f->socket);
-      } else if (f->type != FD_PIPE) { fileclose(f); return -9; }
+      } else if (f->type != FD_PIPE && f->type != FD_EVENTFD) { fileclose(f); return -9; }
       fileclose(f);
       return 0;
     }
@@ -865,6 +992,8 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
     iunlock(f->ip);
   } else if (f->type == FD_PIPE) {
     st->mode = 0010000 | 0600; st->nlink = 1; st->blksize = PGSIZE;
+  } else if (f->type == FD_EPOLL || f->type == FD_TIMERFD || f->type == FD_EVENTFD) {
+    st->dev = 6; st->ino = 1; st->mode = 0600; st->nlink = 1; st->blksize = PGSIZE;
   } else if (f->type == FD_SOCKET) {
     st->ino = f->socket ? linux_socket_inode(f->socket) : f->off;
     st->mode = 0140000 | 0777; st->nlink = 1; st->blksize = PGSIZE;
@@ -874,7 +1003,7 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
 uint64 sys_linux_fstat(void)
 {
   int fd;uint64 addr;argint(0,&fd);argaddr(1,&addr);
-  struct file *f=proc_fdget(myproc(),fd);if(!f)return -9;
+  struct file *f=proc_fdget_any(myproc(),fd);if(!f)return -9;
   struct linux_stat st;int rc=linux_file_stat(f,&st,0);fileclose(f);if(rc)return rc;
   struct proc *p=myproc();
   return copyout(p->mm->root,p->mm->sz,addr,(char *)&st,sizeof(st))<0?-14:0;
@@ -1064,6 +1193,20 @@ sys_linux_fchmodat(void)
   argint(2, &mode);
   // asm-generic syscall 53 takes three arguments and follows the final link.
   return linux_setattr_at(dirfd, 0, mode & 07777, 0, 0);
+}
+
+uint64
+sys_linux_fchown(void)
+{
+  int fd, uid, gid;
+  argint(0, &fd);
+  argint(1, &uid);
+  argint(2, &gid);
+  struct file *f = proc_fdget(myproc(), fd);
+  if (!f) return -9;
+  int rc = linux_setattr(f, -1, (uint)uid, (uint)gid);
+  fileclose(f);
+  return rc;
 }
 
 uint64
@@ -1725,20 +1868,67 @@ static long linux_fat_open_path(char *path,int flags)
   return fd;
 }
 
+#define LINUX_OPENAT_FLAGS (0x302c3 | LINUX_O_LARGEFILE | LINUX_O_CLOEXEC | \
+                            LINUX_O_APPEND | LINUX_O_NONBLOCK)
+
 static uint64
-linux_openat_impl(void)
+linux_open_pathfd(int dirfd, const char *input, int flags)
+{
+  const int directory = 0x10000, nofollow = 0x20000;
+  char path[MAXPATH];
+  int rc = linux_resolve_at_flags(dirfd, input, path, !(flags & nofollow));
+  if (rc) return rc;
+  struct file *f = filealloc();
+  if (!f) return -23;
+  rc = ext4_rw_open_path(path, flags, 0, f);
+  if (rc == 1) {
+    struct file metadata;
+    rc = linux_metadata_at(LINUX_AT_FDCWD, path,
+                           (flags & nofollow) ? LINUX_AT_SYMLINK_NOFOLLOW : 0,
+                           &metadata);
+    if (rc) goto fail;
+    // Transfer the metadata handle's backing reference into the new OFD.
+    f->type = metadata.type;
+    f->ip = metadata.ip;
+    f->ext4_volume = metadata.ext4_volume;
+    f->ext4_inode = metadata.ext4_inode;
+    f->fat_node = metadata.fat_node;
+    f->mount = metadata.mount;
+    f->rw_handle = metadata.rw_handle;
+    f->rw_stat = metadata.rw_stat;
+    f->special_kind = metadata.special_kind;
+    f->special_pid = metadata.special_pid;
+    f->special_size = metadata.special_size;
+    if (flags & directory) {
+      struct linux_stat stat;
+      rc = linux_file_stat(f, &stat, 0);
+      if (!rc && (stat.mode & 0170000) != 0040000) rc = -20;
+    }
+  }
+  if (rc) goto fail;
+  safestrcpy(f->linux_path, path, sizeof(f->linux_path));
+  f->status_flags = LINUX_O_PATH | (flags & (directory | nofollow));
+  f->path_only = 1;
+  int fd = fdalloc_from(f, 0, !!(flags & LINUX_O_CLOEXEC));
+  if (fd >= 0) return fd;
+  rc = -24;
+fail:
+  fileclose(f);
+  return rc;
+}
+
+static uint64
+linux_openat_impl(int dirfd, int flags, int permissions)
 {
   char input[MAXPATH], path[MAXPATH];
-  int dirfd, flags, permissions;
   struct file *f;
   struct inode *ip;
   struct ext4_ro_volume volume;
   struct ext4_ro_inode inode;
-  argint(0, &dirfd); argint(2, &flags); argint(3, &permissions);
   int path_error = linux_argpath(1, input);
   if (path_error) return path_error;
-  if ((flags & ~(0x302c3 | LINUX_O_LARGEFILE | LINUX_O_CLOEXEC |
-                 LINUX_O_APPEND | LINUX_O_NONBLOCK)) ||
+  if (flags & LINUX_O_PATH) return linux_open_pathfd(dirfd, input, flags);
+  if ((flags & ~LINUX_OPENAT_FLAGS) ||
       (flags & 3) == 3) return -22;
   int mode = flags & 3, create_flag = flags & 0x40;
   int exclusive = create_flag && (flags & 0x80), trunc = flags & 0x200;
@@ -1891,6 +2081,217 @@ prepare_path(int n)
   linux_mmap_prepare_user(myproc(),address,MAXPATH,1);
 }
 
+struct linux_xattr_read {
+  uint64 name_address;
+  uint64 value_address;
+  uint capacity;
+  char *buffer;
+};
+
+static void
+linux_xattr_prepare(struct linux_xattr_read *read)
+{
+  uint64 requested;
+  argaddr(1, &read->name_address);
+  argaddr(2, &read->value_address);
+  argaddr(3, &requested);
+  // The writable p3 profile rejects external EA inodes and tops out at a
+  // 4 KiB block. A value accepted by this backend fits one scratch page.
+  read->capacity = requested > PGSIZE ? PGSIZE : requested;
+  read->buffer = 0;
+  linux_mmap_prepare_user(myproc(), read->name_address, 256, 1);
+  linux_mmap_prepare_user(myproc(), read->value_address, read->capacity, 2);
+}
+
+static int
+linux_xattr_read_file(struct file *f, struct linux_xattr_read *read)
+{
+  char name[256];
+  int rc = copy_user_string(read->name_address, name, sizeof(name), -34);
+  if (rc) return rc;
+  if (!name[0]) return -34;
+  if (f->type != FD_EXT4_RW || strncmp(name, "user.", 5)) return -95;
+  if (read->capacity) {
+    read->buffer = kalloc();
+    if (!read->buffer) return -12;
+  }
+  return ext4_rw_get_user_xattr(f, name, read->buffer, read->capacity);
+}
+
+static uint64
+linux_xattr_finish(struct linux_xattr_read *read, int rc)
+{
+  if (read->buffer) {
+    struct proc *p = myproc();
+    if (rc > 0 && copyout(p->mm->root, p->mm->sz, read->value_address,
+                          read->buffer, rc) < 0)
+      rc = -14;
+    kfree(read->buffer);
+  }
+  return rc;
+}
+
+static uint64
+linux_getxattr_path(int flags)
+{
+  char path[MAXPATH];
+  struct linux_xattr_read read;
+  prepare_path(0);
+  int rc = linux_argpath(0, path);
+  if (rc) return rc;
+  linux_xattr_prepare(&read);
+  struct file metadata;
+  // A resolved path metadata handle pins the mount. Hold its namespace
+  // stable until the inode-backed query completes.
+  linux_namespace_lock();
+  rc = linux_metadata_at(LINUX_AT_FDCWD, path, flags, &metadata);
+  if (!rc) {
+    rc = linux_xattr_read_file(&metadata, &read);
+    linux_metadata_put(&metadata);
+  }
+  linux_namespace_unlock();
+  return linux_xattr_finish(&read, rc);
+}
+
+uint64 sys_linux_getxattr(void)
+{
+  return linux_getxattr_path(0);
+}
+
+uint64 sys_linux_lgetxattr(void)
+{
+  return linux_getxattr_path(LINUX_AT_SYMLINK_NOFOLLOW);
+}
+
+uint64 sys_linux_fgetxattr(void)
+{
+  int fd;
+  argint(0, &fd);
+  struct file *f = proc_fdget(myproc(), fd);
+  if (!f) return -9;
+  struct linux_xattr_read read;
+  linux_xattr_prepare(&read);
+  int rc = linux_xattr_read_file(f, &read);
+  fileclose(f);
+  return linux_xattr_finish(&read, rc);
+}
+
+struct linux_xattr_change {
+  char name[256];
+  void *value;
+  uint size;
+  int flags;
+  int remove;
+};
+
+static int
+linux_xattr_copy_change(struct linux_xattr_change *change, int remove)
+{
+  struct proc *p = myproc();
+  uint64 name;
+  argaddr(1, &name);
+  linux_mmap_prepare_user(p, name, sizeof(change->name), 1);
+  int rc = copy_user_string(name, change->name, sizeof(change->name), -34);
+  if (rc) return rc;
+  if (!change->name[0]) return -34;
+  change->remove = remove;
+  if (remove) return 0;
+
+  uint64 value, size;
+  argaddr(2, &value);
+  argaddr(3, &size);
+  argint(4, &change->flags);
+  if (change->flags & ~3) return -22;
+  if (size > 65536) return -7;
+  if (size > PGSIZE) return -28;
+  change->size = size;
+  if (!size) return 0;
+  change->value = kalloc();
+  if (!change->value) return -12;
+  linux_mmap_prepare_user(p, value, size, 1);
+  return copyin(p->mm->root, p->mm->sz, change->value, value, size) < 0 ? -14 : 0;
+}
+
+static int
+linux_xattr_change_file(struct file *f, const struct linux_xattr_change *change)
+{
+  if (f->type == FD_EXT4 || f->type == FD_PROC) return -30;
+  if (f->type != FD_EXT4_RW || strncmp(change->name, "user.", 5)) return -95;
+  uint64 now;
+  int rc = boot_realtime_ns(&now);
+  if (rc) return rc;
+  return ext4_rw_change_user_xattr(f, change->name, change->value, change->size,
+                                  change->flags, change->remove, now);
+}
+
+static uint64
+linux_xattr_change_path(int flags, int remove)
+{
+  char path[MAXPATH];
+  prepare_path(0);
+  int rc = linux_argpath(0, path);
+  if (rc) return rc;
+  struct linux_xattr_change change = {0};
+  rc = linux_xattr_copy_change(&change, remove);
+  if (!rc) {
+    struct file metadata;
+    linux_namespace_lock();
+    rc = linux_metadata_at(LINUX_AT_FDCWD, path, flags, &metadata);
+    if (!rc) {
+      rc = linux_xattr_change_file(&metadata, &change);
+      linux_metadata_put(&metadata);
+    }
+    linux_namespace_unlock();
+  }
+  if (change.value) kfree(change.value);
+  return rc;
+}
+
+static uint64
+linux_xattr_change_fd(int remove)
+{
+  int fd;
+  argint(0, &fd);
+  struct file *f = proc_fdget(myproc(), fd);
+  if (!f) return -9;
+  struct linux_xattr_change change = {0};
+  int rc = linux_xattr_copy_change(&change, remove);
+  if (!rc) rc = linux_xattr_change_file(f, &change);
+  if (change.value) kfree(change.value);
+  fileclose(f);
+  return rc;
+}
+
+uint64 sys_linux_setxattr(void)
+{
+  return linux_xattr_change_path(0, 0);
+}
+
+uint64 sys_linux_lsetxattr(void)
+{
+  return linux_xattr_change_path(LINUX_AT_SYMLINK_NOFOLLOW, 0);
+}
+
+uint64 sys_linux_fsetxattr(void)
+{
+  return linux_xattr_change_fd(0);
+}
+
+uint64 sys_linux_removexattr(void)
+{
+  return linux_xattr_change_path(0, 1);
+}
+
+uint64 sys_linux_lremovexattr(void)
+{
+  return linux_xattr_change_path(LINUX_AT_SYMLINK_NOFOLLOW, 1);
+}
+
+uint64 sys_linux_fremovexattr(void)
+{
+  return linux_xattr_change_fd(1);
+}
+
 uint64 sys_linux_chdir(void) {
   prepare_path(0);
   linux_namespace_lock(); uint64 rc = linux_chdir_impl(); linux_namespace_unlock(); return rc;
@@ -1899,9 +2300,70 @@ uint64 sys_linux_mkdirat(void) {
   prepare_path(1);
   linux_namespace_lock(); uint64 rc = linux_mkdirat_impl(); linux_namespace_unlock(); return rc;
 }
-uint64 sys_linux_openat(void) {
+static uint64
+linux_openat(int dirfd, int flags, int permissions)
+{
   prepare_path(1);
-  linux_namespace_lock(); uint64 rc = linux_openat_impl(); linux_namespace_unlock(); return rc;
+  linux_namespace_lock();
+  uint64 result = linux_openat_impl(dirfd, flags, permissions);
+  linux_namespace_unlock();
+  return result;
+}
+
+uint64
+sys_linux_openat(void)
+{
+  int dirfd, flags, permissions;
+  argint(0, &dirfd);
+  argint(2, &flags);
+  argint(3, &permissions);
+  return linux_openat(dirfd, flags, permissions);
+}
+
+struct linux_open_how { uint64 flags, mode, resolve; };
+_Static_assert(sizeof(struct linux_open_how) == 24, "Linux open_how v0 ABI");
+
+static int
+copy_open_how(uint64 address, uint64 size, struct linux_open_how *how)
+{
+  if (size < sizeof(*how)) return -22;
+  if (size > PGSIZE) return -7;
+  if (!address || address >= TF_BANK_BASE || size > TF_BANK_BASE - address) return -14;
+  struct proc *p = myproc();
+  linux_mmap_prepare_user(p, address, size, 1);
+  for (uint64 at = sizeof(*how); at < size;) {
+    unsigned char tail[64];
+    uint64 page = PGSIZE - ((address + at) & (PGSIZE - 1));
+    uint n = size - at < sizeof(tail) ? size - at : sizeof(tail);
+    if (page < n) n = page;
+    if (copyin(p->mm->root, p->mm->sz, (char *)tail, address + at, n) < 0) return -14;
+    for (uint i = 0; i < n; i++) if (tail[i]) return -7;
+    at += n;
+  }
+  if (copyin(p->mm->root, p->mm->sz, (char *)how, address, sizeof(*how)) < 0) return -14;
+  return 0;
+}
+
+uint64
+sys_linux_openat2(void)
+{
+  enum { CREATE = 0x40, DIRECTORY = 0x10000, SCOPED = 0x18, RESOLVE_MASK = 0x3f };
+  int dirfd;
+  uint64 address, size;
+  argint(0, &dirfd);
+  argaddr(2, &address);
+  argaddr(3, &size);
+  struct linux_open_how how;
+  int error = copy_open_how(address, size, &how);
+  if (error) return error;
+  if ((how.flags & ~(uint64)LINUX_OPENAT_FLAGS) ||
+      (how.resolve & ~((uint64)RESOLVE_MASK)) || (how.resolve & SCOPED) == SCOPED ||
+      (how.mode & ~07777UL) || (!(how.flags & CREATE) && how.mode) ||
+      (how.flags & (CREATE | DIRECTORY)) == (CREATE | DIRECTORY))
+    return -22;
+  // This namespace resolver does not implement restricted traversal yet.
+  if (how.resolve) return -95;
+  return linux_openat(dirfd, how.flags | LINUX_O_LARGEFILE, how.mode);
 }
 
 static uint64
@@ -1987,7 +2449,7 @@ linux_readlinkat_impl(void)
     }
     iunlock(metadata.ip);
   } else if(metadata.type==FD_EXT4_RW) {
-    actual=ext4_rw_readlink(metadata.linux_path,buffer,length>PGSIZE?PGSIZE:length);
+    actual=ext4_rw_readlink_file(&metadata,buffer,length>PGSIZE?PGSIZE:length);
     if(actual<0)rc=actual;
   } else if (metadata.type == FD_EXT4) {
     if ((metadata.ext4_inode.mode & 0170000) != 0120000) rc = -22;
@@ -2008,6 +2470,7 @@ linux_readlinkat_impl(void)
     actual = linux_proc_readlink(metadata.special_kind, metadata.special_pid, buffer, n);
     if (actual < 0) rc = actual;
   } else rc = -22;
+  if (!input[0] && rc == -22) rc = -2;
   if (!rc && copyout(myproc()->mm->root, myproc()->mm->sz, address, buffer, actual) < 0)
     rc = -14;
   kfree(buffer);
@@ -2412,10 +2875,10 @@ linux_fchdir_file(struct file *f)
     if ((f->rw_stat.mode & 0170000) != 0040000) return -20;
     struct ext4_rw_stat st;
     int rc = ext4_rw_stat(f, &st);
-    // A rename may have replaced this open directory. The p3 cwd model
+    // An open directory may have lost its name. The p3 cwd model
     // records a detached directory with inode zero and retains its mount.
     if (rc && rc != -116 && rc != -2) return rc;
-    linux_install_cwd(path, CWD_EXT4_RW, 0, 0, 0, rc ? 0 : st.ino);
+    linux_install_cwd(path, CWD_EXT4_RW, 0, 0, 0, rc || !st.nlink ? 0 : st.ino);
   } else if (f->type == FD_FAT) {
     if (!(f->fat_node.attr & FAT16_ATTR_DIRECTORY)) return -20;
     // An open FAT entry blocks unlink. The cwd takes its own mount pin.
@@ -2442,7 +2905,7 @@ sys_linux_fchdir(void)
 {
   int fd;
   argint(0, &fd);
-  struct file *f = proc_fdget(myproc(), fd);
+  struct file *f = proc_fdget_any(myproc(), fd);
   if (!f) return -9;
   linux_namespace_lock();
   int rc = linux_fchdir_file(f);
@@ -2469,74 +2932,86 @@ native_chdir_impl(void)
 }
 
 static uint64
-exec_common(int with_env)
+exec_common(int with_env, int at)
 {
   char path[MAXPATH], *argv[MAXARG], *envp[MAXARG];
   int i;
   uint64 uargv, uenvp = 0, uarg;
   uint64 upath;
-  int error;
+  int error, dirfd = LINUX_AT_FDCWD, flags = 0;
 
   memset(argv, 0, sizeof(argv));
   memset(envp, 0, sizeof(envp));
-  argaddr(0, &upath);
-  argaddr(1, &uargv);
+  if (at) {
+    argint(0, &dirfd);
+    argint(4, &flags);
+  }
+  argaddr(at, &upath);
+  argaddr(at + 1, &uargv);
   if (with_env)
-    argaddr(2, &uenvp);
+    argaddr(at + 2, &uenvp);
   error = copy_user_string(upath, path, sizeof(path), -36);
-  if (error) goto bad;
+  if (error) goto out;
+  if (flags & ~(LINUX_AT_EMPTY_PATH | LINUX_AT_SYMLINK_NOFOLLOW)) {
+    error = -22;
+    goto out;
+  }
   int linux_abi = myproc()->syscall_abi == ABI_LINUX;
   for (i = 0; uargv || !linux_abi; i++) {
     if (i >= NELEM(argv)) {
       error = -7;
-      goto bad;
+      goto out;
     }
     if (uargv > ~(uint64)0 - sizeof(uint64) * i ||
         fetchaddr(uargv + sizeof(uint64) * i, (uint64 *)&uarg) < 0) {
       error = -14;
-      goto bad;
+      goto out;
     }
     if (uarg == 0) {
       argv[i] = 0;
       break;
     }
     argv[i] = kalloc();
-    if (argv[i] == 0) { error = -12; goto bad; }
+    if (argv[i] == 0) { error = -12; goto out; }
     error = copy_user_string(uarg, argv[i], PGSIZE, -7);
-    if (error) goto bad;
+    if (error) goto out;
   }
   // Linux starts an image with an empty argv[0] even for a null vector.
   if (linux_abi && !argv[0]) {
     argv[0] = kalloc();
-    if (argv[0] == 0) { error = -12; goto bad; }
+    if (argv[0] == 0) { error = -12; goto out; }
     argv[0][0] = 0;
   }
 
   if (uenvp) {
     for (i = 0;; i++) {
-      if (i >= NELEM(envp)) { error = -7; goto bad; }
+      if (i >= NELEM(envp)) { error = -7; goto out; }
       if (uenvp > ~(uint64)0 - sizeof(uint64) * i ||
           fetchaddr(uenvp + sizeof(uint64) * i, &uarg) < 0) {
         error = -14;
-        goto bad;
+        goto out;
       }
       if (uarg == 0)
         break;
       envp[i] = kalloc();
-      if (envp[i] == 0) { error = -12; goto bad; }
+      if (envp[i] == 0) { error = -12; goto out; }
       error = copy_user_string(uarg, envp[i], PGSIZE, -7);
-      if (error) goto bad;
+      if (error) goto out;
     }
+  }
+  if (at) {
+    error = kexecat(dirfd, path, argv, envp, flags);
+    goto out;
   }
   char absolute[MAXPATH];
   char *exec_path = path;
   if (!linux_abi && path[0] != '/' && native_path_hidden(path)) {
     error = -13;
-    goto bad;
+    goto out;
   }
   if (linux_abi || path[0] == '/') {
     error = linux_abspath(path, absolute);
-    if (error) goto bad;
+    if (error) goto out;
     exec_path = absolute;
   }
   // Keep the existing normalized operand contract for ordinary paths and
@@ -2548,14 +3023,9 @@ exec_common(int with_env)
     if (!linux_proc_lookup(exec_path, &kind, &pid) && kind == PROC_EXE)
       execfn = path;
   }
-  int ret = kexec(exec_path, argv, envp, execfn);
-  for (i = 0; i < NELEM(argv) && argv[i]; i++)
-    kfree(argv[i]);
-  for (i = 0; i < NELEM(envp) && envp[i]; i++)
-    kfree(envp[i]);
-  return ret;
+  error = kexec(exec_path, argv, envp, execfn);
 
-bad:
+out:
   for (i = 0; i < NELEM(argv) && argv[i]; i++)
     kfree(argv[i]);
   for (i = 0; i < NELEM(envp) && envp[i]; i++)
@@ -2566,25 +3036,31 @@ bad:
 uint64
 sys_exec(void)
 {
-  long rc = exec_common(0);
+  long rc = exec_common(0, 0);
   return rc < 0 ? -1 : rc;
 }
 
 uint64
 sys_execve(void)
 {
-  long rc = exec_common(1);
+  long rc = exec_common(1, 0);
   return rc < 0 ? -1 : rc;
 }
 
 uint64
 sys_linux_execve(void)
 {
-  return exec_common(1);
+  return exec_common(1, 0);
+}
+
+uint64
+sys_linux_execveat(void)
+{
+  return exec_common(1, 1);
 }
 
 static int
-pipe_common(int cloexec)
+pipe_common(int cloexec, uint status_flags)
 {
   uint64 fdarray; // user pointer to array of two integers
   struct file *rf, *wf;
@@ -2592,7 +3068,7 @@ pipe_common(int cloexec)
   struct proc *p = myproc();
 
   argaddr(0, &fdarray);
-  int error = pipealloc(&rf, &wf);
+  int error = pipealloc(&rf, &wf, status_flags, p->syscall_abi == ABI_LINUX);
   if (error < 0)
     return error;
   error = proc_fdreserve_pair(p, fd);
@@ -2615,7 +3091,7 @@ failed:
 uint64
 sys_pipe(void)
 {
-  return pipe_common(0) < 0 ? -1 : 0;
+  return pipe_common(0, 0) < 0 ? -1 : 0;
 }
 
 uint64
@@ -2623,8 +3099,8 @@ sys_linux_pipe2(void)
 {
   int flags;
   argint(1, &flags);
-  if (flags & ~LINUX_O_CLOEXEC) return -22;
-  return pipe_common(!!(flags & LINUX_O_CLOEXEC));
+  if (flags & ~(LINUX_O_CLOEXEC | LINUX_O_NONBLOCK | LINUX_O_DIRECT)) return -22;
+  return pipe_common(!!(flags & LINUX_O_CLOEXEC), flags & (LINUX_O_NONBLOCK | LINUX_O_DIRECT));
 }
 
 uint64 sys_link(void) {
@@ -2658,13 +3134,20 @@ uint64 sys_linux_unlinkat(void) {
 
 uint64 sys_linux_ioctl(void)
 {
+  enum { LINUX_FIONREAD = 0x541b };
+  struct proc *p = myproc();
   struct file *f;
   int fd, request;
   uint64 address;
   argint(0,&fd);argint(1,&request);argaddr(2,&address);
-  if ((f=proc_fdget(myproc(),fd))==0) return -9;
-  int rc=f->type==FD_DEVICE ?
-    linux_device_ioctl(f->major,f->ip->minor,(uint)request,address) : -25;
+  if ((f=proc_fdget(p,fd))==0) return -9;
+  int rc = -25;
+  if (f->type == FD_DEVICE)
+    rc = linux_device_ioctl(f->major, f->ip->minor, (uint)request, address);
+  else if (f->type == FD_PIPE && request == LINUX_FIONREAD) {
+    int count = pipe_unread_bytes(f->pipe);
+    rc = copyout(p->mm->root, p->mm->sz, address, (char *)&count, sizeof(count)) < 0 ? -14 : 0;
+  }
   fileclose(f);
   return rc;
 }
@@ -2723,7 +3206,7 @@ uint64 sys_linux_statfs(void)
 uint64 sys_linux_fstatfs(void)
 {
   int fd;uint64 address;argint(0,&fd);argaddr(1,&address);
-  struct file *f=proc_fdget(myproc(),fd);if(!f)return -9;
+  struct file *f=proc_fdget_any(myproc(),fd);if(!f)return -9;
   struct linux_statfs out;int rc=linux_file_statfs(f,&out);fileclose(f);if(rc)return rc;
   return copyout(myproc()->mm->root,myproc()->mm->sz,address,(char *)&out,sizeof(out))<0?-14:0;
 }

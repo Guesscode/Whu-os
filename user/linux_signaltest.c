@@ -1,6 +1,7 @@
 // Standard Linux ELF signal ABI regression; no libc or private trapframe ABI.
 #include "syscall_arch.h"
 #include "kernel/linux_signal.h"
+#include "kernel/syscall.h"
 
 typedef unsigned long word;
 #define BIT(n) (1UL << ((n)-1))
@@ -450,10 +451,143 @@ static void blocking_tests(void)
   mode=BASIC;install(USR1,0,0,0);
 }
 
+enum { ONSTACK = 1, DISABLE_STACK = 2 };
+#define AUTODISARM (1U << 31)
+static char alternate_stack[16384] __attribute__((aligned(16)));
+static volatile int altstack_entries;
+static unsigned int altstack_flags;
+
+static long
+altstack(const struct user_stack *next, struct user_stack *old)
+{
+  return call(LINUX_SYS_sigaltstack, (word)next, (word)old, 0, 0, 0, 0);
+}
+
+static void
+altstack_handler(int sig, struct user_info *info, struct user_context *context)
+{
+  struct user_stack old, disabled = {0, DISABLE_STACK, 0, 0};
+  word base = (word)alternate_stack;
+  CHECK((word)&old >= base && (word)&old < base + sizeof(alternate_stack));
+  CHECK(altstack(0, &old) == 0);
+  if (altstack_flags == AUTODISARM) {
+    CHECK(old.flags == DISABLE_STACK && old.size == 0 && old.sp == 0);
+    CHECK(altstack(&disabled, 0) == 0);
+  } else {
+    CHECK(old.flags == ONSTACK && old.sp == base && old.size == sizeof(alternate_stack));
+    CHECK(altstack(&disabled, 0) == -1);
+  }
+  if (sig == USR1) {
+    CHECK(context->stack.sp == base && (unsigned int)context->stack.flags == altstack_flags &&
+          context->stack.size == sizeof(alternate_stack));
+    CHECK(send(pid(), USR2) == 0);
+  }
+  altstack_entries++;
+}
+
+static void
+check_altstack(const char *program)
+{
+  struct user_stack old, config = {(word)alternate_stack, 0, 0, sizeof(alternate_stack)};
+  CHECK(altstack(0, &old) == 0 && old.flags == DISABLE_STACK && !old.size && !old.sp);
+  CHECK(altstack((void *)~0UL, 0) == -14);
+  struct user_stack invalid = config;
+  invalid.flags = 99;
+  CHECK(altstack(&invalid, 0) == -22);
+  invalid.flags = 0;
+  invalid.size = 2047;
+  CHECK(altstack(&invalid, 0) == -12);
+  install(USR1, (word)altstack_handler, LINUX_SA_SIGINFO | LINUX_SA_ONSTACK, 0);
+  install(USR2, (word)altstack_handler, LINUX_SA_SIGINFO, 0);
+  for (int autodisarm = 0; autodisarm <= 1; autodisarm++) {
+    config.flags = altstack_flags = autodisarm ? AUTODISARM : 0;
+    CHECK(altstack(&config, &old) == 0);
+    altstack_entries = 0;
+    CHECK(send(pid(), USR1) == 0 && altstack_entries == 2);
+    CHECK(altstack(0, &old) == 0 && old.sp == config.sp && old.size == config.size &&
+          (unsigned int)old.flags == altstack_flags);
+  }
+  long child = fork_child();
+  if (!child) {
+    CHECK(altstack(0, &old) == 0 && old.sp == config.sp &&
+          (unsigned int)old.flags == AUTODISARM);
+    const char *argv[] = {program, "after-altstack-exec", 0};
+    CHECK(call(221, (word)program, (word)argv, 0, 0, 0, 0) == 0);
+    quit(2);
+  }
+  wait_ok(child);
+  print("linux_signaltest: PASS alternate signal stack nesting restore fork and exec\n");
+}
+
+struct cpu_timeval { long sec, usec; };
+struct cpu_itimerval { struct cpu_timeval interval, value; };
+static volatile int cpu_signals;
+
+static void
+cpu_timer_handler(int sig)
+{
+  CHECK(sig == LINUX_SIGVTALRM || sig == LINUX_SIGPROF);
+  cpu_signals++;
+}
+
+static word
+monotonic_ns(void)
+{
+  struct timespec64 now;
+  CHECK(call(LINUX_SYS_clock_gettime, 1, (word)&now, 0, 0, 0, 0) == 0);
+  return now.sec * 1000000000UL + now.nsec;
+}
+
+static void
+cpu_timer_tests(void)
+{
+  struct cpu_itimerval periodic = {{0, 150000}, {0, 200000}};
+  struct cpu_itimerval cancel = {{0, 0}, {0, 0}};
+  struct cpu_itimerval sample;
+  for (int which = 1; which <= 2; which++) {
+    int sig = which == 1 ? LINUX_SIGVTALRM : LINUX_SIGPROF;
+    install(sig, (word)cpu_timer_handler, 0, 0);
+    cpu_signals = 0;
+    CHECK(call(LINUX_SYS_setitimer, which, (word)&periodic, 0, 0, 0, 0) == 0);
+    delay(450000000);
+    CHECK(cpu_signals == 0);
+    CHECK(call(LINUX_SYS_getitimer, which, (word)&sample, 0, 0, 0, 0) == 0);
+    CHECK(sample.interval.sec == 0 && sample.interval.usec == 150000);
+    long child = fork_child();
+    if (!child) {
+      CHECK(call(LINUX_SYS_getitimer, which, (word)&sample, 0, 0, 0, 0) == 0);
+      CHECK(sample.value.sec == 0 && sample.value.usec == 0);
+      quit(0);
+    }
+    wait_ok(child);
+    word limit = monotonic_ns() + 5000000000UL;
+    do {
+      for (int i = 0; i < 16384; i++) asm volatile("" ::: "memory");
+    } while (cpu_signals < 2 && monotonic_ns() < limit);
+    CHECK(cpu_signals >= 2);
+    CHECK(call(LINUX_SYS_setitimer, which, (word)&cancel, (word)&sample, 0, 0, 0) == 0);
+    CHECK(sample.interval.sec == 0 && sample.interval.usec == 150000);
+  }
+  print("linux_signaltest: PASS virtual and profile CPU timers, idle and fork semantics\n");
+}
+
 void __attribute__((noreturn)) signal_entry(word *stack)
 {
   long argc=stack[0];char **argv=(void *)(stack+1);
   CHECK(argc>0 && argv[0]);
+  if (argc == 2 && same(argv[1], "altstack")) {
+    check_altstack(argv[0]);
+    quit(0);
+  }
+  if (argc == 2 && same(argv[1], "after-altstack-exec")) {
+    struct user_stack old;
+    CHECK(altstack(0, &old) == 0 && old.flags == DISABLE_STACK && !old.size && !old.sp);
+    quit(0);
+  }
+  if (argc == 2 && same(argv[1], "cpu-itimer")) {
+    cpu_timer_tests();
+    quit(0);
+  }
   if(argc==2 && same(argv[1],"after-exec")) {
     struct {struct action24 a;word guard;} old={{0},CANARY};
     CHECK(action(USR1,0,&old.a)==0 && old.a.handler==0 && old.guard==CANARY);

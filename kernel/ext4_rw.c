@@ -10,6 +10,7 @@
 #include "file.h"
 #include "stat.h"
 #include "disk.h"
+#include "fcntl.h"
 #include "linux_mount.h"
 #include "ext4_rw.h"
 #include "lwext4/backend/alloc.h"
@@ -166,6 +167,24 @@ int ext4_rw_open_path(const char *path,int flags,uint permissions,struct file *f
   char internal[MAXPATH+5];struct whu_lwext4_stat s;
   lock(0);int rc=path_locked(path,internal),missing=0;
   if(rc){unlock(0);return rc;}
+  if (flags & LINUX_O_PATH) {
+    rc = whu_lwext4_stat_path(&rw.volume, internal, &s);
+    if (!rc && (flags & 0x10000) && (s.mode & 0170000) != 0040000) rc = -20;
+    if (rc) goto done;
+    struct ext4_rw_handle *handle = (void *)kalloc();
+    if (!handle) { rc = -12; goto done; }
+    memset(handle, 0, sizeof(*handle));
+    rc = whu_lwext4_open_path(&rw.volume, internal, &handle->file);
+    if (rc) { kfree(handle); goto done; }
+    handle->refs = 1;
+    convert(&handle->stat, &s);
+    f->rw_stat = handle->stat;
+    f->rw_handle = handle;
+    f->type = FD_EXT4_RW;
+    safestrcpy(f->linux_path, path, MAXPATH);
+    rw.refs++;
+    goto done;
+  }
   uint32_t inode,mode;rc=lookup_locked(internal,&inode,&mode);
   if(!rc && (mode&0170000)==0120000){rc=(flags&0xc0)==0xc0?-17:-40;goto done;}
   if(!rc)rc=whu_lwext4_stat_path(&rw.volume,internal,&s);
@@ -217,13 +236,39 @@ int ext4_rw_stat(struct file *f,struct ext4_rw_stat *out)
   if(f->rw_handle && f->rw_handle->file) {
     rc=whu_lwext4_stat_open(f->rw_handle->file,&s);if(!rc)convert(out,&s);
   } else if(f->rw_handle) {
-    char internal[MAXPATH+5];rc=path_locked(f->linux_path,internal);
-    if(!rc)rc=whu_lwext4_stat_path(&rw.volume,internal,&s);
-    if(!rc && s.inode!=f->rw_handle->stat.ino)rc=-116;
-    if(!rc)convert(out,&s);
+    rc = whu_lwext4_dir_stat_removed(f->rw_handle->dir, &s);
+    if (rc == 1) {
+      char internal[MAXPATH + 5];
+      rc = path_locked(f->linux_path, internal);
+      if (!rc) rc = whu_lwext4_stat_path(&rw.volume, internal, &s);
+      if (!rc && s.inode != f->rw_handle->stat.ino) rc = -116;
+    }
+    if (!rc) convert(out, &s);
   } else *out=f->rw_stat;
   unlock(0);return rc;
 }
+int
+ext4_rw_get_user_xattr(struct file *f, const char *name, void *buffer, uint size)
+{
+  lock(0);
+  uint64 inode = f->rw_handle ? f->rw_handle->stat.ino : f->rw_stat.ino;
+  int rc = !rw.active || !rw.leased || !inode || inode > UINT32_MAX ? -116 :
+    whu_lwext4_get_user_xattr(&rw.volume, inode, name, buffer, size);
+  unlock(0);
+  return rc;
+}
+int
+ext4_rw_change_user_xattr(struct file *f, const char *name, const void *value,
+                        uint size, int flags, int remove, uint64 now_ns)
+{
+  lock(0);
+  uint64 inode = f->rw_handle ? f->rw_handle->stat.ino : f->rw_stat.ino;
+  int rc = !rw.active || !rw.leased || !inode || inode > UINT32_MAX ? -116 :
+    whu_lwext4_change_user_xattr(&rw.volume, inode, name, value, size, flags, remove, now_ns);
+  unlock(0);
+  return rc;
+}
+
 int ext4_rw_exec_pin(struct file *f)
 {
   lock(0);struct ext4_rw_handle *h=f->rw_handle;
@@ -236,6 +281,37 @@ int ext4_rw_exec_pin(struct file *f)
   }
   unlock(0);return rc;
 }
+// Give this exec attempt its own pin and lifetime while retaining the
+// descriptor's inode identity. Neither its pathname nor its offset is reopened.
+int
+ext4_rw_exec_from_fd(struct file *source, struct file *f)
+{
+  struct ext4_rw_handle *held = source->rw_handle;
+  if (!held || !held->file) return -13;
+  if ((source->rw_stat.mode & 0170000) == 0120000) return -40;
+  struct ext4_rw_handle *h = kalloc();
+  if (!h) return -12;
+  memset(h, 0, sizeof(*h));
+  filegetpath(source, f->linux_path);
+  lock(0);
+  int rc = whu_lwext4_open_get(held->file);
+  if (rc) {
+    unlock(0);
+    kfree(h);
+    return rc;
+  }
+  h->file = held->file;
+  h->stat = held->stat;
+  h->refs = 1;
+  f->rw_handle = h;
+  f->rw_stat = h->stat;
+  f->type = FD_EXT4_RW;
+  f->readable = 1;
+  rw.refs++;
+  unlock(0);
+  return ext4_rw_exec_pin(f);
+}
+
 int ext4_rw_mapping_pin(struct file *f,uint64 offset,uint64 length,int writable,
                         struct ext4_rw_mapping **out)
 {
@@ -535,6 +611,26 @@ int ext4_rw_truncate(struct file *f,uint64 size)
   if(!rc){uint64 frozen;rc=size_frozen(open,&frozen)&&size!=frozen?-16:whu_lwext4_truncate(open,size);int e=whu_lwext4_open_put(open);if(!rc)rc=e;}
   unlock(0);return rc;
 }
+int ext4_rw_data_offset(struct file *f, uint64 offset, int data, uint64 *result)
+{
+  if (!f->rw_handle || !f->rw_handle->file) return -22;
+  lock(0);
+  int error = whu_lwext4_data_offset(f->rw_handle->file, offset, data, result);
+  unlock(0);
+  return error;
+}
+int ext4_rw_fallocate(struct file *f,uint64 offset,uint64 length,int keep_size)
+{
+  if(!f->rw_handle || !f->rw_handle->file)return -21;
+  struct whu_lwext4_open *open=f->rw_handle->file;
+  lock(0);
+  uint64 frozen;
+  int rc=!keep_size && size_frozen(open,&frozen) && offset+length>frozen ? -16 :
+    whu_lwext4_fallocate(open,offset,length,keep_size);
+  if(rc<0 && whu_lwext4_blockdev_check_write_error(&rw.volume.blockdev))rc=-5;
+  unlock(0);
+  return rc;
+}
 int ext4_rw_sync(struct file *f)
 {
   lock(0);
@@ -544,6 +640,23 @@ int ext4_rw_sync(struct file *f)
   unlock(0);
   return rc;
 }
+
+int
+ext4_rw_sync_range(struct file *f, uint64 start, uint64 end, int write,
+                  int wait_before)
+{
+  lock(0);
+  struct whu_lwext4_object *object = f->rw_handle && f->rw_handle->file ?
+    whu_lwext4_open_object(f->rw_handle->file) : 0;
+  // The buffered block queue has volume identity only. Waiting drains it
+  // and reports deferred I/O errors without submitting dirty mmap pages.
+  int rc = (wait_before || !write || !object) ? whu_lwext4_volume_sync(&rw.volume) : 0;
+  if (!rc && write && object)
+    rc = sync_shared(object, start, end, 0);
+  unlock(0);
+  return rc;
+}
+
 int ext4_rw_sync_all(void)
 {
   lock(0);
@@ -634,6 +747,11 @@ int ext4_rw_readlink(const char *path,char *buffer,uint n)
   char internal[MAXPATH+5];size_t actual=0;lock(0);int rc=path_locked(path,internal);
   if(!rc)rc=whu_lwext4_readlink(&rw.volume,internal,buffer,n,&actual);
   unlock(0);return rc?rc:(int)actual;
+}
+int ext4_rw_readlink_file(struct file *f, char *buffer, uint n)
+{
+  if (!f->rw_handle || (f->rw_stat.mode & 0170000) != 0120000) return -22;
+  return whu_lwext4_read_at(f->rw_handle->file, 0, buffer, n);
 }
 int ext4_rw_mount(const char *source,const char *path,uint64 flags)
 {

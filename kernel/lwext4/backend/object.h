@@ -62,6 +62,10 @@ int whu_lwext4_object_open_count(struct whu_lwext4_object *object);
 int whu_lwext4_object_has_other_refs(struct whu_lwext4_object *object);
 int whu_lwext4_object_set_orphan(struct whu_lwext4_object *object,
                                  const char *path);
+int whu_lwext4_object_set_removed_directory(struct whu_lwext4_object *object,
+                                           const char *path);
+/* The caller holds a reference and the volume lock. */
+int whu_lwext4_object_removed_directory(const struct whu_lwext4_object *object);
 int whu_lwext4_object_set_orphan_restore(struct whu_lwext4_object *object,
                                          const char *path);
 int whu_lwext4_object_clear_orphan(struct whu_lwext4_object *object);

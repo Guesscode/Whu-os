@@ -85,6 +85,16 @@ int boot_realtime_ns(uint64 *);
 void boot_clock_init(void);
 void boot_clock_rearm(void);
 int boot_clock_sleep_until(uint64 deadline);
+struct clock_waiter {
+  struct clock_waiter *next;
+  struct proc *task;
+  void *channel;
+  uint64 deadline;
+};
+// Zero registers an interruptible wait, one means the deadline already passed.
+// The caller owns the registered entry until it wakes and cancels it.
+int boot_clock_wait_prepare(struct clock_waiter *, uint64, void *);
+void boot_clock_wait_cancel(struct clock_waiter *);
 uint64 timer_next_deadline(void);
 void boot_clock_tick(int);
 void kernel_main(void);

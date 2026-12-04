@@ -14,14 +14,16 @@
 #include "boot/boot.h"
 
 enum {
-  AF_UNSPEC = 0, AF_UNIX = 1, AF_INET = 2,
-  SOCK_STREAM = 1, SOCK_DGRAM = 2,
-  IPPROTO_TCP = 6, IPPROTO_UDP = 17,
+  AF_UNSPEC = 0, AF_UNIX = 1, AF_INET = 2, AF_MAX = 46,
+  SOCK_STREAM = 1, SOCK_DGRAM = 2, SOCK_RAW = 3,
+  SOCK_MAX = 11, SOCK_TYPE_MASK = 15,
+  IPPROTO_IP = 0, IPPROTO_TCP = 6, IPPROTO_UDP = 17, IPPROTO_UDPLITE = 136,
+  IPPROTO_MAX = 263,
   SOCK_NONBLOCK = 0x800, SOCK_CLOEXEC = 0x80000,
   MSG_PEEK = 2, MSG_TRUNC = 0x20, MSG_DONTWAIT = 0x40,
   MSG_WAITALL = 0x100, MSG_NOSIGNAL = 0x4000,
   SOL_SOCKET = 1, SO_REUSEADDR = 2, SO_TYPE = 3, SO_ERROR = 4,
-  SO_SNDBUF = 7, SO_RCVBUF = 8,
+  SO_SNDBUF = 7, SO_RCVBUF = 8, SO_OOBINLINE = 10,
   TCP_NODELAY = 1, TCP_MAXSEG = 2, TCP_INFO = 11, TCP_CONGESTION = 13,
   SO_RCVTIMEO_OLD = 20, SO_SNDTIMEO_OLD = 21,
   SO_PROTOCOL = 38, SO_DOMAIN = 39, SO_RCVTIMEO_NEW = 66, SO_SNDTIMEO_NEW = 67,
@@ -64,7 +66,7 @@ struct linux_socket {
   struct inet_address local, remote;
   uint64 inode;
   int domain, type, owns_port, connected, listening, read_closed, write_closed, error;
-  int reuse_address, nodelay;
+  int reuse_address, nodelay, oob_inline;
   uint send_buffer, receive_buffer;
   struct socket_time receive_time, send_time;
   struct udp_packet *head, *tail;
@@ -404,6 +406,23 @@ sys_linux_socket(void)
   return fd;
 }
 
+static int
+socketpair_type_check(int family, int type, int protocol)
+{
+  if ((uint)family >= AF_MAX) return -97;
+  if (type >= SOCK_MAX) return -22;
+  if (family != AF_UNIX && family != AF_INET) return -97;
+  if (family == AF_UNIX) {
+    if (protocol && protocol != AF_UNIX) return -93;
+    return type == SOCK_STREAM ? 0 : -94;
+  }
+  if ((uint)protocol >= IPPROTO_MAX) return -22;
+  if (type == SOCK_RAW && !protocol) return -93;
+  if (type != SOCK_STREAM && type != SOCK_DGRAM) return -94;
+  int transport = type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP;
+  return protocol && protocol != transport ? -93 : -95;
+}
+
 uint64
 sys_linux_socketpair(void)
 {
@@ -411,17 +430,25 @@ sys_linux_socketpair(void)
   uint64 address;
   argint(0, &family); argint(1, &flags); argint(2, &protocol);
   argaddr(3, &address);
-  if (family != AF_UNIX) return family == AF_INET ? -95 : -97;
-  if (flags & ~(15 | SOCK_NONBLOCK | SOCK_CLOEXEC)) return -22;
-  if ((flags & 15) != SOCK_STREAM) return -94;
-  if (protocol) return -93;
+  if (flags & ~(SOCK_TYPE_MASK | SOCK_NONBLOCK | SOCK_CLOEXEC)) return -22;
 
+  // Linux reserves and copies the descriptor numbers before endpoint creation.
+  struct proc *p = myproc();
+  int fd[2];
+  int error = proc_fdreserve_pair(p, fd);
+  if (error) return error;
+  if (copyout(p->mm->root, p->mm->sz, address, (char *)fd, sizeof(fd)) < 0) {
+    error = -14;
+    goto release_pair;
+  }
+  error = socketpair_type_check(family, flags & SOCK_TYPE_MASK, protocol);
+  if (error) goto release_pair;
   struct file *a = filealloc(), *b = a ? filealloc() : 0;
   if (!b) {
     if (a) fileclose(a);
-    return -23;
+    error = -23;
+    goto release_pair;
   }
-  int error = -12;
   acquire(&loopback.lock);
   struct linux_socket *first = new_socket(AF_UNIX, SOCK_STREAM);
   struct linux_socket *second = first ? new_socket(AF_UNIX, SOCK_STREAM) : 0;
@@ -431,28 +458,21 @@ sys_linux_socketpair(void)
     first->connected = second->connected = 1;
     init_socket_file(a, first, flags);
     init_socket_file(b, second, flags);
-    error = 0;
-  } else if (first) {
-    close_endpoint(first);
+  } else {
+    if (first) close_endpoint(first);
+    error = -12;
   }
   release(&loopback.lock);
-  if (error) goto failed;
-
-  struct proc *p = myproc();
-  int fd[2];
-  error = proc_fdreserve_pair(p, fd);
-  if (error) goto failed;
-  if (copyout(p->mm->root, p->mm->sz, address, (char *)fd, sizeof(fd)) < 0) {
-    proc_fdrelease_pair(p, fd);
-    error = -14;
-    goto failed;
+  if (error) {
+    fileclose(a);
+    fileclose(b);
+    goto release_pair;
   }
   proc_fdpublish_pair(p, fd, a, b, !!(flags & SOCK_CLOEXEC));
   return 0;
 
-failed:
-  fileclose(a);
-  fileclose(b);
+release_pair:
+  proc_fdrelease_pair(p, fd);
   return error;
 }
 
@@ -569,6 +589,7 @@ establish_stream(struct linux_socket *s, struct linux_socket *listener,
   peer->send_buffer = listener->send_buffer;
   peer->receive_buffer = listener->receive_buffer;
   peer->nodelay = listener->nodelay;
+  peer->oob_inline = listener->oob_inline;
   if (listener->pending_tail) listener->pending_tail->pending_next = peer;
   else listener->pending_head = peer;
   listener->pending_tail = peer;
@@ -677,7 +698,8 @@ accept_socket(int flags)
   int nonblock = filegetflags(file) & SOCK_NONBLOCK;
   struct linux_socket *s = file->socket;
   acquire(&loopback.lock);
-  result = !s->listening ? -22 : 0;
+  if (s->type == SOCK_DGRAM) result = -95;
+  else result = !s->listening ? -22 : 0;
   while (!result && !s->pending_head)
     result = socket_wait(s, nonblock, s->receive_time);
   if (!result) {
@@ -1048,7 +1070,8 @@ socket_int_supported(const struct linux_socket *s, int level, int option)
   if (level == IPPROTO_TCP)
     return s->domain == AF_INET && s->type == SOCK_STREAM && option == TCP_NODELAY;
   return level == SOL_SOCKET &&
-         (option == SO_REUSEADDR || option == SO_SNDBUF || option == SO_RCVBUF);
+         (option == SO_REUSEADDR || option == SO_SNDBUF || option == SO_RCVBUF ||
+          option == SO_OOBINLINE);
 }
 
 static void
@@ -1060,6 +1083,10 @@ set_socket_int(struct linux_socket *s, int level, int option, int value)
   }
   if (option == SO_REUSEADDR) {
     s->reuse_address = !!value;
+    return;
+  }
+  if (option == SO_OOBINLINE) {
+    s->oob_inline = !!value;
     return;
   }
   uint limit = s->type == SOCK_STREAM ? STREAM_LIMIT : UDP_BYTES_LIMIT;
@@ -1180,11 +1207,18 @@ sys_linux_getsockopt(void)
     case SO_REUSEADDR: value = s->reuse_address; break;
     case SO_SNDBUF: value = s->send_buffer; break;
     case SO_RCVBUF: value = s->receive_buffer; break;
+    case SO_OOBINLINE: value = s->oob_inline; break;
     default: result = -92; goto out;
     }
     result = copy_socket_value(address, length, &value, sizeof(value), 0);
     if (!result && option == SO_ERROR) s->error = 0;
-  } else result = -92;
+  } else if (s->domain == AF_INET &&
+             (level == IPPROTO_IP || (s->type == SOCK_DGRAM &&
+              (level == IPPROTO_UDP || level == IPPROTO_UDPLITE)))) {
+    result = -92;
+  } else {
+    result = -95;
+  }
 out:
   release(&loopback.lock);
   fileclose(file);

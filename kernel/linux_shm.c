@@ -1,4 +1,4 @@
-// SysV IPC_PRIVATE and shared anonymous mappings own their backing pages.
+// SysV segments and shared anonymous mappings own their backing pages.
 #include "types.h"
 #include "param.h"
 #include "arch.h"
@@ -6,14 +6,62 @@
 #include "proc.h"
 #include "defs.h"
 #include "linux_shm.h"
+#include "boot/boot.h"
 
-#define SHM_SLOTS 64
+#define SHM_SLOTS LINUX_SHM_SLOTS
 #define SHM_POINTERS (PGSIZE / sizeof(void *))
 #define SHM_CHUNKS (LINUX_MAP_LIMIT / PGSIZE / SHM_POINTERS)
+#define IPC_PRIVATE 0
+#define IPC_CREAT 01000U
+#define IPC_EXCL 02000U
+#define IPC_64 0x100
+#define SHM_DEST 01000U
+#define SHM_LOCKED 02000U
+
+enum { IPC_RMID, IPC_SET, IPC_STAT, IPC_INFO, SHM_LOCK = 11, SHM_UNLOCK,
+       SHM_STAT, SHM_INFO, SHM_STAT_ANY };
+
+struct shm_perm64 {
+  int key;
+  uint uid, gid, cuid, cgid, mode;
+  ushort sequence, padding;
+  uint reserved;
+  uint64 unused[2];
+};
+
+struct shm_status64 {
+  struct shm_perm64 perm;
+  uint64 size;
+  long atime, dtime, ctime;
+  int cpid, lpid;
+  uint64 nattch, unused[2];
+};
+
+struct shm_info64 {
+  int used_ids;
+  uint padding;
+  uint64 total, resident, swapped, swap_attempts, swap_successes;
+};
+
+struct shm_limits64 {
+  uint64 max, min, ids, segments, pages, unused[4];
+};
+
+struct shm_change {
+  int count;
+  uint opened, closed;
+};
+
+_Static_assert(sizeof(struct shm_perm64) == 48 && sizeof(struct shm_status64) == 112,
+               "Linux LP64 shmid64_ds ABI");
+_Static_assert(sizeof(struct shm_info64) == 48 && sizeof(struct shm_limits64) == 72,
+               "Linux LP64 shared memory information structs");
+
 struct shm_segment {
   int id, slot, removed;
   uint refs, pages;
   uint64 size;
+  struct shm_status64 status;
   char **chunk[SHM_CHUNKS];
 };
 struct linux_shm_attachment {
@@ -25,11 +73,19 @@ _Static_assert(sizeof(struct shm_segment) <= PGSIZE, "segment fits one page");
 static struct {
   struct spinlock lock;
   struct shm_segment *slot[SHM_SLOTS];
+  struct shm_change change[SHM_SLOTS];
   uint next_id;
 } shm;
 
 void linux_shm_init(void)
-{ initlock(&shm.lock,"SysV private segments");shm.next_id=1; }
+{ initlock(&shm.lock,"SysV shared memory");shm.next_id=1; }
+
+static long
+wall_seconds(void)
+{
+  uint64 ns;
+  return boot_realtime_ns(&ns) < 0 ? 0 : ns / 1000000000UL;
+}
 
 static void segment_free(struct shm_segment *s)
 {
@@ -62,7 +118,9 @@ static int retire_locked(struct shm_segment *s)
 {
   if(!s->removed || s->refs!=1)return 0;
   if(shm.slot[s->slot]!=s)panic("shm table reference");
-  shm.slot[s->slot]=0;s->refs=0;return 1;
+  if (s->status.nattch) panic("shm retired with live VMAs");
+  shm.slot[s->slot]=0;s->refs=0;
+  return 1;
 }
 static void segment_put(struct shm_segment *s)
 {
@@ -79,6 +137,38 @@ static struct shm_segment *segment_find(int id)
 {
   for(uint i=0;i<SHM_SLOTS;i++)if(shm.slot[i] && shm.slot[i]->id==id)return shm.slot[i];
   return 0;
+}
+
+// A zero result leaves creation to the caller. All tasks have the fixed root
+// identity, so the mode bits in shmget do not deny an existing lookup.
+static int key_lookup_locked(int key,uint64 size,uint flags)
+{
+  if(key==IPC_PRIVATE)return 0;
+  for(uint i=0;i<SHM_SLOTS;i++) {
+    struct shm_segment *s=shm.slot[i];
+    if(!s || s->status.perm.key!=key)continue;
+    if((flags&(IPC_CREAT|IPC_EXCL))==(IPC_CREAT|IPC_EXCL))return -17;
+    if(size>s->size)return -22;
+    return s->id;
+  }
+  return flags&IPC_CREAT ? 0 : -2;
+}
+
+static int segment_publish_locked(struct shm_segment *s,int key,int flags,int pid)
+{
+  uint slot=0;
+  while(slot<SHM_SLOTS && shm.slot[slot])slot++;
+  if(slot==SHM_SLOTS || shm.next_id>0x7fffffffU)return -28;
+  s->id=shm.next_id++;
+  s->slot=slot;
+  s->refs=1;
+  s->status.perm.key = key;
+  s->status.perm.mode = flags & 0777;
+  s->status.size = s->size;
+  s->status.cpid = pid;
+  s->status.ctime = wall_seconds();
+  shm.slot[slot]=s;
+  return s->id;
 }
 static struct linux_shm_attachment *attachment_alloc(struct shm_segment *s,uint prot)
 {
@@ -111,22 +201,71 @@ uint64 linux_shm_start(struct linux_shm_attachment *a) {return a->start;}
 void linux_shm_set_start(struct linux_shm_attachment *a,uint64 start)
 { if(a->start)panic("shm attachment republish");a->start=start; }
 
+// VMA tables here are committed views or the next view under its caller's PT
+// lock. A temporary table reference never affects the public attachment count.
+int
+linux_shm_vmas(const struct linux_vma_table *before, const struct linux_vma_table *after,
+               uint64 start, uint64 end, int removing, int pid)
+{
+  int present = 0;
+  acquire(&shm.lock);
+  memset(shm.change, 0, sizeof(shm.change));
+  for (uint i = 0; before && i < before->count; i++) {
+    struct linux_vma *v = linux_vma_at(before, i);
+    if (!v->shm || !v->shm->segment->id || v->start >= v->end) continue;
+    struct shm_change *c = &shm.change[v->shm->segment->slot];
+    c->count--;
+    if (removing && v->start < end && start < v->end) {
+      c->closed = 1;
+      if (v->start < start || end < v->end) c->opened = 1;
+    }
+  }
+  for (uint i = 0; after && i < after->count; i++) {
+    struct linux_vma *v = linux_vma_at(after, i);
+    if (!v->shm || !v->shm->segment->id || v->start >= v->end) continue;
+    shm.change[v->shm->segment->slot].count++;
+    present = 1;
+  }
+  long now = wall_seconds();
+  for (uint i = 0; i < SHM_SLOTS; i++) {
+    struct shm_change c = shm.change[i];
+    if (!c.count && !c.opened && !c.closed) continue;
+    struct shm_segment *s = shm.slot[i];
+    if (!s || (c.count < 0 && s->status.nattch < (uint)-c.count)) panic("shm VMA count");
+    s->status.nattch += c.count;
+    if (c.count > 0 || c.opened) s->status.atime = now;
+    if (c.count < 0 || c.closed) s->status.dtime = now;
+    s->status.lpid = pid;
+  }
+  release(&shm.lock);
+  return present;
+}
+
 uint64 sys_linux_shmget(void)
 {
   int key,flags;uint64 size;
   argint(0,&key);argaddr(1,&size);argint(2,&flags);
-  if(!size || size>LINUX_MAP_LIMIT)return -22;
-  if((uint)flags&~(0777U|01000U|02000U))return -22;
-  if(key)return -95; // No named keys, IPC namespaces, huge pages or metadata ABI.
-  struct shm_segment *s=segment_alloc(size);
-  if(!s)return -12;
+  if((uint)flags&~(0777U|IPC_CREAT|IPC_EXCL))return -22;
+
   acquire(&shm.lock);
-  uint slot=0;while(slot<SHM_SLOTS && shm.slot[slot])slot++;
-  if(slot==SHM_SLOTS || shm.next_id>0x7fffffffU) {
-    release(&shm.lock);segment_free(s);return -28;
+  int result=key_lookup_locked(key,size,flags);
+  release(&shm.lock);
+  if(result)return result;
+  if(!size || size>LINUX_SHM_MAX_BYTES)return -22;
+
+  // Allocating and zeroing the pages can be expensive. Recheck the key after
+  // allocation so simultaneous creators cannot publish duplicate segments.
+  struct shm_segment *s=segment_alloc(size);
+  int pid = proc_tgid(myproc());
+  acquire(&shm.lock);
+  result=key_lookup_locked(key,size,flags);
+  if(!result) {
+    result=s ? segment_publish_locked(s,key,flags,pid) : -12;
+    if(result>0)s=0;
   }
-  s->id=shm.next_id++;s->slot=slot;s->refs=1;shm.slot[slot]=s;
-  int id=s->id;release(&shm.lock);return id;
+  release(&shm.lock);
+  if(s)segment_free(s);
+  return result;
 }
 uint64 sys_linux_shmat(void)
 {
@@ -144,18 +283,91 @@ uint64 sys_linux_shmat(void)
   uint64 result=linux_shm_map(myproc(),a,s->size,a->prot);
   linux_shm_put(a);return result;
 }
-uint64 sys_linux_shmctl(void)
+static int
+shm_copyout(uint64 address, void *data, uint size)
 {
-  int id,command;argint(0,&id);argint(1,&command);
-  // IPC_64 changes the unused metadata layout, not IPC_RMID's operation.
-  if(command && command!=0x100)return -95;
+  struct proc *p = myproc();
+  linux_mmap_prepare_user(p, address, size, 2);
+  return copyout(p->mm->root, p->mm->sz, address, data, size) < 0 ? -14 : 0;
+}
+
+static int
+shm_information(int command, uint64 address)
+{
+  struct shm_info64 info = {0};
+  int highest = 0;
   acquire(&shm.lock);
-  struct shm_segment *s=segment_find(id);
-  if(!s){release(&shm.lock);return -22;}
-  s->removed=1;int retired=retire_locked(s);
+  for (uint i = 0; i < SHM_SLOTS; i++) {
+    if (!shm.slot[i]) continue;
+    highest = i;
+    info.used_ids++;
+    info.total += shm.slot[i]->pages;
+  }
   release(&shm.lock);
-  if(retired)segment_free(s);
-  return 0;
+  // Shared backing pages are allocated eagerly and cannot be swapped out.
+  info.resident = info.total;
+  struct shm_limits64 limits = { .max = LINUX_SHM_MAX_BYTES, .min = 1, .ids = SHM_SLOTS,
+    .segments = SHM_SLOTS, .pages = LINUX_SHM_MAX_PAGES };
+  int result = command == SHM_INFO ? shm_copyout(address, &info, sizeof(info)) :
+                                   shm_copyout(address, &limits, sizeof(limits));
+  return result ? result : highest;
+}
+
+uint64
+sys_linux_shmctl(void)
+{
+  int id, command;
+  uint64 address;
+  argint(0, &id);
+  argint(1, &command);
+  argaddr(2, &address);
+  command &= ~IPC_64;
+  if (id < 0) return -22;
+  if (command == SHM_INFO || command == IPC_INFO) return shm_information(command, address);
+  struct shm_status64 status;
+  if (command == IPC_SET) {
+    struct proc *p = myproc();
+    linux_mmap_prepare_user(p, address, sizeof(status.perm), 1);
+    if (copyin(p->mm->root, p->mm->sz, (char *)&status.perm, address, sizeof(status.perm)) < 0) return -14;
+  }
+  int by_slot = command == SHM_STAT || command == SHM_STAT_ANY;
+  acquire(&shm.lock);
+  struct shm_segment *s = by_slot ? ((uint)id < SHM_SLOTS ? shm.slot[id] : 0) : segment_find(id);
+  if (!s) { release(&shm.lock); return -22; }
+  int retired = 0, output = 0, result = 0;
+  switch (command) {
+  case IPC_RMID:
+    s->status.perm.key = IPC_PRIVATE;
+    s->status.perm.mode |= SHM_DEST;
+    s->removed = 1;
+    retired = retire_locked(s);
+    break;
+  case IPC_SET:
+    s->status.perm.uid = status.perm.uid;
+    s->status.perm.gid = status.perm.gid;
+    s->status.perm.mode = (s->status.perm.mode & ~0777U) | (status.perm.mode & 0777);
+    s->status.ctime = wall_seconds();
+    break;
+  case IPC_STAT:
+  case SHM_STAT:
+  case SHM_STAT_ANY:
+    status = s->status;
+    output = 1;
+    if (by_slot) result = s->id;
+    break;
+  case SHM_LOCK:
+    s->status.perm.mode |= SHM_LOCKED;
+    break;
+  case SHM_UNLOCK:
+    s->status.perm.mode &= ~SHM_LOCKED;
+    break;
+  default:
+    result = -22;
+  }
+  release(&shm.lock);
+  if (retired) segment_free(s);
+  if (output && shm_copyout(address, &status, sizeof(status))) return -14;
+  return result;
 }
 uint64 sys_linux_shmdt(void)
 { uint64 address;argaddr(0,&address);return linux_shm_detach(myproc(),address); }

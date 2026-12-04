@@ -1,7 +1,7 @@
 // Raw Linux futex acceptance probe; optional user ELF, never a kernel hook.
 #include "syscall_arch.h"
 typedef unsigned long word;
-enum { PAGE=4096, PRIVATE=128, REALTIME=256, VM=256, WAIT=0, WAKE=1, REQUEUE=3,
+enum { PAGE=4096, PRIVATE=128, REALTIME=256, VM=256, WAIT=0, WAKE=1, REQUEUE=3, CMP_REQUEUE=4,
        WAIT_BITSET=9, WAKE_BITSET=10, ROUNDS=3 };
 _Static_assert(sizeof(unsigned)==4,"Linux futex and clear-TID words are 32 bits");
 #if defined(__loongarch__)
@@ -104,7 +104,8 @@ static void abi_tests(word area)
  }
  CHECK(futex(TOP,WAKE|PRIVATE,1,0,0)==-14);
  CHECK(futex(area,WAIT|PRIVATE,8,0,0)==-11);
- CHECK(futex(area,4|PRIVATE,1,0,0)==-38); // CMP_REQUEUE remains unsupported.
+ CHECK(call(98,area,CMP_REQUEUE|PRIVATE,1,0,area+4,7)==0);
+ CHECK(call(98,area,CMP_REQUEUE|PRIVATE,1,0,area+4,8)==-11);
  CHECK(futex(area,WAIT|PRIVATE,(1UL<<32)|8,0,0)==-11);
  CHECK(futex(area,WAIT_BITSET|PRIVATE,7,0,0)==-22&&futex(area,WAIT_BITSET|PRIVATE,7,0,1UL<<32)==-22);
  CHECK(futex(area,WAKE_BITSET|PRIVATE,1,0,0)==-22&&futex(area,WAKE_BITSET|PRIVATE,1,0,1UL<<32)==-22);
@@ -240,6 +241,34 @@ static void shared_and_isolation(void)
  CHECK(futex(private,WAKE,1,0,0)==0);finish(j,-110);CHECK(j->elapsed>=j->duration);
  unmap(private,1);for(int i=0;i<2;i++)unmap(aliases[i],1);
  CHECK(call(46,fd,0,0,0,0,0)==0);closefd(fd);CHECK(call(35,-100,(word)path,0,0,0,0)==0);
+}
+
+static void shared_anon_and_sysv(void)
+{
+ phase="cmp-requeue-anonymous-shared-pages";
+ word area=call(222,0,2*PAGE,3,0x21,~0UL,0);
+ CHECK(area<(word)-4095);
+ struct job *j=(void *)area;
+ word source=area+512,target=source+PAGE;
+ *(unsigned *)source=7;
+ prepare(j,source,WAIT,~0U,3);start(j,17,wait_worker);waiting(j);
+ CHECK(call(98,source,CMP_REQUEUE,0,1,target,8)==-11);
+ CHECK(call(98,source,CMP_REQUEUE,0,1,target,7)==1);
+ CHECK(futex(source,WAKE,1,0,0)==0 && futex(target,WAKE,1,0,0)==1);
+ finish(j,0);
+
+ phase="sysv-shared-futex-alias";
+ long id=call(194,0,PAGE,01000|0600,0,0,0);
+ CHECK(id>0);
+ word addr=call(196,id,0,0,0,0,0),alias=call(196,id,0,0,0,0,0);
+ CHECK(addr<(word)-4095 && alias<(word)-4095 && addr!=alias);
+ *(unsigned *)addr=7;
+ prepare(j,addr,WAIT,~0U,3);start(j,17,wait_worker);waiting(j);
+ CHECK(call(195,id,0,0,0,0,0)==0);
+ CHECK(futex(alias,WAKE|PRIVATE,1,0,0)==0 && futex(alias,WAKE,1,0,0)==1);
+ finish(j,0);
+ CHECK(call(197,addr,0,0,0,0,0)==0 && call(197,alias,0,0,0,0,0)==0);
+ unmap(area,2);
 }
 static void discard_test(void)
 {
@@ -417,6 +446,6 @@ void __attribute__((noreturn)) futex_entry(word *stack)
   word head=123,length=0;CHECK(call(100,0,(word)&head,(word)&length,0,0,0)==0&&head==0&&length==24);quit(0);
  }
  CHECK(stack[0]==1);robust_tests();robust_exec_tests();word area=map(1);abi_tests(area);timeout_tests(area);queue_tests(area);requeue_tests(area);
- shared_and_isolation();discard_test();signal_tests(area);clear_test();unmap(area,1);
+ shared_and_isolation();shared_anon_and_sysv();discard_test();signal_tests(area);clear_test();unmap(area,1);
  print("linux_futextest: PASS ABI/timeouts/masks/shared/private/discard/EINTR/clear-TID/REQUEUE/robust\n");quit(0);
 }

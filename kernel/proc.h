@@ -14,6 +14,8 @@
 #define LINUX_CLONE_FS             0x00000200UL
 #define LINUX_CLONE_FILES          0x00000400UL
 #define LINUX_CLONE_SIGHAND        0x00000800UL
+#define LINUX_CLONE_VFORK          0x00004000UL
+#define LINUX_CLONE_PARENT         0x00008000UL
 #define LINUX_CLONE_SETTLS          0x00080000UL
 #define LINUX_CLONE_THREAD          0x00010000UL
 #define LINUX_CLONE_SYSVSEM         0x00040000UL
@@ -39,19 +41,25 @@ struct group_limits {
 };
 
 enum group_phase { GROUP_RUNNING, GROUP_EXEC_PREPARE, GROUP_EXEC_COMMIT, GROUP_EXITING };
+struct linux_cpu_itimer {
+  uint64 remaining, interval;
+};
 // Relationship/state fields use wait_lock. Signal pending has its own inner
 // lock, ordered wait_lock -> task lock -> sig_lock -> sighand lock.
 struct task_group {
   int ref, tgid;
   int pgid, sid; // wait_lock; inherited by fork, retained by exec
   int did_exec; // wait_lock; a parent can only change a child's PGID before exec
+  int child_subreaper; // wait_lock; retained by exec, cleared for a new group
   enum group_phase phase;
   uint64 epoch, exec_owner_cookie;
+  uint64 vfork_cookie; // Initial child's task cookie until it detaches its mm.
   struct proc *anchor;
   uint64 anchor_cookie;
   struct task_group *parent; // borrowed; reparent before the parent is reaped
   uint live, preparing, draining, stopped;
   int exit_kind, exit_status, fatal_signum, zombie, notified;
+  int pidfd_events; // Published atomically for poll without wait_lock.
   int stop_signum, stop_pending, continued_pending, stop_requested, stop_notified;
   uint64 start_clock, user_ticks, system_ticks, child_user_ticks, child_system_ticks;
   struct group_limits limits; // Shared by threads, protected by wait_lock.
@@ -60,8 +68,11 @@ struct task_group {
   struct task_group *alarm_next;
   uint64 alarm_deadline, alarm_interval;
   int alarm_armed;
+  struct linux_cpu_itimer cpu_itimer[2]; // ITIMER_VIRTUAL and ITIMER_PROF.
+  uint cpu_itimer_active; // Published atomically for the timer interrupt.
   struct spinlock sig_lock;
   uint64 pending;
+  struct linux_rt_pending *rt_pending;
   struct linux_signal_info info[LINUX_NSIG];
 };
 _Static_assert(sizeof(struct task_group) <= PGSIZE, "task group fits one page");
@@ -123,6 +134,7 @@ struct proc {
   // p->lock must be held when using these:
   enum procstate state; // Process state
   int fifo_priority;    // Zero selects the ordinary scheduler.
+  int sched_policy;     // Linux policy. FIFO and RR use the same priority queue.
   uint64 fifo_order;    // Queue order within a priority; also retained on preemption.
   void *chan;           // If non-zero, sleeping on chan
   int killed;           // If non-zero, have been killed
@@ -134,11 +146,13 @@ struct proc {
 
   // Constructor/retirement and exec ownership use wait_lock, then p->lock.
   struct task_group *clone_source;
+  struct task_group *vfork_child; // Reference owned by the waiting creator.
   uint64 clone_epoch;
   int constructing, exiting, retired;
   // exec_interrupt requests a resource-safe checkpoint for exec or group stop.
   int exec_interrupt, exec_parked, exec_die, exec_restore_stopped, group_stopped;
   struct linux_wait_restart wait_restart;
+  struct linux_sem_undo *sem_undo;
 
   // these are private to the process, so p->lock need not be held.
   enum syscall_abi syscall_abi; // 当前用户镜像的系统调用 ABI
@@ -156,6 +170,19 @@ struct proc {
   char name[16];               // Process name (debugging)
 };
 
+struct linux_cpu_usage {
+  uint64 user;
+  uint64 system;
+};
+
+struct linux_wait_info {
+  int pid;
+  int code;
+  int status;
+};
+
+enum { LINUX_RUSAGE_CHILDREN = -1, LINUX_RUSAGE_SELF, LINUX_RUSAGE_THREAD };
+
 // Use the current task or hold the observed task's lock/lifetime protection.
 // The group attachment remains stable through construction and retirement.
 int proc_tid(const struct proc *);
@@ -165,7 +192,10 @@ uint64 proc_trapframe_va(const struct proc *);
 void proc_user_checkpoint(void);
 struct proc *proc_parent_anchor_locked(struct proc *);
 void proc_group_wake_locked(struct task_group *);
-int proc_group_alarm_locked(struct task_group *);
+struct task_group *linux_pidfd_get_group(int);
+int linux_pidfd_poll(struct task_group *);
+void linux_pidfd_close(struct task_group *);
+int proc_group_timer_locked(struct task_group *, int);
 void proc_group_kick(void);
 void proc_signal_lock(void);
 void proc_signal_unlock(void);
@@ -176,6 +206,7 @@ int proc_group_exec_prepare(struct proc *);
 void proc_group_exec_abort(struct proc *);
 int proc_group_exec_commit(struct proc *);
 void proc_group_exec_finish(struct proc *);
+void proc_vfork_exec(struct proc *);
 void proc_exit_group(int, int) __attribute__((noreturn));
 int proc_slots_pressure(void);
 int linux_tkill(int, int, int);
@@ -184,8 +215,14 @@ int proc_parent_tgid(struct proc *);
 int proc_new_session(void);
 int proc_setpgid(int pid, int pgid);
 int proc_get_group_id(int pid, int session);
+enum { SCHED_OTHER = 0, SCHED_FIFO = 1, SCHED_RR = 2, SCHED_BATCH = 3,
+       SCHED_IDLE = 5, SCHED_DEADLINE = 6, SCHED_EXT = 7 };
+enum { KEEP_SCHED_POLICY = -1 };
 int proc_sched_priority(int tid);
-int proc_sched_set_priority(int tid, int priority, int keep_policy);
+int proc_sched_policy(int tid);
+int proc_sched_set_priority(int tid, int priority, int policy);
+uint64 proc_sched_quantum_ns(void);
+void proc_sched_timer_yield(void);
 void proc_sched_rotate(void);
 int proc_sched_preempt(void);
 void proc_make_runnable_locked(struct proc *);
@@ -197,11 +234,14 @@ void proc_wake_on(struct proc *, void *);
 // Lock order: files->lock -> ftable.lock for filedup only. Never fileclose
 // while holding files->lock: last close may sleep in pipe or inode teardown.
 struct file *proc_fdget(struct proc *, int);
+struct file *proc_fdget_any(struct proc *, int);
+struct file *proc_fdget_cloexec(struct proc *, int, int *);
 struct file *proc_fdtake(struct proc *, int);
 struct file *proc_fdtake_cloexec(struct proc *, int);
 int proc_fdreserve_pair(struct proc *, int[2]);
 void proc_fdrelease_pair(struct proc *, const int[2]);
 void proc_fdpublish_pair(struct proc *, const int[2], struct file *, struct file *, int);
+int proc_fd_close_range(struct proc *, uint, uint, int, int);
 int proc_files_exec_prepare(struct proc *, struct files_context **);
 // Commit does not sleep; caller releases the returned old table after switching mm.
 struct files_context *proc_files_exec_commit(struct proc *, struct files_context *);

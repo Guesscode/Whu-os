@@ -5,11 +5,14 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "linux_poll.h"
+#include "linux_epoll.h"
+#include "linux_eventfd.h"
 #include "syscall.h"
 #include "defs.h"
 #include "futex.h"
 #include "linux_socket.h"
 #include "linux_itimer.h"
+#include "linux_timerfd.h"
 
 extern uint64 sys_linux_set_robust_list(void);
 extern uint64 sys_linux_get_robust_list(void);
@@ -120,19 +123,32 @@ extern uint64 sys_linux_writev(void);
 extern uint64 sys_linux_write(void);
 extern uint64 sys_linux_read(void);
 extern uint64 sys_linux_close(void);
+extern uint64 sys_linux_close_range(void);
 extern uint64 sys_linux_dup(void);
 extern uint64 sys_linux_dup3(void);
 extern uint64 sys_linux_fcntl(void);
 extern uint64 sys_linux_pipe2(void);
 extern uint64 sys_linux_openat(void);
+extern uint64 sys_linux_openat2(void);
 extern uint64 sys_linux_chdir(void);
 extern uint64 sys_linux_fchdir(void);
 extern uint64 sys_linux_getcwd(void);
+extern uint64 sys_linux_setxattr(void);
+extern uint64 sys_linux_lsetxattr(void);
+extern uint64 sys_linux_fsetxattr(void);
+extern uint64 sys_linux_removexattr(void);
+extern uint64 sys_linux_lremovexattr(void);
+extern uint64 sys_linux_fremovexattr(void);
+extern uint64 sys_linux_getxattr(void);
+extern uint64 sys_linux_lgetxattr(void);
+extern uint64 sys_linux_fgetxattr(void);
 extern uint64 sys_linux_execve(void);
+extern uint64 sys_linux_execveat(void);
 extern uint64 sys_linux_mkdirat(void);
 extern uint64 sys_linux_fchmod(void);
 extern uint64 sys_linux_fchmodat(void);
 extern uint64 sys_linux_fchownat(void);
+extern uint64 sys_linux_fchown(void);
 extern uint64 sys_linux_umask(void);
 extern uint64 sys_linux_unlinkat(void);
 extern uint64 sys_linux_fstat(void);
@@ -148,11 +164,13 @@ extern uint64 sys_linux_sched_yield(void);
 extern uint64 sys_linux_sched_setparam(void);
 extern uint64 sys_linux_sched_setscheduler(void);
 extern uint64 sys_linux_sched_getscheduler(void);
+extern uint64 sys_linux_pidfd_open(void);
 extern uint64 sys_linux_sched_getparam(void);
 extern uint64 sys_linux_sched_setaffinity(void);
 extern uint64 sys_linux_sched_getaffinity(void);
 extern uint64 sys_linux_sched_get_priority_max(void);
 extern uint64 sys_linux_sched_get_priority_min(void);
+extern uint64 sys_linux_sched_rr_get_interval(void);
 extern uint64 sys_linux_uname(void);
 extern uint64 sys_linux_mmap(void);
 extern uint64 sys_linux_munmap(void);
@@ -161,11 +179,17 @@ extern uint64 sys_linux_madvise(void);
 extern uint64 sys_linux_msync(void);
 extern uint64 sys_linux_clone(void);
 extern uint64 sys_linux_wait4(void);
+extern uint64 sys_linux_waitid(void);
+extern uint64 sys_linux_getrusage(void);
 extern uint64 sys_linux_set_tid_address(void);
 extern uint64 sys_linux_futex(void);
+extern uint64 sys_linux_prctl(void);
 extern uint64 sys_linux_root_id(void);
+extern uint64 sys_linux_getcpu(void);
 extern uint64 sys_linux_pread64(void);
 extern uint64 sys_linux_pwrite64(void);
+extern uint64 sys_linux_sendfile(void);
+extern uint64 sys_linux_fadvise64(void);
 extern uint64 sys_linux_preadv(void);
 extern uint64 sys_linux_pwritev(void);
 extern uint64 sys_linux_preadv2(void);
@@ -174,6 +198,7 @@ extern uint64 sys_linux_truncate(void);
 extern uint64 sys_linux_ftruncate(void);
 extern uint64 sys_linux_fallocate(void);
 extern uint64 sys_linux_fsync(void);
+extern uint64 sys_linux_sync_file_range(void);
 extern uint64 sys_linux_sync(void);
 extern uint64 sys_linux_gettimeofday(void);
 extern uint64 sys_linux_clock_gettime(void);
@@ -204,7 +229,15 @@ extern uint64 sys_linux_prlimit64(void);
 extern uint64 sys_linux_getrandom(void);
 extern uint64 sys_linux_statfs(void);
 extern uint64 sys_linux_fstatfs(void);
+extern uint64 sys_linux_msgget(void);
+extern uint64 sys_linux_msgctl(void);
+extern uint64 sys_linux_msgrcv(void);
+extern uint64 sys_linux_msgsnd(void);
 extern uint64 sys_linux_shmget(void);
+extern uint64 sys_linux_semget(void);
+extern uint64 sys_linux_semctl(void);
+extern uint64 sys_linux_semtimedop(void);
+extern uint64 sys_linux_semop(void);
 extern uint64 sys_linux_shmctl(void);
 extern uint64 sys_linux_shmat(void);
 extern uint64 sys_linux_shmdt(void);
@@ -276,6 +309,15 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_statfs] = sys_linux_statfs,
   [LINUX_SYS_fstatfs] = sys_linux_fstatfs,
   [LINUX_SYS_getcwd] = sys_linux_getcwd,
+  [LINUX_SYS_setxattr] = sys_linux_setxattr,
+  [LINUX_SYS_lsetxattr] = sys_linux_lsetxattr,
+  [LINUX_SYS_fsetxattr] = sys_linux_fsetxattr,
+  [LINUX_SYS_removexattr] = sys_linux_removexattr,
+  [LINUX_SYS_lremovexattr] = sys_linux_lremovexattr,
+  [LINUX_SYS_fremovexattr] = sys_linux_fremovexattr,
+  [LINUX_SYS_getxattr] = sys_linux_getxattr,
+  [LINUX_SYS_lgetxattr] = sys_linux_lgetxattr,
+  [LINUX_SYS_fgetxattr] = sys_linux_fgetxattr,
   [LINUX_SYS_dup] = sys_linux_dup,
   [LINUX_SYS_dup3] = sys_linux_dup3,
   [LINUX_SYS_fcntl] = sys_linux_fcntl,
@@ -283,25 +325,35 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_fchmod] = sys_linux_fchmod,
   [LINUX_SYS_fchmodat] = sys_linux_fchmodat,
   [LINUX_SYS_fchownat] = sys_linux_fchownat,
+  [LINUX_SYS_fchown] = sys_linux_fchown,
   [LINUX_SYS_fallocate] = sys_linux_fallocate,
   [LINUX_SYS_umask] = sys_linux_umask,
   [LINUX_SYS_unlinkat] = sys_linux_unlinkat,
   [LINUX_SYS_chdir] = sys_linux_chdir,
   [LINUX_SYS_fchdir] = sys_linux_fchdir,
   [LINUX_SYS_openat] = sys_linux_openat,
+  [LINUX_SYS_openat2] = sys_linux_openat2,
   [LINUX_SYS_close] = sys_linux_close,
+  [LINUX_SYS_close_range] = sys_linux_close_range,
   [LINUX_SYS_pipe2] = sys_linux_pipe2,
   [LINUX_SYS_getdents64] = sys_linux_getdents64,
   [LINUX_SYS_read] = sys_linux_read,
   [LINUX_SYS_write] = sys_linux_write,
   [LINUX_SYS_writev] = sys_linux_writev,
   [LINUX_SYS_ppoll] = sys_linux_ppoll,
+  [LINUX_SYS_epoll_create1] = sys_linux_epoll_create1,
+  [LINUX_SYS_eventfd2] = sys_linux_eventfd2,
+  [LINUX_SYS_epoll_ctl] = sys_linux_epoll_ctl,
+  [LINUX_SYS_epoll_pwait] = sys_linux_epoll_pwait,
+  [LINUX_SYS_epoll_pwait2] = sys_linux_epoll_pwait2,
+  [LINUX_SYS_pidfd_open] = sys_linux_pidfd_open,
   [LINUX_SYS_pselect6] = sys_linux_pselect6,
   [LINUX_SYS_fstat] = sys_linux_fstat,
   [LINUX_SYS_statx] = sys_linux_statx,
   [LINUX_SYS_exit] = sys_linux_exit,
   [LINUX_SYS_exit_group] = sys_linux_exit_group,
   [LINUX_SYS_set_tid_address] = sys_linux_set_tid_address,
+  [LINUX_SYS_prctl] = sys_linux_prctl,
   [LINUX_SYS_futex] = sys_linux_futex,
   [LINUX_SYS_set_robust_list] = sys_linux_set_robust_list,
   [LINUX_SYS_get_robust_list] = sys_linux_get_robust_list,
@@ -313,6 +365,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_getsid] = sys_linux_getsid,
   [LINUX_SYS_gettid] = sys_linux_gettid,
   [LINUX_SYS_nanosleep] = sys_linux_nanosleep,
+  [LINUX_SYS_getitimer] = sys_linux_getitimer,
   [LINUX_SYS_setitimer] = sys_linux_setitimer,
   [LINUX_SYS_clock_gettime] = sys_linux_clock_gettime,
   [LINUX_SYS_clock_getres] = sys_linux_clock_getres,
@@ -325,6 +378,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_sched_getaffinity] = sys_linux_sched_getaffinity,
   [LINUX_SYS_sched_get_priority_max] = sys_linux_sched_get_priority_max,
   [LINUX_SYS_sched_get_priority_min] = sys_linux_sched_get_priority_min,
+  [LINUX_SYS_sched_rr_get_interval] = sys_linux_sched_rr_get_interval,
   [LINUX_SYS_kill] = sys_linux_kill,
   [LINUX_SYS_tkill] = sys_linux_tkill,
   [LINUX_SYS_tgkill] = sys_linux_tgkill,
@@ -333,13 +387,18 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_rt_sigprocmask] = sys_linux_rt_sigprocmask,
   [LINUX_SYS_rt_sigpending] = sys_linux_rt_sigpending,
   [LINUX_SYS_rt_sigtimedwait] = sys_linux_rt_sigtimedwait,
+  [LINUX_SYS_sigaltstack] = sys_linux_sigaltstack,
   [LINUX_SYS_rt_sigreturn] = sys_linux_rt_sigreturn,
   [LINUX_SYS_gettimeofday] = sys_linux_gettimeofday,
+  [LINUX_SYS_getcpu] = sys_linux_getcpu,
   [LINUX_SYS_times] = sys_linux_times,
+  [LINUX_SYS_getrusage] = sys_linux_getrusage,
   [LINUX_SYS_uname] = sys_linux_uname,
   [LINUX_SYS_getuid] = sys_linux_root_id,
   [LINUX_SYS_pread64] = sys_linux_pread64,
   [LINUX_SYS_pwrite64] = sys_linux_pwrite64,
+  [LINUX_SYS_sendfile] = sys_linux_sendfile,
+  [LINUX_SYS_fadvise64] = sys_linux_fadvise64,
   [LINUX_SYS_preadv] = sys_linux_preadv,
   [LINUX_SYS_pwritev] = sys_linux_pwritev,
   [LINUX_SYS_preadv2] = sys_linux_preadv2,
@@ -349,10 +408,22 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_sync] = sys_linux_sync,
   [LINUX_SYS_fsync] = sys_linux_fsync,
   [LINUX_SYS_fdatasync] = sys_linux_fsync,
+  [LINUX_SYS_sync_file_range] = sys_linux_sync_file_range,
+  [LINUX_SYS_timerfd_create] = sys_linux_timerfd_create,
+  [LINUX_SYS_timerfd_settime] = sys_linux_timerfd_settime,
+  [LINUX_SYS_timerfd_gettime] = sys_linux_timerfd_gettime,
   [LINUX_SYS_geteuid] = sys_linux_root_id,
   [LINUX_SYS_getgid] = sys_linux_root_id,
   [LINUX_SYS_getegid] = sys_linux_root_id,
+  [LINUX_SYS_msgget] = sys_linux_msgget,
+  [LINUX_SYS_msgctl] = sys_linux_msgctl,
+  [LINUX_SYS_msgrcv] = sys_linux_msgrcv,
+  [LINUX_SYS_msgsnd] = sys_linux_msgsnd,
   [LINUX_SYS_shmget] = sys_linux_shmget,
+  [LINUX_SYS_semget] = sys_linux_semget,
+  [LINUX_SYS_semctl] = sys_linux_semctl,
+  [LINUX_SYS_semtimedop] = sys_linux_semtimedop,
+  [LINUX_SYS_semop] = sys_linux_semop,
   [LINUX_SYS_shmctl] = sys_linux_shmctl,
   [LINUX_SYS_shmat] = sys_linux_shmat,
   [LINUX_SYS_shmdt] = sys_linux_shmdt,
@@ -364,7 +435,9 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_msync] = sys_linux_msync,
   [LINUX_SYS_clone] = sys_linux_clone,
   [LINUX_SYS_execve] = sys_linux_execve,
+  [LINUX_SYS_execveat] = sys_linux_execveat,
   [LINUX_SYS_wait4] = sys_linux_wait4,
+  [LINUX_SYS_waitid] = sys_linux_waitid,
   // clang-format on
 };
 
@@ -399,7 +472,7 @@ syscall(void)
       p->trapframe->a0 = -38; // Linux ENOSYS
     }
     if (num == LINUX_SYS_brk || num == LINUX_SYS_mmap || num == LINUX_SYS_munmap ||
-        num == LINUX_SYS_mprotect || num == LINUX_SYS_execve ||
+        num == LINUX_SYS_mprotect || num == LINUX_SYS_execve || num == LINUX_SYS_execveat ||
         num == LINUX_SYS_shmat || num == LINUX_SYS_shmdt) proc_publish_vm(p);
     return;
   }

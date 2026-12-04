@@ -8,6 +8,8 @@
 #include <ext4_inode.h>
 #include <ext4_misc.h>
 #include <ext4_oflags.h>
+#include <ext4_super.h>
+#include <ext4_xattr.h>
 #include <string.h>
 
 #define PATH_LIMIT 1024U
@@ -15,6 +17,7 @@
 static uint32_t orphan_serial;
 
 static int path_entry(const char *path, uint32_t *inode, uint8_t *type);
+static int rename_one(const char *old_path, const char *new_path, int is_dir);
 
 struct whu_lwext4_dir {
   struct whu_lwext4_volume *volume;
@@ -247,6 +250,7 @@ whu_lwext4_rmdir(struct whu_lwext4_volume *volume, const char *path)
   ext4_dir directory;
   struct whu_lwext4_object *object = 0;
   const ext4_direntry *entry;
+  char orphan_path[WHU_LWEXT4_ORPHAN_PATH_MAX];
   int nonempty = 0, error, close_error;
   error = whu_lwext4_path_validate(volume, path);
   if (error) return error;
@@ -262,12 +266,6 @@ whu_lwext4_rmdir(struct whu_lwext4_volume *volume, const char *path)
     (void)ext4_dir_close(&directory);
     leave(volume);
     return error;
-  }
-  if (whu_lwext4_object_open_count(object) != 0) {
-    (void)ext4_dir_close(&directory);
-    (void)whu_lwext4_object_put(object);
-    leave(volume);
-    return -16;
   }
   while ((entry = ext4_dir_entry_next(&directory)) != 0) {
     if ((entry->name_length == 1 && entry->name[0] == '.') ||
@@ -285,8 +283,17 @@ whu_lwext4_rmdir(struct whu_lwext4_volume *volume, const char *path)
   if (nonempty) error = -39;
   else if (!error && close_error != EOK)
     error = whu_lwext4_to_linux_errno(close_error);
-  else if (!error)
+  if (!error && whu_lwext4_object_open_count(object)) {
+    error = reserve_orphan_name(volume, object, orphan_path, sizeof(orphan_path));
+    if (!error)
+      error = whu_lwext4_object_set_removed_directory(object, orphan_path);
+    if (!error) {
+      error = rename_one(path, orphan_path, 1);
+      if (error) (void)whu_lwext4_object_clear_orphan(object);
+    }
+  } else if (!error) {
     error = whu_lwext4_to_linux_errno(ext4_dir_rm(path));
+  }
   {
     int put_error = whu_lwext4_object_put(object);
     if (!error) error = put_error;
@@ -581,6 +588,141 @@ whu_lwext4_readlink(struct whu_lwext4_volume *volume, const char *path,
   return whu_lwext4_to_linux_errno(error);
 }
 
+static int
+get_user_xattr(struct ext4_inode_ref *inode, uint8_t index, const char *suffix,
+              size_t name_length, void *buffer, size_t capacity, size_t *length)
+{
+  struct ext4_sblock *sb = &inode->fs->sb;
+  struct ext4_inode_ref source = *inode;
+  struct ext4_inode external;
+  size_t inode_size = ext4_get16(sb, inode_size);
+  size_t extra = ext4_inode_get_extra_isize(sb, inode->inode);
+  if (extra) {
+    size_t offset = EXT4_GOOD_OLD_INODE_SIZE + extra;
+    uint32_t header = 0;
+    if (offset > inode_size) return EIO;
+    if (inode_size - offset >= sizeof(header))
+      memcpy(&header, (char *)inode->inode + offset, sizeof(header));
+    if (!header) {
+      // extra_isize also reserves timestamp fields. A zero xattr header
+      // is an absent inline area, which the pinned reader treats as EIO.
+      // Read any external block using a copy, leaving the inode untouched.
+      if (!ext4_inode_get_file_acl(inode->inode, sb)) return ENODATA;
+      external = *inode->inode;
+      ext4_inode_set_extra_isize(sb, &external, 0);
+      source.inode = &external;
+    } else if (inode_size - offset < sizeof(header) + sizeof(uint32_t)) {
+      return EIO;
+    }
+  }
+  int error = ext4_xattr_get(&source, index, suffix, name_length, 0, 0, length);
+  if (error) return error;
+  if (*length > ext4_sb_get_block_size(sb)) return EIO;
+  if (!capacity) return 0;
+  // lwext4 truncates a short result buffer. Linux reports ERANGE and
+  // leaves the caller's buffer untouched.
+  if (capacity < *length) return ERANGE;
+  if (!*length) return 0;
+  return ext4_xattr_get(&source, index, suffix, name_length, buffer, *length, length);
+}
+
+int
+whu_lwext4_get_user_xattr(struct whu_lwext4_volume *volume, uint32_t number,
+                          const char *name, void *buffer, size_t capacity)
+{
+  struct ext4_inode_ref inode;
+  uint8_t index;
+  size_t name_length, length = 0;
+  bool found;
+  if (!number || !name || (capacity && !buffer)) return -22;
+  if (strncmp(name, "user.", 5)) return -95;
+  const char *suffix = ext4_extract_xattr_name(name, strlen(name), &index,
+                                               &name_length, &found);
+  if (!found) return -22;
+  int error = enter(volume);
+  if (error) return error;
+  struct ext4_fs *fs = volume->blockdev.device.fs;
+  error = ext4_fs_get_inode_ref(fs, number, &inode);
+  if (!error) {
+    if (!ext4_inode_is_type(&fs->sb, inode.inode, EXT4_INODE_MODE_FILE) &&
+        !ext4_inode_is_type(&fs->sb, inode.inode, EXT4_INODE_MODE_DIRECTORY)) {
+      error = ENODATA;
+    } else {
+      error = get_user_xattr(&inode, index, suffix, name_length, buffer, capacity, &length);
+    }
+    int release = ext4_fs_put_inode_ref(&inode);
+    if (!error) error = release;
+  }
+  leave(volume);
+  return error ? whu_lwext4_to_linux_errno(error) : (int)length;
+}
+
+int
+whu_lwext4_change_user_xattr(struct whu_lwext4_volume *volume, uint32_t number,
+                             const char *name, const void *value, size_t size,
+                             int flags, int remove, uint64_t now_ns)
+{
+  uint8_t index;
+  size_t name_length, previous;
+  bool found;
+  if (!number || !name || (size && !value) || flags < 0 || flags > 3)
+    return -22;
+  if (strncmp(name, "user.", 5)) return -95;
+  const char *suffix = ext4_extract_xattr_name(name, strlen(name), &index,
+                                               &name_length, &found);
+  if (!found || !name_length) return -22;
+  int64_t sec = now_ns / 1000000000U;
+  uint32_t extra;
+  int error = ext4_inode_encode_time_extra(sec, now_ns % 1000000000U, &extra);
+  if (error) return whu_lwext4_to_linux_errno(error);
+
+  error = enter(volume);
+  if (error) return error;
+  struct ext4_fs *fs = volume->blockdev.device.fs;
+  struct ext4_inode_ref inode;
+  error = ext4_fs_get_inode_ref(fs, number, &inode);
+  if (error) goto out;
+  if (!ext4_inode_is_type(&fs->sb, inode.inode, EXT4_INODE_MODE_FILE) &&
+      !ext4_inode_is_type(&fs->sb, inode.inode, EXT4_INODE_MODE_DIRECTORY)) {
+    error = EPERM;
+    goto put;
+  }
+  if (ext4_inode_has_flag(inode.inode, EXT4_INODE_FLAG_IMMUTABLE) ||
+      ext4_inode_has_flag(inode.inode, EXT4_INODE_FLAG_APPEND)) {
+    error = EPERM;
+    goto put;
+  }
+  bool has_extra = ext4_inode_get_extra_isize(&fs->sb, inode.inode) >=
+      offsetof(struct ext4_inode, ctime_extra) + sizeof(inode.inode->ctime_extra) - 128U;
+  if (!has_extra && sec > INT32_MAX) {
+    error = ERANGE;
+    goto put;
+  }
+  if (flags) {
+    int existing = get_user_xattr(&inode, index, suffix, name_length, 0, 0, &previous);
+    if (!existing && (flags & 1)) error = EEXIST;
+    else if (existing != ENODATA || (flags & 2)) error = existing;
+    if (error) goto put;
+  }
+  if (remove)
+    error = ext4_xattr_remove(&inode, index, suffix, name_length);
+  else
+    error = ext4_xattr_set(&inode, index, suffix, name_length, value, size);
+  if (!error) {
+    ext4_inode_set_change_inode_time(inode.inode, (uint32_t)sec);
+    if (has_extra) inode.inode->ctime_extra = extra;
+    inode.dirty = true;
+  }
+put:
+  {
+    int release = ext4_fs_put_inode_ref(&inode);
+    if (!error) error = release;
+  }
+out:
+  leave(volume);
+  return whu_lwext4_to_linux_errno(error);
+}
+
 int
 whu_lwext4_readdir(struct whu_lwext4_volume *volume, const char *path,
                    uint64_t *cookie, struct whu_lwext4_dirent *out)
@@ -693,6 +835,10 @@ whu_lwext4_dir_read(struct whu_lwext4_dir *handle, uint64_t *cookie,
   volume = handle->volume;
   error = enter(volume);
   if (error) return error;
+  if (whu_lwext4_object_removed_directory(handle->object)) {
+    leave(volume);
+    return -2;
+  }
   handle->directory.next_off = *cookie;
   while ((entry = ext4_dir_entry_next(&handle->directory)) != 0) {
     if (entry->name_length >= sizeof(WHU_LWEXT4_ORPHAN_PREFIX) - 1 &&
@@ -737,14 +883,74 @@ whu_lwext4_dir_close(struct whu_lwext4_dir *handle)
   return whu_lwext4_to_linux_errno(error);
 }
 
+static int
+stat_inode(struct ext4_sblock *superblock, struct ext4_inode *inode,
+           uint32_t inode_number, struct whu_lwext4_stat *stat)
+{
+  uint16_t extra_size;
+  int error;
+  stat->inode = inode_number;
+  stat->valid |= WHU_LWEXT4_STAT_INO;
+  stat->size = ext4_inode_get_size(superblock, inode);
+  stat->valid |= WHU_LWEXT4_STAT_SIZE;
+  stat->nlink = ext4_inode_get_links_cnt(inode);
+  stat->valid |= WHU_LWEXT4_STAT_NLINK;
+  /* Writable admission rejects HUGE_FILE, so i_blocks uses 512-byte units
+   * in the pinned profile and its low 32-bit field is the complete value. */
+  stat->blocks = to_le32(inode->blocks_count_lo);
+  stat->valid |= WHU_LWEXT4_STAT_BLOCKS;
+  extra_size = to_le16(inode->extra_isize);
+  if (extra_size >= offsetof(struct ext4_inode, ctime_extra) +
+                    sizeof(inode->ctime_extra) - 128U)
+    error = whu_lwext4_decode_ext4_timestamp(
+        ext4_inode_get_change_inode_time(inode), inode->ctime_extra,
+        &stat->ctime, &stat->ctime_nsec);
+  else
+    error = whu_lwext4_decode_ext4_timestamp(
+        ext4_inode_get_change_inode_time(inode), 0,
+        &stat->ctime, &stat->ctime_nsec);
+  if (error == EOK) {
+    if (extra_size >= offsetof(struct ext4_inode, mtime_extra) +
+                      sizeof(inode->mtime_extra) - 128U)
+      error = whu_lwext4_decode_ext4_timestamp(
+          ext4_inode_get_modif_time(inode), inode->mtime_extra,
+          &stat->mtime, &stat->mtime_nsec);
+    else
+      error = whu_lwext4_decode_ext4_timestamp(
+          ext4_inode_get_modif_time(inode), 0,
+          &stat->mtime, &stat->mtime_nsec);
+  }
+  if (error == EOK) {
+    if (extra_size >= offsetof(struct ext4_inode, atime_extra) +
+                      sizeof(inode->atime_extra) - 128U)
+      error = whu_lwext4_decode_ext4_timestamp(
+          ext4_inode_get_access_time(inode), inode->atime_extra,
+          &stat->atime, &stat->atime_nsec);
+    else
+      error = whu_lwext4_decode_ext4_timestamp(
+          ext4_inode_get_access_time(inode), 0,
+          &stat->atime, &stat->atime_nsec);
+  }
+  stat->mode = ext4_inode_get_mode(superblock, inode);
+  stat->uid = ext4_inode_get_uid(inode);
+  stat->gid = ext4_inode_get_gid(inode);
+  stat->valid |= WHU_LWEXT4_STAT_MODE | WHU_LWEXT4_STAT_UID |
+                 WHU_LWEXT4_STAT_GID | WHU_LWEXT4_STAT_ATIME |
+                 WHU_LWEXT4_STAT_MTIME | WHU_LWEXT4_STAT_CTIME;
+  if (error != EOK) {
+    memset(stat, 0, sizeof(*stat));
+    return whu_lwext4_to_linux_errno(error);
+  }
+  return 0;
+}
+
 int
 whu_lwext4_stat_path(struct whu_lwext4_volume *volume, const char *path,
                      struct whu_lwext4_stat *stat)
 {
-  struct ext4_inode raw_inode;
+  struct ext4_inode inode;
   struct ext4_sblock *superblock;
   uint32_t inode_number;
-  uint16_t extra_size;
   int error;
   if (!stat) return -22;
   error = whu_lwext4_path_validate(volume, path);
@@ -753,65 +959,41 @@ whu_lwext4_stat_path(struct whu_lwext4_volume *volume, const char *path,
   error = enter(volume);
   if (error) return error;
   error = ext4_get_sblock(volume->mount_path, &superblock);
-  if (!error) error = ext4_raw_inode_fill(path, &inode_number, &raw_inode);
-  if (error != EOK) {
-    leave(volume);
-    return whu_lwext4_to_linux_errno(error);
-  }
-  stat->inode = inode_number;
-  stat->valid |= WHU_LWEXT4_STAT_INO;
-  stat->size = ext4_inode_get_size(superblock, &raw_inode);
-  stat->valid |= WHU_LWEXT4_STAT_SIZE;
-  stat->nlink = ext4_inode_get_links_cnt(&raw_inode);
-  stat->valid |= WHU_LWEXT4_STAT_NLINK;
-  /* Writable admission rejects HUGE_FILE, so i_blocks uses 512-byte units
-   * in the pinned profile and its low 32-bit field is the complete value. */
-  stat->blocks = to_le32(raw_inode.blocks_count_lo);
-  stat->valid |= WHU_LWEXT4_STAT_BLOCKS;
-  extra_size = to_le16(raw_inode.extra_isize);
-  if (extra_size >= offsetof(struct ext4_inode, ctime_extra) +
-                    sizeof(raw_inode.ctime_extra) - 128U)
-    error = whu_lwext4_decode_ext4_timestamp(
-        ext4_inode_get_change_inode_time(&raw_inode), raw_inode.ctime_extra,
-        &stat->ctime, &stat->ctime_nsec);
-  else
-    error = whu_lwext4_decode_ext4_timestamp(
-        ext4_inode_get_change_inode_time(&raw_inode), 0,
-        &stat->ctime, &stat->ctime_nsec);
-  if (error == EOK) {
-    if (extra_size >= offsetof(struct ext4_inode, mtime_extra) +
-                      sizeof(raw_inode.mtime_extra) - 128U)
-      error = whu_lwext4_decode_ext4_timestamp(
-          ext4_inode_get_modif_time(&raw_inode), raw_inode.mtime_extra,
-          &stat->mtime, &stat->mtime_nsec);
-    else
-      error = whu_lwext4_decode_ext4_timestamp(
-          ext4_inode_get_modif_time(&raw_inode), 0,
-          &stat->mtime, &stat->mtime_nsec);
-  }
-  if (error == EOK) {
-    if (extra_size >= offsetof(struct ext4_inode, atime_extra) +
-                      sizeof(raw_inode.atime_extra) - 128U)
-      error = whu_lwext4_decode_ext4_timestamp(
-          ext4_inode_get_access_time(&raw_inode), raw_inode.atime_extra,
-          &stat->atime, &stat->atime_nsec);
-    else
-      error = whu_lwext4_decode_ext4_timestamp(
-          ext4_inode_get_access_time(&raw_inode), 0,
-          &stat->atime, &stat->atime_nsec);
-  }
-  stat->mode = ext4_inode_get_mode(superblock, &raw_inode);
-  stat->uid = ext4_inode_get_uid(&raw_inode);
-  stat->gid = ext4_inode_get_gid(&raw_inode);
-  stat->valid |= WHU_LWEXT4_STAT_MODE | WHU_LWEXT4_STAT_UID |
-                 WHU_LWEXT4_STAT_GID | WHU_LWEXT4_STAT_ATIME |
-                 WHU_LWEXT4_STAT_MTIME | WHU_LWEXT4_STAT_CTIME;
+  if (!error) error = ext4_raw_inode_fill(path, &inode_number, &inode);
+  if (!error) error = stat_inode(superblock, &inode, inode_number, stat);
+  else error = whu_lwext4_to_linux_errno(error);
   leave(volume);
-  if (error != EOK) {
-    memset(stat, 0, sizeof(*stat));
-    return whu_lwext4_to_linux_errno(error);
+  return error;
+}
+
+int
+whu_lwext4_dir_stat_removed(struct whu_lwext4_dir *handle,
+                            struct whu_lwext4_stat *stat)
+{
+  struct ext4_inode inode;
+  struct ext4_sblock *superblock;
+  if (!handle || handle->closed || !stat) return -22;
+  struct whu_lwext4_volume *volume = handle->volume;
+  int error = enter(volume);
+  if (error) return error;
+  if (!whu_lwext4_object_removed_directory(handle->object)) {
+    leave(volume);
+    return 1;
   }
-  return 0;
+  memset(stat, 0, sizeof(*stat));
+  error = ext4_get_sblock(volume->mount_path, &superblock);
+  if (!error) error = ext4_raw_inode_fill_file(&handle->directory.f, &inode);
+  if (!error) {
+    error = stat_inode(superblock, &inode, handle->directory.f.inode, stat);
+    if (!error) {
+      stat->nlink = 0;
+      stat->size = 0;
+    }
+  } else {
+    error = whu_lwext4_to_linux_errno(error);
+  }
+  leave(volume);
+  return error;
 }
 
 int

@@ -8,11 +8,18 @@ enum { CWD=-100, DIRECTORY=0x10000, CLOEXEC=0x80000, PAGE=4096 };
 #define GUARD 0x6c83519ad4e207bfUL
 
 #if defined(__loongarch__)
-__asm__(".text\n.global _start\n_start:\n move $a0,$sp\n b system_entry\n");
+__asm__(".text\n.global _start\n_start:\n move $a0,$sp\n b system_entry\n"
+        ".global system_clone\nsystem_clone:\n li.d $a7,220\n syscall 0\n bnez $a0,1f\n"
+        " ld.d $t0,$sp,0\n addi.d $sp,$sp,16\n jirl $ra,$t0,0\n"
+        " li.d $a0,125\n li.d $a7,93\n syscall 0\n2: b 2b\n1: jirl $zero,$ra,0\n");
 #else
 __asm__(".text\n.global _start\n_start:\n .option push\n .option norelax\n"
-        " lla gp,__global_pointer$\n .option pop\n mv a0,sp\n tail system_entry\n");
+        " lla gp,__global_pointer$\n .option pop\n mv a0,sp\n tail system_entry\n"
+        ".global system_clone\nsystem_clone:\n li a7,220\n ecall\n bnez a0,1f\n"
+        " ld t0,0(sp)\n addi sp,sp,16\n jalr t0\n"
+        " li a0,125\n li a7,93\n ecall\n2: j 2b\n1: ret\n");
 #endif
+long system_clone(word,word,word,word,word);
 
 struct timespec64 { long sec,nsec; };
 struct sysinfo64 {
@@ -27,7 +34,7 @@ struct stat64 {
 };
 struct process_stat { long pid,field[25];char state,comm[16]; };
 struct directory_info {
-  int own,child,meminfo,mounts,stat,status,self,exe,sys,dot,parent;
+  int own,child,meminfo,mounts,stat,status,comm,maps,self,exe,sys,task,fds,dot,parent;
   word own_ino,child_ino,self_ino,exe_ino,status_ino;
 };
 _Static_assert(sizeof(struct sysinfo64)==112 &&
@@ -172,9 +179,13 @@ static struct directory_info scan_directory(long fd,long target,int root)
       else if(same(name,"mounts")){found.mounts++;CHECK(root && type==8);}
       else if(same(name,"stat")){found.stat++;CHECK(!root && type==8);}
       else if(same(name,"status")){found.status++;found.status_ino=ino;CHECK(!root && type==8);}
+      else if(same(name,"comm")){found.comm++;CHECK(!root && type==8);}
+      else if(same(name,"maps")){found.maps++;CHECK(!root && type==8);}
       else if(same(name,"self")){found.self++;found.self_ino=ino;CHECK(root && type==10);}
       else if(same(name,"exe")){found.exe++;found.exe_ino=ino;CHECK(!root && type==10);}
       else if(same(name,"sys")){found.sys++;CHECK(root && type==4);}
+      else if(same(name,"task")){found.task++;CHECK(!root && type==4);}
+      else if(same(name,"fd")){found.fds++;CHECK(!root && type==4);}
       else {
         const char *end=name;long pid=integer(&end);CHECK(root && !*end && pid>0 && type==4);
         if(pid==own){found.own++;found.own_ino=ino;}
@@ -186,7 +197,7 @@ static struct directory_info scan_directory(long fd,long target,int root)
   }
   CHECK(found.dot==1 && found.parent==1);
   if(root)CHECK(found.meminfo==1 && found.mounts==1 && found.self==1 && found.sys==1);
-  else CHECK(found.stat==1 && found.status==1 && found.exe==1);
+  else CHECK(found.stat==1 && found.status==1 && found.comm==1 && found.maps==1 && found.exe==1);
   return found;
 }
 
@@ -254,7 +265,7 @@ static void proc_tests(void)
   struct stat64 directory=metadata(pidfd);
   CHECK(directory.ino==list.own_ino && directory.dev==root.dev && (directory.mode&0177777)==0040555);
   struct directory_info files=scan_directory(pidfd,0,0);
-  CHECK(files.stat==1 && !files.meminfo && !files.mounts && !files.self && files.exe==1);
+  CHECK(files.stat==1 && !files.meminfo && !files.mounts && !files.self && files.exe==1 && files.task==1 && files.fds==1);
   char expected_exe[128];word path_length=length(executable);
   CHECK(path_length<sizeof(expected_exe));
   if(executable[0]=='/')copy(expected_exe,executable);
@@ -436,8 +447,256 @@ static void readonly_tests(void)
   CHECK(open_at(CWD,"/proc/0/stat",0)==-2);
 }
 
+static unsigned task_gate;
+
+static void task_worker(void)
+{
+  CHECK(call(172,0,0,0,0,0,0)==own && call(178,0,0,0,0,0,0)!=own);
+  CHECK(call(98,(word)&task_gate,128,0,0,0,0)==0);
+  call(93,0,0,0,0,0,0);
+  for(;;){}
+}
+
+static unsigned task_entries(long fd, const long tids[3])
+{
+  unsigned seen=0;
+  long previous=0;
+  CHECK(seek(fd,0,0)==0);
+  for(;;) {
+    // Two long numeric IDs cannot fit in this buffer. Exercise byte cookies.
+    long n=call(61,fd,(word)text,48,0,0,0);CHECK(n>=0);
+    if(!n)break;
+    for(long at=0;at<n;) {
+      CHECK(at+19<n);
+      unsigned size=(unsigned char)text[at+16]|((unsigned char)text[at+17]<<8);
+      CHECK(size>=24 && at+size<=n && text[at+18]==4);
+      long off=previous+size;
+      word recorded=0;
+      for(int byte=0;byte<8;byte++) recorded|=(word)(unsigned char)text[at+8+byte]<<(8*byte);
+      CHECK(recorded==(word)off);
+      previous=off;
+      const char *name=text+at+19;
+      if(!same(name,".") && !same(name,"..")) {
+        long id=integer(&name);CHECK(!*name);
+        unsigned slot=0;while(slot<3 && tids[slot]!=id)slot++;
+        CHECK(slot<3 && !(seen&(1U<<slot)));seen|=1U<<slot;
+      }
+      at+=size;
+    }
+    CHECK(seek(fd,0,1)==previous);
+  }
+  return seen;
+}
+
+static void task_tests(void)
+{
+  group="proc-task";
+  own=call(172,0,0,0,0,0,0);CHECK(own>0);
+  char task_path[64];proc_path(task_path,own,"/task");
+  long tids[3]={own,0,0};
+  word stacks[2];
+  for(int i=0;i<2;i++) {
+    stacks[i]=map(2*PAGE);
+    word *sp=(void *)(stacks[i]+2*PAGE-16);
+    *sp=(word)task_worker;
+    tids[i+1]=system_clone(0x10000|0x800|0x100,(word)sp,0,0,0);
+    CHECK(tids[i+1]>0 && tids[i+1]!=own);
+  }
+
+  long directory=open_file(task_path,DIRECTORY);
+  long via_self=open_file("/proc/self/task",DIRECTORY);
+  CHECK(metadata(directory).ino==metadata(via_self).ino);
+  CHECK(task_entries(via_self,tids)==7);close_fd(via_self);
+  long files[2];char names[2][24];
+  word deadline=elapsed_ns()+5000000000UL;
+  for(int i=0;i<2;i++) {
+    decimal(names[i],tids[i+1]);
+    long thread=open_at(directory,names[i],DIRECTORY);CHECK(thread>=0);
+    for(;;) {
+      files[i]=open_at(thread,"stat",0);CHECK(files[i]>=0);
+      CHECK(read_all(files[i],text,sizeof(text))>0);
+      struct process_stat stat=parse_stat(text);
+      CHECK(stat.pid==tids[i+1] && stat.field[20]==3);
+      if(stat.state=='S')break;
+      close_fd(files[i]);CHECK(elapsed_ns()<deadline);
+      CHECK(call(124,0,0,0,0,0,0)==0);
+    }
+    close_fd(thread);
+  }
+  long foreign=call(173,0,0,0,0,0,0);
+  char wrong[64];proc_path(wrong,foreign,"/task/");copy(wrong+length(wrong),names[0]);
+  CHECK(open_at(CWD,wrong,DIRECTORY)==-2);
+  __atomic_store_n(&task_gate,1,__ATOMIC_RELEASE);
+  CHECK(call(98,(word)&task_gate,129,2,0,0,0)==2);
+  for(int i=0;i<2;i++) {
+    for(;;) {
+      long fd=open_at(directory,names[i],DIRECTORY);
+      if(fd==-2)break;
+      CHECK(fd>=0);close_fd(fd);CHECK(elapsed_ns()<deadline);
+      CHECK(call(124,0,0,0,0,0,0)==0);
+    }
+    CHECK(seek(files[i],0,0)==0 && read_all(files[i],text,sizeof(text))>0);
+    struct process_stat preserved=parse_stat(text);
+    CHECK(preserved.pid==tids[i+1] && preserved.state=='S');
+    close_fd(files[i]);unmap(stacks[i],2*PAGE);
+  }
+  CHECK(task_entries(directory,tids)==7);close_fd(directory);
+  directory=open_file(task_path,DIRECTORY);
+  CHECK(task_entries(directory,tids)==1);close_fd(directory);
+  print("linux_systemtest: PASS proc task TIDs states and snapshot retirement\n");
+}
+
+static unsigned fd_entries(long fd, long cookie, unsigned char slots[256])
+{
+  memset(slots,0,256);
+  CHECK(seek(fd,cookie,0)==cookie);
+  unsigned count=0;
+  for(;;) {
+    long n=call(61,fd,(word)text,48,0,0,0);CHECK(n>=0);
+    if(!n)break;
+    for(long at=0;at<n;) {
+      CHECK(at+19<n);
+      unsigned size=(unsigned char)text[at+16]|((unsigned char)text[at+17]<<8);
+      CHECK(size>=24 && at+size<=n);
+      word offset=0;
+      for(int byte=0;byte<8;byte++) offset|=(word)(unsigned char)text[at+8+byte]<<(8*byte);
+      CHECK(offset>(word)cookie && offset<=258);
+      cookie=offset;
+      const char *name=text+at+19;
+      if(same(name,".") || same(name,"..")) {
+        CHECK(text[at+18]==4);
+      } else {
+        long id=integer(&name);
+        CHECK(!*name && id>=0 && id<256 && !slots[id] && text[at+18]==10 && offset==(word)id+3);
+        slots[id]=1;count++;
+      }
+      at+=size;
+    }
+    CHECK(seek(fd,0,1)>=cookie);
+  }
+  return count;
+}
+
+static void fd_tests(void)
+{
+  group="proc-fd";
+  own=call(172,0,0,0,0,0,0);CHECK(own>0);
+  unsigned char slots[256];
+  long directory=open_file("/proc/self/fd",DIRECTORY);
+  long high=call(25,directory,0,200,0,0,0);CHECK(high==200);
+  unsigned observed=fd_entries(directory,0,slots);
+  struct stat64 meta=metadata(directory);
+  CHECK(meta.size==observed && meta.mode==0040500 && slots[directory] && slots[high]);
+  CHECK(fd_entries(directory,high+2,slots)==1 && slots[high]);
+
+  long worker=call(220,17,0,0,0,0,0);CHECK(worker>=0);
+  if(!worker) {
+    close_fd(high);
+    CHECK(fd_entries(directory,0,slots)==observed && slots[high]);
+    long local=open_file("/proc/self/fd",DIRECTORY);
+    CHECK(fd_entries(local,0,slots)==observed && slots[local] && !slots[high]);
+    close_fd(local);quit(0);
+  }
+  int status=-1;
+  CHECK(call(260,worker,(word)&status,0,0,0,0)==worker && status==0);
+  close_fd(high);
+  CHECK(fd_entries(directory,0,slots)==observed-1 && !slots[high]);
+  CHECK(fd_entries(directory,high+2,slots)==0);
+  CHECK(call(25,directory,0,high,0,0,0)==high);
+  CHECK(fd_entries(directory,high+2,slots)==1 && slots[high]);
+  close_fd(high);close_fd(directory);
+  print("linux_systemtest: PASS proc fd live slots and inherited directory\n");
+}
+
+static word
+map_address(const char **cursor)
+{
+  const char *s = *cursor;
+  word result = 0;
+  for (; (*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'f'); s++) {
+    unsigned digit = *s <= '9' ? *s - '0' : *s - 'a' + 10;
+    CHECK(result <= (~0UL - digit) / 16);
+    result = result * 16 + digit;
+  }
+  CHECK(s != *cursor);
+  *cursor = s;
+  return result;
+}
+
+static void
+map_records(const char *line, word address, word span)
+{
+  word previous = 0, expected = address;
+  while (*line) {
+    word start = map_address(&line);
+    CHECK(*line++ == '-');
+    word end = map_address(&line);
+    CHECK(start >= previous && end > start && *line++ == ' ');
+    previous = end;
+    if (start >= address && start < address + span) {
+      CHECK(start == expected && end == start + PAGE);
+      CHECK(equal(line, ((start - address) / PAGE) % 2 ? "-w-p " : "rw-p ", 5));
+      expected = end;
+    }
+    while (*line && *line != '\n') line++;
+    CHECK(*line++ == '\n');
+  }
+  CHECK(expected == address + span);
+}
+
+static void
+maps_tests(void)
+{
+  group = "proc-maps";
+  static char before[3 * PAGE], after[3 * PAGE];
+  const word span = 160 * PAGE;
+  word address = map(span);
+  for (word offset = PAGE; offset < span; offset += 2 * PAGE)
+    CHECK(call(226, address + offset, PAGE, 2, 0, 0, 0) == 0);
+  long fd = open_file("/proc/self/maps", 0);
+  struct stat64 st = metadata(fd);
+  CHECK((st.mode & 0177777) == 0100444 && st.size == 0);
+  CHECK(seek(fd, 0, 2) == -22);
+  CHECK(call(63, fd, ~0UL, 1, 0, 0, 0) == -14 && seek(fd, 0, 1) == 0);
+  long length = read_all(fd, before, sizeof(before));
+  CHECK(length > PAGE);
+  map_records(before, address, span);
+  long duplicate = call(23, fd, 0, 0, 0, 0, 0);
+  CHECK(duplicate >= 0 && seek(duplicate, PAGE - 11, 0) == PAGE - 11);
+  CHECK(call(63, fd, (word)after, 63, 0, 0, 0) == 63);
+  CHECK(equal(after, before + PAGE - 11, 63) && seek(duplicate, 0, 1) == PAGE + 52);
+  close_fd(duplicate);
+  unmap(address, span);
+  CHECK(seek(fd, 0, 0) == 0);
+  CHECK(read_all(fd, after, sizeof(after)) == length && equal(before, after, length));
+  close_fd(fd);
+  fd = open_file("/proc/self/maps", 0);
+  CHECK(read_all(fd, after, sizeof(after)) < PAGE);
+  close_fd(fd);
+  char foreign[64];
+  proc_path(foreign, call(173, 0, 0, 0, 0, 0, 0), "/maps");
+  CHECK(open_at(CWD, foreign, 0) == -13);
+  print("linux_systemtest: PASS proc maps snapshot permissions offsets and release\n");
+}
+
 void __attribute__((noreturn)) system_entry(word *stack)
 {
+  if(stack[0]==2 && same((char *)stack[2],"proc-fd")) {
+    fd_tests();quit(0);
+  }
+  if (stack[0] == 2 && same((char *)stack[2], "proc-maps")) {
+    maps_tests();quit(0);
+  }
+  if (stack[0] == 2 && same((char *)stack[2], "proc-maps-fd")) {
+    group = "proc-maps-fd";
+    long dir = open_file("/proc/self", DIRECTORY);
+    CHECK(scan_directory(dir, 0, 0).fds == 1);
+    close_fd(dir);
+    maps_tests();fd_tests();quit(0);
+  }
+  if(stack[0]==2 && same((char *)stack[2],"proc-task")) {
+    task_tests();quit(0);
+  }
   CHECK(stack[0]==1);own=call(172,0,0,0,0,0,0);CHECK(own>0);
   struct process_stat inherited=process(call(173,0,0,0,0,0,0));
   expected_pgid=inherited.field[5];expected_sid=inherited.field[6];
@@ -448,6 +707,6 @@ void __attribute__((noreturn)) system_entry(word *stack)
   executable=(char *)stack[1];
   const char *name=executable;for(const char *p=name;*p;p++)if(*p=='/')name=p+1;
   int n=0;while(name[n]&&n<15){expected_comm[n]=name[n];n++;}expected_comm[n]=0;
-  proc_tests();memory_tests();snapshot_tests();load_tests();log_tests();readonly_tests();
+  proc_tests();memory_tests();snapshot_tests();load_tests();log_tests();readonly_tests();task_tests();fd_tests();
   print("linux_systemtest: PASS proc snapshots sysinfo meminfo load klog readonly\n");quit(0);
 }

@@ -17,6 +17,7 @@
 #include "futex.h"
 #include "page.h"
 #include "disk.h"
+#include "fcntl.h"
 
 struct execfile {
   struct inode *ip;
@@ -36,11 +37,13 @@ struct execfile {
 // Canonical Linux paths only. Check virtual backends before reserving native
 // log space: FAT unmount may acquire that space while holding its I/O lock.
 static int
-exec_backend_check(char *path)
+exec_backend_check(char *path, int nofollow)
 {
   if (!strncmp(path, "/proc", 5) && (!path[5] || path[5] == '/')) {
     int kind, pid, rc = linux_proc_lookup(path, &kind, &pid);
-    return rc ? rc : kind == PROC_EXE ? 0 : -13;
+    if (rc) return rc;
+    if (nofollow && (kind == PROC_EXE || kind == PROC_SELF)) return -40;
+    return kind == PROC_EXE ? 0 : -13;
   }
   struct linux_mount *mount;
   struct fat16_node node;
@@ -52,8 +55,62 @@ exec_backend_check(char *path)
   return 0;
 }
 
+// A held file identifies the object even if its name has been removed or
+// replaced. The returned execfile owns its own storage and write exclusion.
 static int
-execopen(struct execfile *f, char *path)
+execopen_file(struct execfile *f, struct file *source, int from_fd)
+{
+  filegetpath(source, f->path);
+  if (source->type == FD_EXT4_RW) {
+    struct file *rw = from_fd ? filealloc() : filedup(source);
+    if (!rw) return -23;
+    struct ext4_rw_stat st;
+    int rc = from_fd ? ext4_rw_exec_from_fd(source, rw) : ext4_rw_exec_pin(rw);
+    if (!rc) rc = ext4_rw_stat(rw, &st);
+    if (!rc && st.size > 0xffffffffULL) rc = -27;
+    if (rc) {
+      fileclose(rw);
+      return rc;
+    }
+    f->rw = rw;
+    f->size = st.size;
+    return 0;
+  }
+  if (source->type == FD_INODE) {
+    if (from_fd && source->writable) return -26;
+    begin_op();
+    struct inode *ip = idup(source->ip);
+    ilock(ip);
+    int rc = 0;
+    if (ip->type == T_SYMLINK) rc = -40;
+    else if (ip->type != T_FILE || !(ip->mode & 0111)) rc = -13;
+    if (rc) {
+      iunlockput(ip);
+      end_op();
+      return rc;
+    }
+    f->ip = ip;
+    f->native_op = 1;
+    f->size = ip->size;
+    return 0;
+  }
+  if (source->type == FD_PROC &&
+      (source->special_kind == PROC_EXE || source->special_kind == PROC_SELF))
+    return -40;
+  if (source->type != FD_EXT4) return -13;
+  uint mode = source->ext4_inode.mode;
+  if ((mode & 0170000) == 0120000) return -40;
+  if ((mode & 0170000) != 0100000 || !(mode & 0111)) return -13;
+  if (source->ext4_inode.size > 0xffffffffULL) return -27;
+  if (!(f->scratch = kalloc())) return -12;
+  f->volume = source->ext4_volume;
+  f->inode = source->ext4_inode;
+  f->size = f->inode.size;
+  return 0;
+}
+
+static int
+execopen(struct execfile *f, char *path, int nofollow)
 {
   memset(f, 0, sizeof(*f));
   if (!strncmp(path, "/proc", 5) && (!path[5] || path[5] == '/')) {
@@ -62,35 +119,9 @@ execopen(struct execfile *f, char *path)
     struct file *source;
     rc = linux_proc_exe_get(pid, &source);
     if (rc) return rc;
-    filegetpath(source, f->path);
-    if (source->type == FD_INODE) {begin_op();f->native_op=1;f->ip = idup(source->ip);}
-    else if (source->type == FD_EXT4) {
-      f->volume = source->ext4_volume;
-      f->inode = source->ext4_inode;
-    } else if(source->type==FD_EXT4_RW)f->rw=filedup(source);
-    else { fileclose(source); return -95; }
+    rc = execopen_file(f, source, 0);
     fileclose(source);
-    if(f->rw) {
-      struct ext4_rw_stat st;int error=ext4_rw_exec_pin(f->rw);
-      if(!error)error=ext4_rw_stat(f->rw,&st);
-      if(!error && st.size>0xffffffffULL)error=-27;
-      if(error){fileclose(f->rw);f->rw=0;return error;}
-      f->size=st.size;return 0;
-    }
-    if (f->ip) {
-      ilock(f->ip);
-      if (f->ip->type != T_FILE || !(f->ip->mode & 0111)) {
-        iunlockput(f->ip); f->ip = 0;end_op();f->native_op=0;return -13;
-      }
-      f->size = f->ip->size;
-      return 0;
-    }
-    if (!(f->scratch = kalloc())) return -12;
-    if ((f->inode.mode & 0170000) != 0100000 || !(f->inode.mode & 0111)) {
-      kfree(f->scratch); f->scratch = 0; return -13;
-    }
-    f->size = f->inode.size;
-    return 0;
+    return rc;
   }
   if (path[0] == '/') safestrcpy(f->path, path, sizeof(f->path));
   if (path[0]=='/' && ext4_rw_covered(path)) {
@@ -111,10 +142,11 @@ execopen(struct execfile *f, char *path)
   if (f->ip) {
     ilock(f->ip);
     if (f->ip->type != T_FILE || !(f->ip->mode & 0111)) {
+      int rc = nofollow && f->ip->type == T_SYMLINK ? -40 : -13;
       iunlockput(f->ip);
       f->ip = 0;
       end_op();f->native_op=0;
-      return -13;
+      return rc;
     }
     f->size = f->ip->size;
     return 0;
@@ -132,6 +164,8 @@ execopen(struct execfile *f, char *path)
   if (rc) {
     error = rc == EXT4_RO_NOT_FOUND ? -2 : rc == EXT4_RO_NOT_DIR ? -20 :
             rc == EXT4_RO_UNSUPPORTED ? -95 : -5;
+  } else if (nofollow && (f->inode.mode & 0170000) == 0120000) {
+    error = -40;
   } else if ((f->inode.mode & 0xf000U) != 0x8000U || !(f->inode.mode & 0111)) {
     error = -13;
   } else if (f->inode.size > 0xffffffffULL) {
@@ -285,11 +319,31 @@ flags2perm(int flags)
   return perm;
 }
 
-//
-// the implementation of the exec() system call
-//
-int
-kexec(char *path, char **argv, char **envp, char *execfn)
+struct exec_at {
+  struct file *source;
+  int fd;
+  int flags;
+  int cloexec;
+};
+
+static void
+execfd_operand(char *out, int fd, const char *path)
+{
+  char digits[12];
+  uint n = 0;
+  do {
+    digits[n++] = '0' + fd % 10;
+    fd /= 10;
+  } while (fd);
+  memmove(out, "/dev/fd/", 8);
+  out += 8;
+  while (n) *out++ = digits[--n];
+  if (*path) *out++ = '/';
+  safestrcpy(out, path, MAXPATH);
+}
+
+static int
+exec_image(char *path, char **argv, char **envp, char *execfn, struct exec_at *at)
 {
   char *s, *last;
   int i, nclosing = 0;
@@ -323,25 +377,36 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   struct proc *p = myproc();
   struct exec_scripts *scripts = 0;
   struct file *new_exe = 0;
-  char *operand = execfn;
-  char canonical[MAXPATH];
+  char canonical[MAXPATH], fdname[MAXPATH + 1 + 12 + 8];
 
   linux_namespace_lock();
-  // Preserve AT_EXECFN's original operand. A native path whose cwd cannot be
-  // represented still executes normally; only its readlink display is limited.
-  char *opened_path = path;
-  if (path[0] != '/' && linux_abspath(path, canonical) == 0)
-    opened_path = canonical;
-  int checked = exec_backend_check(opened_path);
-  if (checked) { linux_namespace_unlock(); return checked; }
-
-  // Open the executable file.
-  int opened = execopen(&file, opened_path);
-  linux_namespace_unlock();
-  if (opened < 0) {
-    return opened;
+  int opened;
+  if (at && at->source && !*path) {
+    opened = execopen_file(&file, at->source, 1);
+  } else {
+    int nofollow = at && (at->flags & LINUX_AT_SYMLINK_NOFOLLOW);
+    char *opened_path = path;
+    opened = 0;
+    if (at) {
+      opened = at->source ?
+        linux_resolve_from_fd(at->source, path, canonical, !nofollow) :
+        linux_resolve_at_flags(LINUX_AT_FDCWD, path, canonical, !nofollow);
+      opened_path = canonical;
+    } else if (path[0] != '/' && linux_abspath(path, canonical) == 0) {
+      // A native path whose cwd cannot be represented still executes.
+      opened_path = canonical;
+    }
+    if (!opened) opened = exec_backend_check(opened_path, nofollow);
+    if (!opened) opened = execopen(&file, opened_path, nofollow);
   }
+  linux_namespace_unlock();
+  if (opened) return opened;
 
+  if (at && at->source) {
+    execfd_operand(fdname, at->fd, path);
+    execfn = fdname;
+  }
+  char *operand = execfn;
   for (;;) {
     if (file.rw) file.prefix = work.prefix;
     uint size = file.size < sizeof(elf) ? file.size : sizeof(elf);
@@ -350,6 +415,12 @@ kexec(char *path, char **argv, char **envp, char *execfn)
       goto bad;
     }
     if (size < 2 || ((char *)&elf)[0] != '#' || ((char *)&elf)[1] != '!') break;
+    if (at && at->source) {
+      // A shebang interpreter must reopen /dev/fd/N or /dev/fd/N/path.
+      // This kernel has no executable descriptor links at that path.
+      error = at->cloexec ? -2 : -95;
+      goto bad;
+    }
     if (!scripts) {
       scripts = kalloc();
       if (!scripts) { error = -12; goto bad; }
@@ -361,9 +432,9 @@ kexec(char *path, char **argv, char **envp, char *execfn)
     execclose(&file);
     linux_namespace_lock();
     rc = linux_abspath(next->interpreter, next->resolved);
-    if (!rc) rc = exec_backend_check(next->resolved);
+    if (!rc) rc = exec_backend_check(next->resolved, 0);
     if (rc) { linux_namespace_unlock(); error = rc; goto bad; }
-    rc = execopen(&file, next->resolved);
+    rc = execopen(&file, next->resolved, 0);
     linux_namespace_unlock();
     if (rc) { error = rc; goto bad; }
     path = next->resolved;
@@ -505,7 +576,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
     // resolve_from first copies its input, so interp may also be the output.
     linux_namespace_lock();
     int rc = linux_abspath(interp_path, interp);
-    if (!rc) rc = exec_backend_check(interp);
+    if (!rc) rc = exec_backend_check(interp, 0);
     if (rc) { linux_namespace_unlock(); error = rc; goto bad; }
     rc = loadinterp(pagetable, interp, &sz, &interp_base, &entry, work.prefix);
     linux_namespace_unlock();
@@ -715,6 +786,7 @@ kexec(char *path, char **argv, char **envp, char *execfn)
   mm_vm_unlock(oldmm);
   old_vm_locked = 0;
   mm_put(oldmm);
+  proc_vfork_exec(p);
   for (i = 0; i < nclosing; i++) fileclose(closing[i]);
   kfree(closing);
   proc_files_exec_discard(old_files);
@@ -752,6 +824,29 @@ bad:
 }
 
 // 在主程序之后加载独立解释器；execfile管理所选后端的事务/pin。
+int
+kexec(char *path, char **argv, char **envp, char *execfn)
+{
+  return exec_image(path, argv, envp, execfn, 0);
+}
+
+int
+kexecat(int fd, char *path, char **argv, char **envp, int flags)
+{
+  if (!*path) {
+    if (!(flags & LINUX_AT_EMPTY_PATH)) return -2;
+    if (fd == LINUX_AT_FDCWD) return -13; // The current directory is not executable.
+  }
+  struct exec_at at = { .fd = fd, .flags = flags };
+  if (*path != '/' && fd != LINUX_AT_FDCWD) {
+    at.source = proc_fdget_cloexec(myproc(), fd, &at.cloexec);
+    if (!at.source) return -9;
+  }
+  int rc = exec_image(path, argv, envp, path, &at);
+  if (at.source) fileclose(at.source);
+  return rc;
+}
+
 static int
 loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry,
            uchar *prefix)
@@ -761,7 +856,7 @@ loadinterp(pagetable_t pt, char *path, uint64 *sz, uint64 *base, uint64 *entry,
   struct proghdr ph;
   int found = 0, ok = -8;
   uint64 load_end = *sz;
-  int rc = execopen(&file, path);
+  int rc = execopen(&file, path, 0);
   if (rc < 0) return rc;
   if (file.rw) file.prefix = prefix;
   if (file.size < sizeof(elf)) goto out;

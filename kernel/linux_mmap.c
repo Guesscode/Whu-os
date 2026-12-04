@@ -238,14 +238,15 @@ file_shared_put(struct linux_vma *v, uint64 off)
 // no mapping of this file. Pin the bounded inode cache before I/O, rather than
 // walking task page tables or keeping a raw cache pointer across an unlock.
 int
-linux_mmap_sync_inode(struct inode *ip)
+linux_mmap_sync_inode_range(struct inode *ip, uint64 start, uint64 end)
 {
   uint offsets[SHARED_PAGES], count = 0;
   ilock(ip);
   acquire(&shared.lock);
   for (int i = 0; i < SHARED_PAGES; i++) {
     struct shared_page *s = &shared.page[i];
-    if (s->ip != ip || !s->may_dirty) continue;
+    if (s->ip != ip || !s->may_dirty || s->offset < start || s->offset >= end)
+      continue;
     if (!s->data || !s->refs) panic("sync shared page reference");
     offsets[count++] = s->offset;
     s->refs++;
@@ -280,6 +281,12 @@ linux_mmap_sync_inode(struct inode *ip)
   ip->mmap_refs--;
   iunlock(ip);
   return result;
+}
+
+int
+linux_mmap_sync_inode(struct inode *ip)
+{
+  return linux_mmap_sync_inode_range(ip, 0, ~0UL);
 }
 
 int
@@ -424,6 +431,16 @@ find_vma(struct proc *p, uint64 va)
   return 0;
 }
 
+// VM metadata describes requested access. For a read fault, hardware treats
+// write-only mappings as readable on both supported targets.
+static int
+vma_allows(const struct linux_vma *v, uint access)
+{
+  uint prot = v->prot;
+  if (prot & 2) prot |= 1;
+  return (prot & access) == access;
+}
+
 static int
 anonymous_discarded(struct linux_vma *v)
 {
@@ -437,7 +454,7 @@ linux_mmap_fault_locked(struct proc *p, uint64 address, uint access)
   if (!mm_pt_holding(p->mm)) panic("anonymous fault without PT lock");
   uint64 va = PGROUNDDOWN(address);
   struct linux_vma *v = find_vma(p, va);
-  if (!anonymous_discarded(v) || !access || (v->prot & access) != access)
+  if (!anonymous_discarded(v) || !access || !vma_allows(v, access))
     return 0;
   pte_t *pte = walk(p->mm->root, va, 0);
   if (pte && (*pte & PTE_V)) {
@@ -453,7 +470,7 @@ linux_mmap_fault_locked(struct proc *p, uint64 address, uint access)
   char *page = kalloc();
   if (!page) return 0;
   memset(page, 0, PGSIZE);
-  int perm = PTE_U | ((v->prot & 1) ? PTE_R : 0) |
+  int perm = PTE_U | ((v->prot & 3) ? PTE_R : 0) |
     ((v->prot & 2) ? PTE_W : 0) | ((v->prot & 4) ? PTE_X : 0);
   // Clear stale instructions before another CPU can observe the new X PTE.
   // The existing fence mailbox/SBI path never takes VM, task or FS locks.
@@ -496,7 +513,7 @@ linux_mmap_file_fault(struct proc *p, uint64 address, uint access)
   mm_pt_lock(mm);
   struct linux_vma *v = find_vma(p, va);
   int result = 0;
-  if (!p3_shared(v) || (v->prot & access) != access || file_eof_page(v, va))
+  if (!p3_shared(v) || !vma_allows(v, access) || file_eof_page(v, va))
     goto unlock;
   pte_t *pte = walk(mm->root, va, 0);
   if (pte && (*pte & PTE_V)) {
@@ -551,7 +568,7 @@ linux_mmap_prepare_user(struct proc *p, uint64 start, uint64 count, uint access)
     for (uint i = 0; i < p->mm->vma.count; i++) {
       struct linux_vma *v = linux_vma_at(&p->mm->vma, i);
       if (v->start >= end) break;
-      if (!p3_shared(v) || (v->prot & access) != access || v->end <= next)
+      if (!p3_shared(v) || !vma_allows(v, access) || v->end <= next)
         continue;
       lo = v->start > next ? v->start : next;
       hi = v->end < end ? v->end : end;
@@ -570,7 +587,7 @@ linux_mmap_fault_signal(struct proc *p,uint64 va,uint access)
 {
   int own=!mm_pt_holding(p->mm);if(own)mm_pt_lock(p->mm);
   struct linux_vma *v=find_vma(p,va);
-  int sig=!v?0:!(v->prot&access)?11:file_eof_page(v,PGROUNDDOWN(va))?7:11;
+  int sig=!v?0:!vma_allows(v,access)?11:file_eof_page(v,PGROUNDDOWN(va))?7:11;
   if (!v && mm_has_stack_page(p->mm, va)) sig=11;
   if(own)mm_pt_unlock(p->mm);
   return sig;
@@ -627,7 +644,7 @@ merge_anonymous(struct proc *p)
     struct linux_vma v=*linux_vma_at(t,i);
     struct linux_vma *a=count?linux_vma_at(t,count-1):0;
     if(a && !a->file && !v.file && !a->shm && !v.shm && a->end==v.start &&
-       a->prot==v.prot && a->flags==v.flags) {
+       a->prot==v.prot && a->flags==v.flags && a->fork_flags==v.fork_flags) {
       a->end=v.end;a->discarded|=v.discarded;
     } else *linux_vma_at(t,count++)=v;
   }
@@ -765,10 +782,10 @@ vm_end(struct proc *p,int own)
 
 // Initial mmap stays eager. DONTNEED releases only anonymous PRIVATE pages,
 // retaining their VMA/protection for the existing fault/copy path to restore.
-int
-linux_madvise(struct proc *p, uint64 start, uint64 len, int advice)
+static int
+madvise_dontneed(struct proc *p, uint64 start, uint64 len)
 {
-  if (advice != 4 || start % PGSIZE || start >= SIGTRAMP ||
+  if (start % PGSIZE || start >= SIGTRAMP ||
       len > SIGTRAMP - start) return -22;
   if (!len) return 0;
   uint64 end = start + PGROUNDUP(len);
@@ -835,8 +852,16 @@ static int alloc_vma_snapshots(struct proc *p,struct linux_vma_table *next,struc
   memset(old,0,sizeof(*old));
   return linux_vma_table_alloc(next,slots);
 }
-static void commit_vmas(struct proc *p,struct linux_vma_table *next)
-{ p->mm->vma=*next;memset(next,0,sizeof(*next)); }
+static void
+commit_vmas(struct proc *p, struct linux_vma_table *next, uint64 start, uint64 end,
+            int removing, int adding_shm)
+{
+  struct mm_context *mm = p->mm;
+  if (mm->sysv_vmas || adding_shm)
+    mm->sysv_vmas = linux_shm_vmas(&mm->vma, next, start, end, removing, proc_tgid(p));
+  mm->vma = *next;
+  memset(next, 0, sizeof(*next));
+}
 
 static void
 unmap_only(pagetable_t root,struct linux_vma *v,uint64 lo,uint64 hi)
@@ -890,6 +915,10 @@ detach_all_vmas(struct proc *p)
   if(!mm_pt_holding(p->mm))panic("detach mappings without PT lock");
   if(!mm_vm_holding(p->mm) || !p->mm->user_gate)
     panic("detach mappings without VM transaction");
+  if (p->mm->sysv_vmas) {
+    linux_shm_vmas(&p->mm->vma, 0, 0, SIGTRAMP, 1, proc_tgid(p));
+    p->mm->sysv_vmas = 0;
+  }
   for(int i=0;i<p->mm->vma.count;i++) {
     struct linux_vma *v=linux_vma_at(&p->mm->vma,i);
     if(v->end)unmap_only(p->mm->root,v,v->start,v->end);
@@ -937,16 +966,37 @@ flush_and_lock(struct proc *p,uint64 start,uint64 end,int writeback)
     mm_pt_unlock(p->mm);
   }
 }
+enum vma_change { VMA_REMOVE, VMA_PROTECT, VMA_FORK_ADVICE };
+enum { MADV_NORMAL = 0, MADV_DONTNEED = 4, MADV_DONTFORK = 10, MADV_DOFORK = 11,
+       MADV_WIPEONFORK = 18, MADV_KEEPONFORK = 19 };
+enum { VMA_WIPE_CHILD = 1, VMA_SKIP_CHILD = 2 };
+
+static uint
+fork_advice_flags(uint flags, uint advice)
+{
+  switch (advice) {
+  case MADV_WIPEONFORK: return flags | VMA_WIPE_CHILD;
+  case MADV_KEEPONFORK: return flags & ~VMA_WIPE_CHILD;
+  case MADV_DONTFORK: return flags | VMA_SKIP_CHILD;
+  case MADV_DOFORK: return flags & ~VMA_SKIP_CHILD;
+  default: panic("unsupported VMA fork advice");
+  }
+}
+
 static int
 range_vmas(struct proc *p,struct linux_vma_table *next,uint64 start,uint64 end,
-           int protect,uint prot)
+           enum vma_change change,uint value)
 {
   int count=0;
   linux_vma_table_zero(next);
   for(int i=0;i<p->mm->vma.count;i++) {
     struct linux_vma old=*linux_vma_at(&p->mm->vma,i);
     if(!old.end)continue;
-    if(old.start>=end || old.end<=start || (protect && old.prot==prot)) {
+    struct linux_vma mid=old;
+    if(change==VMA_PROTECT)mid.prot=value;
+    if(change==VMA_FORK_ADVICE)mid.fork_flags=fork_advice_flags(old.fork_flags,value);
+    if(old.start>=end || old.end<=start ||
+       (change!=VMA_REMOVE && mid.prot==old.prot && mid.fork_flags==old.fork_flags)) {
       if(append_vma(next,&count,old))return -12;
       continue;
     }
@@ -955,9 +1005,8 @@ range_vmas(struct proc *p,struct linux_vma_table *next,uint64 start,uint64 end,
       struct linux_vma head=old;head.end=lo;
       if(append_vma(next,&count,head))return -12;
     }
-    if(protect) {
-      struct linux_vma mid=old;
-      mid.start=lo;mid.end=hi;mid.offset+=lo-old.start;mid.prot=prot;
+    if(change!=VMA_REMOVE) {
+      mid.start=lo;mid.end=hi;mid.offset+=lo-old.start;
       if(append_vma(next,&count,mid))return -12;
     }
     if(hi<old.end) {
@@ -967,24 +1016,125 @@ range_vmas(struct proc *p,struct linux_vma_table *next,uint64 start,uint64 end,
   }
   return 0;
 }
+
+static int
+madvise_normal(struct proc *p, uint64 start, uint64 end)
+{
+  int result = 0;
+  mm_pt_lock(p->mm);
+  for (uint64 va = start; va < end;) {
+    struct linux_vma *v = find_vma(p, va);
+    if (v) {
+      va = v->end;
+      continue;
+    }
+    // The ELF, brk and stack are not tracked in the mmap interval table.
+    pte_t *pte = va < p->mm->sz && va < SIGTRAMP ? walk(p->mm->root, va, 0) : 0;
+    if (!pte || !(*pte & PTE_V) || !pte_is_leaf(*pte) ||
+        (!pte_is_user(*pte) && !(*pte & PTE_NONE))) {
+      result = -12;
+      break;
+    }
+    va += PGSIZE;
+  }
+  mm_pt_unlock(p->mm);
+  return result;
+}
+
+// Apply advice through holes, reporting ENOMEM. An incompatible VMA stops
+// the operation at that interval, leaving earlier mapped ranges changed.
+static int
+madvise_fork(struct proc *p, uint64 start, uint64 end, int advice)
+{
+  uint64 covered = start, finish = end;
+  int result = 0, changed = 0;
+  for (uint i = 0; i < p->mm->vma.count; i++) {
+    struct linux_vma *v = linux_vma_at(&p->mm->vma, i);
+    if (v->end <= start) continue;
+    if (v->start >= end) break;
+    if (v->start > covered) result = -12;
+    if (advice == MADV_WIPEONFORK && (v->file || v->shm ||
+        v->flags != (LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS))) {
+      finish = v->start > start ? v->start : start;
+      result = -22;
+      break;
+    }
+    if (v->fork_flags != fork_advice_flags(v->fork_flags, advice)) changed = 1;
+    covered = v->end;
+  }
+  if (!result && covered < end) result = -12;
+  if (!changed) return result;
+
+  struct linux_vma_table next, old;
+  int error = alloc_vma_snapshots(p, &next, &old);
+  if (error) return error;
+  error = range_vmas(p, &next, start, finish, VMA_FORK_ADVICE, advice);
+  if (error) {
+    linux_vma_table_free(&next);
+    return error;
+  }
+  hold_vmas(&next);
+  mm_pt_lock(p->mm);
+  old = p->mm->vma;
+  commit_vmas(p, &next, start, finish, 0, 0);
+  merge_anonymous(p);
+  mm_pt_unlock(p->mm);
+  put_vmas(&old);
+  linux_vma_table_free(&old);
+  return result;
+}
+
+int
+linux_madvise(struct proc *p, uint64 start, uint64 len, int advice)
+{
+  if (advice == MADV_DONTNEED) return madvise_dontneed(p, start, len);
+  if (advice != MADV_NORMAL && advice != MADV_WIPEONFORK && advice != MADV_KEEPONFORK &&
+      advice != MADV_DONTFORK && advice != MADV_DOFORK) return -22;
+  if (start % PGSIZE || len > ~0UL - (PGSIZE - 1)) return -22;
+  len = PGROUNDUP(len);
+  if (len > ~0UL - start) return -22;
+  if (!len) return 0;
+  int own = vm_begin(p);
+  int result = advice == MADV_NORMAL ? madvise_normal(p, start, start + len) :
+    madvise_fork(p, start, start + len, advice);
+  vm_end(p, own);
+  return result;
+}
 static uint64
 mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
-            uint64 flags,uint64 fd,uint64 off,struct linux_shm_attachment *shm)
+            uint64 flags,struct file *f,uint64 off,struct linux_shm_attachment *shm)
 {
   if(!len || len>LINUX_RESERVE_LIMIT || (prot&~7UL) || off%PGSIZE ||
      off>~0UL-PGROUNDUP(len))return -22;
-  if(prot && !(prot&1))return -95;
-  if(flags&~(LINUX_MAP_PRIVATE|LINUX_MAP_SHARED|LINUX_MAP_ANONYMOUS|
-             LINUX_MAP_FIXED|LINUX_MAP_DENYWRITE|LINUX_MAP_STACK|LINUX_MAP_NORESERVE))return -22;
-  uint type=flags&(LINUX_MAP_PRIVATE|LINUX_MAP_SHARED);
-  int anonymous=flags&LINUX_MAP_ANONYMOUS,fixed=flags&LINUX_MAP_FIXED;
+  int unsupported_prot=prot && !(prot&3);
+  int anonymous=flags&LINUX_MAP_ANONYMOUS;
+  int noreplace = !!(flags & LINUX_MAP_FIXED_NOREPLACE);
+  if(anonymous && unsupported_prot)return -95;
+  uint type=flags&LINUX_MAP_SHARED_VALIDATE;
+  uint64 unsupported=flags&~(LINUX_MAP_SHARED_VALIDATE|LINUX_MAP_ANONYMOUS|
+                             LINUX_MAP_FIXED|LINUX_MAP_FIXED_NOREPLACE|LINUX_MAP_DENYWRITE|LINUX_MAP_STACK|
+                             LINUX_MAP_NORESERVE);
+  if(type==LINUX_MAP_SHARED_VALIDATE) {
+    if(anonymous)return -22;
+    if(unsupported)return -95;
+    type=LINUX_MAP_SHARED;
+  } else if(unsupported)return -22;
   if((type!=LINUX_MAP_PRIVATE && type!=LINUX_MAP_SHARED) || (anonymous && off))return -22;
   if(len>LINUX_MAP_LIMIT && (!anonymous || type!=LINUX_MAP_PRIVATE || prot))return -22;
   uint64 size=PGROUNDUP(len),base;
-  if(fixed) {
+  if(noreplace || (flags & LINUX_MAP_FIXED)) {
     if(hint%PGSIZE || hint<linux_mmap_base(p) || hint>=SIGTRAMP || size>SIGTRAMP-hint)return -22;
     base=hint;
   } else {base=find_hole(p,size);if(!base)return -12;}
+  if (noreplace) {
+    uint64 end = base + size;
+    // The VM transaction pins the interval table until this mmap commits.
+    for (uint i = 0; i < p->mm->vma.count; i++) {
+      struct linux_vma *existing = linux_vma_at(&p->mm->vma, i);
+      if (existing->start >= end) break;
+      if (existing->end > base) return -17;
+    }
+  }
   struct linux_vma v={.start=base,.end=base+size,.offset=off,.prot=prot,
     .shm=shm,.flags=type|(anonymous?LINUX_MAP_ANONYMOUS:0),.discarded=anonymous && type==LINUX_MAP_PRIVATE && !prot};
   struct linux_vma_table next,old;
@@ -999,13 +1149,12 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
     if(!v.shm){result=-12;goto done;}
   }
   if(!anonymous) {
-    struct file *f=fd<NOFILE?proc_fdget(p,(int)fd):0;
-    if(!f) {result=-9;goto done;}
     int error=0;
     if(f->type==FD_FAT || f->type==FD_PROC)error=-95;
     else if(f->type!=FD_INODE && f->type!=FD_EXT4 && f->type!=FD_EXT4_RW)error=-19;
     else if(!f->readable || (type==LINUX_MAP_SHARED && (prot&2) && !f->writable))error=-13;
-    if(error) {fileclose(f);result=error;goto done;}
+    else if(unsupported_prot)error=-95;
+    if(error) {result=error;goto done;}
     if(f->type==FD_EXT4_RW) {
       if(type==LINUX_MAP_SHARED && (prot&4))error=-95;
       else error=ext4_rw_mapping_pin(f,off,size,type==LINUX_MAP_SHARED && f->writable,
@@ -1020,8 +1169,8 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
       if(!error)f->ip->mmap_refs++;
       iunlock(f->ip);
     }
-    if(error) {fileclose(f);result=error;goto done;}
-    v.file=f;
+    if(error) {result=error;goto done;}
+    v.file=filedup(f);
   }
   pagetable_t staged=uvmcreate();
   uint64 prepared=base;
@@ -1053,7 +1202,8 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
       pte_t *dst=walk(p->mm->root,a,0);*dst=*src;*src=0;
     }
   }
-  commit_vmas(p,&next);merge_anonymous(p);
+  commit_vmas(p, &next, base, base + size, 1, shm != 0);
+  merge_anonymous(p);
   if(p3_shared(&v))
     __atomic_store_n(&p->mm->used_p3_shared,1,__ATOMIC_RELEASE);
   if(p->mm->sz<base+size)p->mm->sz=base+size;
@@ -1078,9 +1228,19 @@ done:
 uint64
 linux_mmap(struct proc *p,uint64 hint,uint64 len,uint64 prot,uint64 flags,uint64 fd,uint64 off)
 {
+  // mmap's byte offset must be aligned. For a file mapping Linux then
+  // acquires the descriptor before validating length and mapping flags.
+  if(off%PGSIZE)return -22;
+  struct file *f=0;
+  if(!(flags&LINUX_MAP_ANONYMOUS)) {
+    f=fd<NOFILE?proc_fdget(p,(int)fd):0;
+    if(!f)return -9;
+  }
   int own=vm_begin(p);
-  uint64 result=mmap_locked(p,hint,len,prot,flags,fd,off,0);
-  vm_end(p,own);return result;
+  uint64 result=mmap_locked(p,hint,len,prot,flags,f,off,0);
+  vm_end(p,own);
+  if(f)fileclose(f);
+  return result;
 }
 int
 linux_munmap(struct proc *p,uint64 start,uint64 len)
@@ -1092,7 +1252,7 @@ linux_munmap(struct proc *p,uint64 start,uint64 len)
   int own=vm_begin(p);
   int result=alloc_vma_snapshots(p,&next,&old);
   if(result) {vm_end(p,own);return result;}
-  result=range_vmas(p,&next,start,end,0,0);
+  result=range_vmas(p,&next,start,end,VMA_REMOVE,0);
   if(result)goto done;
   hold_vmas(&next);
   result=flush_and_lock(p,start,end,1);
@@ -1103,7 +1263,7 @@ linux_munmap(struct proc *p,uint64 start,uint64 len)
     if(v->end && v->start<end && v->end>start)
       unmap_only(p->mm->root,v,v->start>start?v->start:start,v->end<end?v->end:end);
   }
-  commit_vmas(p,&next);
+  commit_vmas(p, &next, start, end, 1, 0);
   mm_pt_unlock(p->mm);
   for(uint i=0;i<old.count;i++) {
     struct linux_vma *v=linux_vma_at(&old,i);
@@ -1119,7 +1279,7 @@ int
 linux_mprotect(struct proc *p,uint64 start,uint64 len,uint64 prot)
 {
   if(start%PGSIZE || start>=SIGTRAMP || (prot&~7UL) || len>SIGTRAMP-start)return -22;
-  if(prot && !(prot&1))return -95;
+  if(prot && !(prot&3))return -95;
   if(!len)return 0;
   uint64 end=start+PGROUNDUP(len);if(end>SIGTRAMP)return -22;
   struct linux_vma_table next,old;
@@ -1149,7 +1309,7 @@ linux_mprotect(struct proc *p,uint64 start,uint64 len,uint64 prot)
       if((prot&4) && v->rw_mapping) {result=-95;goto done;}
     }
   }
-  result=range_vmas(p,&next,start,end,1,prot);if(result)goto done;
+  result=range_vmas(p,&next,start,end,VMA_PROTECT,prot);if(result)goto done;
   hold_vmas(&next);
   if(prot&2) {
     for(int i=0;i<p->mm->vma.count;i++) {
@@ -1161,8 +1321,9 @@ linux_mprotect(struct proc *p,uint64 start,uint64 len,uint64 prot)
   result=flush_and_lock(p,start,end,!(prot&2));
   if(result) {put_vmas(&next);goto done;}
   old=p->mm->vma;
-  commit_vmas(p,&next);merge_anonymous(p);
-  int perm=((prot&1)?PTE_R:0)|((prot&2)?PTE_W:0)|((prot&4)?PTE_X:0);
+  commit_vmas(p, &next, start, end, 0, 0);
+  merge_anonymous(p);
+  int perm=((prot&3)?PTE_R:0)|((prot&2)?PTE_W:0)|((prot&4)?PTE_X:0);
   for(uint64 a=start;a<end;a+=PGSIZE) {
     pte_t *pte=walk(p->mm->root,a,0);
     if (!pte) continue;
@@ -1342,9 +1503,17 @@ linux_mmap_fork(struct proc *src,struct proc *dst)
   if(linux_vma_table_alloc(&table,src->mm->vma.count))goto fail;
   linux_vma_table_free(&dst->mm->vma);dst->mm->vma=table;
   for(uint i=0;i<src->mm->vma.count;i++) {
-    struct linux_vma *v=linux_vma_at(&src->mm->vma,i),*child=linux_vma_at(&dst->mm->vma,i);
-    if(!v->end)continue;
-    *child=*v;hold_vma(child);child->end=child->start;dst->mm->vma.count=i+1;
+    struct linux_vma *v=linux_vma_at(&src->mm->vma,i);
+    if(!v->end || (v->fork_flags & VMA_SKIP_CHILD))continue;
+    struct linux_vma *child=linux_vma_at(&dst->mm->vma,dst->mm->vma.count++);
+    *child=*v;hold_vma(child);
+    if (v->fork_flags & VMA_WIPE_CHILD) {
+      // Keep the interval and fork policy, but let the child's first access
+      // fault in anonymous zero pages instead of copying parent leaves.
+      child->discarded=1;
+      continue;
+    }
+    child->end=child->start;
     if(p3_shared(v))dst->mm->used_p3_shared=1;
     for(uint64 va=v->start;va<v->end;va+=PGSIZE) {
       mm_pt_lock(src->mm);
@@ -1380,6 +1549,8 @@ linux_mmap_fork(struct proc *src,struct proc *dst)
       child->end+=PGSIZE;
     }
   }
+  if (src->mm->sysv_vmas)
+    dst->mm->sysv_vmas = linux_shm_vmas(0, &dst->mm->vma, 0, 0, 0, proc_tgid(src));
   result=0;
 fail:
   if(result)linux_mmap_clear(dst,0);
@@ -1400,7 +1571,7 @@ uint linux_cached_pages(void)
 uint64 linux_shm_map(struct proc *p,struct linux_shm_attachment *shm,uint64 size,uint prot)
 {
   int own=vm_begin(p);
-  uint64 result=mmap_locked(p,0,size,prot,LINUX_MAP_SHARED|LINUX_MAP_ANONYMOUS,~0UL,0,shm);
+  uint64 result=mmap_locked(p,0,size,prot,LINUX_MAP_SHARED|LINUX_MAP_ANONYMOUS,0,0,shm);
   vm_end(p,own);return result;
 }
 int linux_shm_detach(struct proc *p,uint64 address)
@@ -1429,7 +1600,8 @@ int linux_shm_detach(struct proc *p,uint64 address)
     v=linux_vma_at(&old,i);
     if(v->shm==target)unmap_only(p->mm->root,v,v->start,v->end);
   }
-  commit_vmas(p,&next);mm_pt_unlock(p->mm);
+  commit_vmas(p, &next, 0, 0, 0, 0);
+  mm_pt_unlock(p->mm);
   put_vmas(&old);linux_vma_table_free(&old);linux_vma_table_free(&next);
   vm_end(p,own);return 0;
 }

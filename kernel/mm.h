@@ -23,6 +23,7 @@ struct mm_context {
   uint64 sz, linux_brk_min, linux_brk;
   uint64 linux_stack_min; // First Linux stack page above the guard, or zero.
   uint used_p3_shared; // Sticky for this mm. Ordinary user I/O skips file preparation.
+  int sysv_vmas; // The published table owns SysV attachment accounting.
   struct linux_vma_table vma;
 };
 _Static_assert(sizeof(struct mm_context) <= PGSIZE, "mm context fits one page");
@@ -75,4 +76,5 @@ void tlb_flush_mm_users_locked(struct mm_context *,uint64,uint64);
 void tlb_gather_begin(struct tlb_gather *,pagetable_t);
 void tlb_gather_add(struct tlb_gather *,uint64,uint64,int);
 void tlb_gather_finish(struct tlb_gather *);
+uint64 vm_next_user_range(struct mm_context *, uint64 *, uint64, uint *);
 #endif

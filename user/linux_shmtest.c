@@ -34,16 +34,68 @@ static void closefd(int fd){CHECK(call(57,fd,0,0,0,0,0)==0);}
 static void errors(void)
 {
  CHECK(get(0)==-22 && get(32UL*1024*1024+1)==-22);
- CHECK(call(194,1,PAGE,01000|0666,0,0,0)==-95);
+ int keyed=call(194,1,PAGE,01000|0666,0,0,0);
+ CHECK(keyed>0 && call(194,1,PAGE,0,0,0,0)==keyed && rmid(keyed)==0);
  CHECK(call(194,0,PAGE,0x80000000,0,0,0)==-22);
  CHECK(attach(-1,0)==(word)-22 && rmid(-1)==-22);
  CHECK(detach(0)==-22 && detach(PAGE)==-22 && detach(PAGE+1)==-22);
  int id=get(PAGE);CHECK(id>0);
- CHECK(call(195,id,2,0,0,0,0)==-95);
+ CHECK(call(195,id,2,0,0,0,0)==-14);
  CHECK(call(196,id,PAGE,0,0,0,0)==-95);
  CHECK(attach(id,0x4000)==(word)-95);
  CHECK(rmid(id)==0 && rmid(id)==-22 && attach(id,0)==(word)-22);
  print("linux_shmtest: errors PASS\n");
+}
+
+struct status64 {
+  int key;
+  unsigned uid, gid, creator_uid, creator_gid, mode;
+  unsigned padding[2];
+  word perm_unused[2], size, atime, dtime, ctime;
+  int cpid, lpid;
+  word nattch, unused[2];
+};
+_Static_assert(sizeof(struct status64) == 112, "Linux LP64 shmid_ds size");
+
+static long
+status(int id, int command, struct status64 *out)
+{
+  return call(195, id, command, (word)out, 0, 0, 0);
+}
+
+static void
+metadata(void)
+{
+  int id = get(3*PAGE), self = call(172,0,0,0,0,0,0);
+  struct status64 ds, other;
+  CHECK(id > 0 && status(id, 2, &ds) == 0);
+  CHECK(ds.cpid == self && !ds.lpid && ds.size == 3*PAGE && ds.ctime && !ds.nattch && !ds.atime && !ds.dtime);
+  struct { int used, padding; word total, resident, swapped, attempts, successes; } info;
+  long highest = call(195, id, 14, (word)&info, 0, 0, 0);
+  CHECK(highest >= 0 && info.used >= 1 && info.total >= 3 && info.resident == info.total && !info.swapped);
+  int slot = 0;
+  while (slot <= highest && status(slot, 13, &other) != id) slot++;
+  CHECK(slot <= highest && other.size == ds.size && other.nattch == ds.nattch);
+  ds.mode = 0600;
+  CHECK(status(id, 1, &ds) == 0 && status(id, 2, &ds) == 0 && ds.mode == 0600);
+  CHECK(status(id, 11, 0) == 0 && status(id, 2, &ds) == 0 && (ds.mode & 02000));
+  CHECK(status(id, 12, 0) == 0 && status(id, 2, &ds) == 0 && !(ds.mode & 02000));
+  word p = attach(id, 0);
+  CHECK(valid(p) && status(id, 2, &ds) == 0 && ds.nattch == 1 && ds.lpid == self && ds.atime);
+  CHECK(rmid(id) == 0 && status(id, 2, &ds) == 0 && (ds.mode & 01000));
+  CHECK(call(226, p+PAGE, PAGE, 1, 0, 0, 0) == 0);
+  CHECK(status(id, 2, &ds) == 0 && ds.nattch == 3 && !ds.dtime);
+  int child = fork();CHECK(child >= 0);
+  if (!child) {
+    CHECK(status(id, 2, &ds) == 0 && ds.nattch == 6);
+    quit(0);
+  }
+  waitzero(child);
+  CHECK(status(id, 2, &ds) == 0 && ds.nattch == 3 && ds.dtime);
+  CHECK(call(215, p+PAGE, PAGE, 0, 0, 0, 0) == 0);
+  CHECK(status(id, 2, &ds) == 0 && ds.nattch == 2 && detach(p) == 0);
+  CHECK(status(id, 2, &ds) == -22);
+  print("linux_shmtest: PASS SysV modes, timestamps and committed VMA counts\n");
 }
 static void sharing(void)
 {
@@ -197,9 +249,10 @@ static void exhaustion(void)
 void entry(word *s)
 {
  if(s[0]==2 && equal((char*)s[2],"oom")){exhaustion();print("linux_shmtest: PASS\n");quit(0);}
+ if(s[0]==2 && equal((char*)s[2],"stat")){metadata();quit(0);}
  if(s[0]==3 && equal((char*)s[2],"after-exec")){
   int id=0;for(char*p=(char*)s[3];*p;p++){CHECK(*p>='0'&&*p<='9');id=id*10+*p-'0';}
   word p=attach(id,0);CHECK(valid(p)&&*(volatile char*)p==33);*(volatile char*)p=44;CHECK(detach(p)==0);quit(0);
  }
- errors();sharing();anonymous_mapping();execution();capacity();accounting();print("linux_shmtest: PASS\n");quit(0);
+ errors();metadata();sharing();anonymous_mapping();execution();capacity();accounting();print("linux_shmtest: PASS\n");quit(0);
 }

@@ -1205,7 +1205,9 @@ int ext4_fs_truncate_inode(struct ext4_inode_ref *inode_ref, uint64_t new_size)
 
 	/* If sizes are equal, nothing has to be done. */
 	uint64_t old_size = ext4_inode_get_size(sb, inode_ref->inode);
-	if (old_size == new_size)
+	bool extent_file = ext4_inode_is_type(sb, inode_ref->inode, EXT4_INODE_MODE_FILE) &&
+	                   ext4_inode_has_flag(inode_ref->inode, EXT4_INODE_FLAG_EXTENTS);
+	if (old_size == new_size && !extent_file)
 		return EOK;
 
 	/* It's not supported to make the larger file by truncate operation */
@@ -1246,7 +1248,7 @@ int ext4_fs_truncate_inode(struct ext4_inode_ref *inode_ref, uint64_t new_size)
 	    (ext4_inode_has_flag(inode_ref->inode, EXT4_INODE_FLAG_EXTENTS))) {
 
 		/* Extents require special operation */
-		if (diff_blocks_cnt) {
+		if (diff_blocks_cnt || extent_file) {
 			r = ext4_extent_remove_space(inode_ref, new_blocks_cnt,
 						     EXT_MAX_BLOCKS);
 			if (r != EOK)

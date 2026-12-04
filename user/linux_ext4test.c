@@ -416,12 +416,48 @@ static void removed_cwd(int shared)
   EXPECT(removefile(dir,1),0);
 }
 
+static void removed_directory_fd(void)
+{
+  const char *path = POINT "/open-directory";
+  long root = openfile(POINT, 0x10000);
+  CHECK(root >= 0);
+  struct space64 before_space = space(root);
+  struct stat64 before, removed, replacement;
+  EXPECT(call(LINUX_SYS_mkdirat, -100, (word)path, 0700, 0, 0, 0), 0);
+  long old = openfile(path, 0x10000);
+  CHECK(old >= 0);
+  statfile(old, &before);
+  EXPECT(removefile(path, 1), 0);
+  EXPECT(openfile(path, 0x10000), -2);
+  EXPECT(call(LINUX_SYS_getdents64, old, (word)buffer, sizeof(buffer), 0, 0, 0), -2);
+  statfile(old, &removed);
+  CHECK(removed.ino == before.ino && removed.mode == before.mode && removed.nlink == 0 && removed.size == 0);
+  EXPECT(call(LINUX_SYS_fchdir, old, 0, 0, 0, 0, 0), 0);
+  EXPECT(call(LINUX_SYS_getcwd, (word)buffer, sizeof(buffer), 0, 0, 0, 0), -2);
+  EXPECT(call(LINUX_SYS_chdir, (word)"/", 0, 0, 0, 0, 0), 0);
+
+  EXPECT(call(LINUX_SYS_mkdirat, -100, (word)path, 0700, 0, 0, 0), 0);
+  long live = openfile(path, 0x10000);
+  CHECK(live >= 0);
+  statfile(live, &replacement);
+  CHECK(replacement.nlink > 0 && replacement.ino != before.ino);
+  EXPECT(call(LINUX_SYS_openat, old, (word)"wrong", 0xc2, 0600, 0, 0), -2);
+  CHECK(call(LINUX_SYS_getdents64, live, (word)buffer, sizeof(buffer), 0, 0, 0) > 0);
+  closefile(old);
+  closefile(live);
+  EXPECT(removefile(path, 1), 0);
+  struct space64 after_space = space(root);
+  CHECK(after_space.bfree == before_space.bfree && after_space.ffree == before_space.ffree);
+  closefile(root);
+}
+
 static void cwd_rmdir_tests(void)
 {
   const char *src=POINT "/src", *dst=POINT "/dst", *child=POINT "/dst/child";
   EXPECT(call(LINUX_SYS_mkdirat,-100,(word)POINT,0700,0,0,0),0);
   EXPECT(mount(),0);
   EXPECT(removefile(POINT,1),-16);
+  removed_directory_fd();
   removed_cwd(0);
   removed_cwd(1);
   EXPECT(call(LINUX_SYS_mkdirat,-100,(word)src,0700,0,0,0),0);
@@ -433,7 +469,6 @@ static void cwd_rmdir_tests(void)
   long alias = call(23, moved, 0, 0, 0, 0, 0);
   CHECK(alias >= 0);
   closefile(moved);
-  EXPECT(removefile(dst,1),-16);
   EXPECT(call(LINUX_SYS_renameat,-100,(word)src,-100,(word)dst,0,0),0);
   EXPECT(call(LINUX_SYS_getcwd,(word)buffer,sizeof(buffer),0,0,0,0),-2);
   EXPECT(openfile("wrong",0xc2),-2);
@@ -818,8 +853,143 @@ static void shared_write_tests(void)
   EXPECT(removefile(path,0),0);
   print("linux_ext4test: shared write coherence/msync/exec/remount PASS\n");
 }
+static long sync_range(long fd, word offset, word size, int flags)
+{
+  return call(LINUX_SYS_sync_file_range, fd, offset, size, flags, 0, 0);
+}
+
+static void range_on_file(const char *path)
+{
+  long fd = openfile(path, 0xc2);
+  CHECK(fd >= 0);
+  EXPECT(call(LINUX_SYS_ftruncate, fd, 2 * PAGE, 0, 0, 0, 0), 0);
+  EXPECT(call(LINUX_SYS_fsync, fd, 0, 0, 0, 0, 0), 0);
+  word mapping = call(LINUX_SYS_mmap, 0, 2 * PAGE, 3, 1, fd, 0);
+  CHECK(mapping < (word)-4095);
+  volatile char *bytes = (void *)mapping;
+  bytes[17] = 'a';
+  bytes[PAGE + 19] = 'b';
+  EXPECT(sync_range(fd, 17, 1, 7), 0);
+  EXPECT(sync_range(fd, PAGE + 19, 0, 2), 0);
+  EXPECT(sync_range(fd, PAGE + 19, 0, 4), 0);
+  EXPECT(sync_range(fd, (1UL << 63) - 1, 1, 2), -22);
+  EXPECT(sync_range(-1, -1, -1, 8), -9);
+  EXPECT(seek(fd, 0, 1), 0);
+  EXPECT(call(LINUX_SYS_munmap, mapping, 2 * PAGE, 0, 0, 0, 0), 0);
+  closefile(fd);
+}
+
+static void check_synced_file(const char *path)
+{
+  long fd = openfile(path, 0);
+  CHECK(fd >= 0);
+  EXPECT(call(LINUX_SYS_pread64, fd, (word)buffer, 2 * PAGE, 0, 0, 0), 2 * PAGE);
+  CHECK(buffer[17] == 'a' && buffer[PAGE + 19] == 'b');
+  closefile(fd);
+  EXPECT(removefile(path, 0), 0);
+}
+
+static void sync_range_tests(void)
+{
+  EXPECT(call(LINUX_SYS_mkdirat, -100, (word)POINT, 0700, 0, 0, 0), 0);
+  const char *path = POINT "/sync-range";
+  range_on_file(path);
+  check_synced_file(path);
+  EXPECT(mount(), 0);
+  range_on_file(path);
+  EXPECT(unmount(), 0);
+  EXPECT(mount(), 0);
+  check_synced_file(path);
+  EXPECT(unmount(), 0);
+  EXPECT(removefile(POINT, 1), 0);
+  print("linux_ext4test: PASS native and p3 bounded sync and wait\n");
+}
+
+static long memory_advice(word address, word size, int advice)
+{
+  return call(LINUX_SYS_madvise, address, size, advice, 0, 0, 0);
+}
+
+static long advice_fork(void)
+{
+  long pid = call(LINUX_SYS_clone, 17, 0, 0, 0, 0, 0);
+  CHECK(pid >= 0);
+  return pid;
+}
+
+static void advice_wait(long pid, int wanted)
+{
+  int status = -1;
+  EXPECT(call(LINUX_SYS_wait4, pid, (word)&status, 0, 0, 0, 0), pid);
+  EXPECT(status, wanted);
+}
+
+static void fork_advice_tests(void)
+{
+  enum { NORMAL = 0, DONTFORK = 10, DOFORK = 11, WIPE = 18, KEEP = 19 };
+  int stack_word = 7;
+  EXPECT(memory_advice((word)&stack_word & ~(PAGE - 1), PAGE, NORMAL), 0);
+  word base = call(LINUX_SYS_mmap, 0, 4 * PAGE, 3, 0x22, -1, 0);
+  CHECK(base < (word)-4095);
+  volatile char *data = (void *)base;
+  for (word page = 0; page < 4; page++) data[page * PAGE] = page + 4;
+  EXPECT(memory_advice(base + 1, 0, WIPE), -22);
+  EXPECT(memory_advice(base, 0, WIPE), 0);
+  EXPECT(memory_advice(base + PAGE, PAGE + 1, WIPE), 0);
+  EXPECT(memory_advice(base + 2 * PAGE, 1, KEEP), 0);
+  EXPECT(memory_advice(base + 3 * PAGE, 1, DONTFORK), 0);
+  long child = advice_fork();
+  if (!child) {
+    CHECK(data[0] == 4 && data[PAGE] == 0 && data[2 * PAGE] == 6);
+    EXPECT(memory_advice(base + 3 * PAGE, PAGE, NORMAL), -12);
+    data[PAGE] = 9;
+    long grandchild = advice_fork();
+    if (!grandchild) {
+      CHECK(data[PAGE] == 0);
+      quit(0);
+    }
+    advice_wait(grandchild, 0);
+    CHECK(data[PAGE] == 9);
+    quit(0);
+  }
+  advice_wait(child, 0);
+  CHECK(data[PAGE] == 5 && data[3 * PAGE] == 7);
+  EXPECT(memory_advice(base + 3 * PAGE, 1, DOFORK), 0);
+  child = advice_fork();
+  if (!child) {
+    CHECK(data[3 * PAGE] == 7);
+    quit(0);
+  }
+  advice_wait(child, 0);
+  EXPECT(call(LINUX_SYS_munmap, base + PAGE, PAGE, 0, 0, 0, 0), 0);
+  EXPECT(memory_advice(base, 4 * PAGE, WIPE), -12);
+  child = advice_fork();
+  if (!child) {
+    CHECK(data[0] == 0 && data[2 * PAGE] == 0 && data[3 * PAGE] == 0);
+    EXPECT(memory_advice(base + PAGE, PAGE, NORMAL), -12);
+    quit(0);
+  }
+  advice_wait(child, 0);
+  CHECK(data[0] == 4 && data[2 * PAGE] == 6);
+  EXPECT(call(LINUX_SYS_munmap, base, 4 * PAGE, 0, 0, 0, 0), 0);
+  base = call(LINUX_SYS_mmap, 0, PAGE, 3, 0x21, -1, 0);
+  CHECK(base < (word)-4095);
+  EXPECT(memory_advice(base, PAGE, WIPE), -22);
+  EXPECT(memory_advice(base, PAGE, KEEP), 0);
+  EXPECT(call(LINUX_SYS_munmap, base, PAGE, 0, 0, 0, 0), 0);
+  print("linux_ext4test: PASS fork advice range gaps, restoration and child inheritance\n");
+}
+
 void entry(word *stack)
 {
+  if (stack[0] == 2 && same((char *)stack[2], "sync-range")) {
+    sync_range_tests();
+    quit(0);
+  }
+  if (stack[0] == 2 && same((char *)stack[2], "fork-advice")) {
+    fork_advice_tests();
+    quit(0);
+  }
   if(stack[0]==2 && same((char*)stack[2],"cwd-rmdir")){
     cwd_rmdir_tests();
     quit(0);

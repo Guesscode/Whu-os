@@ -1,4 +1,4 @@
-// Nonblocking POSIX advisory byte-range locks on native and ext4 inodes.
+// POSIX and open-file-description byte-range locks on native and ext4 inodes.
 #include "types.h"
 #include "arch.h"
 #include "defs.h"
@@ -8,9 +8,10 @@
 #include "sleeplock.h"
 #include "file.h"
 #include "proc.h"
+#include "fcntl.h"
+#include "linux_signal.h"
 
 enum { RDLCK, WRLCK, UNLCK };
-enum { GETLK = 5, SETLK = 6 };
 #define OFFSET_MAX 0x7fffffffffffffffUL
 
 struct linux_flock {
@@ -22,13 +23,22 @@ _Static_assert(sizeof(struct linux_flock) == 32, "LP64 flock");
 
 struct record {
   struct files_context *owner;
+  struct file *ofd;
   uint64 inode, first, last;
   int backend, pid, type;
 };
+
+struct record_waiter {
+  struct record request;
+  struct record_waiter *next;
+  int queued;
+};
+
 static struct {
   struct spinlock lock;
   int count;
   struct record entries[NFILE];
+  struct record_waiter *waiters;
 } records;
 
 void
@@ -59,7 +69,7 @@ same_inode(const struct record *a, const struct record *b)
 static int
 same_owner_inode(const struct record *a, const struct record *b)
 {
-  return a->owner == b->owner && same_inode(a, b);
+  return a->owner == b->owner && a->ofd == b->ofd && same_inode(a, b);
 }
 
 static int
@@ -71,40 +81,65 @@ overlap(const struct record *a, const struct record *b)
 static void
 remove_record(int i)
 {
-  records.entries[i].owner->record_count--;
-  records.entries[i] = records.entries[--records.count];
+  struct record *r = &records.entries[i];
+  if (r->ofd) r->ofd->ofd_record_count--;
+  else r->owner->record_count--;
+  *r = records.entries[--records.count];
 }
 
 static void
 add_record(struct record r)
 {
-  r.owner->record_count++;
+  if (r.ofd) r.ofd->ofd_record_count++;
+  else r.owner->record_count++;
   records.entries[records.count++] = r;
 }
 
-// All entry points take the descriptor table lock before records.lock.
-// A descriptor close drops all process locks on this inode, including locks
-// acquired via a different open file description.
-void
+// POSIX owners serialize with descriptor removal under their table lock.
+// Removing any descriptor on an inode releases this owner's POSIX records.
+int
 record_close(struct files_context *owner, struct file *f)
 {
-  if (!owner->record_count) return;
+  if (f->path_only || !owner->record_count) return 0;
   struct record key = {.owner = owner, .backend = f->type, .inode = inode_key(f)};
-  if (!key.inode) return;
+  if (!key.inode) return 0;
   acquire(&records.lock);
+  int before = records.count;
   for (int i = records.count - 1; i >= 0; i--)
     if (same_owner_inode(&records.entries[i], &key)) remove_record(i);
+  int removed = records.count != before;
   release(&records.lock);
+  return removed;
 }
 
-void
+int
 record_release(struct files_context *owner)
 {
-  if (!owner->record_count) return;
+  if (!owner->record_count) return 0;
   acquire(&records.lock);
   for (int i = records.count - 1; i >= 0; i--)
     if (records.entries[i].owner == owner) remove_record(i);
   release(&records.lock);
+  return 1;
+}
+
+// Final fileclose owns this OFD exclusively under ftable.lock. Erase its
+// records before the slot can be reused. The caller wakes outside ftable.
+int
+record_ofd_close(struct file *file)
+{
+  if (!file->ofd_record_count) return 0;
+  acquire(&records.lock);
+  for (int i = records.count - 1; i >= 0; i--)
+    if (records.entries[i].ofd == file) remove_record(i);
+  release(&records.lock);
+  return 1;
+}
+
+void
+record_wake(void)
+{
+  wakeup(&records);
 }
 
 // Thread-group exec may have prepared a private fd table while siblings still
@@ -136,15 +171,44 @@ find_conflict(const struct record *q)
   struct record *first = 0;
   for (int i = 0; i < records.count; i++) {
     struct record *r = &records.entries[i];
-    if (r->owner != q->owner && same_inode(r, q) && overlap(r, q) &&
+    if (same_inode(r, q) && (r->owner != q->owner || r->ofd != q->ofd) && overlap(r, q) &&
         (q->type == WRLCK || r->type == WRLCK) && (!first || r->first < first->first))
       first = r;
   }
   return first;
 }
 
+// With records.lock held, follow a bounded chain of process-owned waits.
+// OFD locks do not participate in POSIX deadlock detection.
 static int
-set_record(struct record q)
+record_deadlock(const struct record *request)
+{
+  struct record *blocker = find_conflict(request);
+  for (int depth = 0; blocker && blocker->owner && depth < 10; depth++) {
+    if (blocker->owner == request->owner) return 1;
+    struct files_context *owner = blocker->owner;
+    blocker = 0;
+    for (struct record_waiter *waiter = records.waiters; waiter; waiter = waiter->next) {
+      if (waiter->request.owner != owner) continue;
+      blocker = find_conflict(&waiter->request);
+      if (blocker) break;
+    }
+  }
+  return 0;
+}
+
+static void
+record_unqueue(struct record_waiter *waiter)
+{
+  if (!waiter->queued) return;
+  struct record_waiter **link = &records.waiters;
+  while (*link != waiter) link = &(*link)->next;
+  *link = waiter->next;
+  waiter->queued = 0;
+}
+
+static int
+set_record(struct record q, int *released)
 {
   if (q.type != UNLCK && find_conflict(&q)) return -11;
 
@@ -172,12 +236,15 @@ set_record(struct record q)
   if (count > NFILE) return -37; // ENOLCK
   for (int i = records.count - 1; i >= 0; i--) {
     struct record *r = &records.entries[i];
-    if (same_owner_inode(r, &q) && r->first >= q.first && r->last <= q.last)
+    if (same_owner_inode(r, &q) && r->first >= q.first && r->last <= q.last) {
       remove_record(i);
+      *released = 1;
+    }
   }
   for (int i = 0; i < records.count; i++) {
     struct record *r = &records.entries[i];
     if (!same_owner_inode(r, &q) || !overlap(r, &q)) continue;
+    *released = 1;
     if (r->first < q.first) {
       if (r->last > q.last) {
         struct record right = *r;
@@ -191,15 +258,59 @@ set_record(struct record q)
   return 0;
 }
 
+static int
+record_request(int fd, struct file *f, struct record q, int get, struct linux_flock *fl,
+               struct record_waiter *waiter)
+{
+  // A POSIX record belongs to the descriptor table. An OFD record belongs
+  // to the pinned file even if another thread removes this descriptor slot.
+  if (q.owner) {
+    acquire(&q.owner->lock);
+    if (q.owner->ofile[fd] != f) {
+      release(&q.owner->lock);
+      return -9;
+    }
+  }
+  acquire(&records.lock);
+  int rc = 0, released = 0;
+  if (get) {
+    struct record *r = find_conflict(&q);
+    if (r) {
+      fl->type = r->type;
+      fl->whence = 0;
+      fl->start = r->first;
+      fl->len = r->last == OFFSET_MAX ? 0 : r->last - r->first + 1;
+      fl->pid = r->pid;
+    } else fl->type = UNLCK;
+  } else rc = set_record(q, &released);
+  if (waiter) {
+    if (rc == -11 && record_deadlock(&q)) rc = -35;
+    if (rc != -11) record_unqueue(waiter);
+    else if (!waiter->queued) {
+      waiter->next = records.waiters;
+      records.waiters = waiter;
+      waiter->queued = 1;
+    }
+  }
+  release(&records.lock);
+  if (q.owner) release(&q.owner->lock);
+  if (released) record_wake();
+  return rc;
+}
+
 int
 record_fcntl(struct proc *p, int fd, struct file *f, int cmd, uint64 addr)
 {
   struct linux_flock fl;
+  linux_mmap_prepare_user(p, addr, sizeof(fl), 1);
   if (copyin(p->mm->root, p->mm->sz, (char *)&fl, addr, sizeof(fl)) < 0) return -14;
-  if (fl.type != RDLCK && fl.type != WRLCK && !(cmd == SETLK && fl.type == UNLCK))
-    return -22;
-  struct record q = {.owner = p->files, .backend = f->type, .inode = inode_key(f),
-                     .type = fl.type, .pid = proc_tgid(p)};
+  int ofd = cmd >= LINUX_F_OFD_GETLK;
+  int get = cmd == LINUX_F_GETLK || cmd == LINUX_F_OFD_GETLK;
+  if (fl.type != RDLCK && fl.type != WRLCK && (get || fl.type != UNLCK)) return -22;
+  if (fl.whence < 0 || fl.whence > 2 || (ofd && fl.pid)) return -22;
+  struct record q = {.owner = ofd ? 0 : p->files, .ofd = ofd ? f : 0,
+                     .backend = f->type, .inode = inode_key(f), .type = fl.type,
+                     .pid = ofd ? -1 : proc_tgid(p)};
   if (!q.inode) return -95;
   long start = fileoffset(f, fl.start, fl.whence, 0);
   if (start < 0) return start;
@@ -213,29 +324,36 @@ record_fcntl(struct proc *p, int fd, struct file *f, int cmd, uint64 addr)
     q.last = q.first - 1;
     q.first -= -(uint64)fl.len;
   }
-  if (cmd == SETLK && ((fl.type == RDLCK && !f->readable) ||
-                      (fl.type == WRLCK && !f->writable)))
+  if (!get && ((fl.type == RDLCK && !f->readable) || (fl.type == WRLCK && !f->writable)))
     return -9;
-  acquire(&p->files->lock);
-  if (p->files->ofile[fd] != f) {
-    release(&p->files->lock);
-    return -9;
+  struct record_waiter blocked = {.request = q};
+  struct record_waiter *waiter = cmd == LINUX_F_SETLKW ? &blocked : 0;
+  int wait = waiter || cmd == LINUX_F_OFD_SETLKW;
+  int rc = record_request(fd, f, q, get, &fl, waiter);
+  while (rc == -11 && wait) {
+    // Register before rechecking. A release between the recheck and sleep
+    // clears the channel, and one before the recheck is visible in records.
+    rc = sleep_prepare_interruptible(&records);
+    if (rc) break;
+    rc = record_request(fd, f, q, 0, &fl, waiter);
+    if (rc != -11) {
+      proc_wake_on(p, &records);
+      break;
+    }
+    sleep();
+    rc = linux_signal_wait_interrupt(p);
+    if (rc) break;
+    rc = record_request(fd, f, q, 0, &fl, waiter);
   }
-  acquire(&records.lock);
-  int rc = 0;
-  if (cmd == GETLK) {
-    struct record *r = find_conflict(&q);
-    if (r) {
-      fl.type = r->type;
-      fl.whence = 0;
-      fl.start = r->first;
-      fl.len = r->last == OFFSET_MAX ? 0 : r->last - r->first + 1;
-      fl.pid = r->pid;
-    } else fl.type = UNLCK;
-  } else rc = set_record(q);
-  release(&records.lock);
-  release(&p->files->lock);
-  if (cmd == GETLK && copyout(p->mm->root, p->mm->sz, addr, (char *)&fl, sizeof(fl)) < 0)
-    return -14;
+  if (blocked.queued) {
+    acquire(&records.lock);
+    record_unqueue(&blocked);
+    release(&records.lock);
+  }
+  if (rc == -4) return -LINUX_ERESTARTSYS;
+  if (get && !rc) {
+    linux_mmap_prepare_user(p, addr, sizeof(fl), 2);
+    if (copyout(p->mm->root, p->mm->sz, addr, (char *)&fl, sizeof(fl)) < 0) return -14;
+  }
   return rc;
 }

@@ -5,17 +5,12 @@
 #include "kernel/defs.h"
 #include "kernel/futex.h"
 #include "kernel/linux_itimer.h"
+#include "kernel/linux_timerfd.h"
 #include "boot.h"
 #include "kernel/linux_system.h"
 struct spinlock tickslock;
 uint ticks;
 static uint64 deadlines[NCPU];
-// Each waiter owns its syscall stack entry until it wakes and unlinks.
-struct clock_waiter {
-  struct clock_waiter *next;
-  struct proc *task;
-  uint64 deadline;
-};
 static struct spinlock clock_wait_lock;
 static struct clock_waiter *clock_waiters;
 static uint64 clock_wait_earliest;
@@ -35,15 +30,15 @@ trapinit(void)
 }
 
 int
-boot_clock_sleep_until(uint64 deadline)
+boot_clock_wait_prepare(struct clock_waiter *waiter, uint64 deadline, void *channel)
 {
-  struct clock_waiter waiter={.task=myproc(),.deadline=deadline};
+  *waiter = (struct clock_waiter){.task = myproc(), .channel = channel, .deadline = deadline};
   acquire(&clock_wait_lock);
   if (r_time() >= deadline) {
     release(&clock_wait_lock);
-    return 0;
+    return 1;
   }
-  int error=sleep_prepare_interruptible(&waiter);
+  int error=sleep_prepare_interruptible(channel);
   if (error) {
     release(&clock_wait_lock);
     return error;
@@ -51,24 +46,38 @@ boot_clock_sleep_until(uint64 deadline)
   struct clock_waiter **link=&clock_waiters;
   while (*link && (*link)->deadline <= deadline)
     link=&(*link)->next;
-  waiter.next=*link;
-  *link=&waiter;
+  waiter->next=*link;
+  *link=waiter;
   publish_clock_waiters();
   release(&clock_wait_lock);
 
-  boot_clock_rearm();
-  sleep();
+  return 0;
+}
 
+void
+boot_clock_wait_cancel(struct clock_waiter *waiter)
+{
   // A signal or internal checkpoint may wake this task before its deadline.
   acquire(&clock_wait_lock);
-  link=&clock_waiters;
-  while (*link && *link != &waiter)
+  struct clock_waiter **link=&clock_waiters;
+  while (*link && *link != waiter)
     link=&(*link)->next;
   if (*link) {
-    *link=waiter.next;
+    *link=waiter->next;
     publish_clock_waiters();
   }
   release(&clock_wait_lock);
+}
+
+int
+boot_clock_sleep_until(uint64 deadline)
+{
+  struct clock_waiter waiter;
+  int error = boot_clock_wait_prepare(&waiter, deadline, &waiter);
+  if (error) return error < 0 ? error : 0;
+  boot_clock_rearm();
+  sleep();
+  boot_clock_wait_cancel(&waiter);
   return 0;
 }
 
@@ -82,7 +91,7 @@ expire_clock_waiters(uint64 now)
   while (clock_waiters && clock_waiters->deadline <= now) {
     struct clock_waiter *expired=clock_waiters;
     clock_waiters=expired->next;
-    proc_wake_on(expired->task,expired);
+    proc_wake_on(expired->task, expired->channel);
   }
   publish_clock_waiters();
   release(&clock_wait_lock);
@@ -101,6 +110,8 @@ void boot_clock_rearm(void)
   if(futex && futex<next)next=futex;
   uint64 alarm=linux_itimer_next_deadline();
   if(alarm && alarm<next)next=alarm;
+  uint64 timerfd=linux_timerfd_next_deadline();
+  if(timerfd && timerfd<next)next=timerfd;
   uint64 sleep=__atomic_load_n(&clock_wait_earliest,__ATOMIC_ACQUIRE);
   if(sleep && sleep<next)next=sleep;
   if(next<=now)next=now+4;
@@ -114,11 +125,16 @@ void boot_clock_tick(int user)
   if(elapsed) {
     deadlines[slot]+=elapsed*interval;
     struct proc *p=myproc();
-    if(p){if(user)p->user_ticks+=elapsed;else p->system_ticks+=elapsed;}
+    if (p) {
+      if (user) p->user_ticks += elapsed;
+      else p->system_ticks += elapsed;
+      linux_itimer_cpu_tick(p->group, user, elapsed * interval);
+    }
     if(slot==boot_hartid){acquire(&tickslock);ticks+=elapsed;linux_load_tick(ticks);wakeup(&ticks);release(&tickslock);}
   }
   expire_clock_waiters(now);
   futex_clock_tick(now);
   linux_itimer_clock_tick(now);
+  linux_timerfd_clock_tick(now);
   boot_clock_rearm();
 }

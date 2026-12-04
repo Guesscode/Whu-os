@@ -1,5 +1,6 @@
 // Linux file/OFD, metadata and namespace regression: one standard ELF, no libc.
 #include "syscall_arch.h"
+#include "kernel/syscall.h"
 
 typedef unsigned long word;
 enum { CWD=-100, RDONLY=0, WRONLY=1, RDWR=2, CREAT=0x40, EXCL=0x80,
@@ -260,25 +261,40 @@ static void vector_tests(void)
 
 static volatile int pipe_signals;
 static void pipe_handler(int sig) { if(sig==13)pipe_signals++; }
+enum { FIONREAD = 0x541b, F_SETPIPE_SZ = 1031, F_GETPIPE_SZ = 1032 };
+static int
+unread_pipe(int fd)
+{
+  int count = -1;
+  CHECK(call(29, fd, FIONREAD, (word)&count, 0, 0, 0) == 0);
+  return count;
+}
+
 static void pipe_tests(void)
 {
   group="pipe";print("linux_filetest: pipe\n");
-  char data[640],received[640];fill(data,'p',sizeof(data));
+  static char data[PAGE+1],received[PAGE+1];fill(data,'p',sizeof(data));
   int fd[2];pipe_new(fd);
+  CHECK(ctl(fd[0], F_GETPIPE_SZ, 0) >= PAGE);
+  CHECK(ctl(fd[1], F_SETPIPE_SZ, PAGE) == PAGE);
+  CHECK(unread_pipe(fd[0]) == 0 && unread_pipe(fd[1]) == 0);
+  CHECK(call(29, fd[1], FIONREAD, 0, 0, 0, 0) == -14);
   CHECK(ctl(fd[0],4,NONBLOCK)==0 && ctl(fd[1],4,NONBLOCK)==0);
   CHECK(call(63,fd[0],(word)received,1,0,0,0)==-11);
   CHECK(seek(fd[0],0,0)==-29);
-  write_bytes(fd[1],data,512);
+  write_bytes(fd[1],data,PAGE);
+  CHECK(unread_pipe(fd[0]) == PAGE && unread_pipe(fd[1]) == PAGE);
   CHECK(call(64,fd[1],(word)data,1,0,0,0)==-11);
   read_bytes(fd[0],received,100);
+  CHECK(unread_pipe(fd[0]) == PAGE-100 && unread_pipe(fd[1]) == PAGE-100);
   CHECK(call(64,fd[1],(word)data,128,0,0,0)==-11); // Small writes are all-or-none.
-  read_bytes(fd[0],received,412);CHECK(equal(data,received,412));
-  CHECK(call(64,fd[1],(word)data,600,0,0,0)==512);
-  struct iovec64 v[2]={{(word)received,128},{(word)(received+128),512}};
-  CHECK(call(65,fd[0],(word)v,2,0,0,0)==512 && equal(data,received,512));
-  write_bytes(fd[1],data,512);read_bytes(fd[0],received,100);
-  CHECK(call(64,fd[1],(word)data,600,0,0,0)==100);
-  read_bytes(fd[0],received,512);CHECK(equal(data,received,512));
+  read_bytes(fd[0],received,PAGE-100);CHECK(equal(data,received,PAGE-100));
+  CHECK(call(64,fd[1],(word)data,PAGE+1,0,0,0)==PAGE);
+  struct iovec64 v[2]={{(word)received,128},{(word)(received+128),PAGE+1-128}};
+  CHECK(call(65,fd[0],(word)v,2,0,0,0)==PAGE && equal(data,received,PAGE));
+  write_bytes(fd[1],data,PAGE);read_bytes(fd[0],received,100);
+  CHECK(call(64,fd[1],(word)data,PAGE+1,0,0,0)==100);
+  read_bytes(fd[0],received,PAGE);CHECK(equal(data,received,PAGE));
   close_fd(fd[1]);CHECK(call(63,fd[0],(word)received,1,0,0,0)==0);close_fd(fd[0]);
 
   // Keep a writer open: exhaustion after one iovec must return progress.
@@ -689,10 +705,173 @@ static void persistence(int prepare)
   quit(0);
 }
 
+static long
+sem_value(int id, int index)
+{
+  return call(LINUX_SYS_semctl, id, index, 12, 0, 0, 0);
+}
+
+static void
+semundo_tests(void)
+{
+  static const short undo_decrement[][3] = {{0, -1, 0x1000}};
+  static const short rollback[][3] = {{0, -1, 0x1000}, {1, -1, 04000}};
+  long sem = call(LINUX_SYS_semget, 0, 2, 0600, 0, 0, 0);
+  CHECK(sem >= 0 && call(LINUX_SYS_semctl, sem, 0, 16, 2, 0, 0) == 0);
+  CHECK(call(LINUX_SYS_semop, sem, (word)rollback, 2, 0, 0, 0) == -11 &&
+        sem_value(sem, 0) == 2);
+
+  long child = fork_child();
+  if (!child) {
+    CHECK(call(LINUX_SYS_semop, sem, (word)undo_decrement, 1, 0, 0, 0) == 0);
+    CHECK(sem_value(sem, 0) == 1);
+    quit(0);
+  }
+  wait_ok(child);
+  CHECK(sem_value(sem, 0) == 2);
+
+  int parent_gate[2], child_gate[2];
+  pipe_new(parent_gate);
+  pipe_new(child_gate);
+  child = fork_child();
+  if (!child) {
+    close_fd(parent_gate[0]);
+    close_fd(child_gate[1]);
+    CHECK(call(LINUX_SYS_semop, sem, (word)undo_decrement, 1, 0, 0, 0) == 0);
+    byte_send(parent_gate[1]);
+    byte_get(child_gate[0]);
+    quit(0);
+  }
+  close_fd(parent_gate[1]);
+  close_fd(child_gate[0]);
+  byte_get(parent_gate[0]);
+  CHECK(sem_value(sem, 0) == 1 && call(LINUX_SYS_semctl, sem, 0, 16, 5, 0, 0) == 0);
+  byte_send(child_gate[1]);
+  wait_ok(child);
+  close_fd(parent_gate[0]);
+  close_fd(child_gate[1]);
+  CHECK(sem_value(sem, 0) == 5);
+
+  child = fork_child();
+  if (!child) {
+    long peer = call(LINUX_SYS_clone, 0x40000 | 17, 0, 0, 0, 0, 0);
+    CHECK(peer >= 0);
+    if (!peer) {
+      CHECK(call(LINUX_SYS_semop, sem, (word)undo_decrement, 1, 0, 0, 0) == 0);
+      quit(0);
+    }
+    wait_ok(peer);
+    CHECK(sem_value(sem, 0) == 4);
+    quit(0);
+  }
+  wait_ok(child);
+  CHECK(sem_value(sem, 0) == 5 && call(LINUX_SYS_semctl, sem, 0, 0, 0, 0, 0) == 0);
+  print("linux_filetest: PASS semaphore undo atomicity, SETVAL, fork and CLONE_SYSVSEM\n");
+  quit(0);
+}
+
+static void
+pidfd_tests(void)
+{
+  CHECK(call(LINUX_SYS_pidfd_open, -1, 0, 0, 0, 0, 0) == -22);
+  CHECK(call(LINUX_SYS_pidfd_open, pid(), 1, 0, 0, 0, 0) == -22);
+  int gate[2];
+  pipe_new(gate);
+  long child = fork_child();
+  if (!child) {
+    close_fd(gate[1]);
+    byte_get(gate[0]);
+    close_fd(gate[0]);
+    quit(0);
+  }
+  close_fd(gate[0]);
+  long fd = call(LINUX_SYS_pidfd_open, child, NONBLOCK, 0, 0, 0, 0);
+  CHECK(fd >= 0 && ctl(fd, 1, 0) == 1 && ctl(fd, 3, 0) == (NONBLOCK | RDWR));
+  char c;
+  CHECK(call(LINUX_SYS_read, fd, (word)&c, 1, 0, 0, 0) == -22);
+  CHECK(call(LINUX_SYS_pread64, fd, (word)&c, 1, 0, 0, 0) == -29);
+  struct pollfd64 ready = {fd, 1, 0};
+  struct timespec64 nowait = {0, 0}, deadline = {1, 0};
+  int info[32];
+  CHECK(call(LINUX_SYS_waitid, 3, -1, (word)info, 4, 0, 0) == -22);
+  CHECK(call(LINUX_SYS_waitid, 3, gate[1], (word)info, 4, 0, 0) == -9);
+  CHECK(call(LINUX_SYS_waitid, 3, fd, (word)info, 4, 0, 0) == -11);
+  CHECK(call(LINUX_SYS_waitid, 3, fd, (word)info, 5, 0, 0) == 0 && info[0] == 0 && info[4] == 0);
+  CHECK(call(LINUX_SYS_ppoll, (word)&ready, 1, (word)&nowait, 0, 8, 0) == 0);
+  byte_send(gate[1]);
+  close_fd(gate[1]);
+  CHECK(call(LINUX_SYS_ppoll, (word)&ready, 1, (word)&deadline, 0, 8, 0) == 1 &&
+        ready.revents == 1);
+  CHECK(call(LINUX_SYS_waitid, 3, fd, (word)info, 4 | 0x1000000, 0, 0) == 0 &&
+        info[0] == 17 && info[2] == 1 && info[4] == child && info[6] == 0);
+  CHECK(call(LINUX_SYS_waitid, 3, fd, (word)info, 4, 0, 0) == 0 && info[4] == child);
+  CHECK(call(LINUX_SYS_waitid, 3, fd, (word)info, 4, 0, 0) == -10);
+  CHECK(call(LINUX_SYS_ppoll, (word)&ready, 1, (word)&nowait, 0, 8, 0) == 1 &&
+        ready.revents == (1 | 0x10));
+  CHECK(call(LINUX_SYS_pidfd_open, child, 0, 0, 0, 0, 0) == -3);
+  close_fd(fd);
+  print("linux_filetest: PASS pidfd descriptor flags, exit readiness and reap identity\n");
+  print("linux_filetest: PASS pidfd waitid nonblocking, WNOWAIT and stale reference\n");
+  quit(0);
+}
+
+static void
+noreplace_tests(void)
+{
+  const word anon_private = 0x22, noreplace = 0x100000;
+  long base = call(LINUX_SYS_mmap, 0, 3 * PAGE, 0, anon_private, -1, 0);
+  CHECK(base > 0);
+  CHECK(call(LINUX_SYS_mprotect, base, PAGE, 2, 0, 0, 0) == 0);
+  volatile unsigned char *data = (void *)base;
+  *data = 49;
+  CHECK(call(LINUX_SYS_mmap, base, PAGE, 2, anon_private | noreplace, -1, 0) == -17);
+  CHECK(*data == 49);
+  CHECK(call(LINUX_SYS_munmap, base + PAGE, PAGE, 0, 0, 0, 0) == 0);
+  CHECK(call(LINUX_SYS_mmap, base + PAGE, 2 * PAGE, 2, anon_private | noreplace, -1, 0) == -17);
+  CHECK(call(LINUX_SYS_mmap, base + PAGE, PAGE, 2, anon_private | noreplace, -1, 0) == base + PAGE);
+  data[PAGE] = 87;
+  CHECK(data[PAGE] == 87 && *data == 49);
+  CHECK(call(LINUX_SYS_munmap, base, 3 * PAGE, 0, 0, 0, 0) == 0);
+  print("linux_filetest: PASS fixed no-replace overlap, hole and write access\n");
+  quit(0);
+}
+
+static void
+openat2_tests(void)
+{
+  struct { word flags, mode, resolve, tail; } how = {RDONLY | DIRECTORY | CLOEXEC, 0, 0, 0};
+  const char path[] = ".";
+  long fd = call(LINUX_SYS_openat2, CWD, (word)path, (word)&how, sizeof(how), 0, 0);
+  CHECK(fd >= 0 && ctl(fd, 1, 0) == 1);
+  struct stat64 status;
+  stat_fd(fd, &status);
+  CHECK((status.mode & 0170000) == 0040000);
+  close_fd(fd);
+  CHECK(call(LINUX_SYS_openat2, CWD, (word)path, (word)&how, 23, 0, 0) == -22);
+  CHECK(call(LINUX_SYS_openat2, CWD, (word)path, ~0UL, PAGE + 1, 0, 0) == -7);
+  how.tail = 1;
+  CHECK(call(LINUX_SYS_openat2, CWD, (word)path, (word)&how, sizeof(how), 0, 0) == -7);
+  how.resolve = 0x18;
+  CHECK(call(LINUX_SYS_openat2, CWD, (word)path, (word)&how, 24, 0, 0) == -22);
+  how.resolve = 8;
+  CHECK(call(LINUX_SYS_openat2, CWD, (word)path, (word)&how, 24, 0, 0) == -95);
+  long base = call(LINUX_SYS_mmap, 0, 2 * PAGE, 3, 0x22, -1, 0);
+  CHECK(base > 0 && call(LINUX_SYS_mprotect, base + PAGE, PAGE, 0, 0, 0, 0) == 0);
+  word edge = base + PAGE - 24;
+  CHECK(call(LINUX_SYS_openat2, CWD, (word)path, edge, 25, 0, 0) == -14);
+  CHECK(call(LINUX_SYS_munmap, base, 2 * PAGE, 0, 0, 0, 0) == 0);
+  print("linux_filetest: PASS openat2 CLOEXEC, version padding and argument validation\n");
+  quit(0);
+}
+
 void __attribute__((noreturn)) file_entry(word *stack)
 {
   long argc=stack[0];char **argv=(void *)(stack+1);CHECK(argc>0 && argv[0]);
   if(argc==2 && same(argv[1],"--persist-prepare"))persistence(1);
+  if (argc == 2 && same(argv[1], "--sem-undo")) semundo_tests();
+  if (argc == 2 && same(argv[1], "--pidfd")) pidfd_tests();
+  if (argc == 2 && same(argv[1], "--noreplace")) noreplace_tests();
+  if (argc == 2 && same(argv[1], "--openat2")) openat2_tests();
   if(argc==2 && same(argv[1],"--persist-check"))persistence(0);
   CHECK(argc==1);owner=pid();copy(directory,"/linux-filetest-");decimal(directory+16,owner);
   mkdir_at(CWD,directory,0700);fixture=1;chdir_name(directory);

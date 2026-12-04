@@ -14,18 +14,96 @@
 #define UNBLOCKABLE (SIGNAL_BIT(LINUX_SIGKILL) | SIGNAL_BIT(LINUX_SIGSTOP))
 #define STOP_SIGNALS (SIGNAL_BIT(19) | SIGNAL_BIT(20) | SIGNAL_BIT(21) | SIGNAL_BIT(22))
 #define SIGNAL_USER_TOP SIGTRAMP
+#define SS_ONSTACK 1U
 #define SS_DISABLE 2
+#define SS_AUTODISARM (1U << 31)
+#define MINSIGSTKSZ 2048
 
-// Ordinary signals and libc-reserved directed 32/33 coalesce. Public realtime
-// queues and process-directed realtime sends remain unsupported.
-#define LAST_ORDINARY_SIGNAL 31
-#define LAST_SUPPORTED_SIGNAL LINUX_INTERNAL_SIGNAL_MAX
+#define RT_EXTRA_CAPACITY 64
 
-struct signal_stack {
-  uint64 sp;
-  int flags, padding;
-  uint64 size;
+struct linux_rt_entry {
+  int sig;
+  struct linux_signal_info info;
 };
+
+// Each signal's head occupies its existing info slot. Allocate this page only
+// if another instance must wait behind a head in the same pending scope.
+struct linux_rt_pending {
+  uint count;
+  struct linux_rt_entry entries[RT_EXTRA_CAPACITY];
+};
+_Static_assert(sizeof(struct linux_rt_pending) <= PGSIZE, "realtime pending fits one page");
+
+static int
+post_signal(uint64 *pending, struct linux_signal_info *heads,
+            struct linux_rt_pending **extra, int sig, struct linux_signal_info info)
+{
+  uint64 bit = SIGNAL_BIT(sig);
+  if (!(*pending & bit)) {
+    heads[sig - 1] = info;
+    *pending |= bit;
+    return 0;
+  }
+  if (sig < LINUX_RT_SIGNAL_MIN)
+    return 0;
+  struct linux_rt_pending *queue = *extra;
+  if (!queue) {
+    queue = kalloc();
+    if (queue) {
+      queue->count = 0;
+      *extra = queue;
+    }
+  }
+  // kill can preserve the existing pending bit when memory is exhausted.
+  // Directed realtime sends report that the new instance could not queue.
+  if (!queue || queue->count == RT_EXTRA_CAPACITY)
+    return info.code == 0 ? 0 : -11;
+  queue->entries[queue->count++] = (struct linux_rt_entry){sig, info};
+  return 0;
+}
+
+static struct linux_signal_info
+take_signal(uint64 *pending, struct linux_signal_info *heads,
+            struct linux_rt_pending **extra, int sig)
+{
+  struct linux_signal_info result = heads[sig - 1];
+  struct linux_rt_pending *queue = *extra;
+  if (sig >= LINUX_RT_SIGNAL_MIN && queue) {
+    for (uint i = 0; i < queue->count; i++) {
+      if (queue->entries[i].sig != sig)
+        continue;
+      heads[sig - 1] = queue->entries[i].info;
+      queue->count--;
+      memmove(&queue->entries[i], &queue->entries[i + 1],
+              (queue->count - i) * sizeof(queue->entries[0]));
+      if (!queue->count) {
+        *extra = 0;
+        kfree(queue);
+      }
+      return result;
+    }
+  }
+  *pending &= ~SIGNAL_BIT(sig);
+  heads[sig - 1] = (struct linux_signal_info){0};
+  return result;
+}
+
+void
+linux_signal_discard_realtime(struct linux_rt_pending **extra, uint64 mask)
+{
+  struct linux_rt_pending *queue = *extra;
+  if (!queue)
+    return;
+  uint left = 0;
+  for (uint i = 0; i < queue->count; i++)
+    if (!(mask & SIGNAL_BIT(queue->entries[i].sig)))
+      queue->entries[left++] = queue->entries[i];
+  queue->count = left;
+  if (!left) {
+    *extra = 0;
+    kfree(queue);
+  }
+}
 
 struct signal_info {
   int signo, error, code, padding;
@@ -66,7 +144,7 @@ struct signal_fp {
 
 struct signal_ucontext {
   uint64 flags, link;
-  struct signal_stack stack;
+  struct linux_sigstack stack;
   uint64 mask[16];
   struct signal_mcontext machine;
 };
@@ -83,7 +161,7 @@ struct signal_frame {
 
 #define OFFSET(type, field) __builtin_offsetof(type, field)
 _Static_assert(sizeof(struct signal_info) == 128, "Linux siginfo size");
-_Static_assert(sizeof(struct signal_stack) == 24, "Linux stack_t size");
+_Static_assert(sizeof(struct linux_sigstack) == 24, "Linux stack_t size");
 _Static_assert(OFFSET(struct signal_ucontext, mask) == 40, "ucontext mask");
 _Static_assert(OFFSET(struct signal_ucontext, machine) == 176, "ucontext machine");
 _Static_assert(OFFSET(struct signal_frame, context) == 128, "rt frame context");
@@ -166,14 +244,14 @@ linux_signal_disposition(struct proc *p, int sig)
   return action;
 }
 
-// p.lock 已持；只报告会触发 handler/default 动作的未屏蔽普通信号。
+// Caller holds p.lock. Report unblocked signals with a handler or default action.
 static int
 pending_locked(struct proc *p)
 {
   acquire(&p->group->sig_lock);
   uint64 ready = (p->signals.pending | p->group->pending) & ~p->signals.blocked;
   release(&p->group->sig_lock);
-  for (int sig = 1; sig <= LAST_SUPPORTED_SIGNAL; sig++)
+  for (int sig = 1; ready && sig <= LINUX_NSIG; sig++)
     if ((ready & SIGNAL_BIT(sig)) && !ignored(&p->signals, sig))
       return 1;
   return 0;
@@ -186,26 +264,31 @@ static uint64
 claim_pending_locked(struct proc *p, uint64 wanted, int *rearm, int peek_alarm)
 {
   acquire(&p->group->sig_lock);
-  uint64 ready = (p->signals.pending | p->group->pending) & wanted;
+  uint64 private = p->signals.pending & wanted;
+  uint64 ready = private | (p->group->pending & wanted);
+  // Retain legacy ordinary-signal ordering. Linux dequeues private signals
+  // ahead of the group scope when selecting queued realtime work.
+  if (private && (ready >> (LINUX_RT_SIGNAL_MIN - 1)))
+    ready = private;
   uint64 synchronous = ready & (SIGNAL_BIT(4) | SIGNAL_BIT(5) | SIGNAL_BIT(7) |
                                 SIGNAL_BIT(8) | SIGNAL_BIT(11) | SIGNAL_BIT(31));
   if (ready & SIGNAL_BIT(LINUX_SIGKILL)) ready = SIGNAL_BIT(LINUX_SIGKILL);
   else if (synchronous) ready = synchronous;
-  for (int sig = 1; sig <= LAST_SUPPORTED_SIGNAL; sig++) {
+  for (int sig = 1; ready && sig <= LINUX_NSIG; sig++) {
     uint64 bit = SIGNAL_BIT(sig);
     if (!(ready & bit)) continue;
-    // The futex stop check only predicts interruption for a live SIGALRM.
-    // Let actual delivery claim the group signal and restart its timer.
-    if (sig == LINUX_SIGALRM && peek_alarm && !ignored(&p->signals, sig)) {
+    // The futex stop check should leave a pending interval timer or
+    // realtime instance available to actual signal delivery.
+    if (peek_alarm && (sig == LINUX_SIGALRM || sig >= LINUX_RT_SIGNAL_MIN) &&
+        !ignored(&p->signals, sig)) {
       release(&p->group->sig_lock);
       return bit;
     }
     int group_alarm = 0;
     if (!(p->signals.pending & bit)) {
       p->signals.pending |= bit;
-      p->signals.info[sig - 1] = p->group->info[sig - 1];
-      p->group->pending &= ~bit;
-      memset(&p->group->info[sig - 1], 0, sizeof(p->group->info[0]));
+      p->signals.info[sig - 1] = take_signal(&p->group->pending, p->group->info,
+                                             &p->group->rt_pending, sig);
       group_alarm = sig == LINUX_SIGALRM;
     }
     release(&p->group->sig_lock);
@@ -221,6 +304,7 @@ int
 linux_signal_proc_init(struct proc *p)
 {
   memset(&p->signals, 0, sizeof(p->signals));
+  p->signals.altstack.flags = SS_DISABLE;
   struct linux_sighand *h = (struct linux_sighand *)kalloc();
   if (!h) return -1;
   memset(h, 0, sizeof(*h));
@@ -233,6 +317,7 @@ linux_signal_proc_init(struct proc *p)
 void
 linux_signal_proc_destroy(struct proc *p)
 {
+  linux_signal_discard_realtime(&p->signals.rt_pending, ~0UL);
   struct linux_sighand *h = p->signals.sighand;
   if (!h) return;
   p->signals.sighand = 0;
@@ -243,8 +328,9 @@ linux_signal_proc_destroy(struct proc *p)
 }
 
 void
-linux_signal_fork(struct proc *parent, struct proc *child, int share_sighand)
+linux_signal_fork(struct proc *parent, struct proc *child, uint64 clone_flags)
 {
+  int share_sighand = clone_flags & LINUX_CLONE_SIGHAND;
   acquire(&parent->lock);
   struct linux_sighand *h=parent->signals.sighand;
   acquire(&h->lock);
@@ -253,6 +339,8 @@ linux_signal_fork(struct proc *parent, struct proc *child, int share_sighand)
   release(&h->lock);
   child->signals.blocked = parent->signals.blocked;
   child->signals.legacy32 = parent->signals.legacy32;
+  if (!(clone_flags & LINUX_CLONE_VM) || (clone_flags & LINUX_CLONE_VFORK))
+    child->signals.altstack = parent->signals.altstack;
   release(&parent->lock);
   if (share_sighand) {
     acquire(&child->lock);
@@ -312,6 +400,7 @@ linux_signal_exec(struct proc *p, int new_linux_abi, struct linux_sighand *prepa
   p->signals.legacy32 = 0;
   p->signals.syscall_active = 0;
   p->signals.mask_active = p->signals.restore_mask = 0;
+  p->signals.altstack = (struct linux_sigstack){.flags = SS_DISABLE};
   release(&p->lock);
   proc_signal_unlock();
 }
@@ -329,8 +418,6 @@ linux_signal_can_queue_locked(struct proc *p, int sig)
 {
   if (sig < 1 || sig > LINUX_NSIG)
     return -22;
-  if (sig > LAST_SUPPORTED_SIGNAL)
-    return -95;
   if (p->state == UNUSED || p->state == USED)
     return -3;
   if (p->state == ZOMBIE)
@@ -364,10 +451,9 @@ linux_signal_queue_locked(struct proc *p, int sig, int sender, int code, int sta
   // 被屏蔽的信号仍可成为 pending；解除屏蔽时再按当前处置丢弃。
   if (!(s->blocked & bit) && ignored(s, sig))
     return 0;
-  if (!(s->pending & bit)) {
-    s->info[sig - 1] = (struct linux_signal_info){ .sender = sender, .code = code, .status = status };
-    s->pending |= bit;
-  }
+  struct linux_signal_info info = {.sender = sender, .code = code, .status = status};
+  error = post_signal(&s->pending, s->info, &s->rt_pending, sig, info);
+  if (error) return error;
   wake_signal_locked(p);
   return 0;
 }
@@ -382,13 +468,10 @@ linux_signal_group_queue_locked(struct proc *p, int sig, int sender, int code, i
   // A blocked ignored signal still has a real sigpending/sigtimedwait consumer.
   if (!(p->signals.blocked & bit) && ignored(&p->signals, sig)) return 0;
   acquire(&p->group->sig_lock);
-  if (!(p->group->pending & bit)) {
-    p->group->pending |= bit;
-    p->group->info[sig - 1] = (struct linux_signal_info){
-      .sender = sender, .code = code, .status = status
-    };
-  }
+  struct linux_signal_info info = {.sender = sender, .code = code, .status = status};
+  error = post_signal(&p->group->pending, p->group->info, &p->group->rt_pending, sig, info);
   release(&p->group->sig_lock);
+  if (error) return error;
   wake_signal_locked(p);
   return 0;
 }
@@ -426,7 +509,7 @@ linux_signal_notify_parent(struct proc *child, int code, int status)
 void
 linux_signal_force(struct proc *p, int sig, int code, uint64 address)
 {
-  if (sig < 1 || sig > LAST_SUPPORTED_SIGNAL)
+  if (sig < 1 || sig >= LINUX_RT_SIGNAL_MIN)
     return;
   proc_signal_lock();
   acquire(&p->lock);
@@ -712,8 +795,6 @@ sys_linux_rt_sigtimedwait(void)
       if (requested.sec < 0 || requested.nsec < 0 || requested.nsec >= 1000000000L)
         return -22;
     }
-    // A bit per ordinary signal cannot represent realtime queued instances.
-    if (wanted >> LAST_ORDINARY_SIGNAL) return -95;
     wanted = clean_mask(wanted);
     wait->active=1;wait->nr=LINUX_SYS_rt_sigtimedwait;
     wait->timed=timeaddr!=0;wait->start=r_time();wait->wanted=wanted;
@@ -736,12 +817,11 @@ sys_linux_rt_sigtimedwait(void)
                                   SIGNAL_BIT(8) | SIGNAL_BIT(11) | SIGNAL_BIT(31));
     if (synchronous) ready = synchronous;
     int sig = 0;
-    for (int n = 1; n <= LAST_SUPPORTED_SIGNAL; n++)
+    for (int n = 1; ready && n <= LINUX_NSIG; n++)
       if (ready & SIGNAL_BIT(n)) { sig = n; break; }
     if (sig) {
-      struct linux_signal_info pending = p->signals.info[sig - 1];
-      p->signals.pending &= ~SIGNAL_BIT(sig);
-      memset(&p->signals.info[sig - 1], 0, sizeof(pending));
+      struct linux_signal_info pending = take_signal(&p->signals.pending, p->signals.info,
+                                                      &p->signals.rt_pending, sig);
       p->chan = 0;
       release(&p->lock);
       if (alarm) proc_signal_unlock();
@@ -826,7 +906,7 @@ linux_signal_futex_stop(struct proc *p)
     int rearm = 0;
     uint64 ready = claim_pending_locked(p, ~s->blocked, &rearm, 1);
     int sig = 0;
-    for (int n = 1; n <= LAST_SUPPORTED_SIGNAL; n++)
+    for (int n = 1; ready && n <= LINUX_NSIG; n++)
       if (ready & SIGNAL_BIT(n)) { sig = n; break; }
     if (!sig) {
       release(&p->lock);
@@ -835,7 +915,7 @@ linux_signal_futex_stop(struct proc *p)
     }
     struct linux_sigaction action = linux_signal_disposition(p, sig);
     if (ignored(s, sig)) {
-      s->pending &= ~SIGNAL_BIT(sig);
+      take_signal(&s->pending, s->info, &s->rt_pending, sig);
       release(&p->lock);
       proc_signal_unlock();
       if (rearm) boot_clock_rearm();
@@ -848,6 +928,55 @@ linux_signal_futex_stop(struct proc *p)
     if (stop) linux_proc_stop(p, sig);
     return stop;
   }
+}
+
+static int
+on_altstack(const struct linux_sigstack *stack, uint64 sp)
+{
+  return !(stack->flags & SS_AUTODISARM) &&
+         sp > stack->sp && sp - stack->sp <= stack->size;
+}
+
+static int
+set_altstack(struct linux_sigstack *stack, struct linux_sigstack next, uint64 sp)
+{
+  if (on_altstack(stack, sp))
+    return -1;
+  uint mode = next.flags & ~SS_AUTODISARM;
+  if (mode != 0 && mode != SS_ONSTACK && mode != SS_DISABLE)
+    return -22;
+  if (mode == SS_DISABLE) {
+    next.sp = next.size = 0;
+  } else if (next.size < MINSIGSTKSZ) {
+    return -12;
+  }
+  next.padding = 0;
+  *stack = next;
+  return 0;
+}
+
+uint64
+sys_linux_sigaltstack(void)
+{
+  struct proc *p = myproc();
+  uint64 in, out;
+  argaddr(0, &in);
+  argaddr(1, &out);
+  struct linux_sigstack old, next;
+  if (in && read_user(p, &next, in, sizeof(next)) < 0)
+    return -14;
+  uint64 sp = p->trapframe->sp;
+  acquire(&p->lock);
+  old = p->signals.altstack;
+  int error = in ? set_altstack(&p->signals.altstack, next, sp) : 0;
+  release(&p->lock);
+  if (error)
+    return error;
+  uint flags = old.size ? (on_altstack(&old, sp) ? SS_ONSTACK : 0) : SS_DISABLE;
+  old.flags = (old.flags & SS_AUTODISARM) | flags;
+  if (out && write_user(p, out, &old, sizeof(old)) < 0)
+    return -14;
+  return 0;
 }
 
 void
@@ -880,7 +1009,7 @@ linux_signal_deliver(struct proc *p)
     if (ready & SIGNAL_BIT(LINUX_SIGKILL))
       sig = LINUX_SIGKILL;
     else
-      for (int n = 1; n <= LAST_SUPPORTED_SIGNAL; n++)
+      for (int n = 1; ready && n <= LINUX_NSIG; n++)
         if (ready & SIGNAL_BIT(n)) {
           sig = n;
           break;
@@ -903,7 +1032,7 @@ linux_signal_deliver(struct proc *p)
     }
     struct linux_sigaction action = linux_signal_disposition(p, sig);
     if (ignored(s, sig)) {
-      s->pending &= ~SIGNAL_BIT(sig);
+      take_signal(&s->pending, s->info, &s->rt_pending, sig);
       release(&p->lock);
       proc_signal_unlock();
       if (rearm) boot_clock_rearm();
@@ -916,14 +1045,14 @@ linux_signal_deliver(struct proc *p)
       linux_proc_stop(p, sig);
       continue;
     }
-    s->pending &= ~SIGNAL_BIT(sig);
+    struct linux_signal_info info = take_signal(&s->pending, s->info, &s->rt_pending, sig);
     if (action.handler == LINUX_SIG_DFL) {
       release(&p->lock);
       proc_signal_unlock();
       signal_die(p, sig);
     }
-    struct linux_signal_info info = s->info[sig - 1];
     uint64 old_mask = s->restore_mask ? s->saved_mask : s->blocked;
+    struct linux_sigstack altstack = s->altstack;
     syscall_restart(p, &action);
     if (action.flags & LINUX_SA_RESETHAND) {
       acquire(&s->sighand->lock);
@@ -935,19 +1064,31 @@ linux_signal_deliver(struct proc *p)
     if (rearm) boot_clock_rearm();
 
     uint64 restorer = (action.flags & LINUX_SA_RESTORER) ? action.restorer : SIGNAL_USER_TOP;
+    uint64 top = p->trapframe->sp;
+    int on_stack = on_altstack(&altstack, top);
+    int enter_stack = (action.flags & LINUX_SA_ONSTACK) && altstack.size && !on_stack;
+    if (enter_stack) {
+      if (altstack.sp >= SIGNAL_USER_TOP || altstack.size > SIGNAL_USER_TOP - altstack.sp)
+        signal_die(p, LINUX_SIGSEGV);
+      top = altstack.sp + altstack.size;
+    }
     if (!user_pc(p, action.handler) || !user_pc(p, restorer) ||
-        p->trapframe->sp < sizeof(frame) || p->trapframe->sp > SIGNAL_USER_TOP)
+        top < sizeof(frame) || top > SIGNAL_USER_TOP)
       signal_die(p, LINUX_SIGSEGV);
-    uint64 sp = (p->trapframe->sp - sizeof(frame)) & ~15UL;
+    uint64 sp = (top - sizeof(frame)) & ~15UL;
+    if ((on_stack || enter_stack) && sp < altstack.sp)
+      signal_die(p, LINUX_SIGSEGV);
     memset(&frame, 0, sizeof(frame));
     save_info(&frame.info, sig, &info);
-    frame.context.stack.flags = SS_DISABLE;
+    frame.context.stack = altstack;
     frame.context.mask[0] = old_mask;
     save_machine(&frame, p->trapframe);
     if (write_user(p, sp, &frame, sizeof(frame)) < 0)
       signal_die(p, LINUX_SIGSEGV);
 
     acquire(&p->lock);
+    if (altstack.flags & SS_AUTODISARM)
+      s->altstack = (struct linux_sigstack){.flags = SS_DISABLE};
     s->blocked = clean_mask(s->blocked | action.mask |
                   ((action.flags & LINUX_SA_NODEFER) ? 0 : SIGNAL_BIT(sig)));
     s->restore_mask = 0;
@@ -971,11 +1112,12 @@ sys_linux_rt_sigreturn(void)
   uint64 sp = p->trapframe->sp;
   if ((sp & 15) || sp >= SIGNAL_USER_TOP || sizeof(frame) > SIGNAL_USER_TOP - sp ||
       read_user(p, &frame, sp, sizeof(frame)) < 0 ||
-      frame.context.stack.flags != SS_DISABLE || frame.context.stack.sp ||
-      frame.context.stack.size || !valid_machine(p, &frame))
+      !valid_machine(p, &frame))
     signal_die(p, LINUX_SIGSEGV);
   restore_machine(p->trapframe, &frame);
   acquire(&p->lock);
+  // The Linux sigreturn ABI ignores altstack state errors in a readable frame.
+  set_altstack(&p->signals.altstack, frame.context.stack, p->trapframe->sp);
   p->signals.blocked = clean_mask(frame.context.mask[0]);
   p->signals.mask_active = p->signals.restore_mask = 0;
   p->signals.syscall_active = 0;
@@ -1006,8 +1148,6 @@ sys_linux_rt_sigaction(void)
   if (sig < 1 || sig > LINUX_NSIG || size != 8 ||
       (newaddr && (sig == LINUX_SIGKILL || sig == LINUX_SIGSTOP)))
     return -22;
-  if (newaddr && sig > LAST_SUPPORTED_SIGNAL)
-    return -95;
   struct proc *p = myproc();
   struct linux_sigaction action = {0}, old;
   int legacy = 0;
@@ -1171,8 +1311,6 @@ sys_linux_kill(void)
   argint(0, &pid); argint(1, &sig);
   if (sig < 0 || sig > LINUX_NSIG)
     return -22;
-  if (sig > LAST_ORDINARY_SIGNAL)
-    return -95;
   return linux_kill(pid, sig);
 }
 
@@ -1182,7 +1320,6 @@ sys_linux_tkill(void)
   int tid, sig;
   argint(0, &tid); argint(1, &sig);
   if (tid <= 0 || sig < 0 || sig > LINUX_NSIG) return -22;
-  if (sig > LAST_SUPPORTED_SIGNAL) return -95;
   return linux_tkill(0, tid, sig);
 }
 
@@ -1192,6 +1329,5 @@ sys_linux_tgkill(void)
   int tgid, tid, sig;
   argint(0, &tgid); argint(1, &tid); argint(2, &sig);
   if (tgid <= 0 || tid <= 0 || sig < 0 || sig > LINUX_NSIG) return -22;
-  if (sig > LAST_SUPPORTED_SIGNAL) return -95;
   return linux_tkill(tgid, tid, sig);
 }

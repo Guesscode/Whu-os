@@ -185,6 +185,17 @@ sys_linux_getppid(void)
 struct linux_time { long sec; long subsec; };
 _Static_assert(sizeof(struct linux_time) == 16, "Linux timespec64/timeval size");
 
+enum {
+  LINUX_CLOCK_REALTIME = 0,
+  LINUX_CLOCK_MONOTONIC = 1,
+  LINUX_CLOCK_PROCESS_CPUTIME = 2,
+  LINUX_CLOCK_THREAD_CPUTIME = 3,
+  LINUX_CLOCK_MONOTONIC_RAW = 4,
+  LINUX_CLOCK_REALTIME_COARSE = 5,
+  LINUX_CLOCK_MONOTONIC_COARSE = 6,
+  LINUX_CLOCK_BOOTTIME = 7,
+};
+
 uint64
 sys_linux_gettimeofday(void)
 {
@@ -207,13 +218,29 @@ sys_linux_gettimeofday(void)
 static int
 linux_clock_read(int clock, struct linux_time *ts)
 {
-  if (clock == 0 || clock == 5) {
+  if ((uint)clock > LINUX_CLOCK_BOOTTIME) return -22;
+  if (clock == LINUX_CLOCK_PROCESS_CPUTIME || clock == LINUX_CLOCK_THREAD_CPUTIME) {
+    struct proc *p = myproc();
+    uint64 elapsed;
+    if (clock == LINUX_CLOCK_PROCESS_CPUTIME) {
+      struct linux_process_info info;
+      if (linux_process_info(proc_tgid(p), &info)) return -3;
+      elapsed = info.user_ticks + info.system_ticks;
+    } else {
+      elapsed = __atomic_load_n(&p->user_ticks, __ATOMIC_RELAXED) +
+                __atomic_load_n(&p->system_ticks, __ATOMIC_RELAXED);
+    }
+    uint64 hz = clock_frequency() / clock_tick_interval();
+    ts->sec = elapsed / hz;
+    ts->subsec = (elapsed % hz) * (1000000000UL / hz);
+  } else if (clock == LINUX_CLOCK_REALTIME || clock == LINUX_CLOCK_REALTIME_COARSE) {
     uint64 ns;
     int error = boot_realtime_ns(&ns);
     if (error) return error;
     ts->sec = ns / 1000000000UL;
     ts->subsec = ns % 1000000000UL;
-  } else if (clock == 1) {
+  } else {
+    // The guest has neither clock disciplining nor system suspend.
     // Split before converting: the hardware counter can represent more
     // uptime than a single 64-bit count of nanoseconds can hold.
     uint64 ticks_now = r_time(), hz = clock_frequency();
@@ -222,7 +249,8 @@ linux_clock_read(int clock, struct linux_time *ts)
     ts->sec = seconds;
     ts->subsec = clock_ticks_to_ns(ticks_now % hz);
   }
-  else return -22;
+  if (clock == LINUX_CLOCK_REALTIME_COARSE || clock == LINUX_CLOCK_MONOTONIC_COARSE)
+    ts->subsec -= ts->subsec % clock_ticks_to_ns(clock_tick_interval());
   return 0;
 }
 
@@ -246,11 +274,18 @@ sys_linux_clock_getres(void)
   uint64 addr;
   argint(0, &clock);
   argaddr(1, &addr);
-  if (clock != 0 && clock != 1 && clock != 5) return -22;
+  if ((uint)clock > LINUX_CLOCK_BOOTTIME) return -22;
   if (!addr) return 0;
 
   uint64 hz = clock_frequency();
-  struct linux_time resolution = {0, (1000000000UL + hz - 1) / hz};
+  uint64 ns = (1000000000UL + hz - 1) / hz;
+  if (clock == LINUX_CLOCK_PROCESS_CPUTIME || clock == LINUX_CLOCK_THREAD_CPUTIME) {
+    hz /= clock_tick_interval();
+    ns = (1000000000UL + hz - 1) / hz;
+  } else if (clock == LINUX_CLOCK_REALTIME_COARSE || clock == LINUX_CLOCK_MONOTONIC_COARSE) {
+    ns = clock_ticks_to_ns(clock_tick_interval());
+  }
+  struct linux_time resolution = {0, ns};
   struct proc *p = myproc();
   return copyout(p->mm->root, p->mm->sz, addr, (char *)&resolution, sizeof(resolution)) < 0 ? -14 : 0;
 }
@@ -339,6 +374,9 @@ sys_linux_clock_nanosleep(void)
   int clock, flags;
   uint64 addr, rem;
   argint(0, &clock); argint(1, &flags); argaddr(2, &addr); argaddr(3, &rem);
+  // The thread CPU clock has no sleep operation. Detect it before reading
+  // the timespec or interpreting flags.
+  if (clock == LINUX_CLOCK_THREAD_CPUTIME) return -95;
   // Supported clock/flag subset: no CPU timers, alarms or time namespaces.
   if ((clock != 0 && clock != 1) || (flags & ~1)) return -22;
   return linux_clock_sleep(clock, flags & 1, addr, rem);
@@ -378,14 +416,6 @@ sys_linux_uname(void)
   return 0;
 }
 
-// Linux scheduling policy numbers from the UAPI.
-enum {
-  SCHED_OTHER = 0, SCHED_FIFO = 1, SCHED_RR = 2, SCHED_BATCH = 3,
-  SCHED_IDLE = 5, SCHED_DEADLINE = 6, SCHED_EXT = 7,
-};
-// Internal to sched_setparam; sched_setscheduler accepts only a named policy.
-enum { KEEP_SCHED_POLICY = -1 };
-
 static uint64
 linux_sched_set(int tid, int policy, uint64 address)
 {
@@ -394,9 +424,10 @@ linux_sched_set(int tid, int policy, uint64 address)
   struct proc *p=myproc();
   if (copyin(p->mm->root,p->mm->sz,(char *)&priority,address,sizeof(priority)) < 0)
     return -14;
-  if ((policy==SCHED_OTHER && priority) || (policy==SCHED_FIFO && (priority<1 || priority>99)))
+  if ((policy == SCHED_OTHER && priority) ||
+      ((policy == SCHED_FIFO || policy == SCHED_RR) && (priority < 1 || priority > 99)))
     return -22;
-  return proc_sched_set_priority(tid, priority, policy == KEEP_SCHED_POLICY);
+  return proc_sched_set_priority(tid, priority, policy);
 }
 
 uint64
@@ -417,7 +448,7 @@ sys_linux_sched_setscheduler(void)
   argint(0, &tid);
   argint(1, &policy);
   argaddr(2, &address);
-  if (policy != SCHED_OTHER && policy != SCHED_FIFO) return -22;
+  if (policy != SCHED_OTHER && policy != SCHED_FIFO && policy != SCHED_RR) return -22;
   return linux_sched_set(tid, policy, address);
 }
 
@@ -426,8 +457,24 @@ sys_linux_sched_getscheduler(void)
 {
   int tid;
   argint(0,&tid);
-  int priority=proc_sched_priority(tid);
-  return priority<0 ? priority : priority ? SCHED_FIFO : SCHED_OTHER;
+  return proc_sched_policy(tid);
+}
+
+uint64
+sys_linux_sched_rr_get_interval(void)
+{
+  int tid;
+  uint64 address;
+  argint(0, &tid);
+  argaddr(1, &address);
+  int policy = proc_sched_policy(tid);
+  if (policy < 0) return policy;
+  uint64 interval = policy == SCHED_FIFO ? 0 : proc_sched_quantum_ns();
+  struct linux_time result = {interval / 1000000000UL, interval % 1000000000UL};
+  if (address > MAXVA - sizeof(result)) return -14;
+  struct proc *p = myproc();
+  linux_mmap_prepare_user(p, address, sizeof(result), 2);
+  return copyout(p->mm->root, p->mm->sz, address, (char *)&result, sizeof(result)) < 0 ? -14 : 0;
 }
 
 uint64
@@ -478,6 +525,31 @@ sys_linux_sched_setaffinity(void)
   // Every online CPU is already eligible. A stricter SMP mask requires
   // migration support and is diagnosed by a separate candidate.
   return (mask&online)==online ? 0 : -95;
+}
+
+static int
+store_cpu_location(struct proc *p, uint64 address, uint value)
+{
+  if (!address) return 0;
+  if (address > MAXVA - sizeof(value)) return -14;
+  linux_mmap_prepare_user(p, address, sizeof(value), 2);
+  return copyout(p->mm->root, p->mm->sz, address, (char *)&value, sizeof(value)) < 0 ? -14 : 0;
+}
+
+uint64
+sys_linux_getcpu(void)
+{
+  uint64 cpu_address, node_address;
+  argaddr(0, &cpu_address);
+  argaddr(1, &node_address);
+  struct proc *p = myproc();
+  push_off();
+  uint cpu = cpuid();
+  pop_off();
+  int cpu_error = store_cpu_location(p, cpu_address, cpu);
+  // Both supported QEMU platforms expose a single memory node.
+  int node_error = store_cpu_location(p, node_address, 0);
+  return cpu_error ? cpu_error : node_error;
 }
 
 // Priority range queries describe the Linux policy, independently of which
@@ -540,8 +612,10 @@ sys_linux_clone(void)
   int thread=features&LINUX_CLONE_THREAD;
   if ((!thread && exit_signal!=LINUX_SIGCHLD) ||
       (thread && exit_signal!=0 && exit_signal!=10 && exit_signal!=LINUX_SIGCHLD) ||
-      (features & ~(tid_flags | sharing | ignored | LINUX_CLONE_VM | LINUX_CLONE_THREAD)) ||
+      (features & ~(tid_flags | sharing | ignored | LINUX_CLONE_VM |
+                    LINUX_CLONE_THREAD | LINUX_CLONE_PARENT | LINUX_CLONE_VFORK)) ||
       ((flags & LINUX_CLONE_SIGHAND) && !(flags & LINUX_CLONE_VM)) ||
+      (thread && (flags & LINUX_CLONE_VFORK)) ||
       (thread && !(flags&LINUX_CLONE_SIGHAND))) return -22;
   // Legacy Linux clone passes the supplied SP through unchanged. The libc
   // trampoline, including old RV musl with SP % 16 == 8, restores its C ABI.
@@ -568,15 +642,87 @@ sys_linux_root_id(void)
   return 0;
 }
 
+struct linux_rusage {
+  struct linux_time user;
+  struct linux_time system;
+  // This kernel accounts CPU time. Other Linux counters remain untracked.
+  long counters[14];
+};
+_Static_assert(sizeof(struct linux_rusage) == 144, "Linux LP64 rusage layout");
+
+static struct linux_time
+usage_timeval(uint64 ticks, uint64 hz)
+{
+  return (struct linux_time){ticks / hz, (ticks % hz) * 1000000UL / hz};
+}
+
+static int
+copy_rusage(uint64 addr, const struct linux_cpu_usage *usage)
+{
+  uint64 hz = clock_frequency() / clock_tick_interval();
+  struct linux_rusage value = {
+    .user = usage_timeval(usage->user, hz),
+    .system = usage_timeval(usage->system, hz),
+  };
+  struct proc *p = myproc();
+  linux_mmap_prepare_user(p, addr, sizeof(value), 2);
+  return copyout(p->mm->root, p->mm->sz, addr, (char *)&value, sizeof(value)) < 0 ? -14 : 0;
+}
+
+uint64
+sys_linux_getrusage(void)
+{
+  int who;
+  uint64 addr;
+  argint(0, &who);
+  argaddr(1, &addr);
+  if (who < LINUX_RUSAGE_CHILDREN || who > LINUX_RUSAGE_THREAD) return -22;
+  struct linux_cpu_usage usage;
+  linux_rusage_ticks(who, &usage);
+  return copy_rusage(addr, &usage);
+}
+
 uint64
 sys_linux_wait4(void)
 {
   int pid, options;
   uint64 addr, usage;
   argint(0, &pid); argaddr(1, &addr); argint(2, &options); argaddr(3, &usage);
-  if (usage) return -38;
+  struct linux_cpu_usage ticks;
   if (addr) linux_mmap_prepare_user(myproc(), addr, sizeof(int), 2);
-  return linux_wait4(pid, addr, options);
+  int result = linux_wait4(pid, addr, options, usage ? &ticks : 0);
+  if (result > 0 && usage && copy_rusage(usage, &ticks) < 0) return -14;
+  return result;
+}
+
+uint64
+sys_linux_waitid(void)
+{
+  int which, id, options;
+  uint64 address, usage;
+  argint(0, &which);
+  argint(1, &id);
+  argaddr(2, &address);
+  argint(3, &options);
+  argaddr(4, &usage);
+
+  struct linux_wait_info info = {0};
+  struct linux_cpu_usage ticks;
+  int result = linux_waitid(which, id, options, &info, usage ? &ticks : 0);
+  if (result > 0 && usage && copy_rusage(usage, &ticks) < 0) return -14;
+
+  if (address) {
+    // Linux writes six fields in the LP64 siginfo header and child union.
+    int header[] = {result > 0 ? LINUX_SIGCHLD : 0, 0, info.code};
+    int child[] = {info.pid, (int)sys_linux_root_id(), info.status};
+    struct proc *p = myproc();
+    if (address > MAXVA || 128 > MAXVA - address) return -14;
+    linux_mmap_prepare_user(p, address, 16 + sizeof(child), 2);
+    if (copyout(p->mm->root, p->mm->sz, address, (char *)header, sizeof(header)) < 0 ||
+        copyout(p->mm->root, p->mm->sz, address + 16, (char *)child, sizeof(child)) < 0)
+      return -14;
+  }
+  return result > 0 ? 0 : result;
 }
 
 uint64

@@ -646,6 +646,79 @@ close:
   return 0;
 }
 
+static int sparse_extent_test(struct whu_lwext4_volume *volume)
+{
+  const uint64_t block = 4096, end = 9 * block + 17;
+  const char *path = "/whu/sparse-seek-check";
+  struct whu_lwext4_open *file;
+  uint64_t position = UINT64_MAX;
+  unsigned char bytes[32];
+  memset(bytes, 0xff, sizeof(bytes));
+  int error = whu_lwext4_open(volume, path, O_CREAT | O_RDWR, &file);
+  if (error) return error;
+  if (whu_lwext4_write_at(file, 3 * block + 3, "abc", 3) != 3 ||
+      whu_lwext4_truncate(file, end) ||
+      whu_lwext4_fallocate(file, 5 * block, 2 * block, 1) ||
+      whu_lwext4_write_at(file, 6 * block + 9, "z", 1) != 1 ||
+      whu_lwext4_data_offset(file, 0, 1, &position) || position != 3 * block ||
+      whu_lwext4_data_offset(file, 3 * block + 3, 1, &position) || position != 3 * block + 3 ||
+      whu_lwext4_data_offset(file, 3 * block, 0, &position) || position != 4 * block ||
+      whu_lwext4_data_offset(file, 5 * block, 0, &position) || position != 5 * block ||
+      whu_lwext4_data_offset(file, 5 * block, 1, &position) || position != 6 * block ||
+      whu_lwext4_data_offset(file, 7 * block, 1, &position) != -6 ||
+      whu_lwext4_data_offset(file, end, 0, &position) != -6 ||
+      whu_lwext4_read_at(file, 6 * block, bytes, sizeof(bytes)) != sizeof(bytes))
+    error = EIO;
+  for (unsigned i = 0; !error && i < sizeof(bytes); i++)
+    if (bytes[i] != (i == 9 ? 'z' : 0))
+      error = EIO;
+  if (!error && (whu_lwext4_sync_open(file, 0) ||
+                 whu_lwext4_truncate(file, 3 * block + 4) ||
+                 whu_lwext4_truncate(file, 4 * block) ||
+                 whu_lwext4_read_at(file, 3 * block, bytes, sizeof(bytes)) != sizeof(bytes)))
+    error = EIO;
+  for (unsigned i = 0; !error && i < sizeof(bytes); i++)
+    if (bytes[i] != (i == 3 ? 'a' : 0))
+      error = EIO;
+  int close_error = whu_lwext4_open_put(file);
+  int unlink_error = whu_lwext4_unlink(volume, path);
+  if (error || close_error || unlink_error)
+    return EIO;
+  printf("PASS sparse data/hole positions, unwritten reservation and old EOF zeroing\n");
+  return 0;
+}
+
+static int path_only_removed_directory_test(struct whu_lwext4_volume *volume)
+{
+  const char *name = "/whu/path-only-directory";
+  struct whu_lwext4_open *path_handle = NULL, *replacement = NULL;
+  struct whu_lwext4_dir *directory = NULL;
+  struct whu_lwext4_stat before, after, current;
+  struct whu_lwext4_dirent entry;
+  uint64_t cookie = 0;
+  int error = EIO;
+
+  if (!whu_lwext4_mkdir(volume, name) &&
+      !whu_lwext4_open_path(volume, name, &path_handle) &&
+      !whu_lwext4_dir_open(volume, name, &directory) &&
+      !whu_lwext4_stat_open(path_handle, &before) &&
+      !whu_lwext4_rmdir(volume, name) &&
+      !whu_lwext4_stat_open(path_handle, &after) &&
+      after.inode == before.inode && !after.nlink && !after.size &&
+      whu_lwext4_dir_read(directory, &cookie, &entry) == -2 &&
+      !whu_lwext4_mkdir(volume, name) &&
+      !whu_lwext4_open_path(volume, name, &replacement) &&
+      !whu_lwext4_stat_open(replacement, &current) &&
+      current.inode != before.inode && current.nlink)
+    error = 0;
+  if (replacement && whu_lwext4_open_put(replacement)) error = EIO;
+  if (directory && whu_lwext4_dir_close(directory)) error = EIO;
+  if (path_handle && whu_lwext4_open_put(path_handle)) error = EIO;
+  if (whu_lwext4_rmdir(volume, name)) error = EIO;
+  if (!error) printf("PASS directory removal and same-name replacement with an O_PATH handle\n");
+  return error;
+}
+
 static int workload(struct whu_lwext4_volume *volume)
 {
   static const unsigned char marker[] = {0x41, 0x00, 0x7f};
@@ -845,8 +918,8 @@ static int workload(struct whu_lwext4_volume *volume)
   error = whu_lwext4_dir_open(volume, "/whu/subdir", &directory_handle);
   if (error) { fprintf(stderr, "dir handle open: %d\n", error); return -error; }
   error = whu_lwext4_rmdir(volume, "/whu/subdir");
-  if (error != -16) {
-    fprintf(stderr, "rmdir with open directory handle: %d\n", error);
+  if (error != -39) {
+    fprintf(stderr, "rmdir nonempty open directory: %d\n", error);
     return EIO;
   }
   error = whu_lwext4_rename(volume, "/whu/subdir", "/whu/moved-dir");
@@ -1376,6 +1449,10 @@ static int workload(struct whu_lwext4_volume *volume)
     return EIO;
   error = whu_lwext4_volume_sync(volume);
   if (error) return -error;
+  error = sparse_extent_test(volume);
+  if (error) return error;
+  error = path_only_removed_directory_test(volume);
+  if (error) return error;
   error = filesystem_enospc_test(volume);
   if (error) return error;
   if (volume->open_handles || volume->live_objects) return 16;

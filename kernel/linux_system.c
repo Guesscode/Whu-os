@@ -6,6 +6,7 @@
 #include "sleeplock.h"
 #include "fs.h"
 #include "file.h"
+#include "fcntl.h"
 #include "proc.h"
 #include "page.h"
 #include "boot/boot.h"
@@ -13,6 +14,8 @@
 #include "virtio_ro.h"
 #include "disk.h"
 #include "linux_mount.h"
+#include "linux_shm.h"
+#include "memlayout.h"
 
 uint64 sys_linux_sync(void)
 {
@@ -61,6 +64,10 @@ proc_ino(int kind, int pid)
   if (kind == PROC_PID || kind == PROC_STAT || kind == PROC_EXE)
     return ((uint64)(uint)pid << 8) | (kind == PROC_PID ? 16 : kind == PROC_STAT ? 17 : 18);
   if (kind == PROC_STATUS) return ((uint64)(uint)pid << 8) | 19;
+  if (kind == PROC_MAPS) return ((uint64)(uint)pid << 8) | 26;
+  if (kind >= PROC_TASKS && kind <= PROC_COMM)
+    return ((uint64)(uint)pid << 8) | (20 + kind - PROC_TASKS);
+  if (kind == PROC_FDS) return ((uint64)(uint)pid << 8) | 25;
   if (kind == PROC_SELF) return 4;
   if (kind >= PROC_SYS) return kind - 3;
   return kind == PROC_ROOT ? 1 : kind == PROC_MEMINFO ? 2 : 3;
@@ -72,6 +79,54 @@ component(const char *start, int n, const char *word)
   return strlen(word) == n && !strncmp(start, word, n);
 }
 
+static const struct {
+  const char *name;
+  int kind;
+  uint64 value;
+} shm_limits[] = {
+  {"shmmax", PROC_SHMMAX, LINUX_SHM_MAX_BYTES},
+  {"shmmni", PROC_SHMMNI, LINUX_SHM_SLOTS},
+  {"shmall", PROC_SHMALL, LINUX_SHM_MAX_PAGES},
+};
+
+static int
+proc_numeric_id(const char *start, int n)
+{
+  uint value=0;
+  if (!n || start[0] == '0') return 0;
+  for (int i=0;i<n;i++) {
+    int digit=start[i]-'0';
+    if (digit<0 || digit>9 || value>((uint)LINUX_PID_MAX-digit)/10) return 0;
+    value=value*10+digit;
+  }
+  return value;
+}
+
+static int
+proc_task_lookup(const char *path, int tgid, int *kind, int *pid)
+{
+  while (*path=='/') path++;
+  if (!*path) {
+    if (linux_task_info(tgid,tgid,0)) return -2;
+    *kind=PROC_TASKS;*pid=tgid;return 0;
+  }
+  const char *name=path;
+  while (*path && *path!='/') path++;
+  int tid=proc_numeric_id(name,path-name);
+  if (!tid || linux_task_info(tgid,tid,0)) return -2;
+  while (*path=='/') path++;
+  if (!*path) { *kind=PROC_TASK;*pid=tid;return 0; }
+  name=path;
+  while (*path && *path!='/') path++;
+  int entry = component(name, path - name, "stat") ? PROC_TASK_STAT :
+              component(name, path - name, "comm") ? PROC_TASK_COMM : 0;
+  if (!entry) return -2;
+  if (*path) return -20;
+  *kind = entry;
+  *pid = tid;
+  return 0;
+}
+
 static int
 proc_sys_lookup(const char *path,int *kind,int *pid)
 {
@@ -80,21 +135,34 @@ proc_sys_lookup(const char *path,int *kind,int *pid)
   if (!*path) { *kind=PROC_SYS; return 0; }
   const char *name=path;
   while (*path && *path!='/') path++;
-  if (!component(name,path-name,"kernel")) return -2;
+  int subtree=component(name,path-name,"kernel") ? PROC_SYS_KERNEL :
+              component(name,path-name,"fs") ? PROC_SYS_FS : 0;
+  if (!subtree) return -2;
   while (*path=='/') path++;
-  if (!*path) { *kind=PROC_SYS_KERNEL; return 0; }
+  if (!*path) { *kind=subtree; return 0; }
   name=path;
   while (*path && *path!='/') path++;
-  if (!component(name,path-name,"pid_max")) return -2;
+  int entry = 0;
+  if (subtree == PROC_SYS_KERNEL) {
+    entry = component(name, path - name, "pid_max") ? PROC_PID_MAX :
+            component(name, path - name, "sched_rr_timeslice_ms") ? PROC_SCHED_RR_MS : 0;
+    for (uint i = 0; !entry && i < sizeof(shm_limits) / sizeof(shm_limits[0]); i++)
+      if (component(name, path - name, shm_limits[i].name)) entry = shm_limits[i].kind;
+  } else {
+    entry = component(name, path - name, "pipe-max-size") ? PROC_PIPE_MAX_SIZE : 0;
+  }
+  if (!entry) return -2;
   if (*path) return -20;
-  *kind=PROC_PID_MAX;
+  *kind = entry;
   return 0;
 }
 
 int
 linux_proc_is_dir(int kind)
 {
-  return kind==PROC_ROOT || kind==PROC_PID || kind==PROC_SYS || kind==PROC_SYS_KERNEL;
+  return kind==PROC_ROOT || kind==PROC_PID || kind==PROC_SYS ||
+         kind==PROC_SYS_KERNEL || kind==PROC_SYS_FS ||
+         kind==PROC_TASKS || kind==PROC_TASK || kind==PROC_FDS;
 }
 
 int
@@ -117,23 +185,25 @@ linux_proc_lookup(const char *path, int *kind, int *pid)
     return 0;
   }
   int self = component(name, n, "self");
-  uint number = self ? proc_tgid(myproc()) : 0;
-  if (!self) {
-    if (!n || name[0] == '0') return -2;
-    for (int i = 0; i < n; i++) {
-      if (name[i] < '0' || name[i] > '9' ||
-          number > ((uint)LINUX_PID_MAX - (name[i] - '0')) / 10) return -2;
-      number = number * 10 + name[i] - '0';
-    }
-  }
+  int number = self ? proc_tgid(myproc()) : proc_numeric_id(name,n);
+  if (!number) return -2;
   struct linux_process_info info;
   if (linux_process_info(number, &info) < 0) return -2;
   while (*p == '/') p++;
   if (!*p) { *kind = self ? PROC_SELF : PROC_PID; *pid = number; return 0; }
   name = p;
   while (*p && *p != '/') p++;
+  if (component(name,p-name,"task")) return proc_task_lookup(p,number,kind,pid);
+  if (component(name,p-name,"fd")) {
+    while (*p=='/') p++;
+    if (*p) return -2;
+    if (number != proc_tgid(myproc())) return -95;
+    *kind=PROC_FDS;*pid=number;return 0;
+  }
   int entry = component(name, p - name, "stat") ? PROC_STAT :
               component(name, p - name, "status") ? PROC_STATUS :
+              component(name, p - name, "comm") ? PROC_COMM :
+              component(name, p - name, "maps") ? PROC_MAPS :
               component(name, p - name, "exe") ? PROC_EXE : 0;
   if (!entry) return -2;
   if (*p) return -20;
@@ -261,8 +331,25 @@ proc_pid_directory(char *data, int pid)
   if (!rc) rc = dirent_add(data, &used, 1, 4, "..");
   if (!rc) rc = dirent_add(data, &used, proc_ino(PROC_STAT, pid), 8, "stat");
   if (!rc) rc = dirent_add(data, &used, proc_ino(PROC_STATUS, pid), 8, "status");
+  if (!rc) rc = dirent_add(data, &used, proc_ino(PROC_COMM, pid), 8, "comm");
+  if (!rc) rc = dirent_add(data, &used, proc_ino(PROC_MAPS, pid), 8, "maps");
   if (!rc && pid == proc_tgid(myproc()) && myproc()->exe_file)
     rc = dirent_add(data, &used, proc_ino(PROC_EXE, pid), 10, "exe");
+  if (!rc && pid == proc_tgid(myproc()))
+    rc = dirent_add(data, &used, proc_ino(PROC_FDS, pid), 4, "fd");
+  if (!rc && linux_task_info(pid,pid,0)==0)
+    rc = dirent_add(data, &used, proc_ino(PROC_TASKS, pid), 4, "task");
+  return rc ? rc : (int)used;
+}
+
+static int
+proc_task_directory(char *data, const struct linux_process_info *info)
+{
+  uint used=0;
+  int rc=dirent_add(data,&used,proc_ino(PROC_TASK,info->pid),4,".");
+  if (!rc) rc=dirent_add(data,&used,proc_ino(PROC_TASKS,info->tgid),4,"..");
+  if (!rc) rc=dirent_add(data,&used,proc_ino(PROC_TASK_STAT,info->pid),8,"stat");
+  if (!rc) rc = dirent_add(data, &used, proc_ino(PROC_TASK_COMM, info->pid), 8, "comm");
   return rc ? rc : (int)used;
 }
 
@@ -272,10 +359,16 @@ proc_sys_directory(char *data,int kind)
   uint used=0;
   int sys=kind==PROC_SYS;
   int parent=sys ? PROC_ROOT : PROC_SYS;
-  int child=sys ? PROC_SYS_KERNEL : PROC_PID_MAX;
   int rc=dirent_add(data,&used,proc_ino(kind,0),4,".");
   if (!rc) rc=dirent_add(data,&used,proc_ino(parent,0),4,"..");
-  if (!rc) rc=dirent_add(data,&used,proc_ino(child,0),sys?4:8,sys?"kernel":"pid_max");
+  if (!rc && sys) rc=dirent_add(data,&used,proc_ino(PROC_SYS_KERNEL,0),4,"kernel");
+  if (!rc && sys) rc=dirent_add(data,&used,proc_ino(PROC_SYS_FS,0),4,"fs");
+  if (!rc && kind==PROC_SYS_KERNEL) rc=dirent_add(data,&used,proc_ino(PROC_PID_MAX,0),8,"pid_max");
+  if (!rc && kind==PROC_SYS_FS) rc=dirent_add(data,&used,proc_ino(PROC_PIPE_MAX_SIZE,0),8,"pipe-max-size");
+  if (!rc && kind == PROC_SYS_KERNEL)
+    rc = dirent_add(data, &used, proc_ino(PROC_SCHED_RR_MS, 0), 8, "sched_rr_timeslice_ms");
+  for (uint i = 0; !rc && kind == PROC_SYS_KERNEL && i < sizeof(shm_limits) / sizeof(shm_limits[0]); i++)
+    rc = dirent_add(data, &used, proc_ino(shm_limits[i].kind, 0), 8, shm_limits[i].name);
   return rc ? rc : (int)used;
 }
 
@@ -288,48 +381,76 @@ static const struct {
   {PROC_MOUNTS, 8, "mounts"}, {PROC_SELF, 10, "self"}, {PROC_SYS, 4, "sys"},
 };
 
-struct proc_root_snapshot {
+struct proc_directory_snapshot {
+  int tgid; // Zero for the /proc root, otherwise the task group's ID.
   uint count;
   int pids[NPROC];
 };
-_Static_assert(sizeof(struct proc_root_snapshot) <= PGSIZE, "proc snapshot fits one page");
+_Static_assert(sizeof(struct proc_directory_snapshot) <= PGSIZE, "proc snapshot fits one page");
 
 static void
-proc_root_dirent(const struct proc_root_snapshot *snapshot, uint index,
-                 uint offset, struct proc_dirent *entry)
+proc_decimal_name(char name[11], uint value)
 {
-  if (index < NELEM(proc_root_entries)) {
-    dirent_make(entry, offset, proc_ino(proc_root_entries[index].kind, 0),
-                proc_root_entries[index].type, proc_root_entries[index].name);
+  char reverse[10];
+  uint digits=0;
+  do { reverse[digits++]='0'+value%10;value/=10; } while (value);
+  for (uint i=0;i<digits;i++) name[i]=reverse[digits-i-1];
+  name[digits]=0;
+}
+
+static uint
+proc_directory_fixed_count(const struct proc_directory_snapshot *snapshot)
+{
+  return snapshot->tgid ? 2 : NELEM(proc_root_entries);
+}
+
+static void
+proc_indexed_dirent(const struct proc_directory_snapshot *snapshot, uint index,
+                    uint offset, struct proc_dirent *entry)
+{
+  uint fixed=proc_directory_fixed_count(snapshot);
+  if (index < fixed) {
+    if (snapshot->tgid) {
+      int kind=index ? PROC_PID : PROC_TASKS;
+      dirent_make(entry,offset,proc_ino(kind,snapshot->tgid),4,index ? ".." : ".");
+    } else {
+      dirent_make(entry, offset, proc_ino(proc_root_entries[index].kind, 0),
+                  proc_root_entries[index].type, proc_root_entries[index].name);
+    }
     return;
   }
-  int pid = snapshot->pids[index - NELEM(proc_root_entries)];
-  char name[11], reverse[10];
-  uint number = pid;
-  int digits = 0;
-  do { reverse[digits++] = '0' + number % 10; number /= 10; } while (number);
-  for (int i = 0; i < digits; i++) name[i] = reverse[digits - i - 1];
-  name[digits] = 0;
-  dirent_make(entry, offset, proc_ino(PROC_PID, pid), 4, name);
+  int pid = snapshot->pids[index - fixed];
+  char name[11];
+  proc_decimal_name(name, pid);
+  int kind=snapshot->tgid ? PROC_TASK : PROC_PID;
+  dirent_make(entry, offset, proc_ino(kind, pid), 4, name);
 }
 
 // Retain the observed PIDs per open. Serialized dirents can exceed one page
 // at the task limit, so build them on demand with the original byte cookies.
 static int
-proc_root_directory(struct proc_root_snapshot *snapshot)
+proc_indexed_directory(struct proc_directory_snapshot *snapshot, int tgid)
 {
-  int after = 0;
-  while (snapshot->count < NPROC) {
-    int next = linux_process_next(after);
-    if (!next) break;
-    if (next <= after) return -5;
-    snapshot->pids[snapshot->count++] = next;
-    after = next;
+  snapshot->tgid=tgid;
+  if (tgid) {
+    int count=linux_task_snapshot(tgid,snapshot->pids);
+    if (count<0) return count;
+    snapshot->count=count;
+  } else {
+    int after = 0;
+    while (snapshot->count < NPROC) {
+      int next = linux_process_next(after);
+      if (!next) break;
+      if (next <= after) return -5;
+      snapshot->pids[snapshot->count++] = next;
+      after = next;
+    }
   }
   struct proc_dirent entry;
   uint size = 0;
-  for (uint i = 0; i < NELEM(proc_root_entries) + snapshot->count; i++) {
-    proc_root_dirent(snapshot, i, size, &entry);
+  uint entries=proc_directory_fixed_count(snapshot)+snapshot->count;
+  for (uint i = 0; i < entries; i++) {
+    proc_indexed_dirent(snapshot, i, size, &entry);
     size = entry.off;
   }
   return size;
@@ -433,33 +554,199 @@ proc_meminfo(char *data)
   return b.error ? b.error : (int)b.used;
 }
 
+struct proc_maps_page {
+  struct proc_maps_page *next;
+  char bytes[PGSIZE - sizeof(struct proc_maps_page *)];
+};
+
+struct proc_maps_snapshot {
+  struct proc_maps_page *first, *last;
+  uint size;
+};
+
+static void
+proc_maps_free(struct proc_maps_page *page)
+{
+  while (page) {
+    struct proc_maps_page *next = page->next;
+    kfree(page);
+    page = next;
+  }
+}
+
+static int
+proc_maps_append(struct proc_maps_snapshot *maps, const struct text_buffer *line)
+{
+  if (line->error) return line->error;
+  uint copied = 0;
+  while (copied < line->used) {
+    uint offset = maps->size % sizeof(maps->first->bytes);
+    if (!offset) {
+      struct proc_maps_page *page = kalloc();
+      if (!page) return -12;
+      page->next = 0;
+      if (maps->last) maps->last->next = page;
+      else maps->first = page;
+      maps->last = page;
+    }
+    uint count = sizeof(maps->first->bytes) - offset;
+    if (count > line->used - copied) count = line->used - copied;
+    memmove(maps->last->bytes + offset, line->data + copied, count);
+    maps->size += count;
+    copied += count;
+  }
+  return 0;
+}
+
+static void
+text_hex(struct text_buffer *b, uint64 value, uint width)
+{
+  const char digits[] = "0123456789abcdef";
+  char reverse[16];
+  uint used = 0;
+  do { reverse[used++] = digits[value & 15]; value >>= 4; } while (value);
+  while (width > used) { text_char(b, '0'); width--; }
+  while (used) text_char(b, reverse[--used]);
+}
+
+static int
+proc_maps_line(struct proc_maps_snapshot *maps, char *data, uint64 start,
+               uint64 end, uint prot, int shared, uint64 offset,
+               struct file *file, const char *label)
+{
+  uint64 ino = 0;
+  uint dev = 0;
+  char path[MAXPATH];
+  if (file) {
+    if (file->type == FD_INODE) { dev = file->ip->dev; ino = file->ip->inum; }
+    else if (file->type == FD_EXT4) { dev = 2; ino = file->ext4_inode.number; }
+    else if (file->type == FD_EXT4_RW) { dev = 5; ino = file->rw_stat.ino; }
+    if (!filegetpath(file, path)) label = path;
+  }
+  struct text_buffer b = {data, 0, 0};
+  text_hex(&b, start, 0);
+  text_char(&b, '-');
+  text_hex(&b, end, 0);
+  text_char(&b, ' ');
+  text_char(&b, prot & 1 ? 'r' : '-');
+  text_char(&b, prot & 2 ? 'w' : '-');
+  text_char(&b, prot & 4 ? 'x' : '-');
+  text_char(&b, shared ? 's' : 'p');
+  text_char(&b, ' ');
+  text_hex(&b, offset, 8);
+  text_char(&b, ' ');
+  // Match the device encoding exported by stat.
+  text_hex(&b, dev >> 8 & 0xfff, 2);
+  text_char(&b, ':');
+  text_hex(&b, (dev & 255) | (dev >> 12 & 0xfff00), 2);
+  text_char(&b, ' ');
+  text_number(&b, ino);
+  if (label) {
+    text_char(&b, ' ');
+    for (; *label && !b.error; label++) {
+      if (*label == '\n') text_string(&b, "\\012");
+      else text_char(&b, *label);
+    }
+  }
+  text_char(&b, '\n');
+  return proc_maps_append(maps, &b);
+}
+
+static int
+proc_maps_pt(struct proc_maps_snapshot *maps, char *data, struct mm_context *mm,
+             uint64 start, uint64 limit, const char *label)
+{
+  uint prot;
+  uint64 end;
+  while ((end = vm_next_user_range(mm, &start, limit, &prot))) {
+    int error = proc_maps_line(maps, data, start, end, prot, 0, 0, 0, label);
+    if (error) return error;
+    start = end;
+  }
+  return 0;
+}
+
+static int
+proc_maps_open(struct proc_maps_snapshot *maps, char *data, int pid)
+{
+  struct proc *p = myproc();
+  // The caller may observe its own thread group's mappings. Other groups
+  // require Linux ptrace access checks, which this proc implementation lacks.
+  if (pid != proc_tgid(p)) return -13;
+  struct mm_context *mm = p->mm;
+  mm_vm_lock(mm);
+  uint64 stack = mm->linux_stack_min;
+  // Linux mm->sz can include high mmap intervals, emitted separately below.
+  uint64 image_end = PGROUNDUP(p->syscall_abi == ABI_LINUX ? mm->linux_brk : mm->sz);
+  if (stack) image_end = stack;
+  int error = proc_maps_pt(maps, data, mm, 0, image_end, 0);
+  if (!error && stack)
+    error = proc_maps_pt(maps, data, mm, stack, mm->linux_brk_min, "[stack]");
+  if (!error && stack)
+    error = proc_maps_pt(maps, data, mm, mm->linux_brk_min,
+                         PGROUNDUP(mm->linux_brk), "[heap]");
+  for (uint i = 0; !error && i < mm->vma.count; i++) {
+    struct linux_vma *vma = linux_vma_at(&mm->vma, i);
+    error = proc_maps_line(maps, data, vma->start, vma->end, vma->prot,
+                           (vma->flags & 3) == LINUX_MAP_SHARED,
+                           vma->file ? vma->offset : 0, vma->file, 0);
+  }
+  if (!error)
+    error = proc_maps_pt(maps, data, mm, SIGTRAMP, SIGTRAMP + PGSIZE, 0);
+  mm_vm_unlock(mm);
+  return error;
+}
+
 int
 linux_proc_open(struct file *f, int kind, int pid)
 {
-  if (!f || f->special_data || kind<PROC_ROOT || kind>PROC_STATUS ||
+  if (!f || f->type==FD_PROC || f->special_data || kind<PROC_ROOT || kind>PROC_MAPS ||
       kind==PROC_SELF || kind==PROC_EXE) return -22;
   struct linux_process_info info;
-  if ((kind == PROC_PID || kind == PROC_STAT || kind == PROC_STATUS) &&
+  if ((kind == PROC_PID || kind == PROC_STAT || kind == PROC_STATUS || kind == PROC_COMM) &&
       linux_process_info(pid, &info) < 0) return -2;
-  char *data = kalloc();
-  if (!data) return -12;
-  memset(data, 0, PGSIZE);
+  if ((kind == PROC_TASK || kind == PROC_TASK_STAT || kind == PROC_TASK_COMM) &&
+      linux_task_info(0, pid, &info) < 0) return -2;
+  int live=kind == PROC_FDS;
+  char *data = live ? 0 : kalloc();
+  if (!live && !data) return -12;
+  if (data) memset(data, 0, PGSIZE);
   int n;
-  if (kind == PROC_ROOT) n = proc_root_directory((void *)data);
+  int indexed=kind == PROC_ROOT || kind == PROC_TASKS;
+  if (kind == PROC_MAPS) {
+    struct proc_maps_snapshot maps = {0};
+    int error = proc_maps_open(&maps, data, pid);
+    kfree(data);
+    if (error) { proc_maps_free(maps.first); return error; }
+    data = (void *)maps.first;
+    n = maps.size;
+  } else if (indexed) n = proc_indexed_directory((void *)data,kind == PROC_TASKS ? pid : 0);
+  else if (live) n = NOFILE + 2;
   else if (kind == PROC_PID) n = proc_pid_directory(data, pid);
-  else if (kind == PROC_STAT) n = proc_stat_text(data, &info);
+  else if (kind == PROC_TASK) n = proc_task_directory(data,&info);
+  else if (kind == PROC_STAT || kind == PROC_TASK_STAT) n = proc_stat_text(data, &info);
   else if (kind == PROC_STATUS) n = proc_status_text(data, &info);
+  else if (kind == PROC_COMM || kind == PROC_TASK_COMM) {
+    struct text_buffer b = {data, 0, 0};
+    text_string(&b, info.name);
+    text_char(&b, '\n');
+    n = b.error ? b.error : (int)b.used;
+  }
   else if (kind == PROC_MEMINFO) n = proc_meminfo(data);
   else if (kind == PROC_MOUNTS) n = linux_mounts_text(data, PGSIZE);
   else if (linux_proc_is_dir(kind)) n = proc_sys_directory(data,kind);
   else {
     struct text_buffer b={data,0,0};
-    text_number(&b,LINUX_PID_MAX);
+    uint64 value = kind == PROC_SCHED_RR_MS ? proc_sched_quantum_ns() / 1000000UL :
+                   kind == PROC_PIPE_MAX_SIZE ? LINUX_PIPE_MAX_SIZE : LINUX_PID_MAX;
+    for (uint i = 0; i < sizeof(shm_limits) / sizeof(shm_limits[0]); i++)
+      if (kind == shm_limits[i].kind) value = shm_limits[i].value;
+    text_number(&b, value);
     text_char(&b,'\n');
     n=b.error ? b.error : (int)b.used;
   }
-  if (n < 0 || (kind != PROC_ROOT && n > PGSIZE)) {
-    kfree(data);
+  if (n < 0 || (kind != PROC_MAPS && !indexed && n > PGSIZE)) {
+    if (data) kfree(data);
     return n < 0 ? n : -75;
   }
   f->type = FD_PROC;
@@ -473,6 +760,13 @@ linux_proc_open(struct file *f, int kind, int pid)
   return 0;
 }
 
+void
+linux_proc_close(struct file *f)
+{
+  if (f->special_kind == PROC_MAPS) proc_maps_free((void *)f->special_data);
+  else if (f->special_data) kfree(f->special_data);
+}
+
 // The file layer owns the shared offset lock. Copy at user-page boundaries so
 // a later unmapped page cannot erase the successfully transferred prefix.
 int
@@ -483,27 +777,41 @@ linux_proc_read(struct file *f, uint64 address, int count)
   if (!count || f->off >= f->special_size) return 0;
   if (address > ~(uint64)0 - (uint)count) return -14;
   if ((uint)count > f->special_size - f->off) count = f->special_size - f->off;
+  const struct proc_maps_page *page = 0;
+  uint offset = f->off;
+  if (f->special_kind == PROC_MAPS) {
+    page = (const void *)f->special_data;
+    while (offset >= sizeof(page->bytes)) {
+      offset -= sizeof(page->bytes);
+      page = page->next;
+    }
+  }
   int done = 0;
   while (done < count) {
     int n = PGSIZE - (address + done) % PGSIZE;
     if (n > count - done) n = count - done;
+    const char *source = page ? page->bytes : f->special_data;
+    if (page && (uint)n > sizeof(page->bytes) - offset) n = sizeof(page->bytes) - offset;
     if (copyout(myproc()->mm->root, myproc()->mm->sz, address + done,
-                 f->special_data + f->off, n) < 0) return done ? done : -14;
+                 (char *)source + offset, n) < 0) return done ? done : -14;
     f->off += n;
     done += n;
+    offset += n;
+    if (page && offset == sizeof(page->bytes)) { offset = 0; page = page->next; }
   }
   return done;
 }
 
 static int
-proc_root_getdents(struct file *f, uint64 address, uint64 count)
+proc_indexed_getdents(struct file *f, uint64 address, uint64 count)
 {
-  const struct proc_root_snapshot *snapshot = (const void *)f->special_data;
+  const struct proc_directory_snapshot *snapshot = (const void *)f->special_data;
   struct proc *p = myproc();
   uint offset = 0, done = 0;
-  for (uint i = 0; i < NELEM(proc_root_entries) + snapshot->count; i++) {
+  uint entries=proc_directory_fixed_count(snapshot)+snapshot->count;
+  for (uint i = 0; i < entries; i++) {
     struct proc_dirent entry;
-    proc_root_dirent(snapshot, i, offset, &entry);
+    proc_indexed_dirent(snapshot, i, offset, &entry);
     if (offset < f->off) {
       if (entry.off > f->off) return -22;
     } else {
@@ -518,6 +826,39 @@ proc_root_getdents(struct file *f, uint64 address, uint64 count)
   return done;
 }
 
+static int
+proc_fd_getdents(struct file *f, uint64 address, uint64 count)
+{
+  uchar published[NOFILE];
+  int available=linux_fd_snapshot(f->special_pid,published);
+  if (available<0) return available;
+  struct proc *p=myproc();
+  uint done=0;
+  // Offsets are descriptor indices with two slots for dot entries. Closing a
+  // descriptor cannot shift the cookies of later descriptors.
+  for (uint cookie=f->off;cookie<NOFILE+2;cookie++) {
+    struct proc_dirent entry;
+    if (cookie<2) {
+      int kind=cookie ? PROC_PID : PROC_FDS;
+      dirent_make(&entry,0,proc_ino(kind,f->special_pid),4,cookie ? ".." : ".");
+    } else {
+      uint fd=cookie-2;
+      if (!published[fd]) { f->off=cookie+1;continue; }
+      char name[11];
+      proc_decimal_name(name,fd);
+      uint64 ino=((uint64)(uint)f->special_pid<<16)|((uint64)fd<<8)|24;
+      dirent_make(&entry,0,ino,10,name);
+    }
+    entry.off=cookie+1;
+    if (entry.reclen>count-done) return done ? done : -22;
+    if (copyout(p->mm->root,p->mm->sz,address+done,(char *)&entry,entry.reclen)<0)
+      return done ? done : -14;
+    f->off=entry.off;
+    done+=entry.reclen;
+  }
+  return done;
+}
+
 int
 linux_proc_getdents(struct file *f, uint64 address, uint64 count)
 {
@@ -525,7 +866,9 @@ linux_proc_getdents(struct file *f, uint64 address, uint64 count)
   if (count > 0x7ffff000UL) count = 0x7ffff000UL;
   if (address > ~(uint64)0 - count) return -14;
   if (f->off >= f->special_size) return 0;
-  if (f->special_kind == PROC_ROOT) return proc_root_getdents(f, address, count);
+  if (f->special_kind == PROC_FDS) return proc_fd_getdents(f,address,count);
+  if (f->special_kind == PROC_ROOT || f->special_kind == PROC_TASKS)
+    return proc_indexed_getdents(f,address,count);
   uint scan = 0;
   while (scan < f->off) {
     ushort size;
@@ -552,7 +895,7 @@ int
 linux_proc_stat(struct file *f, uint64 *ino, uint *mode, uint64 *size)
 {
   if (!f || !ino || !mode || !size ||
-      f->special_kind < PROC_ROOT || f->special_kind > PROC_STATUS) return -22;
+      f->special_kind < PROC_ROOT || f->special_kind > PROC_MAPS) return -22;
   if (f->special_kind == PROC_SELF || f->special_kind == PROC_EXE) {
     char target[MAXPATH + 11];
     int n = linux_proc_readlink(f->special_kind, f->special_pid, target, sizeof(target));
@@ -563,8 +906,13 @@ linux_proc_stat(struct file *f, uint64 *ino, uint *mode, uint64 *size)
   }
   int directory = linux_proc_is_dir(f->special_kind);
   *ino = proc_ino(f->special_kind, f->special_pid);
+  if (f->special_kind == PROC_FDS) {
+    int n=linux_fd_snapshot(f->special_pid,0);
+    if (n<0) return n;
+    *mode=0040500;*size=n;return 0;
+  }
   *mode = directory ? 0040555 : 0100444;
-  *size = directory ? 0 : f->special_size;
+  *size = directory || f->special_kind == PROC_MAPS ? 0 : f->special_size;
   return 0;
 }
 

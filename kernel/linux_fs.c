@@ -8,6 +8,7 @@
 #include "stat.h"
 #include "sleeplock.h"
 #include "file.h"
+#include "fcntl.h"
 #include "ext4_ro.h"
 #include "virtio_ro.h"
 #include "linux_system.h"
@@ -179,7 +180,7 @@ linux_abspath_from(const char *cwd, const char *path, char *out)
 int
 linux_abspath(const char *path, char *out)
 {
-  return linux_resolve_at_flags(-100, path, out, 1);
+  return linux_resolve_at_flags(LINUX_AT_FDCWD, path, out, 1);
 }
 
 int
@@ -188,7 +189,7 @@ linux_resolve_at_flags(int dirfd, const char *input, char *out, int follow_final
   char cwd[MAXPATH];
   struct proc *p = myproc();
   if (input[0] == '/') safestrcpy(cwd, "/", sizeof(cwd));
-  else if (dirfd == -100) {
+  else if (dirfd == LINUX_AT_FDCWD) {
     struct inode *cwd_ip;
     int backend, valid;
     acquire(&p->fs->lock);
@@ -203,31 +204,46 @@ linux_resolve_at_flags(int dirfd, const char *input, char *out, int follow_final
     if (removed) return -2;
     if (!valid) return -36;
   } else {
-    struct file *f = proc_fdget(p, dirfd);
+    struct file *f = proc_fdget_any(p, dirfd);
     if (!f) return -9;
-    if (filegetpath(f, cwd) < 0) { fileclose(f); return -20; }
-    int directory = 0;
-    int removed = 0;
-    if (f->type == FD_INODE) {
-      ilock(f->ip);
-      directory = f->ip->type == T_DIR;
-      removed = !f->ip->nlink;
-      iunlock(f->ip);
-    } else if(f->type==FD_FAT) directory=!!(f->fat_node.attr&FAT16_ATTR_DIRECTORY);
-    else if (f->type == FD_EXT4_RW) {
-      directory=(f->rw_stat.mode&0170000)==0040000;
-      if(directory) {
-        struct ext4_rw_stat s;
-        int error=ext4_rw_stat(f,&s);
-        if(error){fileclose(f);return error==-116?-2:error;}
-      }
-    }
-    else if (f->type == FD_PROC) directory = f->special_kind==1 || f->special_kind==2;
-    else if (f->type == FD_EXT4) directory = (f->ext4_inode.mode & 0170000) == 0040000;
+    int rc = linux_resolve_from_fd(f, input, out, follow_final);
     fileclose(f);
-    if (removed) return -2;
-    if (!directory) return -20;
+    return rc;
   }
+  return resolve_from(cwd, input, out, follow_final);
+}
+
+// The caller holds the directory reference while resolving its operand.
+int
+linux_resolve_from_fd(struct file *f, const char *input, char *out, int follow_final)
+{
+  char cwd[MAXPATH];
+  if (filegetpath(f, cwd) < 0) return -20;
+  int directory = 0;
+  int removed = 0;
+  if (f->type == FD_INODE) {
+    ilock(f->ip);
+    directory = f->ip->type == T_DIR;
+    removed = !f->ip->nlink;
+    iunlock(f->ip);
+  } else if (f->type == FD_FAT) {
+    directory = !!(f->fat_node.attr & FAT16_ATTR_DIRECTORY);
+  } else if (f->type == FD_EXT4_RW) {
+    directory = (f->rw_stat.mode & 0170000) == 0040000;
+    if (directory) {
+      struct ext4_rw_stat s;
+      int error = ext4_rw_stat(f, &s);
+      if (error) return error == -116 ? -2 : error;
+      removed = !s.nlink;
+      removed = !s.nlink;
+    }
+  } else if (f->type == FD_PROC) {
+    directory = linux_proc_is_dir(f->special_kind);
+  } else if (f->type == FD_EXT4) {
+    directory = (f->ext4_inode.mode & 0170000) == 0040000;
+  }
+  if (removed) return -2;
+  if (!directory) return -20;
   return resolve_from(cwd, input, out, follow_final);
 }
 

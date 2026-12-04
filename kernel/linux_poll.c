@@ -4,6 +4,9 @@
 #include "defs.h"
 #include "param.h"
 #include "spinlock.h"
+#include "sleeplock.h"
+#include "fs.h"
+#include "file.h"
 #include "proc.h"
 #include "linux_poll.h"
 #include "linux_signal.h"
@@ -93,9 +96,11 @@ select_scan(struct proc *p, struct select_bits *sets, uint nfds)
            sets->input[2][slot]) & bit)) continue;
     // Like ppoll, pin only the object being sampled. No file reference
     // survives a sleep or internal exec pause; wait_reset remains pure kfree.
-    struct file *f = proc_fdget(p, fd);
+    struct file *f = proc_fdget_any(p, fd);
     if (!f) return -9;
-    int events = filepoll(f);
+    // select reports every requested set for a valid path-only descriptor;
+    // ppoll samples through the ordinary lookup and returns POLLNVAL.
+    int events = f->path_only ? LINUX_POLLIN | LINUX_POLLOUT | LINUX_POLLPRI : filepoll(f);
     fileclose(f);
     if (events & LINUX_POLLNVAL) return -9;
     const int masks[3] = {

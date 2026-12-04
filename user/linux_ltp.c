@@ -58,9 +58,10 @@ struct cleanup {
   long group_deadline;
 };
 
-struct library_resource {
+struct resource {
   const char *path;
   const char *target; // A null target denotes a supporting directory.
+  int allow_existing_program;
   int owned;
   struct dir_identity identity;
 };
@@ -559,7 +560,7 @@ prepare_musl(void)
 }
 
 static long
-resource_identity(const struct library_resource *resource, struct dir_identity *identity)
+resource_identity(const struct resource *resource, struct dir_identity *identity)
 {
   if (!resource->target) return directory_identity(resource->path, identity);
   long rc = stat_at(AT_FDCWD, resource->path, identity);
@@ -575,24 +576,32 @@ resource_identity(const struct library_resource *resource, struct dir_identity *
 }
 
 static int
-prepare_library_resources(const char *library, struct library_resource *resources, int count)
+prepare_resources(struct resource *resources, int count)
 {
-  struct dir_identity source;
-  long rc = stat_at(AT_FDCWD, library, &source);
-  if (!rc && (source.mode & 0170000) != 0100000) rc = -EACCES;
-  if (rc) {
-    report("resource-library", library, rc);
-    return -1;
-  }
   for (int i = 0; i < count; i++) {
-    struct library_resource *resource = &resources[i];
+    struct resource *resource = &resources[i];
     long made;
-    if (resource->target)
+    if (resource->target) {
+      struct dir_identity source;
+      long rc = stat_at(AT_FDCWD, resource->target, &source);
+      if (!rc && (source.mode & 0170000) != 0100000) rc = -EACCES;
+      if (rc) {
+        report("resource-target", resource->target, rc);
+        return -1;
+      }
       made = call(LINUX_SYS_symlinkat, (word)resource->target, AT_FDCWD,
                   (word)resource->path, 0, 0);
-    else
+    } else {
       made = call(LINUX_SYS_mkdirat, AT_FDCWD, (word)resource->path, 0755, 0, 0);
-    rc = made && made != -EEXIST ? made : resource_identity(resource, &resource->identity);
+    }
+    if (made == -EEXIST && resource->allow_existing_program) {
+      struct dir_identity program;
+      long rc = call(LINUX_SYS_newfstatat, AT_FDCWD, (word)resource->path,
+                     (word)&program, 0, 0);
+      if (!rc && (program.mode & 0170000) == 0100000 && (program.mode & 0111))
+        continue;
+    }
+    long rc = made && made != -EEXIST ? made : resource_identity(resource, &resource->identity);
     if (rc) {
       report("resource-setup", resource->path, rc);
       return -1;
@@ -603,11 +612,11 @@ prepare_library_resources(const char *library, struct library_resource *resource
 }
 
 static int
-release_library_resources(struct library_resource *resources, int count)
+release_resources(struct resource *resources, int count)
 {
   int failed = 0;
   while (count) {
-    struct library_resource *resource = &resources[--count];
+    struct resource *resource = &resources[--count];
     if (!resource->owned) continue;
     struct dir_identity current;
     long rc = resource_identity(resource, &current);
@@ -644,22 +653,37 @@ ltp_entry(word *stack)
     finish(2);
   }
 
-  // Some glibc tests exec with a replacement environment. Provide the
-  // original libc through the official loader's system search directory.
+  // Use the matching official BusyBox for applets invoked by absolute path.
+  // Companion glibc executables copied into p3 use the interpreter and libc
+  // paths encoded by their original links and executable headers.
+  const char *busybox = musl ? "/musl/busybox" : "/glibc/busybox";
   static const char library[] = "/glibc/lib/libc.so.6";
-  static struct library_resource resources[] = {
+  enum { CAT_RESOURCE = 1, SHELL_RESOURCE, COPY_RESOURCE, APPLET_RESOURCE_COUNT };
+  static struct resource resources[] = {
+    { .path = "/bin" },
+    [CAT_RESOURCE] = { .path = "/bin/cat", .allow_existing_program = 1 },
+    [SHELL_RESOURCE] = { .path = "/bin/sh" },
+    [COPY_RESOURCE] = { .path = "/bin/cp" },
 #if defined(__loongarch__)
     { .path = "/usr" },
     { .path = "/usr/lib64" },
     { .path = "/usr/lib64/libc.so.6", .target = library },
+    { .path = "/lib64" },
+    { .path = "/lib64/ld-linux-loongarch-lp64d.so.1",
+      .target = "/glibc/lib/ld-linux-loongarch-lp64d.so.1" },
 #else
     { .path = "/lib" },
     { .path = "/lib/libc.so.6", .target = library },
+    { .path = "/lib/ld-linux-riscv64-lp64d.so.1",
+      .target = "/glibc/lib/ld-linux-riscv64-lp64d.so.1" },
 #endif
   };
-  int resource_count = musl ? 0 : sizeof(resources) / sizeof(resources[0]);
-  if (resource_count && prepare_library_resources(library, resources, resource_count)) {
-    release_library_resources(resources, resource_count);
+  resources[CAT_RESOURCE].target = busybox;
+  resources[SHELL_RESOURCE].target = busybox;
+  resources[COPY_RESOURCE].target = busybox;
+  int resource_count = musl ? APPLET_RESOURCE_COUNT : sizeof(resources) / sizeof(resources[0]);
+  if (prepare_resources(resources, resource_count)) {
+    release_resources(resources, resource_count);
     finish(2);
   }
 
@@ -670,7 +694,7 @@ ltp_entry(word *stack)
     mount_result = call(LINUX_SYS_mount, (word)"/dev/vda3", (word)"/tmp", (word)"ext4", 0, 0);
   if (mount_result < 0) {
     report("mount", "/tmp", mount_result);
-    release_library_resources(resources, resource_count);
+    release_resources(resources, resource_count);
     finish(2);
   }
   const struct dir_identity *owned_mountpoint = made_tmp ? &mountpoint : 0;
@@ -683,7 +707,7 @@ ltp_entry(word *stack)
   if (pid <= 0 || volume_empty() || mkdir_path(tmpdir, 0700) != 1 ||
       directory_identity(tmpdir, &owned)) {
     release_tmp(owned_mountpoint);
-    release_library_resources(resources, resource_count);
+    release_resources(resources, resource_count);
     print("linux-ltp: private TMPDIR setup failed\n");
     finish(2);
   }
@@ -719,7 +743,7 @@ ltp_entry(word *stack)
   }
   // Every workload has closed. Reuse the same reap contract for cleanup, and
   // keep cleanup independent of the loader that launches workload programs.
-  int resources_failed = release_library_resources(resources, resource_count);
+  int resources_failed = release_resources(resources, resource_count);
   struct cleanup cleanup = {
     .identity = &owned,
     // Leave the existing reap windows and time to unmount before contest's

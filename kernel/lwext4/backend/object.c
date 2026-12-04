@@ -21,6 +21,7 @@ struct whu_lwext4_object {
   } mappings[WHU_LWEXT4_MAPPING_LIMIT];
   char orphan_path[WHU_LWEXT4_ORPHAN_PATH_MAX];
   char orphan_restore_path[WHU_LWEXT4_ORPHAN_RESTORE_PATH_MAX];
+  int removed_directory;
 };
 
 static struct whu_lwext4_object *object_table[WHU_LWEXT4_OBJECT_LIMIT];
@@ -554,9 +555,9 @@ whu_lwext4_object_has_other_refs(struct whu_lwext4_object *object)
   return has_refs;
 }
 
-int
-whu_lwext4_object_set_orphan(struct whu_lwext4_object *object,
-                             const char *path)
+static int
+set_orphan(struct whu_lwext4_object *object, const char *path,
+           int removed_directory)
 {
   struct whu_lwext4_volume *volume;
   size_t length;
@@ -572,8 +573,29 @@ whu_lwext4_object_set_orphan(struct whu_lwext4_object *object,
     return -17;
   }
   memcpy(object->orphan_path, path, length + 1);
+  object->removed_directory = removed_directory;
   unlock_volume(volume);
   return 0;
+}
+
+int
+whu_lwext4_object_set_orphan(struct whu_lwext4_object *object,
+                             const char *path)
+{
+  return set_orphan(object, path, 0);
+}
+
+int
+whu_lwext4_object_set_removed_directory(struct whu_lwext4_object *object,
+                                       const char *path)
+{
+  return set_orphan(object, path, 1);
+}
+
+int
+whu_lwext4_object_removed_directory(const struct whu_lwext4_object *object)
+{
+  return object->removed_directory;
 }
 
 int
@@ -614,6 +636,7 @@ whu_lwext4_object_clear_orphan(struct whu_lwext4_object *object)
   }
   object->orphan_path[0] = '\0';
   object->orphan_restore_path[0] = '\0';
+  object->removed_directory = 0;
   unlock_volume(volume);
   return 0;
 }

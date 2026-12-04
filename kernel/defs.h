@@ -6,6 +6,8 @@ struct files_context;
 struct inode;
 struct pipe;
 struct proc;
+struct linux_cpu_usage;
+struct linux_wait_info;
 struct spinlock;
 struct sleeplock;
 struct stat;
@@ -16,15 +18,21 @@ struct ext4_ro_inode;
 
 // linux_mmap.c: readi/writei callers hold the inode sleeplock.
 void            linux_mmap_init(void);
+void            linux_msg_init(void);
+void            linux_sem_init(void);
+int             linux_sem_clone(struct proc*, struct proc*);
+void            linux_sem_exit(struct proc*);
 int             linux_mmap_cached_read(struct inode*, int, uint64, uint, uint);
 void            linux_mmap_cached_write(struct inode*, const char*, uint, uint, uint64);
 
 // linux_record_lock.c: descriptor removal hooks run under the descriptor table lock.
 void            record_lock_init(void);
 int             record_fcntl(struct proc*, int, struct file*, int, uint64);
-void            record_close(struct files_context*, struct file*);
-void            record_release(struct files_context*);
+int             record_close(struct files_context*, struct file*);
+int             record_release(struct files_context*);
 void            record_exec(struct files_context*, struct files_context*);
+int             record_ofd_close(struct file*);
+void            record_wake(void);
 
 // bio.c
 void            binit(void);
@@ -41,6 +49,7 @@ void            consputc(int);
 
 // exec.c
 int             kexec(char*, char**, char**, char*);
+int             kexecat(int, char*, char**, char**, int);
 
 // exec_random.c: boot seed; independent AT_RANDOM and public-byte domains.
 void            exec_random_init(const uchar*);
@@ -65,8 +74,11 @@ long            filevector(struct file*, struct file_iovec**, int, int, int, lon
 int             fileread(struct file*, uint64, int n);
 int             filepread(struct file*, uint64, int, uint64);
 int             filepwrite(struct file*, uint64, int, uint64);
+long            filesendfile(struct file*, struct file*, long*, uint64);
+int             filefadvise(struct file*, long, long, int);
 int             filetruncate(struct file*, uint64);
 int             filesync(struct file*);
+int             filesyncrange(struct file*, uint64, uint64, int);
 int             filestat(struct file*, uint64 addr);
 int             filewrite(struct file*, uint64, int n);
 
@@ -104,6 +116,7 @@ void            kinit(void);
 int             linux_abspath(const char*, char*);
 int             linux_abspath_from(const char*, const char*, char*);
 int             linux_resolve_at_flags(int, const char*, char*, int);
+int             linux_resolve_from_fd(struct file*, const char*, char*, int);
 void            linux_fs_init(void);
 int             linux_overlay_dirs(char*);
 void            linux_namespace_lock(void);
@@ -123,12 +136,15 @@ void            end_op(void);
 void            log_sync(void);
 
 // pipe.c
-int             pipealloc(struct file**, struct file**);
+int             pipealloc(struct file**, struct file**, uint, int);
 void            pipeclose(struct pipe*, int);
 int             piperead(struct pipe*, uint64, int);
 int             pipewrite(struct pipe*, uint64, int);
 int             pipepoll(struct pipe*, int, int);
 int             pipevector(struct pipe*, struct file_iovec**, int, int, int, int);
+int             pipe_get_capacity(struct pipe*);
+int             pipe_set_capacity(struct pipe*, uint);
+int             pipe_unread_bytes(struct pipe*);
 int             consolepoll(void);
 int             uartwrite_ready(void);
 
@@ -144,7 +160,9 @@ void            linux_clear_child_tid(struct proc *);
 void            linux_wait_reset(struct proc *);
 int             kfork(void);
 int             kclone(uint64, uint64, uint64, uint64, uint64);
-int             linux_wait4(int, uint64, int);
+int             linux_wait4(int, uint64, int, struct linux_cpu_usage *);
+int             linux_waitid(int, int, int, struct linux_wait_info *, struct linux_cpu_usage *);
+void            linux_rusage_ticks(int, struct linux_cpu_usage *);
 int             growproc(int);
 void            proc_mapstacks(pagetable_t);
 pagetable_t     proc_pagetable(struct proc *);

@@ -18,6 +18,8 @@ int whu_lwext4_open(struct whu_lwext4_volume *volume, const char *path,
                     int flags, struct whu_lwext4_open **out);
 int whu_lwext4_open_get(struct whu_lwext4_open *open_file);
 int whu_lwext4_open_put(struct whu_lwext4_open *open_file);
+int whu_lwext4_open_path(struct whu_lwext4_volume *volume, const char *path,
+                         struct whu_lwext4_open **out);
 int whu_lwext4_open_same_object(const struct whu_lwext4_open *a,
                                 const struct whu_lwext4_open *b);
 /* Pin the inode page source independently of the descriptor's lifetime. */
@@ -43,6 +45,9 @@ int64_t whu_lwext4_append(struct whu_lwext4_open *open_file,
                           const void *kernel_buffer, size_t length,
                           uint64_t *start_offset);
 int whu_lwext4_truncate(struct whu_lwext4_open *open_file, uint64_t size);
+int whu_lwext4_data_offset(struct whu_lwext4_open *, uint64_t, int, uint64_t *);
+int whu_lwext4_fallocate(struct whu_lwext4_open *open_file, uint64_t offset,
+                         uint64_t length, int keep_size);
 int whu_lwext4_sync_open(struct whu_lwext4_open *open_file, int data_only);
 
 #endif

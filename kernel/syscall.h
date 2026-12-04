@@ -25,7 +25,21 @@
 #define SYS_poweroff 25
 
 // Linux RISC-V asm-generic 编号。
+#define LINUX_SYS_setxattr       5
+#define LINUX_SYS_lsetxattr      6
+#define LINUX_SYS_fsetxattr      7
+#define LINUX_SYS_getxattr     8
+#define LINUX_SYS_lgetxattr    9
+#define LINUX_SYS_fgetxattr   10
+#define LINUX_SYS_removexattr    14
+#define LINUX_SYS_lremovexattr   15
+#define LINUX_SYS_fremovexattr   16
 #define LINUX_SYS_getcwd      17
+#define LINUX_SYS_eventfd2     19
+#define LINUX_SYS_epoll_create1 20
+#define LINUX_SYS_epoll_ctl   21
+#define LINUX_SYS_epoll_pwait 22
+#define LINUX_SYS_epoll_pwait2 441
 #define LINUX_SYS_dup         23
 #define LINUX_SYS_dup3        24
 #define LINUX_SYS_fcntl       25
@@ -39,13 +53,17 @@
 #define LINUX_SYS_renameat     38
 #define LINUX_SYS_faccessat    48
 #define LINUX_SYS_faccessat2  439
+#define LINUX_SYS_pidfd_open 434
 #define LINUX_SYS_chdir       49
 #define LINUX_SYS_fchdir      50
 #define LINUX_SYS_fchmod      52
 #define LINUX_SYS_fchmodat    53
 #define LINUX_SYS_fchownat    54
+#define LINUX_SYS_fchown      55
 #define LINUX_SYS_openat      56
+#define LINUX_SYS_openat2     437
 #define LINUX_SYS_close       57
+#define LINUX_SYS_close_range 436
 #define LINUX_SYS_pipe2       59
 #define LINUX_SYS_getdents64  61
 #define LINUX_SYS_lseek       62
@@ -57,6 +75,7 @@
 #define LINUX_SYS_pwrite64    68
 #define LINUX_SYS_preadv      69
 #define LINUX_SYS_pwritev     70
+#define LINUX_SYS_sendfile    71
 #define LINUX_SYS_ppoll       73
 #define LINUX_SYS_readlinkat  78
 #define LINUX_SYS_newfstatat  79
@@ -65,14 +84,20 @@
 #define LINUX_SYS_sync        81
 #define LINUX_SYS_fsync       82
 #define LINUX_SYS_fdatasync   83
+#define LINUX_SYS_sync_file_range 84
+#define LINUX_SYS_timerfd_create 85
+#define LINUX_SYS_timerfd_settime 86
+#define LINUX_SYS_timerfd_gettime 87
 #define LINUX_SYS_utimensat   88
 #define LINUX_SYS_exit        93
 #define LINUX_SYS_exit_group  94
+#define LINUX_SYS_waitid      95
 #define LINUX_SYS_set_tid_address 96
 #define LINUX_SYS_futex       98
 #define LINUX_SYS_set_robust_list 99
 #define LINUX_SYS_get_robust_list 100
 #define LINUX_SYS_nanosleep   101
+#define LINUX_SYS_getitimer   102
 #define LINUX_SYS_setitimer   103
 #define LINUX_SYS_clock_gettime 113
 #define LINUX_SYS_clock_getres 114
@@ -86,9 +111,11 @@
 #define LINUX_SYS_sched_getaffinity 123
 #define LINUX_SYS_sched_get_priority_max 125
 #define LINUX_SYS_sched_get_priority_min 126
+#define LINUX_SYS_sched_rr_get_interval 127
 #define LINUX_SYS_kill        129
 #define LINUX_SYS_tkill       130
 #define LINUX_SYS_tgkill      131
+#define LINUX_SYS_sigaltstack 132
 #define LINUX_SYS_rt_sigsuspend 133
 #define LINUX_SYS_rt_sigaction 134
 #define LINUX_SYS_rt_sigprocmask 135
@@ -100,7 +127,10 @@
 #define LINUX_SYS_getpgid     155
 #define LINUX_SYS_getsid      156
 #define LINUX_SYS_uname       160
+#define LINUX_SYS_getrusage   165
 #define LINUX_SYS_umask       166
+#define LINUX_SYS_prctl       167
+#define LINUX_SYS_getcpu      168
 #define LINUX_SYS_gettimeofday 169
 #define LINUX_SYS_getpid      172
 #define LINUX_SYS_getppid     173
@@ -109,6 +139,14 @@
 #define LINUX_SYS_getgid      176
 #define LINUX_SYS_getegid     177
 #define LINUX_SYS_gettid      178
+#define LINUX_SYS_msgget      186
+#define LINUX_SYS_msgctl      187
+#define LINUX_SYS_msgrcv      188
+#define LINUX_SYS_msgsnd      189
+#define LINUX_SYS_semget      190
+#define LINUX_SYS_semctl      191
+#define LINUX_SYS_semtimedop  192
+#define LINUX_SYS_semop       193
 #define LINUX_SYS_shmget 194
 #define LINUX_SYS_shmctl 195
 #define LINUX_SYS_shmat 196
@@ -118,6 +156,7 @@
 #define LINUX_SYS_clone       220
 #define LINUX_SYS_execve      221
 #define LINUX_SYS_mmap        222
+#define LINUX_SYS_fadvise64   223
 #define LINUX_SYS_mprotect    226
 #define LINUX_SYS_msync       227
 #define LINUX_SYS_madvise     233
@@ -126,6 +165,7 @@
 #define LINUX_SYS_getrandom   278
 
 #define LINUX_SYS_renameat2 276
+#define LINUX_SYS_execveat 281
 #define LINUX_SYS_preadv2 286
 #define LINUX_SYS_pwritev2 287
 #define LINUX_SYS_statx 291

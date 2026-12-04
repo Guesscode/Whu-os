@@ -1191,9 +1191,18 @@ int ext4_xattr_remove(struct ext4_inode_ref *inode_ref, uint8_t name_index,
 	ibody_finder.i = i;
 	block_finder.i = i;
 
-	ret = ext4_xattr_ibody_find_entry(inode_ref, &ibody_finder);
-	if (ret != EOK)
-		goto out;
+	size_t extra = ext4_inode_get_extra_isize(&fs->sb, inode_ref->inode);
+	size_t offset = EXT4_GOOD_OLD_INODE_SIZE + extra;
+	size_t inode_size = ext4_get16(&fs->sb, inode_size);
+	if (extra && offset <= inode_size &&
+	    inode_size - offset >= sizeof(struct ext4_xattr_ibody_header) &&
+	    !EXT4_XATTR_IHDR(&fs->sb, inode_ref->inode)->h_magic)
+		ibody_finder.s.not_found = true;
+	else {
+		ret = ext4_xattr_ibody_find_entry(inode_ref, &ibody_finder);
+		if (ret != EOK)
+			goto out;
+	}
 
 	if (ibody_finder.s.not_found && xattr_block) {
 		ret = ext4_trans_block_get(fs->bdev, &block, xattr_block);
@@ -1252,17 +1261,18 @@ int ext4_xattr_remove(struct ext4_inode_ref *inode_ref, uint8_t name_index,
 			ext4_assert(block_finder.s.first);
 			ext4_xattr_rehash(header, block_finder.s.first);
 			ext4_xattr_set_block_checksum(inode_ref,
-						      block.lb_id,
+						      new_block.lb_id,
 						      header);
 
 			ext4_trans_set_block_dirty(new_block.buf);
 			ext4_block_set(fs->bdev, &new_block);
 		}
 
+	} else if (ibody_finder.s.not_found) {
+		ret = ENODATA;
 	} else {
-		/* Now remove the entry */
-		ext4_xattr_set_entry(&i, &block_finder.s, false);
-		inode_ref->dirty = true;
+		ret = ext4_xattr_set_entry(&i, &ibody_finder.s, false);
+		inode_ref->dirty = ret == EOK || inode_ref->dirty;
 	}
 out:
 	if (block_loaded)
@@ -1378,7 +1388,7 @@ static int ext4_xattr_block_set(struct ext4_inode_ref *inode_ref,
 
 		if (allocated) {
 			ext4_block_set(fs->bdev, &block);
-			new_block = block;
+			block = new_block;
 		}
 
 		ret = ext4_xattr_block_find_entry(inode_ref, &finder, &block);
@@ -1448,9 +1458,10 @@ static int ext4_xattr_block_remove(struct ext4_inode_ref *inode_ref,
 		block = new_block;
 	}
 
-	ext4_xattr_block_find_entry(inode_ref, &finder, &block);
+	finder.i = *i;
+	ret = ext4_xattr_block_find_entry(inode_ref, &finder, &block);
 
-	if (!finder.s.not_found) {
+	if (ret == EOK && !finder.s.not_found) {
 		i->value = NULL;
 		ret = ext4_xattr_set_entry(i, &finder.s, false);
 		i->value = value;
@@ -1508,10 +1519,18 @@ int ext4_xattr_set(struct ext4_inode_ref *inode_ref, uint8_t name_index,
 	 * Even if entry is not found, search context block inside the
 	 * finder is still valid and can be used to insert entry.
 	 */
-	ret = ext4_xattr_ibody_find_entry(inode_ref, &ibody_finder);
-	if (ret != EOK) {
-		ext4_xattr_ibody_initialize(inode_ref);
-		ext4_xattr_ibody_find_entry(inode_ref, &ibody_finder);
+	size_t offset = EXT4_GOOD_OLD_INODE_SIZE + extra_isize;
+	size_t inode_size = ext4_get16(&fs->sb, inode_size);
+	if (extra_isize && offset <= inode_size &&
+	    inode_size - offset >= sizeof(struct ext4_xattr_ibody_header) + sizeof(uint32_t)) {
+		if (!EXT4_XATTR_IHDR(&fs->sb, inode_ref->inode)->h_magic)
+			ext4_xattr_ibody_initialize(inode_ref);
+		ret = ext4_xattr_ibody_find_entry(inode_ref, &ibody_finder);
+		if (ret != EOK)
+			return ret;
+	} else {
+		extra_isize = 0;
+		ibody_finder.s.not_found = true;
 	}
 
 	if (ibody_finder.s.not_found) {
@@ -1539,10 +1558,12 @@ int ext4_xattr_set(struct ext4_inode_ref *inode_ref, uint8_t name_index,
 		if (ret == ENOSPC) {
 			if (!block_found) {
 				ret = ext4_xattr_block_set(inode_ref, &i, false);
-				ibody_finder.i.value = NULL;
-				ext4_xattr_set_entry(&ibody_finder.i,
-						     &ibody_finder.s, false);
-				inode_ref->dirty = true;
+				if (ret == EOK && !ibody_finder.s.not_found) {
+					ibody_finder.i.value = NULL;
+					ext4_xattr_set_entry(&ibody_finder.i,
+							     &ibody_finder.s, false);
+					inode_ref->dirty = true;
+				}
 			}
 
 		} else if (ret == EOK) {

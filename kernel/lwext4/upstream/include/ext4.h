@@ -337,6 +337,13 @@ int ext4_fclose(ext4_file *file);
  *
  * @return  Standard error code.*/
 int ext4_ftruncate(ext4_file *file, uint64_t size);
+int ext4_fgrow_sparse(ext4_file *file, uint64_t size);
+int ext4_fdata_offset(ext4_file *file, uint64_t offset, bool data, uint64_t *result);
+int ext4_fwrite_sparse(ext4_file *file, const void *buf, size_t size, size_t *wcnt);
+
+/* Reserve real extents, leaving the open description's position unchanged. */
+int ext4_fallocate(ext4_file *file, uint64_t offset, uint64_t length,
+                   bool keep_size);
 
 /**@brief   Read data from file.
  *

@@ -1701,6 +1701,9 @@ static bool ext4_ext_more_to_rm(struct ext4_extent_path *path, ext4_lblk_t to)
 	return true;
 }
 
+static ext4_lblk_t ext4_ext_next_allocated_block(struct ext4_extent_path *path,
+                                                ext4_lblk_t block);
+
 int ext4_extent_remove_space(struct ext4_inode_ref *inode_ref, ext4_lblk_t from,
 			     ext4_lblk_t to)
 {
@@ -1722,8 +1725,12 @@ int ext4_extent_remove_space(struct ext4_inode_ref *inode_ref, ext4_lblk_t from,
 				 ext4_ext_get_actual_len(path[depth].extent));
 
 	if (!in_range) {
-		ret = EOK;
-		goto out;
+		from = ext4_ext_next_allocated_block(path, from);
+		if (from == EXT_MAX_BLOCKS || from > to)
+			goto out;
+		ret = ext4_find_extent(inode_ref, from, &path, 0);
+		if (ret != EOK)
+			goto out;
 	}
 
 	/* If we do remove_space inside the range of an extent */
@@ -1852,11 +1859,12 @@ static int ext4_ext_split_extent_at(struct ext4_inode_ref *inode_ref,
 	ext4_lblk_t ee_block;
 	int32_t ee_len;
 	int32_t depth = ext_depth(inode_ref->inode);
-	int err = EOK;
+	int err = EOK, restore;
 
 	ex = (*ppath)[depth].extent;
 	ee_block = to_le32(ex->first_block);
 	ee_len = ext4_ext_get_actual_len(ex);
+	uint16_t original_count = ex->block_count;
 	newblock = split - ee_block + ext4_ext_pblock(ex);
 
 	if (split == ee_block) {
@@ -1879,8 +1887,10 @@ static int ext4_ext_split_extent_at(struct ext4_inode_ref *inode_ref,
 		ext4_ext_mark_unwritten(ex);
 
 	err = ext4_ext_dirty(inode_ref, *ppath + depth);
-	if (err != EOK)
+	if (err != EOK) {
+		ex->block_count = original_count;
 		goto out;
+	}
 
 	newex.first_block = to_le32(split);
 	newex.block_count = to_le16(ee_len - (split - ee_block));
@@ -1895,9 +1905,17 @@ static int ext4_ext_split_extent_at(struct ext4_inode_ref *inode_ref,
 out:
 	return err;
 restore_extent_len:
-	ex->block_count = to_le16(ee_len);
-	err = ext4_ext_dirty(inode_ref, *ppath + depth);
-	return err;
+	/* Insertion may have grown the tree, invalidating both the depth and ex. */
+	restore = ext4_find_extent(inode_ref, ee_block, ppath, 0);
+	if (restore != EOK)
+		return restore;
+	depth = ext_depth(inode_ref->inode);
+	ex = (*ppath)[depth].extent;
+	if (!ex || to_le32(ex->first_block) != ee_block)
+		return EIO;
+	ex->block_count = original_count;
+	restore = ext4_ext_dirty(inode_ref, *ppath + depth);
+	return restore != EOK ? restore : err;
 }
 
 static int ext4_ext_convert_to_initialized(struct ext4_inode_ref *inode_ref,
@@ -1923,20 +1941,26 @@ static int ext4_ext_convert_to_initialized(struct ext4_inode_ref *inode_ref,
 		err = ext4_ext_split_extent_at(inode_ref, ppath, split + blocks,
 					       EXT4_EXT_MARK_UNWRIT1 |
 						   EXT4_EXT_MARK_UNWRIT2);
-		if (err == EOK) {
+		/* Insertion leaves the cursor at the right-hand extent. */
+		if (err == EOK)
+			err = ext4_find_extent(inode_ref, split, ppath, 0);
+		if (err == EOK)
 			err = ext4_ext_split_extent_at(inode_ref, ppath, split,
 						       EXT4_EXT_MARK_UNWRIT1);
-		}
 	}
 
 	return err;
 }
 
-static ext4_lblk_t ext4_ext_next_allocated_block(struct ext4_extent_path *path)
+static ext4_lblk_t ext4_ext_next_allocated_block(struct ext4_extent_path *path,
+                                                ext4_lblk_t block)
 {
 	int32_t depth;
 
 	depth = path->depth;
+	struct ext4_extent *extent = path[depth].extent;
+	if (extent && to_le32(extent->first_block) > block)
+		return to_le32(extent->first_block);
 
 	if (depth == 0 && path->extent == NULL)
 		return EXT_MAX_BLOCKS;
@@ -1967,18 +1991,22 @@ static int ext4_ext_zero_unwritten_range(struct ext4_inode_ref *inode_ref,
 					 uint32_t blocks_count)
 {
 	int err = EOK;
-	uint32_t i;
+	struct ext4_blockdev *bdev = inode_ref->fs->bdev;
 	uint32_t block_size = ext4_sb_get_block_size(&inode_ref->fs->sb);
-	for (i = 0; i < blocks_count; i++) {
+	for (uint32_t i = 0; i < blocks_count; i++) {
 		struct ext4_block bh = EXT4_BLOCK_ZERO();
-		err = ext4_trans_block_get_noread(inode_ref->fs->bdev, &bh,
-						  block + i);
+		err = ext4_block_get_noread(bdev, &bh, block + i);
 		if (err != EOK)
 			break;
 
+		/* Submit zeroes before publishing this block as initialized. A
+		 * dirty cache entry would otherwise overwrite a later direct write. */
 		memset(bh.data, 0, block_size);
-		ext4_trans_set_block_dirty(bh.buf);
-		err = ext4_block_set(inode_ref->fs->bdev, &bh);
+		err = ext4_blocks_set_direct(bdev, bh.data, block + i, 1);
+		ext4_bcache_invalidate_buf(bdev->bc, bh.buf);
+		int put = ext4_block_set(bdev, &bh);
+		if (err == EOK)
+			err = put;
 		if (err != EOK)
 			break;
 	}
@@ -2010,9 +2038,11 @@ __unused static void print_path(struct ext4_extent_path *path)
 	}
 }
 
-int ext4_extent_get_blocks(struct ext4_inode_ref *inode_ref, ext4_lblk_t iblock,
-			   uint32_t max_blocks, ext4_fsblk_t *result,
-			   bool create, uint32_t *blocks_count)
+enum extent_operation { EXTENT_LOOKUP, EXTENT_INITIALIZE, EXTENT_SCAN, EXTENT_RESERVE, EXTENT_SEEK, EXTENT_PARTIAL_WRITE };
+
+static int ext4_extent_range(struct ext4_inode_ref *inode_ref, ext4_lblk_t iblock,
+                             uint32_t max_blocks, ext4_fsblk_t *result,
+                             enum extent_operation operation, uint32_t *blocks_count)
 {
 	struct ext4_extent_path *path = NULL;
 	struct ext4_extent newex, *ex;
@@ -2053,12 +2083,13 @@ int ext4_extent_get_blocks(struct ext4_inode_ref *inode_ref, ext4_lblk_t iblock,
 			/* number of remain blocks in the extent */
 			allocated = ee_len - (iblock - ee_block);
 
-			if (!ext4_ext_is_unwritten(ex)) {
+			if (!ext4_ext_is_unwritten(ex) || operation == EXTENT_SCAN ||
+			    operation == EXTENT_RESERVE) {
 				newblock = iblock - ee_block + ee_start;
 				goto out;
 			}
 
-			if (!create) {
+			if (operation == EXTENT_LOOKUP || operation == EXTENT_SEEK) {
 				newblock = 0;
 				goto out;
 			}
@@ -2076,6 +2107,30 @@ int ext4_extent_get_blocks(struct ext4_inode_ref *inode_ref, ext4_lblk_t iblock,
 
 			err = ext4_ext_convert_to_initialized(
 			    inode_ref, &path, iblock, zero_range);
+			if (err == ENOSPC) {
+				/* The data is reserved. Initialize the whole remaining extent
+				 * if the full volume cannot hold metadata for another split. */
+				err = ext4_find_extent(inode_ref, iblock, &path, 0);
+				if (err != EOK)
+					goto out2;
+				depth = ext_depth(inode_ref->inode);
+				ex = path[depth].extent;
+				if (!ex || !IN_RANGE(iblock, to_le32(ex->first_block),
+				                     ext4_ext_get_actual_len(ex))) {
+					err = EIO;
+					goto out2;
+				}
+				if (ext4_ext_is_unwritten(ex)) {
+					err = ext4_ext_zero_unwritten_range(inode_ref,
+					    ext4_ext_pblock(ex), ext4_ext_get_actual_len(ex));
+					if (err != EOK)
+						goto out2;
+					ext4_ext_mark_initialized(ex);
+					err = ext4_ext_dirty(inode_ref, path + depth);
+				}
+				allocated = ext4_ext_get_actual_len(ex) -
+				            (iblock - to_le32(ex->first_block));
+			}
 			if (err != EOK)
 				goto out2;
 
@@ -2085,18 +2140,24 @@ int ext4_extent_get_blocks(struct ext4_inode_ref *inode_ref, ext4_lblk_t iblock,
 
 	/*
 	 * requested block isn't allocated yet
-	 * we couldn't try to create block if create flag is zero
+	 * Ordinary lookups return zero for holes. Allocation scans need their span.
 	 */
-	if (!create) {
+	if (operation == EXTENT_LOOKUP) {
 		goto out2;
 	}
 
 	/* find next allocated block so that we know how many
 	 * blocks we can allocate without ovelapping next extent */
-	next = ext4_ext_next_allocated_block(path);
+	next = ext4_ext_next_allocated_block(path, iblock);
 	allocated = next - iblock;
 	if (allocated > max_blocks)
 		allocated = max_blocks;
+	if (operation == EXTENT_SCAN || operation == EXTENT_SEEK) {
+		newblock = 0;
+		goto out;
+	}
+	if (operation == EXTENT_RESERVE && allocated > EXT_UNWRITTEN_MAX_LEN)
+		allocated = EXT_UNWRITTEN_MAX_LEN;
 
 	/* allocate new block */
 	goal = ext4_ext_find_goal(inode_ref, path, iblock);
@@ -2104,15 +2165,23 @@ int ext4_extent_get_blocks(struct ext4_inode_ref *inode_ref, ext4_lblk_t iblock,
 	if (!newblock)
 		goto out2;
 
+	if (operation == EXTENT_PARTIAL_WRITE) {
+		err = ext4_ext_zero_unwritten_range(inode_ref, newblock, allocated);
+		if (err != EOK) {
+			ext4_ext_free_blocks(inode_ref, newblock, allocated, 0);
+			goto out2;
+		}
+	}
 	/* try to insert new extent into found leaf and return */
 	newex.first_block = to_le32(iblock);
 	ext4_ext_store_pblock(&newex, newblock);
 	newex.block_count = to_le16(allocated);
+	if (operation == EXTENT_RESERVE)
+		ext4_ext_mark_unwritten(&newex);
 	err = ext4_ext_insert_extent(inode_ref, &path, &newex, 0);
 	if (err != EOK) {
 		/* free data blocks we just allocated */
-		ext4_ext_free_blocks(inode_ref, ext4_ext_pblock(&newex),
-				     to_le16(newex.block_count), 0);
+		ext4_ext_free_blocks(inode_ref, newblock, allocated, 0);
 		goto out2;
 	}
 
@@ -2136,5 +2205,58 @@ out2:
 	}
 
 	return err;
+}
+
+int ext4_extent_get_blocks(struct ext4_inode_ref *inode_ref, ext4_lblk_t iblock,
+                           uint32_t max_blocks, ext4_fsblk_t *result,
+                           bool create, uint32_t *blocks_count)
+{
+	return ext4_extent_range(inode_ref, iblock, max_blocks, result,
+	                         create ? EXTENT_INITIALIZE : EXTENT_LOOKUP,
+	                         blocks_count);
+}
+
+int ext4_extent_write_partial(struct ext4_inode_ref *inode, ext4_lblk_t block,
+                               ext4_fsblk_t *physical)
+{
+	return ext4_extent_range(inode, block, 1, physical, EXTENT_PARTIAL_WRITE, NULL);
+}
+
+int ext4_extent_data_span(struct ext4_inode_ref *inode, ext4_lblk_t first,
+                          uint32_t length, ext4_fsblk_t *block, uint32_t *span)
+{
+	return ext4_extent_range(inode, first, length, block, EXTENT_SEEK, span);
+}
+
+int ext4_extent_reserve(struct ext4_inode_ref *inode_ref, ext4_lblk_t first,
+                        uint32_t blocks_count)
+{
+	uint64_t free = ext4_sb_get_free_blocks_cnt(&inode_ref->fs->sb);
+	uint32_t span;
+	int ret;
+	/* Existing initialized and unwritten blocks both satisfy the reservation. */
+	for (uint32_t done = 0; done < blocks_count; done += span) {
+		ext4_fsblk_t allocated;
+		ret = ext4_extent_range(inode_ref, first + done, blocks_count - done,
+		                        &allocated, EXTENT_SCAN, &span);
+		if (ret != EOK)
+			return ret;
+		if (!span)
+			return EIO;
+		if (!allocated) {
+			if (span > free)
+				return ENOSPC;
+			free -= span;
+		}
+	}
+	for (uint32_t done = 0; done < blocks_count; done += span) {
+		ret = ext4_extent_range(inode_ref, first + done, blocks_count - done,
+		                        NULL, EXTENT_RESERVE, &span);
+		if (ret != EOK)
+			return ret;
+		if (!span)
+			return EIO;
+	}
+	return EOK;
 }
 #endif

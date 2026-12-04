@@ -18,8 +18,16 @@
 #include "linux_system.h"
 #include "linux_mount.h"
 #include "linux_mmap.h"
+#include "linux_signal.h"
 #include "disk.h"
 #include "linux_socket.h"
+#include "linux_epoll.h"
+#include "linux_timerfd.h"
+#include "linux_eventfd.h"
+
+// Leave space in a transaction for inode, indirect and allocation blocks,
+// including a non-aligned write crossing a block boundary.
+#define NATIVE_WRITE_CHUNK (((MAXOPBLOCKS - 1 - 1 - 2) / 2) * BSIZE)
 
 struct devsw devsw[NDEV];
 struct {
@@ -71,18 +79,25 @@ int
 filesetflags(struct file *f, uint64 flags)
 {
   // Access/creation/fd flags and immutable open flags do not change via SETFL.
-  // ASYNC, DIRECT, NOATIME and unknown features are not implemented.
+  // Packet pipes retain their creation mode. ASYNC, NOATIME and unknown
+  // features are not implemented.
   const uint64 ignored = 3 | 0x40 | 0x80 | 0x100 | 0x200 | 0x1000 |
                          0x8000 | 0x10000 | 0x20000 | 0x80000 |
                          0x100000 | 0x400000;
   const uint changeable = LINUX_O_APPEND | LINUX_O_NONBLOCK;
-  if (flags & ~(ignored | changeable)) return -22;
+  const uint direct = f->type == FD_PIPE && f->writable ? LINUX_O_DIRECT : 0;
+  if (flags & ~(ignored | changeable | direct)) return -22;
   if (f->type == FD_DEVICE) {
     int rc = f->major==LINUX_BLOCK_MAJOR ? linux_block_check(f->ip->minor,filegetflags(f)&3) :
       linux_device_check(f->major,f->ip->minor,filegetflags(f)&3,flags);
     if (rc) return rc;
   }
   acquire(&ftable.lock);
+  if ((flags ^ f->status_flags) & direct) {
+    int rc = f->status_flags & direct ? -95 : -22;
+    release(&ftable.lock);
+    return rc;
+  }
   f->status_flags = (f->status_flags & ~changeable) | (flags & changeable);
   release(&ftable.lock);
   return 0;
@@ -92,6 +107,10 @@ int
 filepoll(struct file *f)
 {
   if (f->type == FD_SOCKET) return linux_socket_poll(f->socket);
+  if (f->type == FD_EPOLL) return linux_epoll_poll(f->epoll);
+  if (f->type == FD_TIMERFD) return linux_timerfd_poll(f->timerfd);
+  if (f->type == FD_EVENTFD) return linux_eventfd_poll(f->eventfd);
+  if (f->type == FD_PIDFD) return linux_pidfd_poll(f->pidfd_group);
   if (f->type == FD_PIPE) return pipepoll(f->pipe, f->readable, f->writable);
   if (f->type == FD_DEVICE)
     return f->major==LINUX_BLOCK_MAJOR ? linux_block_poll(f->ip->minor) : linux_device_poll(f->major,f->ip->minor);
@@ -109,7 +128,10 @@ fileinit(void)
   linux_mount_init();
   ext4_rw_init();
   linux_mmap_init();
+  linux_msg_init();
+  linux_sem_init();
   linux_socket_init();
+  linux_timerfd_init();
   for (int i = 0; i < NFILE; i++)
     initsleeplock(&ftable.file[i].ext4_lock, "file offset");
 }
@@ -124,13 +146,20 @@ filealloc(void)
   for (f = ftable.file; f < ftable.file + NFILE; f++) {
     if (f->ref == 0) {
       f->ref = 1;
+      if (++f->generation == 0) f->generation = 1;
+      f->epoll = 0;
       f->status_flags = 0;
+      f->ofd_record_count = 0;
       f->special_data = 0;
       f->mount = 0;
       f->rw_handle = 0;
       f->socket = 0;
+      f->timerfd = 0;
+      f->eventfd = 0;
+      f->pidfd_group = 0;
       f->special_kind = f->special_pid = f->special_size = 0;
       f->readable = f->writable = 0;
+      f->path_only = 0;
       f->off = 0;
       f->linux_path[0] = 0;
       f->ext4_dir_valid = 0;
@@ -154,6 +183,26 @@ filedup(struct file *f)
   return f;
 }
 
+// A weak poll registration can pin only the original lifetime of a file slot.
+uint64
+file_generation(struct file *f)
+{
+  acquire(&ftable.lock);
+  uint64 generation = f->ref ? f->generation : 0;
+  release(&ftable.lock);
+  return generation;
+}
+
+struct file *
+filedup_live(struct file *f, uint64 generation)
+{
+  acquire(&ftable.lock);
+  int found = f->ref && f->generation == generation;
+  if (found) f->ref++;
+  release(&ftable.lock);
+  return found ? f : 0;
+}
+
 // Close file f.  (Decrement ref count, close when reaches 0.)
 int
 fileclose(struct file *f)
@@ -167,15 +216,21 @@ fileclose(struct file *f)
     release(&ftable.lock);
     return 0;
   }
+  int records_released = record_ofd_close(f);
   ff = *f;
   f->ref = 0;
   f->type = FD_NONE;
   release(&ftable.lock);
+  if (records_released) record_wake();
 
   int error=ff.type==FD_EXT4_RW?ext4_rw_put(&ff):0;
   if (ff.type == FD_SOCKET) linux_socket_close(ff.socket);
+  if (ff.type == FD_EPOLL) linux_epoll_close(ff.epoll);
+  if (ff.type == FD_TIMERFD) linux_timerfd_close(ff.timerfd);
+  if (ff.type == FD_EVENTFD) linux_eventfd_close(ff.eventfd);
+  if (ff.type == FD_PIDFD) linux_pidfd_close(ff.pidfd_group);
   if (ff.type == FD_FAT) linux_mount_put(ff.mount);
-  if (ff.type == FD_PROC && ff.special_data) kfree(ff.special_data);
+  if (ff.type == FD_PROC) linux_proc_close(&ff);
   if (ff.type == FD_PIPE) {
     pipeclose(ff.pipe, ff.writable);
   } else if (ff.type == FD_INODE || ff.type == FD_DEVICE) {
@@ -357,7 +412,7 @@ file_write_locked(struct file *f, uint64 addr, int n)
     // the maximum log transaction size, including
     // i-node, indirect block, allocation blocks,
     // and 2 blocks of slop for non-aligned writes.
-    int max = ((MAXOPBLOCKS - 1 - 1 - 2) / 2) * BSIZE;
+    int max = NATIVE_WRITE_CHUNK;
     char *data=kalloc();if(!data)return -12;
     int i = 0, error = -28;
     while (i < n) {
@@ -426,6 +481,12 @@ filevector(struct file *f, struct file_iovec **pages, int count, int total,
   if (writing ? !f->writable : !f->readable) return -9;
   if (f->type == FD_SOCKET)
     return linux_socket_vector(f, pages, count, total, writing);
+  if (f->type == FD_TIMERFD) {
+    if (writing) return -22;
+    return total ? linux_timerfd_read(f, pages, count, total) : 0;
+  }
+  if (f->type == FD_EVENTFD)
+    return linux_eventfd_vector(f, pages, count, total, writing);
   if (!total) return 0;
   if (f->type == FD_PIPE)
     return pipevector(f->pipe, pages, count, total, writing,
@@ -514,6 +575,206 @@ filepwrite(struct file *f, uint64 addr, int n, uint64 position)
   return result;
 }
 
+static int
+file_regular(struct file *f)
+{
+  switch (f->type) {
+  case FD_INODE: {
+    ilock(f->ip);
+    int regular = f->ip->type == T_FILE;
+    iunlock(f->ip);
+    return regular;
+  }
+  case FD_EXT4:
+    return (f->ext4_inode.mode & 0170000) == 0100000;
+  case FD_EXT4_RW:
+    return (f->rw_stat.mode & 0170000) == 0100000;
+  case FD_FAT:
+    return !(f->fat_node.attr & FAT16_ATTR_DIRECTORY);
+  default:
+    return 0;
+  }
+}
+
+static long
+file_transfer_fat(struct file *f, uint64 position, char *data, uint length, int writing)
+{
+  uint done = 0;
+  linux_mount_lock(f->mount);
+  struct fat16_volume *volume = linux_mount_volume(f->mount);
+  int error = fat16_refresh(volume, &f->fat_node);
+  if (!error) {
+    if (writing)
+      error = fat16_pwrite(volume, &f->fat_node, position, data, length, &done);
+    else
+      error = fat16_pread(volume, &f->fat_node, position, data, length, &done);
+  }
+  linux_mount_unlock(f->mount);
+  return done ? (long)done : error;
+}
+
+// These operations use kernel buffers and never move either OFD position.
+static long
+file_transfer_read(struct file *f, uint64 position, char *data, uint length, char *scratch)
+{
+  if (f->type == FD_EXT4_RW) return ext4_rw_read_at(f, position, data, length);
+  if (f->type == FD_FAT) return file_transfer_fat(f, position, data, length, 0);
+  if (f->type == FD_EXT4) {
+    uint done;
+    if (ext4_ro_pread(&f->ext4_volume, &f->ext4_inode, position,
+                      data, length, scratch, &done)) return -5;
+    return done;
+  }
+
+  ilock(f->ip);
+  int done = position >= f->ip->size ? 0 : readi(f->ip, 0, (uint64)data, (uint)position, length);
+  iunlock(f->ip);
+  return done == -1 ? -5 : done;
+}
+
+static long
+file_transfer_write(struct file *f, uint64 position, char *data, uint length)
+{
+  if (f->type == FD_EXT4_RW) {
+    uint64 start;
+    return ext4_rw_write_at(f, position, data, length, 0, &start);
+  }
+  if (f->type == FD_FAT) return file_transfer_fat(f, position, data, length, 1);
+
+  begin_op();
+  ilock(f->ip);
+  int done;
+  if (position > f->ip->size) {
+    done = -22;
+  } else if (position >= MAXFILE * BSIZE) {
+    done = -27;
+  } else {
+    if (length > MAXFILE * BSIZE - position)
+      length = MAXFILE * BSIZE - position;
+    done = writei(f->ip, 0, (uint64)data, (uint)position, length);
+    if (!done) done = -28;
+  }
+  iunlock(f->ip);
+  end_op();
+  return done == -1 ? -5 : done;
+}
+
+#define LINUX_FADV_NORMAL 0
+#define LINUX_FADV_WILLNEED 3
+#define LINUX_FADV_NOREUSE 5
+#define FADV_PREFETCH_PAGES 16
+
+int
+filefadvise(struct file *f, long offset, long length, int advice)
+{
+  if (filegetflags(f) & LINUX_O_PATH) return -9;
+  if (f->type == FD_PIPE) return -29;
+  if (length < 0 || advice < LINUX_FADV_NORMAL || advice > LINUX_FADV_NOREUSE)
+    return -22;
+
+  // Only advise the native block cache and the immutable ext4 read cache.
+  // Other backends have no generic data-cache policy to adjust. Hints that
+  // affect eviction or access patterns are optional and do not change I/O.
+  if (advice != LINUX_FADV_WILLNEED || offset < 0 ||
+      (f->type != FD_EXT4 && f->type != FD_INODE) || !file_regular(f))
+    return 0;
+
+  uint64 position = (uint64)offset & ~(uint64)(PGSIZE - 1);
+  uint64 budget = FADV_PREFETCH_PAGES * PGSIZE;
+  uint64 span = (uint64)length + (uint64)offset - position;
+  if (length && span < budget) budget = span;
+
+  char *data = kalloc();
+  char *scratch = f->type == FD_EXT4 ? kalloc() : 0;
+  if (data && (f->type != FD_EXT4 || scratch)) {
+    // Populate at most a small window. EOF, I/O errors and interruption stop
+    // the hint without consuming data or changing the open file position.
+    for (uint64 done = 0; done < budget; done += PGSIZE) {
+      if (linux_signal_wait_interrupt(myproc())) break;
+      if (file_transfer_read(f, position + done, data, PGSIZE, scratch) != PGSIZE)
+        break;
+    }
+  }
+  if (scratch) kfree(scratch);
+  if (data) kfree(data);
+  return 0;
+}
+
+long
+filesendfile(struct file *out, struct file *in, long *position, uint64 count)
+{
+  const uint64 max_offset = 0x7fffffffffffffffUL;
+  if (!in || !in->readable) return -9;
+  if (position && !fileseekable(in)) return -29;
+  if (count > max_offset ||
+      (position && (*position < 0 || count > max_offset - (uint64)*position))) return -22;
+  if (!out || !out->writable) return -9;
+  if (!file_regular(in) || !file_regular(out)) return -22;
+  if (out->type == FD_EXT4) return -30;
+
+  // Acquire both OFDs in file table order. Dup aliases need only one lock.
+  struct file *first = in < out ? in : out;
+  struct file *second = in < out ? out : in;
+  if (acquiresleep_interruptible(&first->ext4_lock) < 0)
+    return -LINUX_ERESTARTSYS;
+  if (first != second && acquiresleep_interruptible(&second->ext4_lock) < 0) {
+    releasesleep(&first->ext4_lock);
+    return -LINUX_ERESTARTSYS;
+  }
+
+  uint64 source = position ? (uint64)*position : in->off;
+  uint64 destination = out->off;
+  long error = -22, done = 0;
+  char *data = 0, *scratch = 0;
+  if (source > max_offset || count > max_offset - source) goto finish;
+  if (count > 0x7ffff000UL) count = 0x7ffff000UL;
+  if (destination > max_offset || count > max_offset - destination ||
+      (filegetflags(out) & LINUX_O_APPEND)) goto finish;
+  error = 0;
+  if (!count) goto finish;
+  data = kalloc();
+  if (in->type == FD_EXT4) scratch = kalloc();
+  if (!data || (in->type == FD_EXT4 && !scratch)) {
+    error = -12;
+    goto finish;
+  }
+
+  uint capacity = out->type == FD_INODE ? NATIVE_WRITE_CHUNK : PGSIZE;
+  while ((uint64)done < count) {
+    error = linux_signal_wait_interrupt(myproc());
+    if (error) break;
+    uint length = count - done < capacity ? count - done : capacity;
+    long available = file_transfer_read(in, source, data, length, scratch);
+    if (available <= 0) {
+      error = available;
+      break;
+    }
+    if (available > length) panic("sendfile read length");
+    long transferred = file_transfer_write(out, destination, data, available);
+    if (transferred < 0) {
+      error = transferred;
+      break;
+    }
+    if (transferred > available) panic("sendfile write length");
+    source += transferred;
+    destination += transferred;
+    done += transferred;
+    if (transferred < length) break;
+  }
+  if (done) {
+    out->off = destination;
+    if (position) *position = source;
+    else in->off = source;
+  }
+
+finish:
+  if (scratch) kfree(scratch);
+  if (data) kfree(data);
+  if (second != first) releasesleep(&second->ext4_lock);
+  releasesleep(&first->ext4_lock);
+  return done ? done : error;
+}
+
 int
 filetruncate(struct file *f, uint64 size)
 {
@@ -577,6 +838,44 @@ filesync(struct file *f)
 }
 
 int
+filesyncrange(struct file *f, uint64 offset, uint64 length, int flags)
+{
+  enum { WAIT_BEFORE = 1, WRITE = 2, WAIT_AFTER = 4 };
+  const uint64 max_offset = 0x7fffffffffffffffUL;
+  if ((flags & ~(WAIT_BEFORE | WRITE | WAIT_AFTER)) ||
+      offset > max_offset || length > max_offset - offset)
+    return -22;
+
+  // Dirty shared pages are tracked at page granularity. A zero byte count
+  // extends to EOF, and end is exclusive.
+  uint64 start = PGROUNDDOWN(offset);
+  uint64 end = length ? PGROUNDUP(offset + length) : ~0UL;
+  switch (f->type) {
+  case FD_INODE:
+    if (flags & WRITE) {
+      int result = linux_mmap_sync_inode_range(f->ip, start, end);
+      if (result) return result;
+    }
+    if (flags) log_sync();
+    return 0;
+  case FD_EXT4_RW:
+    if (!flags) return 0;
+    return ext4_rw_sync_range(f, start, end, flags & WRITE,
+                              flags & WAIT_BEFORE);
+  case FD_EXT4:
+  case FD_PROC:
+    return 0; // Read-only objects have no dirty pages.
+  case FD_FAT:
+    return flags & WRITE ? filesync(f) : 0;
+  case FD_DEVICE:
+    if (f->major != LINUX_BLOCK_MAJOR) return -29;
+    return flags ? filesync(f) : 0;
+  default:
+    return -29;
+  }
+}
+
+int
 filewrite(struct file *f, uint64 addr, int n)
 {
   if (n < 0) return -1;
@@ -588,7 +887,19 @@ filewrite(struct file *f, uint64 addr, int n)
 long
 fileseek(struct file *f, long delta, int whence)
 {
-  return fileoffset(f, delta, whence, 1);
+  if (f->type == FD_EVENTFD) return (uint)whence > 4 ? -22 : 0;
+  if (whence != 3 && whence != 4)
+    return fileoffset(f, delta, whence, 1);
+  if (!fileseekable(f)) return -29;
+  if (f->type != FD_EXT4_RW) return -22;
+  if (delta < 0) return -6;
+
+  acquiresleep(&f->ext4_lock);
+  uint64 offset;
+  int error = ext4_rw_data_offset(f, delta, whence == 3, &offset);
+  if (!error) f->off = offset;
+  releasesleep(&f->ext4_lock);
+  return error ? error : (long)offset;
 }
 
 // Resolve SEEK_CUR and SEEK_END for both lseek and byte-range locks.
@@ -597,6 +908,7 @@ fileoffset(struct file *f, long delta, int whence, int move)
 {
   if (!fileseekable(f)) return -29;
   if (whence < 0 || whence > 2) return -22;
+  if (whence == 2 && f->type == FD_PROC && f->special_kind == PROC_MAPS) return -22;
   acquiresleep(&f->ext4_lock);
   uint64 base = whence == 1 ? f->off : 0;
   if (whence == 2) {

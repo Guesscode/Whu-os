@@ -24,6 +24,7 @@ struct whu_lwext4_open {
   int closed;
   int readable;
   int writable;
+  int path_only;
 };
 
 static unsigned char zero_chunk[WHU_LWEXT4_ZERO_CHUNK];
@@ -173,6 +174,63 @@ whu_lwext4_open(struct whu_lwext4_volume *volume, const char *path,
 }
 
 int
+whu_lwext4_open_path(struct whu_lwext4_volume *volume, const char *path,
+                     struct whu_lwext4_open **out)
+{
+  struct ext4_inode inode;
+  ext4_dir root;
+  uint32_t number;
+  int error = whu_lwext4_path_validate(volume, path);
+  if (error) return error;
+  *out = 0;
+  error = enter_volume(volume);
+  if (error) return error;
+  struct whu_lwext4_open *handle = 0;
+  if (volume->open_handles == UINT32_MAX) {
+    error = -24;
+    goto done;
+  }
+  error = ext4_raw_inode_fill(path, &number, &inode);
+  if (!error) error = ext4_dir_open(&root, volume->mount_path);
+  if (error) {
+    error = whu_lwext4_to_linux_errno(error);
+    goto done;
+  }
+  // Reuse the mounted volume pointer through an ordinary lwext4 FD. Resolve
+  // the final entry by inode so a symbolic link never opens its target.
+  ext4_file file = root.f;
+  (void)ext4_dir_close(&root);
+  handle = ext4_user_malloc(sizeof(*handle));
+  if (!handle) {
+    error = -12;
+    goto done;
+  }
+  *handle = (struct whu_lwext4_open){
+    .volume = volume,
+    .file = file,
+    .references = 1,
+    .readable = 1, // Private readlink data access.
+    .path_only = 1,
+  };
+  handle->file.inode = number;
+  handle->file.flags = O_RDONLY;
+  handle->file.fpos = 0;
+  error = whu_lwext4_object_get(volume, number, &handle->object);
+  if (!error) {
+    error = whu_lwext4_object_open_attach(handle->object);
+    if (error) (void)whu_lwext4_object_put(handle->object);
+  }
+  if (!error) {
+    volume->open_handles++;
+    *out = handle;
+  }
+done:
+  if (error && handle) ext4_user_free(handle);
+  leave_volume(volume);
+  return error;
+}
+
+int
 whu_lwext4_open_get(struct whu_lwext4_open *open_file)
 {
   struct whu_lwext4_volume *volume;
@@ -317,12 +375,14 @@ whu_lwext4_stat_open(struct whu_lwext4_open *open_file,
   memset(stat, 0, sizeof(*stat));
   error = enter_volume(open_file->volume);
   if (error) return error;
-  error = refresh_size(&open_file->file);
-  size = open_file->file.fsize;
+  error = open_file->path_only ? EOK : refresh_size(&open_file->file);
   if (!error) error = ext4_raw_inode_fill_file(&open_file->file, &inode);
   orphaned = whu_lwext4_object_get_orphan(open_file->object, orphan_path,
                                            sizeof(orphan_path)) == 0;
   if (error == EOK) {
+    size = open_file->path_only ?
+      ext4_inode_get_size(&open_file->volume->blockdev.device.fs->sb, &inode) :
+      open_file->file.fsize;
     stat->inode = open_file->file.inode;
     stat->size = size;
     stat->mode = ext4_inode_get_mode(&open_file->volume->blockdev.device.fs->sb,
@@ -330,7 +390,12 @@ whu_lwext4_stat_open(struct whu_lwext4_open *open_file,
     stat->uid = ext4_inode_get_uid(&inode);
     stat->gid = ext4_inode_get_gid(&inode);
     stat->nlink = ext4_inode_get_links_cnt(&inode);
-    if (orphaned && stat->nlink) stat->nlink--;
+    if (whu_lwext4_object_removed_directory(open_file->object)) {
+      stat->nlink = 0;
+      stat->size = 0;
+    } else if (orphaned && stat->nlink) {
+      stat->nlink--;
+    }
     /* Admission rejects HUGE_FILE, so i_blocks remains in 512-byte units. */
     stat->blocks = to_le32(inode.blocks_count_lo);
     stat->valid = WHU_LWEXT4_STAT_INO | WHU_LWEXT4_STAT_SIZE |
@@ -495,16 +560,21 @@ whu_lwext4_write_at(struct whu_lwext4_open *open_file, uint64_t offset,
   if (error == EOK)
     open_file->file.fsize = ext4_inode_get_size(&volume->blockdev.device.fs->sb, &inode);
   old_size = open_file->file.fsize;
-  if (error == EOK && offset > old_size)
-    error = write_zeroes(&open_file->file, old_size, offset);
-  if (error == EOK) {
+  if (error == EOK && offset > old_size) {
     open_file->file.fpos = offset;
-    if (offset <= old_size)
-      error = ext4_fwrite_defer_inode(&open_file->file, buffer, length, &written);
-    else
-      error = ext4_fwrite(&open_file->file, buffer, length, &written);
-    if (error == EOK && !written) error = ENOSPC;
+    error = ext4_fwrite_sparse(&open_file->file, buffer, length, &written);
+    if (error == ENOTSUP) {
+      error = write_zeroes(&open_file->file, old_size, offset);
+      if (error == EOK) {
+        open_file->file.fpos = offset;
+        error = ext4_fwrite(&open_file->file, buffer, length, &written);
+      }
+    }
+  } else if (error == EOK) {
+    open_file->file.fpos = offset;
+    error = ext4_fwrite_defer_inode(&open_file->file, buffer, length, &written);
   }
+  if (error == EOK && !written) error = ENOSPC;
   open_file->file.fpos = saved_position;
   leave_volume(volume);
   if (written) return (int64_t)written;
@@ -564,13 +634,45 @@ whu_lwext4_truncate(struct whu_lwext4_open *open_file, uint64_t size)
   old_size = open_file->file.fsize;
   if (error == EOK && size < old_size)
     error = whu_lwext4_object_truncate_check(open_file->object, size);
-  if (error == EOK && size < old_size)
+  if (error == EOK && size <= old_size)
     error = ext4_ftruncate(&open_file->file, size);
-  else if (error == EOK && size > old_size)
-    error = write_zeroes(&open_file->file, old_size, size);
+  else if (error == EOK && size > old_size) {
+    error = ext4_fgrow_sparse(&open_file->file, size);
+    if (error == ENOTSUP)
+      error = write_zeroes(&open_file->file, old_size, size);
+  }
   open_file->file.fpos = saved_position;
   leave_volume(volume);
   if (error < 0) return error;
+  return whu_lwext4_to_linux_errno(error);
+}
+
+int
+whu_lwext4_data_offset(struct whu_lwext4_open *open_file, uint64_t offset,
+                       int data, uint64_t *result)
+{
+  if (!open_file || open_file->closed) return -22;
+  struct whu_lwext4_volume *volume = open_file->volume;
+  int error = enter_volume(volume);
+  if (error) return error;
+  error = ext4_fdata_offset(&open_file->file, offset, !!data, result);
+  leave_volume(volume);
+  return whu_lwext4_to_linux_errno(error);
+}
+
+int
+whu_lwext4_fallocate(struct whu_lwext4_open *open_file, uint64_t offset,
+                     uint64_t length, int keep_size)
+{
+  if (!open_file || open_file->closed || !length) return -22;
+  if (!open_file->writable) return -9;
+  struct whu_lwext4_volume *volume = open_file->volume;
+  uint64_t maximum = max_file_end(volume);
+  if (offset > maximum || length > maximum - offset) return -27;
+  int error = enter_volume(volume);
+  if (error) return error;
+  error = ext4_fallocate(&open_file->file, offset, length, !!keep_size);
+  leave_volume(volume);
   return whu_lwext4_to_linux_errno(error);
 }
 

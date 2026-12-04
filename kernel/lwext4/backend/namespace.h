@@ -56,6 +56,8 @@ struct whu_lwext4_statfs {
   uint32_t files, files_free, block_size;
 };
 
+int whu_lwext4_change_user_xattr(struct whu_lwext4_volume *, uint32_t, const char *,
+                                 const void *, size_t, int flags, int remove, uint64_t now_ns);
 int whu_lwext4_unlink(struct whu_lwext4_volume *volume, const char *path);
 int whu_lwext4_create_file(struct whu_lwext4_volume *volume, const char *path,
                            uint32_t mode);
@@ -74,6 +76,9 @@ int whu_lwext4_symlink(struct whu_lwext4_volume *volume, const char *target,
                        const char *path);
 int whu_lwext4_readlink(struct whu_lwext4_volume *volume, const char *path,
                         char *buffer, size_t capacity, size_t *length);
+/* Read user.* metadata from a pinned inode; capacity zero queries the size. */
+int whu_lwext4_get_user_xattr(struct whu_lwext4_volume *volume, uint32_t inode,
+                              const char *name, void *buffer, size_t capacity);
 /* cookie is the next lwext4 directory byte offset; returns 1 entry, 0 EOF. */
 int whu_lwext4_readdir(struct whu_lwext4_volume *volume, const char *path,
                        uint64_t *cookie, struct whu_lwext4_dirent *entry);
@@ -82,6 +87,9 @@ int whu_lwext4_dir_open(struct whu_lwext4_volume *volume, const char *path,
 int whu_lwext4_dir_read(struct whu_lwext4_dir *directory, uint64_t *cookie,
                         struct whu_lwext4_dirent *entry);
 int whu_lwext4_dir_close(struct whu_lwext4_dir *directory);
+/* Returns 1 when the handle still uses pathname-based metadata lookup. */
+int whu_lwext4_dir_stat_removed(struct whu_lwext4_dir *directory,
+                                struct whu_lwext4_stat *stat);
 int whu_lwext4_stat_path(struct whu_lwext4_volume *volume, const char *path,
                          struct whu_lwext4_stat *stat);
 int whu_lwext4_statfs(struct whu_lwext4_volume *volume,

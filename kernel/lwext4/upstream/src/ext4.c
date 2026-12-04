@@ -45,6 +45,7 @@
 #include <ext4_trans.h>
 #include <ext4_blockdev.h>
 #include <ext4_fs.h>
+#include <ext4_extent.h>
 #include <ext4_dir.h>
 #include <ext4_inode.h>
 #include <ext4_super.h>
@@ -829,6 +830,8 @@ static int ext4_trunc_inode(struct ext4_mountpoint *mp,
 		return r;
 
 	inode_size = ext4_inode_get_size(&fs->sb, inode_ref.inode);
+	bool extent_file = ext4_inode_is_type(&fs->sb, inode_ref.inode, EXT4_INODE_MODE_FILE) &&
+	                   ext4_inode_has_flag(inode_ref.inode, EXT4_INODE_FLAG_EXTENTS);
 	ext4_fs_put_inode_ref(&inode_ref);
 	if (has_trans)
 		ext4_trans_stop(mp);
@@ -856,7 +859,7 @@ static int ext4_trunc_inode(struct ext4_mountpoint *mp,
 			ext4_trans_stop(mp);
 	}
 
-	if (inode_size > new_size) {
+	if (inode_size > new_size || (extent_file && inode_size == new_size)) {
 
 		inode_size = new_size;
 
@@ -1615,7 +1618,7 @@ static int ext4_ftruncate_no_lock(ext4_file *file, uint64_t size)
 
 	/*Sync file size*/
 	file->fsize = ext4_inode_get_size(&file->mp->fs.sb, ref.inode);
-	if (file->fsize <= size) {
+	if (file->fsize < size) {
 		r = EOK;
 		goto Finish;
 	}
@@ -1667,6 +1670,209 @@ int ext4_ftruncate(ext4_file *f, uint64_t size)
 
 	EXT4_MP_UNLOCK(f->mp);
 	return r;
+}
+
+static int ext4_zero_eof_tail(struct ext4_inode_ref *ref, uint64_t size)
+{
+	struct ext4_fs *fs = ref->fs;
+	uint32_t block_size = ext4_sb_get_block_size(&fs->sb);
+	uint32_t tail = size % block_size;
+	if (!tail)
+		return EOK;
+
+	ext4_fsblk_t block;
+	int error = ext4_fs_get_inode_dblk_idx(ref, size / block_size, &block, true);
+	if (error != EOK || !block)
+		return error;
+
+	static const uint8_t zero[512];
+	while (tail < block_size) {
+		uint32_t count = block_size - tail;
+		if (count > sizeof(zero))
+			count = sizeof(zero);
+		error = ext4_block_writebytes(fs->bdev, block * block_size + tail, zero, count);
+		if (error != EOK)
+			return error;
+		tail += count;
+	}
+	return EOK;
+}
+
+static bool ext4_has_sparse_data(struct ext4_inode_ref *ref)
+{
+	return ext4_inode_is_type(&ref->fs->sb, ref->inode, EXT4_INODE_MODE_FILE) &&
+	       ext4_inode_has_flag(ref->inode, EXT4_INODE_FLAG_EXTENTS);
+}
+
+int ext4_fgrow_sparse(ext4_file *file, uint64_t size)
+{
+	struct ext4_mountpoint *mp = file->mp;
+	struct ext4_sblock *sb = &mp->fs.sb;
+	struct ext4_inode_ref ref;
+	int error;
+
+	if (mp->fs.read_only)
+		return EROFS;
+	if (!(file->flags & (O_WRONLY | O_RDWR)))
+		return EPERM;
+	if (size > (uint64_t)EXT_MAX_BLOCKS * ext4_sb_get_block_size(sb))
+		return EFBIG;
+
+	EXT4_MP_LOCK(mp);
+	error = ext4_trans_start(mp);
+	if (error != EOK)
+		goto unlock;
+	error = ext4_fs_get_inode_ref(&mp->fs, file->inode, &ref);
+	if (error == EOK) {
+		uint64_t old_size = ext4_inode_get_size(sb, ref.inode);
+		if (!ext4_has_sparse_data(&ref))
+			error = ENOTSUP;
+		else if (size > old_size) {
+			error = ext4_zero_eof_tail(&ref, old_size);
+			if (error == EOK) {
+				ext4_inode_set_size(ref.inode, size);
+				ref.dirty = true;
+			}
+		}
+		int put_error = ext4_fs_put_inode_ref(&ref);
+		if (error == EOK)
+			error = put_error;
+	}
+	if (error != EOK)
+		ext4_trans_abort(mp);
+	else
+		ext4_trans_stop(mp);
+unlock:
+	EXT4_MP_UNLOCK(mp);
+	return error;
+}
+
+int ext4_fdata_offset(ext4_file *file, uint64_t offset, bool data, uint64_t *result)
+{
+	struct ext4_mountpoint *mp = file->mp;
+	struct ext4_sblock *sb = &mp->fs.sb;
+	struct ext4_inode_ref ref;
+	uint32_t block_size = ext4_sb_get_block_size(sb);
+	EXT4_MP_LOCK(mp);
+	int error = ext4_fs_get_inode_ref(&mp->fs, file->inode, &ref);
+	if (error != EOK)
+		goto unlock;
+
+	uint64_t size = ext4_inode_get_size(sb, ref.inode);
+	if (!ext4_has_sparse_data(&ref))
+		error = ENOTSUP;
+	else if (offset >= size)
+		error = ENXIO;
+	else {
+		uint64_t end = 1 + (size - 1) / block_size;
+		if (end > EXT_MAX_BLOCKS) {
+			error = EFBIG;
+			goto put;
+		}
+		for (;;) {
+			ext4_lblk_t first = offset / block_size;
+			ext4_fsblk_t block;
+			uint32_t span;
+			error = ext4_extent_data_span(&ref, first, end - first, &block, &span);
+			if (error != EOK)
+				break;
+			if (!span) {
+				error = EIO;
+				break;
+			}
+			if (!!block == data) {
+				*result = offset;
+				break;
+			}
+			offset = ((uint64_t)first + span) * block_size;
+			if (offset >= size) {
+				if (data)
+					error = ENXIO;
+				else
+					*result = size;
+				break;
+			}
+		}
+	}
+put:
+	int put_error = ext4_fs_put_inode_ref(&ref);
+	if (error == EOK)
+		error = put_error;
+unlock:
+	EXT4_MP_UNLOCK(mp);
+	return error;
+}
+
+int ext4_fallocate(ext4_file *file, uint64_t offset, uint64_t length,
+                   bool keep_size)
+{
+#if CONFIG_EXTENT_ENABLE && CONFIG_EXTENTS_ENABLE
+	struct ext4_mountpoint *mp = file->mp;
+	struct ext4_sblock *sb = &mp->fs.sb;
+	uint32_t block_size = ext4_sb_get_block_size(sb);
+	uint64_t end, old_size, new_size;
+	struct ext4_inode_ref ref;
+	int ret, put_ret;
+
+	if (!length || offset > UINT64_MAX - length)
+		return EINVAL;
+	if (mp->fs.read_only)
+		return EROFS;
+	if (!(file->flags & (O_WRONLY | O_RDWR)))
+		return EPERM;
+	end = offset + length;
+	if (end > (uint64_t)EXT_MAX_BLOCKS * block_size)
+		return EFBIG;
+
+	EXT4_MP_LOCK(mp);
+	ret = ext4_trans_start(mp);
+	if (ret != EOK)
+		goto unlock;
+	ret = ext4_fs_get_inode_ref(&mp->fs, file->inode, &ref);
+	if (ret != EOK)
+		goto finish;
+	if (!ext4_inode_is_type(sb, ref.inode, EXT4_INODE_MODE_FILE) ||
+	    !ext4_inode_has_flag(ref.inode, EXT4_INODE_FLAG_EXTENTS)) {
+		ret = ENOTSUP;
+		goto put;
+	}
+
+	old_size = ext4_inode_get_size(sb, ref.inode);
+	new_size = !keep_size && end > old_size ? end : old_size;
+	ext4_lblk_t first = offset / block_size;
+	ext4_lblk_t last = (end - 1) / block_size;
+	ret = ext4_extent_reserve(&ref, first, last - first + 1);
+	if (ret != EOK)
+		goto put;
+	if (new_size > old_size) {
+		ret = ext4_zero_eof_tail(&ref, old_size);
+		if (ret != EOK)
+			goto put;
+		ext4_inode_set_size(ref.inode, new_size);
+		ref.dirty = true;
+	}
+put:
+	put_ret = ext4_fs_put_inode_ref(&ref);
+	if (ret == EOK)
+		ret = put_ret;
+finish:
+	if (ret != EOK)
+		ext4_trans_abort(mp);
+	else {
+		ret = ext4_trans_stop(mp);
+		if (ret == EOK)
+			file->fsize = new_size;
+	}
+unlock:
+	EXT4_MP_UNLOCK(mp);
+	return ret;
+#else
+	(void)file;
+	(void)offset;
+	(void)length;
+	(void)keep_size;
+	return ENOTSUP;
+#endif
 }
 
 int ext4_fread(ext4_file *file, void *buf, size_t size, size_t *rcnt)
@@ -1780,19 +1986,22 @@ int ext4_fread(ext4_file *file, void *buf, size_t size, size_t *rcnt)
 
 			iblock_idx++;
 
-			if (!fblock_start)
+			if (!fblock_count)
 				fblock_start = fblock;
-
-			if ((fblock_start + fblock_count) != fblock)
+			else if ((fblock_start ? fblock_start + fblock_count : 0) != fblock)
 				break;
 
 			fblock_count++;
 		}
 
-		r = ext4_blocks_get_direct(file->mp->fs.bdev, u8_buf, fblock_start,
-					   fblock_count);
-		if (r != EOK)
-			goto Finish;
+		if (fblock_start) {
+			r = ext4_blocks_get_direct(file->mp->fs.bdev, u8_buf, fblock_start,
+			                           fblock_count);
+			if (r != EOK)
+				goto Finish;
+		} else {
+			memset(u8_buf, 0, block_size * fblock_count);
+		}
 
 		size -= block_size * fblock_count;
 		u8_buf += block_size * fblock_count;
@@ -1811,10 +2020,14 @@ int ext4_fread(ext4_file *file, void *buf, size_t size, size_t *rcnt)
 		if (r != EOK)
 			goto Finish;
 
-		off = fblock * block_size;
-		r = ext4_block_readbytes(file->mp->fs.bdev, off, u8_buf, size);
-		if (r != EOK)
-			goto Finish;
+		if (fblock) {
+			off = fblock * block_size;
+			r = ext4_block_readbytes(file->mp->fs.bdev, off, u8_buf, size);
+			if (r != EOK)
+				goto Finish;
+		} else {
+			memset(u8_buf, 0, size);
+		}
 
 		file->fpos += size;
 
@@ -1826,6 +2039,14 @@ Finish:
 	ext4_fs_put_inode_ref(&ref);
 	EXT4_MP_UNLOCK(file->mp);
 	return r;
+}
+
+static int ext4_partial_write_block(struct ext4_inode_ref *ref, ext4_lblk_t index,
+                                    ext4_fsblk_t *block)
+{
+	if (!ext4_has_sparse_data(ref))
+		return ext4_fs_init_inode_dblk_idx(ref, index, block);
+	return ext4_extent_write_partial(ref, index, block);
 }
 
 static int ext4_fwrite_internal(ext4_file *file, const void *buf, size_t size,
@@ -1892,7 +2113,7 @@ static int ext4_fwrite_internal(ext4_file *file, const void *buf, size_t size,
 		if (size > (block_size - unalg))
 			len = block_size - unalg;
 
-		r = ext4_fs_init_inode_dblk_idx(&ref, iblk_idx, &fblk);
+		r = ext4_partial_write_block(&ref, iblk_idx, &fblk);
 		if (r != EOK)
 			goto Finish;
 
@@ -1983,7 +2204,7 @@ static int ext4_fwrite_internal(ext4_file *file, const void *buf, size_t size,
 	if (size) {
 		uint64_t off;
 		if (iblk_idx < ifile_blocks) {
-			r = ext4_fs_init_inode_dblk_idx(&ref, iblk_idx, &fblk);
+			r = ext4_partial_write_block(&ref, iblk_idx, &fblk);
 			if (r != EOK)
 				goto Finish;
 		} else {
@@ -2032,6 +2253,77 @@ int ext4_fwrite_defer_inode(ext4_file *file, const void *buf, size_t size,
                            size_t *wcnt)
 {
 	return ext4_fwrite_internal(file, buf, size, wcnt, true);
+}
+
+int ext4_fwrite_sparse(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
+{
+	struct ext4_mountpoint *mp = file->mp;
+	struct ext4_sblock *sb = &mp->fs.sb;
+	struct ext4_inode_ref ref;
+	uint32_t block_size = ext4_sb_get_block_size(sb);
+	uint64_t offset = file->fpos, maximum = (uint64_t)EXT_MAX_BLOCKS * block_size;
+	const uint8_t *bytes = buf;
+	size_t written = 0;
+
+	if (wcnt)
+		*wcnt = 0;
+	if (mp->fs.read_only)
+		return EROFS;
+	if (!(file->flags & (O_WRONLY | O_RDWR)))
+		return EPERM;
+	if (!size)
+		return EOK;
+	if (offset > maximum || size > maximum - offset)
+		return EFBIG;
+
+	EXT4_MP_LOCK(mp);
+	int error = ext4_trans_start(mp);
+	if (error != EOK)
+		goto unlock;
+	error = ext4_fs_get_inode_ref(&mp->fs, file->inode, &ref);
+	if (error != EOK)
+		goto finish;
+	file->fsize = ext4_inode_get_size(sb, ref.inode);
+	if (!ext4_has_sparse_data(&ref))
+		error = ENOTSUP;
+	else if (offset > file->fsize)
+		error = ext4_zero_eof_tail(&ref, file->fsize);
+
+	while (error == EOK && written < size) {
+		uint64_t position = offset + written;
+		uint32_t within = position % block_size, count = block_size - within;
+		ext4_fsblk_t block;
+		if (count > size - written)
+			count = size - written;
+		error = ext4_partial_write_block(&ref, position / block_size, &block);
+		if (error != EOK)
+			break;
+		error = ext4_block_writebytes(mp->fs.bdev, block * block_size + within,
+		                              bytes + written, count);
+		if (error == EOK)
+			written += count;
+	}
+	if (written) {
+		file->fpos = offset + written;
+		if (file->fpos > file->fsize) {
+			file->fsize = file->fpos;
+			ext4_inode_set_size(ref.inode, file->fsize);
+			ref.dirty = true;
+		}
+	}
+	int put_error = ext4_fs_put_inode_ref(&ref);
+	if (error == EOK)
+		error = put_error;
+finish:
+	if (error != EOK && !written)
+		ext4_trans_abort(mp);
+	else
+		ext4_trans_stop(mp);
+unlock:
+	EXT4_MP_UNLOCK(mp);
+	if (wcnt)
+		*wcnt = written;
+	return error;
 }
 
 int ext4_fseek(ext4_file *file, int64_t offset, uint32_t origin)
@@ -2867,36 +3159,30 @@ int ext4_listxattr(const char *path, char *list, size_t size, size_t *ret_size)
 			goto Finish;
 		}
 
-		for (;entry;entry = entry->next) {
+		for (entry = xattr_list; entry; entry = entry->next) {
 			size_t prefix_len;
-			const char *prefix =
-				ext4_get_xattr_name_prefix(entry->name_index,
-							   &prefix_len);
-			if (size) {
-				if (prefix_len + entry->name_len + 1 > size) {
-					ext4_fs_put_inode_ref(&inode_ref);
-					r = ERANGE;
-					goto Finish;
-				}
-			}
-
-			if (list && size) {
-				memcpy(list, prefix, prefix_len);
-				list += prefix_len;
-				memcpy(list, entry->name,
-					entry->name_len);
-				list[entry->name_len] = 0;
-				list += entry->name_len + 1;
-
-				size -= prefix_len + entry->name_len + 1;
-			}
-
+			ext4_get_xattr_name_prefix(entry->name_index, &prefix_len);
 			list_size += prefix_len + entry->name_len + 1;
 		}
-		if (ret_size)
-			*ret_size = list_size;
-
+		if (list && size && list_size > size) {
+			ext4_fs_put_inode_ref(&inode_ref);
+			r = ERANGE;
+			goto Finish;
+		}
+		if (list && size)
+			for (entry = xattr_list; entry; entry = entry->next) {
+				size_t prefix_len;
+				const char *prefix =
+					ext4_get_xattr_name_prefix(entry->name_index, &prefix_len);
+				memcpy(list, prefix, prefix_len);
+				list += prefix_len;
+				memcpy(list, entry->name, entry->name_len);
+				list[entry->name_len] = 0;
+				list += entry->name_len + 1;
+			}
 	}
+	if (r == EOK && ret_size)
+		*ret_size = list_size;
 	ext4_fs_put_inode_ref(&inode_ref);
 Finish:
 	EXT4_MP_UNLOCK(mp);
@@ -2933,7 +3219,7 @@ int ext4_removexattr(const char *path, const char *name, size_t name_len)
 	EXT4_MP_LOCK(mp);
 	r = ext4_generic_open2(&f, path, O_RDONLY, EXT4_DE_UNKNOWN, NULL, NULL);
 	if (r != EOK) {
-		EXT4_MP_LOCK(mp);
+		EXT4_MP_UNLOCK(mp);
 		return r;
 	}
 

@@ -895,6 +895,40 @@ ismapped(pagetable_t pagetable, uint64 va)
   pt_leave(locked);return mapped;
 }
 
+// Walk the loader or brk range, skipping holes and preserving logical
+// permissions across COW and lazy stack faults.
+uint64
+vm_next_user_range(struct mm_context *mm, uint64 *start, uint64 limit, uint *prot)
+{
+  uint64 va = *start;
+  int current = -1;
+  mm_pt_lock(mm);
+  while (va < limit) {
+    uint64 next;
+    pte_t *leaf = walk_span(mm->root, va, &next);
+    pte_t entry = leaf ? *leaf : 0;
+    int perm = -1;
+    if ((entry & PTE_V && (pte_is_user(entry) || (entry & PTE_NONE))) ||
+        pte_is_stack_reservation(entry)) {
+      perm = 0;
+      if (!(entry & PTE_V) || !(entry & PTE_NONE)) {
+        if (entry & PTE_R) perm |= 1;
+        if ((entry & PTE_W) || pte_is_cow(entry)) perm |= 2;
+        if (entry & PTE_X) perm |= 4;
+      }
+    }
+    if (current >= 0 && current != perm) break;
+    if (current < 0 && perm >= 0) {
+      current = perm;
+      *start = va;
+      *prot = perm;
+    }
+    va = next < limit ? next : limit;
+  }
+  mm_pt_unlock(mm);
+  return current < 0 ? 0 : va;
+}
+
 // The PT lock protects the tree scan against shared-mm mapping changes.
 // Observers read published counters, never another CPU's mutable PTEs.
 static uint64
