@@ -496,6 +496,8 @@ filevector(struct file *f, struct file_iovec **pages, int count, int total,
   if (f->type == FD_EVENTFD)
     return linux_eventfd_vector(f, pages, count, total, writing);
   if (!total) return 0;
+  if (writing && f->type == FD_PROC)
+    return linux_proc_write(f, pages, count, total, position);
   if (f->type == FD_PIPE)
     return pipevector(f->pipe, pages, count, total, writing,
                       !!(filegetflags(f) & LINUX_O_NONBLOCK));
@@ -570,6 +572,10 @@ filepwrite(struct file *f, uint64 addr, int n, uint64 position)
 {
   if (!f->writable) return -9;
   if (position > 0x7fffffffffffffffUL || n < 0) return -22;
+  if (f->type == FD_PROC) {
+    struct file_iovec v = {addr, n}, *pages[] = {&v};
+    return linux_proc_write(f, pages, 1, n, position);
+  }
   if (f->type != FD_INODE && f->type != FD_FAT && f->type != FD_EXT4_RW &&
       !(f->type == FD_DEVICE && f->major == LINUX_BLOCK_MAJOR))
     return -29; // ESPIPE: streams have no positional-write contract.
@@ -935,7 +941,9 @@ fileoffset(struct file *f, long delta, int whence, int move)
     } else if(f->type==FD_DEVICE) {
       int rc=disk_capacity(f->ip->minor,&base);
       if(rc){releasesleep(&f->ext4_lock);return rc;}
-    } else base = f->type == FD_PROC ? f->special_size : f->ext4_inode.size;
+    } else if (f->type == FD_PROC) {
+      base = linux_proc_writable(f->special_kind) ? 0 : f->special_size;
+    } else base = f->ext4_inode.size;
   }
   const uint64 maximum = 0x7fffffffffffffffUL;
   long result;

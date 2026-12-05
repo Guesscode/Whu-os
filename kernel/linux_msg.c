@@ -8,9 +8,9 @@
 #include "proc.h"
 #include "defs.h"
 #include "linux_signal.h"
+#include "linux_msg.h"
 #include "boot/boot.h"
 
-#define MSG_SLOTS 128
 #define IPC_INDEX_BITS 15
 #define IPC_INDEX_MASK ((1U << IPC_INDEX_BITS) - 1)
 #define IPC_PRIVATE 0
@@ -72,9 +72,10 @@ _Static_assert(sizeof(struct message) <= PGSIZE, "message header and contents fi
 
 static struct {
   struct spinlock lock;
-  struct msg_queue slots[MSG_SLOTS];
-  uint sequence[MSG_SLOTS];
+  struct msg_queue slots[LINUX_MSG_SLOTS];
+  uint sequence[LINUX_MSG_SLOTS];
   int highest, used;
+  uint limit;
   uint64 bytes, count;
 } queues;
 
@@ -83,6 +84,46 @@ linux_msg_init(void)
 {
   initlock(&queues.lock, "SysV messages");
   queues.highest = -1;
+  queues.limit = LINUX_MSG_SLOTS;
+}
+
+uint
+linux_msg_queue_limit(void)
+{
+  acquire(&queues.lock);
+  uint limit = queues.limit;
+  release(&queues.lock);
+  return limit;
+}
+
+int
+linux_msg_set_queue_limit(uint limit)
+{
+  if (limit > LINUX_MSG_SLOTS) return -22;
+  acquire(&queues.lock);
+  queues.limit = limit;
+  release(&queues.lock);
+  return 0;
+}
+
+int
+linux_msg_proc_info(uint slot, struct linux_msg_proc_info *out)
+{
+  if (slot >= LINUX_MSG_SLOTS) return 0;
+  acquire(&queues.lock);
+  const struct msg_queue *q = &queues.slots[slot];
+  int active = q->active;
+  if (active) {
+    const struct msg_queue64 *s = &q->status;
+    *out = (struct linux_msg_proc_info){
+      .key = s->perm.key, .id = q->id, .mode = s->perm.mode,
+      .uid = s->perm.uid, .gid = s->perm.gid, .cuid = s->perm.cuid, .cgid = s->perm.cgid,
+      .sender = s->sender, .receiver = s->receiver, .bytes = s->bytes, .count = s->count,
+      .sent = s->sent, .received = s->received, .changed = s->changed,
+    };
+  }
+  release(&queues.lock);
+  return active;
 }
 
 static long
@@ -97,7 +138,7 @@ find_queue(int id, int by_index)
 {
   if (id < 0) return 0;
   uint index = (uint)id & IPC_INDEX_MASK;
-  if (index >= MSG_SLOTS) return 0;
+  if (index >= LINUX_MSG_SLOTS) return 0;
   struct msg_queue *q = &queues.slots[index];
   return q->active && (by_index || q->id == id) ? q : 0;
 }
@@ -209,7 +250,12 @@ sys_linux_msgget(void)
       return -2;
     }
   }
-  for (uint i = 0; i < MSG_SLOTS; i++) {
+  // Lowering the ceiling leaves existing IDs and lookups intact.
+  if ((uint)queues.used >= queues.limit) {
+    release(&queues.lock);
+    return -28;
+  }
+  for (uint i = 0; i < LINUX_MSG_SLOTS; i++) {
     struct msg_queue *q = &queues.slots[i];
     if (q->active || queues.sequence[i] > 0xffffU) continue;
     uint generation = queues.sequence[i]++;
@@ -238,17 +284,17 @@ msg_info_copy(struct proc *p, uint64 addr, int command)
   memset(&d, 0, sizeof(d));
   d.max = MSG_SIZE_MAX;
   d.mnb = MSG_QUEUE_DEFAULT;
-  d.mni = MSG_SLOTS;
   d.ssz = 16;
   d.seg = 0xffff;
   acquire(&queues.lock);
+  d.mni = queues.limit;
   int highest = queues.highest < 0 ? 0 : queues.highest;
   if (command == MSG_INFO) {
     d.pool = queues.used;
     d.map = queues.count > 0x7fffffffUL ? 0x7fffffff : queues.count;
     d.tql = queues.bytes > 0x7fffffffUL ? 0x7fffffff : queues.bytes;
   } else {
-    d.pool = MSG_SLOTS * (MSG_QUEUE_DEFAULT / 1024);
+    d.pool = LINUX_MSG_SLOTS * (MSG_QUEUE_DEFAULT / 1024);
     d.map = MSG_QUEUE_DEFAULT;
     d.tql = MSG_QUEUE_DEFAULT;
   }

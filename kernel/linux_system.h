@@ -3,6 +3,7 @@
 
 #include "types.h"
 struct file;
+struct file_iovec;
 
 struct linux_process_info {
   int pid, ppid, pgid, sid, tgid;
@@ -25,17 +26,19 @@ enum { PROC_ROOT=1, PROC_PID, PROC_STAT, PROC_MEMINFO, PROC_MOUNTS,
        PROC_TASKS, PROC_TASK, PROC_TASK_STAT, PROC_TASK_COMM, PROC_COMM,
        PROC_SCHED_RR_MS, PROC_SYS_FS, PROC_PIPE_MAX_SIZE, PROC_SHMMAX, PROC_SHMMNI, PROC_SHMALL,
        PROC_FDS, PROC_MAPS, PROC_CONFIG, PROC_CPUINFO, PROC_SEM_LIMITS,
-       PROC_SYSVIPC, PROC_SYSVSEM };
+       PROC_SYSVIPC, PROC_SYSVSEM, PROC_MSGMNI, PROC_SYSVMSG };
 // Proc file contents are bounded per-open snapshots. SELF is a dynamic link;
 // EXE follows the current task's pinned object, never its displayed pathname.
 int linux_proc_lookup(const char*, int*, int*);
 int linux_proc_is_dir(int kind);
+int linux_proc_writable(int kind);
 int linux_proc_exe_get(int, struct file**);
 int linux_proc_exe_copy(struct file*, int);
 int linux_proc_readlink(int, int, char*, uint);
 int linux_proc_open(struct file*, int, int);
 void linux_proc_close(struct file*);
 int linux_proc_read(struct file*, uint64, int);
+int linux_proc_write(struct file*, struct file_iovec **, int count, int total, long position);
 int linux_proc_getdents(struct file*, uint64, uint64);
 int linux_proc_stat(struct file*, uint64*, uint*, uint64*);
 uint64 sys_linux_sysinfo(void);

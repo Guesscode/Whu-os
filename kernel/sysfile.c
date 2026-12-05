@@ -1097,7 +1097,8 @@ linux_faccessat(int flags)
   if (rc) return rc;
   struct linux_stat st;
   rc = linux_file_stat(&metadata, &st, 0);
-  int readonly = metadata.type == FD_EXT4 || metadata.type==FD_PROC;
+  int readonly = metadata.type == FD_EXT4 ||
+                 (metadata.type == FD_PROC && !linux_proc_writable(metadata.special_kind));
   if(metadata.type==FD_FAT){linux_mount_lock(metadata.mount);readonly=!linux_mount_volume(metadata.mount)->io.write;linux_mount_unlock(metadata.mount);}
   linux_metadata_put(&metadata);
   if (rc) return rc;
@@ -2022,12 +2023,14 @@ linux_openat_impl(int dirfd, int flags, int permissions, struct file **fifo)
       if(fd<0){fileclose(f);return -24;}
       return fd;
     }
-    if (mode || trunc) return -30;
+    if ((mode || trunc) && !linux_proc_writable(kind)) return -30;
     if ((flags&0x10000) && !linux_proc_is_dir(kind)) return -20;
     f=filealloc();if(!f)return -23;
     rc=linux_proc_open(f,kind,pid);
     if(rc){fileclose(f);return rc;}
-    f->readable=1;f->writable=0;f->status_flags=flags&(LINUX_O_NONBLOCK|LINUX_O_LARGEFILE|0x10000);
+    f->readable=mode!=1;f->writable=mode!=0;
+    f->status_flags=mode|(flags&(LINUX_O_NONBLOCK|LINUX_O_LARGEFILE|0x10000));
+    if (linux_proc_writable(kind)) f->status_flags |= flags & LINUX_O_APPEND;
     safestrcpy(f->linux_path,path,MAXPATH);
     int fd=fdalloc_from(f,0,!!(flags&LINUX_O_CLOEXEC));
     if(fd<0){fileclose(f);return -24;}

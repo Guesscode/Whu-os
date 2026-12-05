@@ -483,7 +483,8 @@
     "listxattr01", "listxattr02", "listxattr03", "llistxattr01", "llistxattr02",
     "llistxattr03", "lgetxattr01", "lgetxattr02", "unlink05", "mknod09",
     "waitpid07", "waitpid12", "semget05",
-    "fchmod04", "mknod02"
+    "fchmod04", "mknod02",
+    "msgget03"
   ],
   "deferred": [
     {
