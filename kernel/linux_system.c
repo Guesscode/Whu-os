@@ -703,7 +703,7 @@ linux_proc_open(struct file *f, int kind, int pid)
   if (!f || f->type==FD_PROC || f->special_data || kind<PROC_ROOT || kind>PROC_MAPS ||
       kind==PROC_SELF || kind==PROC_EXE) return -22;
   struct linux_process_info info;
-  if ((kind == PROC_PID || kind == PROC_STAT || kind == PROC_STATUS || kind == PROC_COMM) &&
+  if ((kind == PROC_STAT || kind == PROC_STATUS || kind == PROC_COMM) &&
       linux_process_info(pid, &info) < 0) return -2;
   if ((kind == PROC_TASK || kind == PROC_TASK_STAT || kind == PROC_TASK_COMM) &&
       linux_task_info(0, pid, &info) < 0) return -2;
@@ -748,6 +748,12 @@ linux_proc_open(struct file *f, int kind, int pid)
   if (n < 0 || (kind != PROC_MAPS && !indexed && n > PGSIZE)) {
     if (data) kfree(data);
     return n < 0 ? n : -75;
+  }
+  // A process directory can be used as a legacy pidfd. Attach its identity
+  // when the OFD opens, so a later signal never resolves a stale path again.
+  if (kind == PROC_PID && !(f->pidfd_group = linux_pidfd_get_group(pid))) {
+    kfree(data);
+    return -2;
   }
   f->type = FD_PROC;
   f->readable = 1;

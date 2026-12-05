@@ -53,6 +53,7 @@
 #define LINUX_SYS_renameat     38
 #define LINUX_SYS_faccessat    48
 #define LINUX_SYS_faccessat2  439
+#define LINUX_SYS_pidfd_send_signal 424
 #define LINUX_SYS_pidfd_open 434
 #define LINUX_SYS_chdir       49
 #define LINUX_SYS_fchdir      50
@@ -121,6 +122,7 @@
 #define LINUX_SYS_rt_sigprocmask 135
 #define LINUX_SYS_rt_sigpending 136
 #define LINUX_SYS_rt_sigtimedwait 137
+#define LINUX_SYS_rt_sigqueueinfo 138
 #define LINUX_SYS_rt_sigreturn 139
 #define LINUX_SYS_times       153
 #define LINUX_SYS_setpgid     154

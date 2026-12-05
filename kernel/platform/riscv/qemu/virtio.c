@@ -10,21 +10,13 @@ void vt_reset(struct virtio_transport *t){
     REG(t,VIRTIO_MMIO_STATUS)=0;io_fence();
   }
 }
-int vt_open(struct virtio_transport *t,uint index,int readonly)
+static int
+vt_negotiate(struct virtio_transport *t)
 {
-  memset(t,0,sizeof(*t));
-  if(index>=2)return -19;
-  t->base=platform_virtio_base[index];t->irq=index+1;
-  t->mmio_version=REG(t,VIRTIO_MMIO_VERSION);
-  if(REG(t,VIRTIO_MMIO_MAGIC_VALUE)!=0x74726976 ||
-     (t->mmio_version!=1 && t->mmio_version!=2) ||
-     REG(t,VIRTIO_MMIO_DEVICE_ID)!=2)return -19;
-  vt_reset(t);
   REG(t,VIRTIO_MMIO_STATUS)=3;
   REG(t,VIRTIO_MMIO_DEVICE_FEATURES_SEL)=0;
   uint32 low=REG(t,VIRTIO_MMIO_DEVICE_FEATURES);
-  if(!readonly && (low&(1U<<VIRTIO_BLK_F_RO))){vt_reset(t);return -30;}
-  t->readonly=readonly;
+  if(!t->readonly && (low&(1U<<VIRTIO_BLK_F_RO))){vt_reset(t);return -30;}
   REG(t,VIRTIO_MMIO_DRIVER_FEATURES_SEL)=0;
   uint32 accepted=low&((1U<<VIRTIO_BLK_F_RO)|(1U<<VIRTIO_BLK_F_FLUSH));
   REG(t,VIRTIO_MMIO_DRIVER_FEATURES)=accepted;
@@ -48,6 +40,32 @@ int vt_open(struct virtio_transport *t,uint index,int readonly)
     }
   }
   vt_reset(t);return -5;
+}
+int vt_open(struct virtio_transport *t,uint index,int readonly)
+{
+  memset(t,0,sizeof(*t));
+  if(index>=2)return -19;
+  t->base=platform_virtio_base[index];t->irq=index+1;
+  t->mmio_version=REG(t,VIRTIO_MMIO_VERSION);
+  if(REG(t,VIRTIO_MMIO_MAGIC_VALUE)!=0x74726976 ||
+     (t->mmio_version!=1 && t->mmio_version!=2) ||
+     REG(t,VIRTIO_MMIO_DEVICE_ID)!=2)return -19;
+  t->readonly=readonly;
+  vt_reset(t);
+  return vt_negotiate(t);
+}
+int
+vt_restart_readonly(struct virtio_transport *t)
+{
+  if (!t->readonly) return -22;
+  vt_reset(t);
+  uint64 start = r_time(), timeout = 2 * clock_frequency();
+  while (REG(t,VIRTIO_MMIO_STATUS)) {
+    if (r_time() - start >= timeout) return -110;
+    yield();
+  }
+  io_fence();
+  return vt_negotiate(t);
 }
 int vt_queue(struct virtio_transport *t,uint64 desc,uint64 avail,uint64 used,uint16 n)
 {

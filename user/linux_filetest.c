@@ -815,6 +815,71 @@ pidfd_tests(void)
   quit(0);
 }
 
+struct pidfd_signal_info {
+  int signo,error,code,pad,sender,uid;
+  word value;
+  unsigned char reserved[96];
+};
+_Static_assert(sizeof(struct pidfd_signal_info)==128,"Linux signal info size");
+
+static long fd_signal(int fd,int sig,const struct pidfd_signal_info *info,int flags)
+{
+  return call(LINUX_SYS_pidfd_send_signal,fd,sig,(word)info,flags,0,0);
+}
+
+static void pidfd_signal_tests(void)
+{
+  group="pidfd-signal";
+  const int sig=10;
+  word blocked=1UL<<(sig-1),oldmask=0;
+  CHECK(call(LINUX_SYS_rt_sigprocmask,0,(word)&blocked,(word)&oldmask,8,0,0)==0);
+  long handles[2]={call(LINUX_SYS_pidfd_open,pid(),0,0,0,0,0),
+                   open_file("/proc/self",RDONLY|DIRECTORY|CLOEXEC,0)};
+  CHECK(handles[0]>=0 && handles[1]>=0);
+  struct pidfd_signal_info info={.signo=sig,.code=-1,.sender=pid(),.value=GUARD};
+  struct pidfd_signal_info received;
+  const struct timespec64 deadline={1,0};
+  for (int i=0;i<2;i++) {
+    CHECK(fd_signal(handles[i],0,0,0)==0);
+    CHECK(fd_signal(handles[i],sig,&info,1)==-22);
+    CHECK(fd_signal(handles[i],sig+2,&info,0)==-22);
+    CHECK(fd_signal(handles[i],sig,(void *)1,0)==-14);
+    CHECK(fd_signal(handles[i],65,0,0)==-22);
+    CHECK(fd_signal(handles[i],sig,&info,0)==0);
+    CHECK(call(LINUX_SYS_rt_sigtimedwait,(word)&blocked,(word)&received,
+               (word)&deadline,8,0,0)==sig);
+    CHECK(received.signo==sig && received.code==-1 && received.sender==pid() &&
+          received.uid==0 && received.value==GUARD);
+    close_fd(handles[i]);
+  }
+  int root=open_file("/proc",RDONLY|DIRECTORY,0);
+  CHECK(fd_signal(root,0,0,0)==-9 && fd_signal(-1,0,0,0)==-9);
+  close_fd(root);
+  CHECK(call(LINUX_SYS_rt_sigprocmask,2,(word)&oldmask,0,8,0,0)==0);
+
+  int gate[2];pipe_new(gate);
+  long child=fork_child();
+  if (!child) {close_fd(gate[1]);byte_get(gate[0]);close_fd(gate[0]);quit(0);}
+  close_fd(gate[0]);
+  char path[40];copy(path,"/proc/");decimal(path+6,child);
+  int legacy=open_file(path,RDONLY|DIRECTORY,0);
+  int modern=call(LINUX_SYS_pidfd_open,child,0,0,0,0,0);
+  int legacy_alias=call(LINUX_SYS_dup,legacy,0,0,0,0,0);
+  CHECK(modern>=0 && legacy_alias>=0);
+  close_fd(legacy);
+  CHECK(fd_signal(legacy_alias,0,0,0)==0 && fd_signal(modern,0,0,0)==0);
+  info.code=0;
+  CHECK(fd_signal(legacy_alias,sig,&info,0)==-1 && fd_signal(modern,sig,&info,0)==-1);
+  byte_send(gate[1]);close_fd(gate[1]);
+  CHECK(call(LINUX_SYS_waitid,3,modern,(word)&received,4|0x1000000,0,0)==0);
+  CHECK(fd_signal(legacy_alias,0,0,0)==0 && fd_signal(modern,0,0,0)==0);
+  wait_ok(child);
+  CHECK(fd_signal(legacy_alias,0,0,0)==-3 && fd_signal(modern,0,0,0)==-3);
+  close_fd(legacy_alias);close_fd(modern);
+  print("linux_filetest: PASS pidfd signals queued data, fd identity, errors and reap\n");
+  quit(0);
+}
+
 static void
 noreplace_tests(void)
 {
@@ -870,6 +935,7 @@ void __attribute__((noreturn)) file_entry(word *stack)
   if(argc==2 && same(argv[1],"--persist-prepare"))persistence(1);
   if (argc == 2 && same(argv[1], "--sem-undo")) semundo_tests();
   if (argc == 2 && same(argv[1], "--pidfd")) pidfd_tests();
+  if (argc == 2 && same(argv[1], "--pidfd-signal")) pidfd_signal_tests();
   if (argc == 2 && same(argv[1], "--noreplace")) noreplace_tests();
   if (argc == 2 && same(argv[1], "--openat2")) openat2_tests();
   if(argc==2 && same(argv[1],"--persist-check"))persistence(0);

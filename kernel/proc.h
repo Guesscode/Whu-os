@@ -186,6 +186,8 @@ enum { LINUX_RUSAGE_CHILDREN = -1, LINUX_RUSAGE_SELF, LINUX_RUSAGE_THREAD };
 // Use the current task or hold the observed task's lock/lifetime protection.
 // The group attachment remains stable through construction and retirement.
 int proc_tid(const struct proc *);
+int proc_signal_queue_info(int, int, const struct linux_signal_info *);
+int proc_signal_pidfd(struct task_group *, int, const struct linux_signal_info *);
 int proc_tgid(const struct proc *);
 uint64 proc_task_cookie(const struct proc *);
 uint64 proc_trapframe_va(const struct proc *);

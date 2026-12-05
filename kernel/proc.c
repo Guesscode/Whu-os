@@ -1879,7 +1879,7 @@ group_continue_locked(struct task_group *g)
 }
 // wait_lock pins the task group and serializes stop, continue, and exit.
 static int
-kill_task_group_locked(struct task_group *g,int sig,int sender,int *kick)
+post_task_group_locked(struct task_group *g,int sig,const struct linux_signal_info *info,int *kick)
 {
   if(!sig)return 0;
   struct proc *target=group_live_task_locked(g);
@@ -1897,13 +1897,66 @@ kill_task_group_locked(struct task_group *g,int sig,int sender,int *kick)
   }
   int resumed=sig==LINUX_SIGCONT?group_continue_locked(g):0;
   acquire(&target->lock);
-  int result=linux_signal_group_queue_locked(target,sig,sender,0,0);
+  int result=linux_signal_group_post_locked(target,sig,info);
   release(&target->lock);
   proc_group_wake_locked(g);
   if(resumed)linux_signal_notify_parent(target,LINUX_CLD_CONTINUED,LINUX_SIGCONT);
   *kick=1;
   return result;
 }
+
+int
+proc_signal_pidfd(struct task_group *g, int sig, const struct linux_signal_info *info)
+{
+  if (sig < 0 || sig > LINUX_NSIG) return -22;
+  if (sig >= 32 && sig < LINUX_RT_SIGNAL_MIN) return -95;
+  int kick = 0, result = -3;
+  acquire(&wait_lock);
+  // The OFD pins the group, but after reap its anchor slot can be empty or
+  // have another task. A visible zombie still accepts a signal-number probe.
+  struct proc *anchor = g->anchor;
+  if (anchor) {
+    acquire(&anchor->lock);
+    int present = anchor->state != UNUSED && anchor->state != USED &&
+                  anchor->group == g && anchor->task_cookie == g->anchor_cookie;
+    release(&anchor->lock);
+    if (present) result = post_task_group_locked(g, sig, info, &kick);
+  }
+  release(&wait_lock);
+  if (kick) proc_group_kick();
+  return result;
+}
+
+static int
+kill_task_group_locked(struct task_group *g,int sig,int sender,int *kick)
+{
+  const struct linux_signal_info info = {.sender = sender};
+  return post_task_group_locked(g, sig, &info, kick);
+}
+
+int
+proc_signal_queue_info(int tid, int sig, const struct linux_signal_info *info)
+{
+  if (tid <= 0)
+    return -3;
+  struct task_group *target = 0;
+  acquire(&wait_lock);
+  for (struct proc *p = proc; p < proc + NPROC; p++) {
+    acquire(&p->lock);
+    if (p->pid == tid && p->state != UNUSED && p->state != USED)
+      target = p->group;
+    release(&p->lock);
+    if (target) break;
+  }
+  int kick = 0;
+  int result = -3;
+  if (target)
+    result = sig < 0 || sig > LINUX_NSIG ? -22 : post_task_group_locked(target, sig, info, &kick);
+  release(&wait_lock);
+  if (kick) proc_group_kick();
+  return result;
+}
+
 int
 linux_kill(int pid,int sig)
 {

@@ -71,6 +71,17 @@ _Static_assert(NUM && !(NUM&(NUM-1)), "virtqueue size must be a power of two");
 _Static_assert(NUM*sizeof(struct virtq_desc)+sizeof(struct virtq_avail)<=PGSIZE &&
                sizeof(struct virtq_used)<=PGSIZE, "virtqueue exceeds two pages");
 
+// At boot or after an acknowledged device reset, no old DMA can use the ring.
+static int
+ro_setup_queue(void)
+{
+  memset(ro_queue, 0, sizeof(ro_queue));
+  ro.used_idx = 0;
+  ro.avail->flags = RO_AVAIL_NO_INTERRUPT;
+  return vt_queue(&ro.transport, kva_to_pa((uint64)ro.desc),
+                  kva_to_pa((uint64)ro.avail), kva_to_pa((uint64)ro.used), NUM);
+}
+
 void
 virtio_ro_init(void)
 {
@@ -82,15 +93,12 @@ virtio_ro_init(void)
   while (ro_cache_sets < RO_CACHE_SETS &&
          2 * ro_cache_sets * RO_CACHE_WAYS * 128 <= memory.managed_pages)
     ro_cache_sets *= 2;
-  memset(ro_queue,0,sizeof(ro_queue));
   ro.desc=(void *)ro_queue;
   ro.avail=(void *)(ro_queue+NUM*sizeof(struct virtq_desc));
   ro.used=(void *)(ro_queue+PGSIZE);
   ro.bounce=kalloc();
   if(!ro.bounce)goto fail;
-  ro.avail->flags=RO_AVAIL_NO_INTERRUPT;
-  if(vt_queue(&ro.transport,kva_to_pa((uint64)ro.desc),
-     kva_to_pa((uint64)ro.avail),kva_to_pa((uint64)ro.used),NUM))goto fail;
+  if(ro_setup_queue())goto fail;
   ro.capacity=ro.transport.capacity;vt_ready(&ro.transport);
   if(irq_register(ro.transport.irq,ro_irq,0))goto fail;
   __atomic_store_n(&ro.ready,1,__ATOMIC_RELEASE);
@@ -121,9 +129,18 @@ virtio_ro_capacity(void)
   return virtio_ro_available() ? ro.capacity : 0;
 }
 
+static void
+ro_disable(void)
+{
+  ro_cache_invalidate();
+  __atomic_store_n(&ro.ready, 0, __ATOMIC_RELEASE);
+  vt_reset(&ro.transport);
+  io_fence();
+}
+
 // Caller holds ro.lock; the transfer is sector-aligned and fits the bounce page.
 static int
-read_sectors(uint64 sector, uint length)
+ro_submit(uint64 sector, uint length)
 {
   ro.request.type = VIRTIO_BLK_T_IN;
   ro.request.reserved = 0;
@@ -154,7 +171,7 @@ read_sectors(uint64 sector, uint length)
   uint32 id = ~0U, len = 0;
   unsigned char status = 0xff;
   const char *failure = "timeout";
-  int keep_queue = 0;
+  int keep_queue = 0, timed_out = 0;
   while ((used = ro.used->idx) == ro.used_idx) {
     uint64 elapsed = r_time() - start;
     if (elapsed >= hz * 2) {
@@ -163,6 +180,7 @@ read_sectors(uint64 sector, uint length)
       used = ro.used->idx;
       if (used == ro.used_idx) {
         status = ro.status;
+        timed_out = 1;
         goto fail;
       }
       break;
@@ -206,11 +224,35 @@ fail:
     ro.used_idx = used;
     return -1;
   }
-  ro_cache_invalidate();
-  __atomic_store_n(&ro.ready, 0, __ATOMIC_RELEASE);
-  vt_reset(&ro.transport);
-  io_fence();
+  if (timed_out) return -110;
+  ro_disable();
   return -1;
+}
+
+static int
+read_sectors(uint64 sector, uint length)
+{
+  int rc = ro_submit(sector, length);
+  if (rc != -110) return rc;
+
+  // The serialized request is read-only and the failed bounce buffer has not
+  // been published. Reuse the ring only after confirming the device reset.
+  rc = vt_restart_readonly(&ro.transport);
+  if (!rc && ro.transport.capacity != ro.capacity) rc = -5;
+  if (!rc) rc = ro_setup_queue();
+  if (rc) {
+    printk("virtio-ro: restart failed sector=%lu rc=%d\n", sector, rc);
+    ro_disable();
+    return -1;
+  }
+  vt_ready(&ro.transport);
+  rc = ro_submit(sector, length);
+  if (!rc) printk("virtio-ro: read recovered sector=%lu bytes=%u\n", sector, length);
+  if (rc == -110) {
+    ro_disable();
+    return -1;
+  }
+  return rc;
 }
 
 // Returns 0 with a complete valid block, 1 to fall back when no cache page

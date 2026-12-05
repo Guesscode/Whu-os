@@ -8,7 +8,7 @@
     },
     {
       "path": "src/ext4.c",
-      "reason": "WHU full-precision timestamps and raw inode access through an open file identity; balance writeback depth after failed symlink data allocation or write; Use bounded inode writeback on successful writes from the opt-in entry; Allow ordinary extending writes to zero the final sector suffix; Preallocate regular-file extents and release reservations beyond EOF on truncate; Write sparse extents and clear the prior EOF tail before extending; Return complete attribute list lengths and release the volume after failed lookup"
+      "reason": "WHU full-precision timestamps and raw inode access through an open file identity; balance writeback depth after failed symlink data allocation or write; Use bounded inode writeback on successful writes from the opt-in entry; Allow ordinary extending writes to zero the final sector suffix; Preallocate regular-file extents and release reservations beyond EOF on truncate; Write sparse extents and clear the prior EOF tail before extending; Return complete attribute list lengths and release the volume after failed lookup; Use C11-compatible control flow for inode release"
     },
     {
       "path": "include/ext4_inode.h",
@@ -87,7 +87,7 @@
     "include/misc/queue.h": "cc8e16d9224059f90a21d099f583846e46ec8064768dfe0d6bf1816046bd6f89",
     "include/misc/tree.h": "624a1078f719dacbc82f0271a2b3d0b571a947e3b75f9ad0eac15dd262fd36d4",
     "src/CMakeLists.txt": "0193db18370fa5f98fe68c754a229ffd1b84540c94ac33cfda7419d443b55e44",
-    "src/ext4.c": "a0599517761f8bda2b2d5a63849670a35727c5ab2789109027a0265d94525752",
+    "src/ext4.c": "d2d4aa408e8bae77dfc8fea409058bd8c03bdcde301fe319566b0272a23aa9f6",
     "src/ext4_balloc.c": "d588d8222b3ef94203ad5654023a88fca12c94576ad08082195d27c02248d425",
     "src/ext4_bcache.c": "7a0e64cb5867a7be42d08503ccd92843bdabbe8c4b956d2e3b0196d0eecbbeed",
     "src/ext4_bitmap.c": "917c51fb9144a3a9af10922687ea47b771c362d00b19b150def0753e1d250c6a",

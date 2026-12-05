@@ -4,6 +4,15 @@
 #include "kernel/syscall.h"
 
 typedef unsigned long word;
+
+void *memset(void *destination, int byte, word size)
+{
+  volatile unsigned char *out = destination;
+  while (size--)
+    *out++ = byte;
+  return destination;
+}
+
 #define BIT(n) (1UL << ((n)-1))
 #define USR1 10
 #define USR2 12
@@ -22,7 +31,11 @@ struct action32 { word handler, flags, restorer, mask; };
 struct timespec64 { long sec, nsec; };
 struct user_info {
   int signo, error, code, padding;
-  int pid, uid, status, padding2;
+  int pid, uid;
+  union {
+    struct { int status, padding2; };
+    word value;
+  };
   word utime, stime;
   unsigned char reserved[80];
 };
@@ -356,15 +369,26 @@ static void error_tests(void)
 {
   mode=BASIC;count=0;install(USR1,(word)handler,0,0);
   CHECK(send(pid(),0)==0 && count==0 && send(0x7fffffff,0)==-3);
-  CHECK(send(0x7fffffff,USR1)==-3 && send(0,USR1)==-38 && send(-1,USR1)==-38);
+  CHECK(send(0x7fffffff,USR1)==-3 && send(-0x7fffffff,USR1)==-3 && send(-1,0)==-38);
+  long group_child = fork_child();
+  if (!group_child) {
+    CHECK(call(LINUX_SYS_setpgid,0,0,0,0,0,0)==0);
+    CHECK(send(0,USR1)==0 && count==1 && last_signal==USR1);
+    quit(0);
+  }
+  wait_ok(group_child);
   CHECK(send(1,0)==0 && send(1,9)==-1 && send(1,19)==-1);
   CHECK(send(pid(),65)==-22 && send(pid(),-1)==-22);
   struct action24 a={(word)handler,0,0},old;
   CHECK(action(0,&a,0)==-22 && action(65,&a,0)==-22);
   CHECK(action(9,&a,0)==-22 && action(19,&a,0)==-22);
   for(int sig=32;sig<=64;sig++) {
-    CHECK(send(pid(),sig)==-95); // Process-directed realtime still unsupported.
-    CHECK(action(sig,&a,0)==(sig<=33?0:-95));
+    CHECK(action(sig,&a,0)==0);
+    int before=count;
+    if(sig<LINUX_RT_SIGNAL_MIN)
+      CHECK(send(pid(),sig)==-95 && count==before); // Reserved libc signals.
+    else
+      CHECK(send(pid(),sig)==0 && count==before+1 && last_signal==sig);
   }
   for(int sig=32;sig<=33;sig++) {
     word blocked=BIT(sig),pending=0;int before=count;
@@ -377,7 +401,8 @@ static void error_tests(void)
   }
   CHECK(call(134,USR1,~0UL,0,8,0,0)==-14);
   CHECK(call(134,USR1,(word)&a,0,16,0,0)==-22);
-  a.flags=0x20000000;CHECK(action(USR1,&a,0)==-22);
+  a.flags=LINUX_SA_INTERRUPT;
+  CHECK(action(USR1,&a,0)==0 && action(USR1,0,&old)==0 && old.flags==0);
   a.flags=0;a.handler=1;CHECK(call(134,USR1,(word)&a,~0UL,8,0,0)==-14);
   CHECK(action(USR1,0,&old)==0 && old.handler==(word)handler);
   CHECK(call(135,0,~0UL,0,8,0,0)==-14);
@@ -400,6 +425,57 @@ static void error_tests(void)
     CHECK((wait_status(child,0)&127)==11);
   }
   mode=BASIC;
+}
+
+static long
+take_realtime(word mask, struct user_info *info)
+{
+  struct timespec64 immediate = {0,0};
+  return call(137,(word)&mask,(word)info,(word)&immediate,8,0,0);
+}
+
+static long
+send_queued(long target, int sig, struct user_info *info)
+{
+  return call(138, target, sig, (word)info, 0, 0, 0);
+}
+
+static void
+queued_payload_tests(void)
+{
+  const int sig = 48;
+  const long self = pid();
+  const word mask = BIT(sig) | BIT(USR1);
+  const word saved = mask_get();
+  struct user_info wire = {.code = -1, .pid = self, .uid = 57, .error = 9, .value = 777};
+  struct user_info seen;
+  mask_set(saved | mask);
+  CHECK(send_queued(0x7fffffff, 65, 0) == -14);
+  CHECK(send_queued(0x7fffffff, 65, &wire) == -3);
+  CHECK(send_queued(self, 65, &wire) == -22);
+  CHECK(send_queued(-self, sig, &wire) == -3);
+  CHECK(send_queued(self, 0, &wire) == 0 && !(pending() & mask));
+  wire.code = 0;
+  CHECK(send_queued(0x7fffffff, sig, &wire) == -1);
+  wire.code = LINUX_SI_TKILL;
+  CHECK(send_queued(0x7fffffff, sig, &wire) == -1);
+  CHECK(send_queued(self, sig, &wire) == 0);
+  CHECK(take_realtime(BIT(sig), &seen) == sig && seen.code == LINUX_SI_TKILL && seen.value == 777);
+  wire.code = -1;
+  CHECK(send_queued(self, sig, &wire) == 0);
+  wire.value = 0x1234567890abcdefUL;
+  CHECK(send_queued(self, sig, &wire) == 0);
+  CHECK(take_realtime(BIT(sig), &seen) == sig && seen.signo == sig && seen.code == -1 &&
+        seen.pid == self && seen.uid == 57 && seen.error == 9 && seen.value == 777);
+  CHECK(take_realtime(BIT(sig), &seen) == sig && seen.value == wire.value);
+  CHECK(take_realtime(mask, &seen) == -11);
+  CHECK(send_queued(self, USR1, &wire) == 0);
+  wire.value = 91;
+  CHECK(send_queued(self, USR1, &wire) == 0);
+  CHECK(take_realtime(BIT(USR1), &seen) == USR1 && seen.value == 0x1234567890abcdefUL);
+  CHECK(take_realtime(mask, &seen) == -11);
+  mask_set(saved);
+  print("linux_signaltest: SI_QUEUE payload, ordering and errors PASS\n");
 }
 
 static void blocking_tests(void)
@@ -602,7 +678,7 @@ void __attribute__((noreturn)) signal_entry(word *stack)
           old.a.mask==0 && old.guard==CANARY);quit(0);
   }
   CHECK(argc==1);basic_tests();inheritance_tests(argv[0]);child_tests();
-  error_tests();blocking_tests();
+  error_tests();queued_payload_tests();blocking_tests();
   print("linux_signaltest: PASS action mask context fork exec wait errors blocking\n");
   quit(0);
 }

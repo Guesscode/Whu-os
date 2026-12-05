@@ -20,6 +20,7 @@ struct virtio_transport {
 #define VT_TEST_DISK 1
 #endif
 int vt_open(struct virtio_transport *,uint,int);
+int vt_restart_readonly(struct virtio_transport *);
 int vt_queue(struct virtio_transport *,uint64,uint64,uint64,uint16);
 void vt_ready(struct virtio_transport *);
 void vt_notify(struct virtio_transport *);

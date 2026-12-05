@@ -132,6 +132,7 @@ fileinit(void)
   linux_sem_init();
   linux_socket_init();
   linux_timerfd_init();
+  linux_epoll_init();
   for (int i = 0; i < NFILE; i++)
     initsleeplock(&ftable.file[i].ext4_lock, "file offset");
 }
@@ -228,7 +229,7 @@ fileclose(struct file *f)
   if (ff.type == FD_EPOLL) linux_epoll_close(ff.epoll);
   if (ff.type == FD_TIMERFD) linux_timerfd_close(ff.timerfd);
   if (ff.type == FD_EVENTFD) linux_eventfd_close(ff.eventfd);
-  if (ff.type == FD_PIDFD) linux_pidfd_close(ff.pidfd_group);
+  if (ff.pidfd_group) linux_pidfd_close(ff.pidfd_group);
   if (ff.type == FD_FAT) linux_mount_put(ff.mount);
   if (ff.type == FD_PROC) linux_proc_close(&ff);
   if (ff.type == FD_PIPE) {

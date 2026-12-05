@@ -3,6 +3,9 @@
 #include "arch.h"
 #include "memlayout.h"
 #include "spinlock.h"
+#include "sleeplock.h"
+#include "fs.h"
+#include "file.h"
 #include "proc.h"
 #include "defs.h"
 #include "linux_signal.h"
@@ -112,10 +115,22 @@ struct signal_info {
       int pid, uid, status, padding;
       uint64 utime, stime;
     } child;
+    struct {
+      int pid;
+      uint uid;
+      uint64 value;
+    } queued;
     uint64 address;
     char padding[112];
   } data;
 };
+
+// Linux's LP64 kernel copies this prefix for siginfo layouts it recognizes.
+#define SIGNAL_INFO_PREFIX 48
+_Static_assert(__builtin_offsetof(struct signal_info, data.child.stime) + sizeof(uint64)
+               == SIGNAL_INFO_PREFIX, "Linux siginfo input prefix");
+_Static_assert(__builtin_offsetof(struct signal_info, data.queued.value) == 24,
+               "Linux queued siginfo value");
 
 #if defined(__riscv)
 struct signal_fp {
@@ -459,7 +474,7 @@ linux_signal_queue_locked(struct proc *p, int sig, int sender, int code, int sta
 }
 
 int
-linux_signal_group_queue_locked(struct proc *p, int sig, int sender, int code, int status)
+linux_signal_group_post_locked(struct proc *p, int sig, const struct linux_signal_info *info)
 {
   int error=linux_signal_can_queue_locked(p,sig);
   if(error || p->state==ZOMBIE)return error;
@@ -468,12 +483,18 @@ linux_signal_group_queue_locked(struct proc *p, int sig, int sender, int code, i
   // A blocked ignored signal still has a real sigpending/sigtimedwait consumer.
   if (!(p->signals.blocked & bit) && ignored(&p->signals, sig)) return 0;
   acquire(&p->group->sig_lock);
-  struct linux_signal_info info = {.sender = sender, .code = code, .status = status};
-  error = post_signal(&p->group->pending, p->group->info, &p->group->rt_pending, sig, info);
+  error = post_signal(&p->group->pending, p->group->info, &p->group->rt_pending, sig, *info);
   release(&p->group->sig_lock);
   if (error) return error;
   wake_signal_locked(p);
   return 0;
+}
+
+int
+linux_signal_group_queue_locked(struct proc *p, int sig, int sender, int code, int status)
+{
+  const struct linux_signal_info info = {.sender = sender, .code = code, .status = status};
+  return linux_signal_group_post_locked(p, sig, &info);
 }
 
 int
@@ -749,11 +770,17 @@ static void
 save_info(struct signal_info *info, int sig, struct linux_signal_info *pending)
 {
   info->signo = sig;
+  info->error = pending->error;
   info->code = pending->code;
-  if (pending->code > 0 && (sig == 4 || sig == 5 || sig == 7 || sig == 8 || sig == 11))
+  if (pending->code < 0) {
+    info->data.queued.pid = pending->sender;
+    info->data.queued.uid = pending->uid;
+    info->data.queued.value = pending->value;
+  } else if (pending->code > 0 && (sig == 4 || sig == 5 || sig == 7 || sig == 8 || sig == 11))
     info->data.address = pending->address;
   else {
     info->data.child.pid = pending->sender;
+    info->data.child.uid = pending->uid;
     if (sig == LINUX_SIGCHLD && pending->code > 0) {
       info->data.child.status = pending->status;
       info->data.child.utime = pending->utime;
@@ -1302,6 +1329,69 @@ sys_linux_rt_sigsuspend(void)
   linux_signal_mask_end(p, 1);
   wait->mask_installed=0;
   return -LINUX_ERESTARTNOHAND;
+}
+
+static int
+decode_queued_signal(const struct signal_info *wire, int self,
+                     struct linux_signal_info *info)
+{
+  if ((wire->code >= 0 || wire->code == LINUX_SI_TKILL) && !self) return -1;
+  // Queue and sender layouts are supported here. Timer, poll, and positive
+  // kernel codes have different payloads.
+  if (wire->code > 0 || wire->code == -2 || wire->code == -5 ||
+      (wire->code < -7 && wire->code != -60)) return -95;
+  *info = (struct linux_signal_info){
+    .sender = wire->data.queued.pid,
+    .code = wire->code,
+    .error = wire->error,
+    .uid = wire->data.queued.uid,
+    .value = wire->data.queued.value,
+  };
+  return 0;
+}
+
+uint64
+sys_linux_rt_sigqueueinfo(void)
+{
+  int tid, sig;
+  uint64 address;
+  argint(0, &tid);
+  argint(1, &sig);
+  argaddr(2, &address);
+  struct proc *p = myproc();
+  struct signal_info wire;
+  if (read_user(p, &wire, address, SIGNAL_INFO_PREFIX) < 0) return -14;
+  struct linux_signal_info info;
+  int result = decode_queued_signal(&wire, tid == proc_tid(p), &info);
+  return result ? result : proc_signal_queue_info(tid, sig, &info);
+}
+
+uint64
+sys_linux_pidfd_send_signal(void)
+{
+  int fd, sig, flags;
+  uint64 address;
+  argint(0, &fd);
+  argint(1, &sig);
+  argaddr(2, &address);
+  argint(3, &flags);
+  if (flags) return -22;
+
+  struct proc *p = myproc();
+  struct file *file = proc_fdget(p, fd);
+  if (!file) return -9;
+  struct task_group *target = file->pidfd_group;
+  int result = target ? 0 : -9;
+  struct linux_signal_info info = { .sender = proc_tgid(p) };
+  if (target && address) {
+    struct signal_info wire;
+    if (read_user(p, &wire, address, SIGNAL_INFO_PREFIX) < 0) result = -14;
+    else if (sig != wire.signo) result = -22;
+    else result = decode_queued_signal(&wire, proc_tid(p) == target->tgid, &info);
+  }
+  if (!result) result = proc_signal_pidfd(target, sig, &info);
+  fileclose(file);
+  return result;
 }
 
 uint64

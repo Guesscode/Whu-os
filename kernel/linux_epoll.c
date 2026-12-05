@@ -15,7 +15,8 @@
 #include "linux_signal.h"
 #include "linux_epoll.h"
 
-enum { EP_CTL_ADD = 1, EP_CTL_DEL = 2, EP_CTL_MOD = 3, EP_WATCH_LIMIT = 64 };
+enum { EP_CTL_ADD = 1, EP_CTL_DEL = 2, EP_CTL_MOD = 3, EP_WATCH_LIMIT = 64,
+       EP_NEST_LIMIT = 5, EP_CYCLE = EP_NEST_LIMIT * 2 + 1 };
 #define EP_EDGE (1U << 31)
 #define EP_ONESHOT (1U << 30)
 #define EP_EXCLUSIVE (1U << 28)
@@ -32,6 +33,7 @@ _Static_assert(sizeof(struct epoll_event) == 16 &&
 
 struct epoll_watch {
   struct file *file;
+  struct linux_epoll *nested;
   uint64 generation, data, delivered;
   int fd;
   uint mask;
@@ -39,23 +41,74 @@ struct epoll_watch {
 };
 
 struct linux_epoll {
-  struct spinlock lock;
-  uint cursor;
+  struct linux_epoll *next;
+  uint64 walk;
+  uint cursor, result;
   struct epoll_watch watches[EP_WATCH_LIMIT];
 };
 
 _Static_assert(sizeof(struct linux_epoll) <= PGSIZE, "epoll fits in one page");
 
+// This lock protects registrations and the lifetime of child links. Polling
+// walks at most five nested epolls, with one scan per object per snapshot.
+static struct spinlock graph_lock;
+static struct linux_epoll *graph;
+static uint64 graph_walk;
+
 struct epoll_time {
   long sec, nsec;
 };
+
+void
+linux_epoll_init(void)
+{
+  initlock(&graph_lock, "epoll graph");
+}
 
 static int
 can_watch(const struct file *target)
 {
   return target->type == FD_PIPE || target->type == FD_SOCKET ||
          target->type == FD_TIMERFD || target->type == FD_EVENTFD ||
-         target->type == FD_PIDFD;
+         target->type == FD_PIDFD || target->type == FD_EPOLL;
+}
+
+static uint
+graph_height_locked(struct linux_epoll *ep, uint64 walk)
+{
+  if (ep->walk == walk) return ep->result ? ep->result : EP_CYCLE;
+  ep->walk = walk;
+  ep->result = 0;
+  uint height = 1;
+  for (uint i = 0; i < EP_WATCH_LIMIT; i++) {
+    struct epoll_watch *watch = &ep->watches[i];
+    if (!watch->file || !watch->nested) continue;
+    if (file_generation(watch->file) != watch->generation) {
+      watch->file = 0;
+      continue;
+    }
+    uint child = graph_height_locked(watch->nested, walk);
+    if (child == EP_CYCLE) {
+      height = EP_CYCLE;
+      break;
+    }
+    if (height <= child) height = child + 1;
+  }
+  ep->result = height;
+  return height;
+}
+
+static int
+validate_graph_locked(void)
+{
+  uint64 walk = ++graph_walk;
+  int error = 0;
+  for (struct linux_epoll *ep = graph; ep; ep = ep->next) {
+    uint height = graph_height_locked(ep, walk);
+    if (height == EP_CYCLE) return -40;
+    if (height > EP_NEST_LIMIT) error = -22;
+  }
+  return error;
 }
 
 static int
@@ -66,7 +119,7 @@ update_watch(struct linux_epoll *ep, struct file *target, int fd, int op,
       ((event->events & EP_EXCLUSIVE) || ((event->events & EP_EDGE) && target->type != FD_PIPE)))
     return -95;
 
-  acquire(&ep->lock);
+  acquire(&graph_lock);
   struct epoll_watch *match = 0, *hole = 0;
   for (int i = 0; i < EP_WATCH_LIMIT; i++) {
     struct epoll_watch *watch = &ep->watches[i];
@@ -88,19 +141,35 @@ update_watch(struct linux_epoll *ep, struct file *target, int fd, int op,
     else {
       *match = (struct epoll_watch){
         .file = target, .fd = fd, .generation = target->generation,
+        .nested = target->type == FD_EPOLL ? target->epoll : 0,
         .mask = event->events, .data = event->data, .enabled = 1,
         .delivered = ~0UL,
       };
+      if (op == EP_CTL_ADD && match->nested) {
+        error = validate_graph_locked();
+        if (error) match->file = 0;
+      }
     }
   }
-  release(&ep->lock);
+  release(&graph_lock);
   return error;
 }
 
+static uint poll_locked(struct linux_epoll *, uint64);
+
 static uint
-watch_ready(struct epoll_watch *watch, uint64 *sequence)
+watch_ready(struct epoll_watch *watch, uint64 *sequence, uint64 walk)
 {
   if (!watch->file || !watch->enabled) return 0;
+  if (watch->nested) {
+    if (file_generation(watch->file) != watch->generation) {
+      watch->file = 0;
+      return 0;
+    }
+    // The graph lock keeps a closing child alive without taking an extra
+    // file reference whose final release would reenter the same lock.
+    return poll_locked(watch->nested, walk) & watch->mask;
+  }
   struct file *target = filedup_live(watch->file, watch->generation);
   if (!target) {
     watch->file = 0;
@@ -110,32 +179,52 @@ watch_ready(struct epoll_watch *watch, uint64 *sequence)
   if (watch->mask & EP_EDGE)
     ready = pipepoll_sequence(target->pipe, target->readable, target->writable, sequence);
   else ready = filepoll(target);
-  // Registration accepts only backends whose final put cannot do file I/O
-  // or acquire the epoll lock.
+  // Other registered backends can do their final put under the graph lock.
   fileclose(target);
   ready &= watch->mask | LINUX_POLLERR | LINUX_POLLHUP;
   return (watch->mask & EP_EDGE) && watch->delivered == *sequence ? 0 : ready;
 }
 
-int
-linux_epoll_poll(struct linux_epoll *ep)
+static uint
+poll_locked(struct linux_epoll *ep, uint64 walk)
 {
-  int events = 0;
-  acquire(&ep->lock);
+  if (ep->walk == walk) return ep->result;
+  ep->walk = walk;
+  ep->result = 0;
   for (uint i = 0; i < EP_WATCH_LIMIT; i++) {
     uint64 sequence = 0;
-    if (watch_ready(&ep->watches[i], &sequence)) {
-      events = LINUX_POLLIN | LINUX_POLLRDNORM;
+    if (watch_ready(&ep->watches[i], &sequence, walk)) {
+      ep->result = LINUX_POLLIN | LINUX_POLLRDNORM;
       break;
     }
   }
-  release(&ep->lock);
+  return ep->result;
+}
+
+int
+linux_epoll_poll(struct linux_epoll *ep)
+{
+  acquire(&graph_lock);
+  int events = poll_locked(ep, ++graph_walk);
+  release(&graph_lock);
   return events;
 }
 
 void
 linux_epoll_close(struct linux_epoll *ep)
 {
+  acquire(&graph_lock);
+  struct linux_epoll **link = &graph;
+  while (*link && *link != ep) link = &(*link)->next;
+  if (!*link) panic("epoll graph close");
+  *link = ep->next;
+  for (struct linux_epoll *other = graph; other; other = other->next)
+    for (uint i = 0; i < EP_WATCH_LIMIT; i++)
+      if (other->watches[i].nested == ep) {
+        other->watches[i].nested = 0;
+        other->watches[i].file = 0;
+      }
+  release(&graph_lock);
   kfree((char *)ep);
 }
 
@@ -143,13 +232,14 @@ static int
 deliver_events(struct proc *p, struct linux_epoll *ep, uint64 address, int maxevents)
 {
   int done = 0;
-  acquire(&ep->lock);
+  acquire(&graph_lock);
+  uint64 walk = ++graph_walk;
   uint first = ep->cursor;
   for (uint i = 0; i < EP_WATCH_LIMIT && done < maxevents; i++) {
     uint index = (first + i) % EP_WATCH_LIMIT;
     struct epoll_watch *watch = &ep->watches[index];
     uint64 sequence = 0;
-    uint ready = watch_ready(watch, &sequence);
+    uint ready = watch_ready(watch, &sequence, walk);
     if (!ready) continue;
     struct epoll_event event = {.events = ready, .data = watch->data};
     if (copyout(p->mm->root, p->mm->sz, address + (uint64)done * sizeof(event),
@@ -162,7 +252,7 @@ deliver_events(struct proc *p, struct linux_epoll *ep, uint64 address, int maxev
     ep->cursor = (index + 1) % EP_WATCH_LIMIT;
     done++;
   }
-  release(&ep->lock);
+  release(&graph_lock);
   return done;
 }
 
@@ -176,7 +266,6 @@ sys_linux_epoll_create1(void)
   struct linux_epoll *ep = (void *)kalloc();
   if (!ep) return -12;
   memset(ep, 0, sizeof(*ep));
-  initlock(&ep->lock, "epoll");
   struct file *file = filealloc();
   if (!file) {
     kfree((char *)ep);
@@ -186,6 +275,10 @@ sys_linux_epoll_create1(void)
   file->readable = file->writable = 1;
   file->epoll = ep;
   file->status_flags = O_RDWR;
+  acquire(&graph_lock);
+  ep->next = graph;
+  graph = ep;
+  release(&graph_lock);
   int fd = fdalloc_from(file, 0, !!(flags & LINUX_O_CLOEXEC));
   if (fd >= 0) return fd;
   fileclose(file);
@@ -213,7 +306,6 @@ sys_linux_epoll_ctl(void)
   int result;
   if (!ep || !target) result = -9;
   else if (ep->type != FD_EPOLL || ep == target) result = -22;
-  else if (target->type == FD_EPOLL) result = -95;
   else if (!can_watch(target)) result = -1;
   else if (op != EP_CTL_ADD && op != EP_CTL_DEL && op != EP_CTL_MOD) result = -22;
   else result = update_watch(ep->epoll, target, fd, op, &event);

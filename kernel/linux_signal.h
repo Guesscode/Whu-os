@@ -31,6 +31,7 @@
 #define LINUX_CLD_STOPPED 5
 #define LINUX_CLD_CONTINUED 6
 #define LINUX_SI_KERNEL 128
+#define LINUX_SI_TKILL (-6)
 #define LINUX_ERESTARTSYS 512
 #define LINUX_EQUIESCE 513 // Internal safe-point retry; never a user errno.
 #define LINUX_ERESTARTNOHAND 514
@@ -41,8 +42,12 @@ struct linux_sigaction {
 };
 
 struct linux_signal_info {
-  int sender, code, status;
-  uint64 address, utime, stime;
+  int sender, code, status, error;
+  uint uid;
+  union {
+    uint64 address, value;
+  };
+  uint64 utime, stime;
 };
 
 struct linux_sigstack {
@@ -91,6 +96,7 @@ int linux_signal_can_queue_locked(struct proc *, int);
 // wait_lock and representative p.lock held. Pending belongs to the group;
 // caller wakes all members after enqueue so any eligible task can consume it.
 int linux_signal_group_queue_locked(struct proc *, int, int, int, int);
+int linux_signal_group_post_locked(struct proc *, int, const struct linux_signal_info *);
 void linux_signal_discard_realtime(struct linux_rt_pending **, uint64);
 // 调用者持 wait_lock；返回是否应自动回收，实际回收由 proc 生命周期负责。
 int linux_signal_notify_parent(struct proc *, int, int);
@@ -115,6 +121,8 @@ uint64 sys_linux_rt_sigprocmask(void);
 uint64 sys_linux_rt_sigpending(void);
 uint64 sys_linux_rt_sigsuspend(void);
 uint64 sys_linux_rt_sigtimedwait(void);
+uint64 sys_linux_rt_sigqueueinfo(void);
+uint64 sys_linux_pidfd_send_signal(void);
 uint64 sys_linux_rt_sigreturn(void);
 uint64 sys_linux_sigaltstack(void);
 uint64 sys_linux_kill(void);

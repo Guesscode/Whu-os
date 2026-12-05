@@ -1,6 +1,7 @@
 #include "kernel/arch.h"
 #include "kernel/defs.h"
 #include "kernel/virtio.h"
+#include "kernel/boot/boot.h"
 #include "kernel/platform/virtio_transport.h"
 
 struct common_cfg {
@@ -28,6 +29,31 @@ void vt_reset(struct virtio_transport *t)
     ((volatile struct common_cfg *)t->common)->status=0;
     io_fence();
   }
+}
+static int
+vt_negotiate(struct virtio_transport *t)
+{
+  volatile struct common_cfg *c=(void *)t->common;
+  c->status=3;
+  c->feature_select=0;uint32 low=c->feature;
+  c->feature_select=1;uint32 high=c->feature;
+  if(!(high&1) || (!t->readonly && (low&(1U<<VIRTIO_BLK_F_RO)))){vt_reset(t);return -30;}
+  uint32 accepted=low&((1U<<VIRTIO_BLK_F_RO)|(1U<<VIRTIO_BLK_F_FLUSH));
+  c->driver_select=0;c->driver_feature=accepted;
+  t->flush=!!(accepted&(1U<<VIRTIO_BLK_F_FLUSH));
+  c->driver_select=1;c->driver_feature=1;
+  c->config_msix=0xffff;c->status=3|8;io_fence();
+  if(!(c->status&8)){vt_reset(t);return -5;}
+  for(int tries=0;tries<8;tries++) {
+    uchar generation=c->generation;io_fence();
+    uint64 sectors=read32(t->device,0)|(uint64)read32(t->device,4)<<32;
+    io_fence();
+    if(generation==c->generation) {
+      if(!sectors || sectors>~0UL/512)break;
+      t->capacity=sectors*512;return 0;
+    }
+  }
+  vt_reset(t);return -5;
 }
 int vt_open(struct virtio_transport *t,uint index,int readonly)
 {
@@ -93,27 +119,23 @@ int vt_open(struct virtio_transport *t,uint index,int readonly)
     cap=next;
   }
   if(cap || !t->common || !t->notify || !t->isr || !t->device)return -5;
+  t->readonly=readonly;
+  vt_reset(t);
+  return vt_negotiate(t);
+}
+int
+vt_restart_readonly(struct virtio_transport *t)
+{
+  if (!t->readonly) return -22;
   volatile struct common_cfg *c=(void *)t->common;
-  vt_reset(t);c->status=3;
-  c->feature_select=0;uint32 low=c->feature;
-  c->feature_select=1;uint32 high=c->feature;
-  if(!(high&1) || (!readonly && (low&(1U<<VIRTIO_BLK_F_RO)))){vt_reset(t);return -30;}
-  uint32 accepted=low&((1U<<VIRTIO_BLK_F_RO)|(1U<<VIRTIO_BLK_F_FLUSH));
-  c->driver_select=0;c->driver_feature=accepted;
-  t->flush=!!(accepted&(1U<<VIRTIO_BLK_F_FLUSH));
-  c->driver_select=1;c->driver_feature=1;
-  c->config_msix=0xffff;c->status=3|8;io_fence();
-  if(!(c->status&8)){vt_reset(t);return -5;}
-  for(int tries=0;tries<8;tries++) {
-    uchar generation=c->generation;io_fence();
-    uint64 sectors=read32(t->device,0)|(uint64)read32(t->device,4)<<32;
-    io_fence();
-    if(generation==c->generation) {
-      if(!sectors || sectors>~0UL/512)break;
-      t->readonly=readonly;t->capacity=sectors*512;return 0;
-    }
+  vt_reset(t);
+  uint64 start = r_time(), timeout = 2 * clock_frequency();
+  while (c->status) {
+    if (r_time() - start >= timeout) return -110;
+    yield();
   }
-  vt_reset(t);return -5;
+  io_fence();
+  return vt_negotiate(t);
 }
 int vt_queue(struct virtio_transport *t,uint64 desc,uint64 avail,uint64 used,uint16 n)
 {

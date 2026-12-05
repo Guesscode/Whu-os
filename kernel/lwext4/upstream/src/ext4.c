@@ -1753,6 +1753,7 @@ int ext4_fdata_offset(ext4_file *file, uint64_t offset, bool data, uint64_t *res
 	struct ext4_sblock *sb = &mp->fs.sb;
 	struct ext4_inode_ref ref;
 	uint32_t block_size = ext4_sb_get_block_size(sb);
+	int put_error;
 	EXT4_MP_LOCK(mp);
 	int error = ext4_fs_get_inode_ref(&mp->fs, file->inode, &ref);
 	if (error != EOK)
@@ -1795,7 +1796,7 @@ int ext4_fdata_offset(ext4_file *file, uint64_t offset, bool data, uint64_t *res
 		}
 	}
 put:
-	int put_error = ext4_fs_put_inode_ref(&ref);
+	put_error = ext4_fs_put_inode_ref(&ref);
 	if (error == EOK)
 		error = put_error;
 unlock:
