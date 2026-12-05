@@ -41,8 +41,8 @@ static void errors(void)
  CHECK(detach(0)==-22 && detach(PAGE)==-22 && detach(PAGE+1)==-22);
  int id=get(PAGE);CHECK(id>0);
  CHECK(call(195,id,2,0,0,0,0)==-14);
- CHECK(call(196,id,PAGE,0,0,0,0)==-95);
- CHECK(attach(id,0x4000)==(word)-95);
+ CHECK(call(196,id,PAGE,0,0,0,0)==-22);
+ CHECK(attach(id,040000)==(word)-22);
  CHECK(rmid(id)==0 && rmid(id)==-22 && attach(id,0)==(word)-22);
  print("linux_shmtest: errors PASS\n");
 }

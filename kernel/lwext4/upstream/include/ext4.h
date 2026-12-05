@@ -526,6 +526,9 @@ int ext4_ctime_get(const char *path, uint32_t *ctime);
  * @return  Standard error code.*/
 int ext4_fsymlink(const char *target, const char *path);
 
+/* Create a new FIFO inode. The parent directory must already exist. */
+int ext4_fmkfifo(const char *path);
+
 /**@brief Create special file.
  * @param path     Path to new special file.
  * @param filetype Filetype of the new special file.

@@ -658,12 +658,13 @@ ltp_entry(word *stack)
   // paths encoded by their original links and executable headers.
   const char *busybox = musl ? "/musl/busybox" : "/glibc/busybox";
   static const char library[] = "/glibc/lib/libc.so.6";
-  enum { CAT_RESOURCE = 1, SHELL_RESOURCE, COPY_RESOURCE, APPLET_RESOURCE_COUNT };
+  enum { CAT_RESOURCE = 1, SHELL_RESOURCE, COPY_RESOURCE, ZCAT_RESOURCE, APPLET_RESOURCE_COUNT };
   static struct resource resources[] = {
     { .path = "/bin" },
     [CAT_RESOURCE] = { .path = "/bin/cat", .allow_existing_program = 1 },
     [SHELL_RESOURCE] = { .path = "/bin/sh" },
     [COPY_RESOURCE] = { .path = "/bin/cp" },
+    [ZCAT_RESOURCE] = { .path = "/bin/zcat", .allow_existing_program = 1 },
 #if defined(__loongarch__)
     { .path = "/usr" },
     { .path = "/usr/lib64" },
@@ -681,6 +682,7 @@ ltp_entry(word *stack)
   resources[CAT_RESOURCE].target = busybox;
   resources[SHELL_RESOURCE].target = busybox;
   resources[COPY_RESOURCE].target = busybox;
+  resources[ZCAT_RESOURCE].target = busybox;
   int resource_count = musl ? APPLET_RESOURCE_COUNT : sizeof(resources) / sizeof(resources[0]);
   if (prepare_resources(resources, resource_count)) {
     release_resources(resources, resource_count);

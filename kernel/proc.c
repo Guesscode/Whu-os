@@ -1025,7 +1025,7 @@ found:
   p->context.sp = p->kstack + KSTACK_PAGES * PGSIZE;
 
   // Publish the scan limit before this task can become runnable or arm a
-  // wait. Never shrink it, because a higher slot may still be live.
+  // wait. A sole hart may shrink the bound after freeing its highest slot.
   uint slot_end = (p - proc) + 1;
   uint limit = __atomic_load_n(&task_slot_limit, __ATOMIC_RELAXED);
   while (limit < slot_end &&
@@ -1076,6 +1076,19 @@ task_release_context(struct proc *p)
   p->mm = 0;
 }
 
+// p->lock already masks interrupts. Only a sole hart can inspect other
+// slots here without taking their locks, and no pending task publication
+// can race the trim. The caller has set the released slot to UNUSED.
+static void
+trim_task_slots(struct proc *p)
+{
+  if (boot_info.cpu_count != 1) return;
+  uint limit = __atomic_load_n(&task_slot_limit, __ATOMIC_RELAXED);
+  if ((uint)(p - proc) + 1 != limit) return;
+  while (limit && proc[limit - 1].state == UNUSED) limit--;
+  __atomic_store_n(&task_slot_limit, limit, __ATOMIC_RELEASE);
+}
+
 static void
 freeproc(struct proc *p)
 {
@@ -1100,6 +1113,7 @@ freeproc(struct proc *p)
   p->killed = 0;
   p->xstate = 0;
   p->state = UNUSED;
+  if (occupied) trim_task_slots(p);
   if(occupied && !__atomic_fetch_sub(&occupied_slots,1,__ATOMIC_RELEASE))
     panic("task slot underflow");
 }
@@ -1660,7 +1674,7 @@ wait_common(uint64 addr,int target,int pgid,int options,int linux_status,struct 
   // A negative group marker selects the caller's process group at entry.
   if (pgid == -1) pgid = parent->pgid;
   for(;;) {
-    int havekids=0;
+    int havekids=0, runnable_child=0;
     // Child links are installed under wait_lock after slot publication.
     // A child can become visible while this waiter sleeps.
     struct proc *end = proc + __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE);
@@ -1674,7 +1688,11 @@ wait_common(uint64 addr,int target,int pgid,int options,int linux_status,struct 
       havekids=1;
       int exited=g->zombie,stopped=(options & WAIT_STOPPED) && g->stop_pending;
       int continued=(options & WAIT_CONTINUED) && g->continued_pending;
-      if(!exited && !stopped && !continued) {release(&q->lock);continue;}
+      if(!exited && !stopped && !continued) {
+        if(q->state==RUNNABLE) runnable_child=1;
+        release(&q->lock);
+        continue;
+      }
       int id=g->tgid;
       int status=linux_status?(g->fatal_signum?g->fatal_signum:(g->exit_status&255)<<8):g->exit_status;
       if(!exited)status=stopped?(g->stop_signum<<8)|0x7f:0xffff;
@@ -1714,7 +1732,14 @@ wait_common(uint64 addr,int target,int pgid,int options,int linux_status,struct 
     if(!havekids || killed(p)) {
       release(&wait_lock);return linux_status?(!havekids?-10:-4):-1;
     }
-    if(options & WAIT_NOHANG) {release(&wait_lock);return 0;}
+    if(options & WAIT_NOHANG) {
+      release(&wait_lock);
+      // A busy poll on one CPU competes with the children it is observing.
+      // Let a runnable child use the scheduler without waiting for an event.
+      if (runnable_child && boot_info.cpu_count == 1 && proc_sched_policy(0) == SCHED_OTHER)
+        yield();
+      return 0;
+    }
     if(sleep_prepare_interruptible(parent)<0) {
       release(&wait_lock);return linux_status?-LINUX_ERESTARTSYS:-1;
     }
@@ -2044,11 +2069,11 @@ scheduler(void)
     for (uint slot = 0;;) {
       p=next_fifo_task();
       if (!p) {
-        if (slot == limit) {
+        if (slot >= limit) {
           if (limit == NPROC) break;
-          // A task that ran during this pass may have published higher slots.
+          // A task that ran during this pass can publish or release slots.
           limit = __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE);
-          if (slot == limit) break;
+          if (slot >= limit) break;
         }
         p=&proc[slot++];
       }

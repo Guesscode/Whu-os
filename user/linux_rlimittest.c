@@ -7,6 +7,7 @@ typedef unsigned long word;
 #define CAP (128UL * PAGE)
 #define DATA_RESOURCE 2
 #define STACK_RESOURCE 3
+#define CORE_RESOURCE 4
 #define CANARY 0x6b92a7134cdef580UL
 #define BIT(n) (1UL << ((n) - 1))
 
@@ -143,7 +144,7 @@ static void queries_and_errors(void)
     CHECK(g.before == CANARY && g.after == CANARY);
     CHECK(limit(0, resource, 0, 1) == -14);
   }
-  const word fixed_zero[] = {4, 8, 11, 12, 13};
+  const word fixed_zero[] = {8, 11, 12, 13};
   for (word i = 0; i < sizeof(fixed_zero) / sizeof(fixed_zero[0]); i++) {
     const word resource = fixed_zero[i];
     struct limit64 value = {0, 0};
@@ -235,6 +236,34 @@ static void pointer_errors(void)
   }
   CHECK(wait_status(child)==0);unchanged();
   unmap(pages, 2 * PAGE);
+}
+
+static void core_limit_tests(void)
+{
+  phase = "core-limit";
+  struct limit64 requested = {1, 1}, actual = {3, 4};
+  CHECK(limit(0, CORE_RESOURCE, (word)&requested, 1) == -14);
+  CHECK(limit(0, CORE_RESOURCE, (word)&requested, (word)&actual) == 0);
+  CHECK(actual.cur == 0 && actual.max == 0);
+
+  long child = fork_child();
+  if (!child) {
+    CHECK(limit(0, CORE_RESOURCE, 0, (word)&actual) == 0);
+    CHECK(actual.cur == 1 && actual.max == 1);
+    struct limit64 invalid = {2, 1};
+    CHECK(limit(0, CORE_RESOURCE, (word)&invalid, 0) == -22);
+    struct limit64 raised = {0, 2 * PAGE};
+    CHECK(limit(0, CORE_RESOURCE, (word)&raised, (word)&actual) == 0);
+    CHECK(actual.cur == 1 && actual.max == 1);
+    CHECK(limit(0, CORE_RESOURCE, 0, (word)&actual) == 0);
+    CHECK(actual.cur == 0 && actual.max == 2 * PAGE);
+    quit(0);
+  }
+  CHECK(wait_status(child) == 0);
+  struct limit64 reset = {0, 0};
+  CHECK(limit(0, CORE_RESOURCE, (word)&reset, (word)&actual) == 0);
+  CHECK(actual.cur == 1 && actual.max == 1);
+  print("linux_rlimittest: PASS core limit old value, errors and fork inheritance\n");
 }
 
 static void checked_fault(long child, word address, int write)
@@ -495,7 +524,7 @@ void __attribute__((noreturn)) rlimit_entry(word *initial)
   mask_set(blocked); CHECK(call(129, pid(), 10, 0, 0, 0, 0) == 0);
   CHECK(pending() == BIT(10));
   int retained[2]; pipe_new(retained); put_byte(retained[1]);
-  queries_and_errors(); group_limit_tests(); pointer_errors();
+  queries_and_errors(); group_limit_tests(); pointer_errors(); core_limit_tests();
   CHECK(mask_get() == blocked && pending() == BIT(10));
   fork_and_exec(); stack_bounds((word)initial); stack_setting_tests(); nofile_tests();
   CHECK(mask_get() == blocked && pending() == BIT(10) && marker == CANARY);

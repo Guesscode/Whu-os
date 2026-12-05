@@ -531,6 +531,10 @@ static bool ext4_xattr_is_block_valid(struct ext4_inode_ref *inode_ref,
 	 */
 	for (; !EXT4_XATTR_IS_LAST_ENTRY(entry);
 	     entry = EXT4_XATTR_NEXT(entry)) {
+		size_t remaining = (char *)end - (char *)entry;
+		if (remaining < sizeof(*entry) + sizeof(uint32_t))
+			return false;
+
 		if (!to_le32(entry->e_value_size) &&
 		    to_le16(entry->e_value_offs))
 			return false;
@@ -545,8 +549,8 @@ static bool ext4_xattr_is_block_valid(struct ext4_inode_ref *inode_ref,
 		 * also there should be an 4-byte zero entry at the
 		 * end.
 		 */
-		if ((char *)EXT4_XATTR_NEXT(entry) + sizeof(uint32_t) >
-		    (char *)end)
+		if (EXT4_XATTR_LEN(entry->e_name_len) + sizeof(uint32_t) >
+		    remaining)
 			return false;
 
 		if (to_le32(entry->e_value_size)) {
@@ -579,6 +583,12 @@ static bool ext4_xattr_is_ibody_valid(struct ext4_inode_ref *inode_ref)
 	struct ext4_xattr_ibody_header *iheader;
 	struct ext4_xattr_entry *entry;
 	size_t inode_size = ext4_get16(&fs->sb, inode_size);
+	size_t offset = EXT4_GOOD_OLD_INODE_SIZE +
+	    ext4_inode_get_extra_isize(&fs->sb, inode_ref->inode);
+
+	if (offset % EXT4_XATTR_PAD || offset > inode_size ||
+	    inode_size - offset < sizeof(*iheader) + sizeof(uint32_t))
+		return false;
 
 	iheader = EXT4_XATTR_IHDR(&fs->sb, inode_ref->inode);
 	entry = EXT4_XATTR_IFIRST(iheader);
@@ -598,6 +608,10 @@ static bool ext4_xattr_is_ibody_valid(struct ext4_inode_ref *inode_ref)
 	 */
 	for (; !EXT4_XATTR_IS_LAST_ENTRY(entry);
 	     entry = EXT4_XATTR_NEXT(entry)) {
+		size_t remaining = (char *)end - (char *)entry;
+		if (remaining < sizeof(*entry) + sizeof(uint32_t))
+			return false;
+
 		if (!to_le32(entry->e_value_size) &&
 		    to_le16(entry->e_value_offs))
 			return false;
@@ -612,8 +626,8 @@ static bool ext4_xattr_is_ibody_valid(struct ext4_inode_ref *inode_ref)
 		 * also there should be an 4-byte zero entry at the
 		 * end.
 		 */
-		if ((char *)EXT4_XATTR_NEXT(entry) + sizeof(uint32_t) >
-		    (char *)end)
+		if (EXT4_XATTR_LEN(entry->e_name_len) + sizeof(uint32_t) >
+		    remaining)
 			return false;
 
 		if (to_le32(entry->e_value_size)) {
@@ -848,13 +862,20 @@ static void ext4_xattr_try_free_block(struct ext4_inode_ref *inode_ref)
  * @param list_len The length of the data written to @list
  * @return Error code
  */
+static size_t ext4_xattr_list_stride(size_t name_len)
+{
+	size_t align = _Alignof(struct ext4_xattr_list_entry);
+	return (sizeof(struct ext4_xattr_list_entry) + name_len + 1 + align - 1) &
+	       ~(align - 1);
+}
+
 int ext4_xattr_list(struct ext4_inode_ref *inode_ref,
 		    struct ext4_xattr_list_entry *list, size_t *list_len)
 {
 	int ret = EOK;
 	size_t buf_len = 0;
 	struct ext4_fs *fs = inode_ref->fs;
-	struct ext4_xattr_ibody_header *iheader;
+	struct ext4_xattr_ibody_header *iheader = NULL;
 	size_t extra_isize =
 	    ext4_inode_get_extra_isize(&fs->sb, inode_ref->inode);
 	struct ext4_block block;
@@ -864,12 +885,22 @@ int ext4_xattr_list(struct ext4_inode_ref *inode_ref,
 	struct ext4_xattr_list_entry *list_prev = NULL;
 	xattr_block = ext4_inode_get_file_acl(inode_ref->inode, &fs->sb);
 
-	/*
-	 * If there is extra inode space and the xattr buffer in the
-	 * inode is valid.
-	 */
-	if (extra_isize && ext4_xattr_is_ibody_valid(inode_ref)) {
-		iheader = EXT4_XATTR_IHDR(&fs->sb, inode_ref->inode);
+	if (extra_isize) {
+		size_t inode_size = ext4_get16(&fs->sb, inode_size);
+		size_t offset = EXT4_GOOD_OLD_INODE_SIZE + extra_isize;
+		if (offset % EXT4_XATTR_PAD || offset > inode_size)
+			return EIO;
+		if (inode_size - offset >= sizeof(*iheader)) {
+			struct ext4_xattr_ibody_header *header =
+			    EXT4_XATTR_IHDR(&fs->sb, inode_ref->inode);
+			if (header->h_magic) {
+				if (!ext4_xattr_is_ibody_valid(inode_ref))
+					return EIO;
+				iheader = header;
+			}
+		}
+	}
+	if (iheader) {
 		entry = EXT4_XATTR_IFIRST(iheader);
 
 		/*
@@ -879,7 +910,7 @@ int ext4_xattr_list(struct ext4_inode_ref *inode_ref,
 		 * of the EA entry. The string is null-terminated.
 		 *
 		 * list->name => (char *)(list + 1);
-		 * list->next => (void *)((char *)(list + 1) + name_len + 1);
+		 * Each entry and its inline name are padded to entry alignment.
 		 */
 		for (; !EXT4_XATTR_IS_LAST_ENTRY(entry);
 		     entry = EXT4_XATTR_NEXT(entry)) {
@@ -890,22 +921,20 @@ int ext4_xattr_list(struct ext4_inode_ref *inode_ref,
 				list->name = (char *)(list + 1);
 				memcpy(list->name, EXT4_XATTR_NAME(entry),
 				       list->name_len);
+				list->name[name_len] = 0;
 
 				if (list_prev)
 					list_prev->next = list;
 
 				list_prev = list;
 				list = (struct ext4_xattr_list_entry
-					    *)(list->name + name_len + 1);
+					    *)((char *)list + ext4_xattr_list_stride(name_len));
 			}
 
 			/*
 			 * Size calculation by pointer arithmetics.
 			 */
-			buf_len +=
-			    (char *)((struct ext4_xattr_list_entry *)0 + 1) +
-			    name_len + 1 -
-			    (char *)(struct ext4_xattr_list_entry *)0;
+			buf_len += ext4_xattr_list_stride(name_len);
 		}
 	}
 
@@ -937,7 +966,7 @@ int ext4_xattr_list(struct ext4_inode_ref *inode_ref,
 		 * of the EA entry. The string is null-terminated.
 		 *
 		 * list->name => (char *)(list + 1);
-		 * list->next => (void *)((char *)(list + 1) + name_len + 1);
+		 * Each entry and its inline name are padded to entry alignment.
 		 *
 		 * Same as above actually.
 		 */
@@ -950,22 +979,20 @@ int ext4_xattr_list(struct ext4_inode_ref *inode_ref,
 				list->name = (char *)(list + 1);
 				memcpy(list->name, EXT4_XATTR_NAME(entry),
 				       list->name_len);
+				list->name[name_len] = 0;
 
 				if (list_prev)
 					list_prev->next = list;
 
 				list_prev = list;
 				list = (struct ext4_xattr_list_entry
-					    *)(list->name + name_len + 1);
+					    *)((char *)list + ext4_xattr_list_stride(name_len));
 			}
 
 			/*
 			 * Size calculation by pointer arithmetics.
 			 */
-			buf_len +=
-			    (char *)((struct ext4_xattr_list_entry *)0 + 1) +
-			    name_len + 1 -
-			    (char *)(struct ext4_xattr_list_entry *)0;
+			buf_len += ext4_xattr_list_stride(name_len);
 		}
 	}
 	if (list_prev)

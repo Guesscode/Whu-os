@@ -15,6 +15,7 @@
 #include "disk.h"
 #include "linux_mount.h"
 #include "linux_shm.h"
+#include "linux_sem.h"
 #include "memlayout.h"
 
 uint64 sys_linux_sync(void)
@@ -68,6 +69,8 @@ proc_ino(int kind, int pid)
   if (kind >= PROC_TASKS && kind <= PROC_COMM)
     return ((uint64)(uint)pid << 8) | (20 + kind - PROC_TASKS);
   if (kind == PROC_FDS) return ((uint64)(uint)pid << 8) | 25;
+  if (kind == PROC_CONFIG) return 27;
+  if (kind == PROC_CPUINFO) return 28;
   if (kind == PROC_SELF) return 4;
   if (kind >= PROC_SYS) return kind - 3;
   return kind == PROC_ROOT ? 1 : kind == PROC_MEMINFO ? 2 : 3;
@@ -145,7 +148,8 @@ proc_sys_lookup(const char *path,int *kind,int *pid)
   int entry = 0;
   if (subtree == PROC_SYS_KERNEL) {
     entry = component(name, path - name, "pid_max") ? PROC_PID_MAX :
-            component(name, path - name, "sched_rr_timeslice_ms") ? PROC_SCHED_RR_MS : 0;
+            component(name, path - name, "sched_rr_timeslice_ms") ? PROC_SCHED_RR_MS :
+            component(name, path - name, "sem") ? PROC_SEM_LIMITS : 0;
     for (uint i = 0; !entry && i < sizeof(shm_limits) / sizeof(shm_limits[0]); i++)
       if (component(name, path - name, shm_limits[i].name)) entry = shm_limits[i].kind;
   } else {
@@ -162,7 +166,7 @@ linux_proc_is_dir(int kind)
 {
   return kind==PROC_ROOT || kind==PROC_PID || kind==PROC_SYS ||
          kind==PROC_SYS_KERNEL || kind==PROC_SYS_FS ||
-         kind==PROC_TASKS || kind==PROC_TASK || kind==PROC_FDS;
+         kind==PROC_TASKS || kind==PROC_TASK || kind==PROC_FDS || kind==PROC_SYSVIPC;
 }
 
 int
@@ -177,8 +181,21 @@ linux_proc_lookup(const char *path, int *kind, int *pid)
   while (*p && *p != '/') p++;
   int n = p - name;
   if (component(name,n,"sys")) return proc_sys_lookup(p,kind,pid);
+  if (component(name, n, "sysvipc")) {
+    while (*p == '/') p++;
+    *pid = 0;
+    if (!*p) { *kind = PROC_SYSVIPC; return 0; }
+    name = p;
+    while (*p && *p != '/') p++;
+    if (!component(name, p - name, "sem")) return -2;
+    if (*p) return -20;
+    *kind = PROC_SYSVSEM;
+    return 0;
+  }
   int special = component(name, n, "meminfo") ? PROC_MEMINFO :
-                component(name, n, "mounts") ? PROC_MOUNTS : 0;
+                component(name, n, "mounts") ? PROC_MOUNTS :
+                component(name, n, "config.gz") ? PROC_CONFIG :
+                component(name, n, "cpuinfo") ? PROC_CPUINFO : 0;
   if (special) {
     if (*p) return -20;
     *kind = special; *pid = 0;
@@ -358,13 +375,17 @@ proc_sys_directory(char *data,int kind)
 {
   uint used=0;
   int sys=kind==PROC_SYS;
-  int parent=sys ? PROC_ROOT : PROC_SYS;
+  int parent=sys || kind==PROC_SYSVIPC ? PROC_ROOT : PROC_SYS;
   int rc=dirent_add(data,&used,proc_ino(kind,0),4,".");
   if (!rc) rc=dirent_add(data,&used,proc_ino(parent,0),4,"..");
+  if (!rc && kind==PROC_SYSVIPC)
+    rc=dirent_add(data,&used,proc_ino(PROC_SYSVSEM,0),8,"sem");
   if (!rc && sys) rc=dirent_add(data,&used,proc_ino(PROC_SYS_KERNEL,0),4,"kernel");
   if (!rc && sys) rc=dirent_add(data,&used,proc_ino(PROC_SYS_FS,0),4,"fs");
   if (!rc && kind==PROC_SYS_KERNEL) rc=dirent_add(data,&used,proc_ino(PROC_PID_MAX,0),8,"pid_max");
   if (!rc && kind==PROC_SYS_FS) rc=dirent_add(data,&used,proc_ino(PROC_PIPE_MAX_SIZE,0),8,"pipe-max-size");
+  if (!rc && kind == PROC_SYS_KERNEL)
+    rc = dirent_add(data, &used, proc_ino(PROC_SEM_LIMITS, 0), 8, "sem");
   if (!rc && kind == PROC_SYS_KERNEL)
     rc = dirent_add(data, &used, proc_ino(PROC_SCHED_RR_MS, 0), 8, "sched_rr_timeslice_ms");
   for (uint i = 0; !rc && kind == PROC_SYS_KERNEL && i < sizeof(shm_limits) / sizeof(shm_limits[0]); i++)
@@ -379,6 +400,9 @@ static const struct {
 } proc_root_entries[] = {
   {PROC_ROOT, 4, "."}, {PROC_ROOT, 4, ".."}, {PROC_MEMINFO, 8, "meminfo"},
   {PROC_MOUNTS, 8, "mounts"}, {PROC_SELF, 10, "self"}, {PROC_SYS, 4, "sys"},
+  {PROC_CONFIG, 8, "config.gz"},
+  {PROC_CPUINFO, 8, "cpuinfo"},
+  {PROC_SYSVIPC, 4, "sysvipc"},
 };
 
 struct proc_directory_snapshot {
@@ -535,6 +559,27 @@ proc_status_text(char *data, const struct linux_process_info *p)
 }
 
 static int
+proc_cpuinfo(char *data)
+{
+  struct text_buffer b = {data, 0, 0};
+  uint64 online = __atomic_load_n(&boot_online_mask, __ATOMIC_ACQUIRE);
+  for (uint i = 0; i < boot_info.cpu_count; i++) {
+    uint64 id = boot_info.resources.cpu[i].hwid;
+    if (!(online & (1UL << id))) continue;
+    proc_status_number(&b, "processor\t: ", id);
+#if defined(__riscv)
+    proc_status_number(&b, "hart\t\t: ", id);
+    text_string(&b, "mmu\t\t: sv39\n");
+#elif defined(__loongarch__)
+    proc_status_number(&b, "global_id\t\t: ", id);
+    text_string(&b, "ISA\t\t\t: loongarch64\n");
+#endif
+    text_char(&b, '\n');
+  }
+  return b.error ? b.error : (int)b.used;
+}
+
+static int
 proc_meminfo(char *data)
 {
   struct page_stats memory;
@@ -554,35 +599,35 @@ proc_meminfo(char *data)
   return b.error ? b.error : (int)b.used;
 }
 
-struct proc_maps_page {
-  struct proc_maps_page *next;
-  char bytes[PGSIZE - sizeof(struct proc_maps_page *)];
+struct proc_text_page {
+  struct proc_text_page *next;
+  char bytes[PGSIZE - sizeof(struct proc_text_page *)];
 };
 
-struct proc_maps_snapshot {
-  struct proc_maps_page *first, *last;
+struct proc_text_snapshot {
+  struct proc_text_page *first, *last;
   uint size;
 };
 
 static void
-proc_maps_free(struct proc_maps_page *page)
+proc_text_free(struct proc_text_page *page)
 {
   while (page) {
-    struct proc_maps_page *next = page->next;
+    struct proc_text_page *next = page->next;
     kfree(page);
     page = next;
   }
 }
 
 static int
-proc_maps_append(struct proc_maps_snapshot *maps, const struct text_buffer *line)
+proc_text_append(struct proc_text_snapshot *maps, const struct text_buffer *line)
 {
   if (line->error) return line->error;
   uint copied = 0;
   while (copied < line->used) {
     uint offset = maps->size % sizeof(maps->first->bytes);
     if (!offset) {
-      struct proc_maps_page *page = kalloc();
+      struct proc_text_page *page = kalloc();
       if (!page) return -12;
       page->next = 0;
       if (maps->last) maps->last->next = page;
@@ -610,7 +655,7 @@ text_hex(struct text_buffer *b, uint64 value, uint width)
 }
 
 static int
-proc_maps_line(struct proc_maps_snapshot *maps, char *data, uint64 start,
+proc_maps_line(struct proc_text_snapshot *maps, char *data, uint64 start,
                uint64 end, uint prot, int shared, uint64 offset,
                struct file *file, const char *label)
 {
@@ -649,11 +694,11 @@ proc_maps_line(struct proc_maps_snapshot *maps, char *data, uint64 start,
     }
   }
   text_char(&b, '\n');
-  return proc_maps_append(maps, &b);
+  return proc_text_append(maps, &b);
 }
 
 static int
-proc_maps_pt(struct proc_maps_snapshot *maps, char *data, struct mm_context *mm,
+proc_maps_pt(struct proc_text_snapshot *maps, char *data, struct mm_context *mm,
              uint64 start, uint64 limit, const char *label)
 {
   uint prot;
@@ -667,7 +712,7 @@ proc_maps_pt(struct proc_maps_snapshot *maps, char *data, struct mm_context *mm,
 }
 
 static int
-proc_maps_open(struct proc_maps_snapshot *maps, char *data, int pid)
+proc_maps_open(struct proc_text_snapshot *maps, char *data, int pid)
 {
   struct proc *p = myproc();
   // The caller may observe its own thread group's mappings. Other groups
@@ -697,10 +742,74 @@ proc_maps_open(struct proc_maps_snapshot *maps, char *data, int pid)
   return error;
 }
 
+static int
+proc_is_paged_text(int kind)
+{
+  return kind == PROC_MAPS || kind == PROC_SYSVSEM;
+}
+
+static int
+proc_sysvsem_open(struct proc_text_snapshot *snapshot, char *data)
+{
+  struct text_buffer line = {data, 0, 0};
+  text_string(&line, "key\tsemid\tperms\tnsems\tuid\tgid\tcuid\tcgid\totime\tctime\n");
+  int error = proc_text_append(snapshot, &line);
+  uint limits[4];
+  linux_sem_limits(limits);
+  for (uint slot = 0; !error && slot < limits[3]; slot++) {
+    struct linux_sem_proc_info set;
+    if (!linux_sem_proc_info(slot, &set)) continue;
+    line.used = 0;
+    if (set.key < 0) text_char(&line, '-');
+    text_number(&line, set.key < 0 ? -(long)set.key : set.key);
+    text_char(&line, '\t');
+    text_number(&line, set.id);
+    text_char(&line, '\t');
+    uint mode = set.mode & 0777;
+    text_number(&line, (mode >> 6) * 100 + ((mode >> 3) & 7) * 10 + (mode & 7));
+    const uint64 values[] = {set.count, set.uid, set.gid, set.cuid, set.cgid, set.operation, set.changed};
+    for (uint i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+      text_char(&line, '\t');
+      text_number(&line, values[i]);
+    }
+    text_char(&line, '\n');
+    error = proc_text_append(snapshot, &line);
+  }
+  return error;
+}
+
+static int
+proc_sem_limits(char *data)
+{
+  struct text_buffer b = {data, 0, 0};
+  uint limits[4];
+  linux_sem_limits(limits);
+  for (uint i = 0; i < 4; i++) {
+    if (i) text_char(&b, '\t');
+    text_number(&b, limits[i]);
+  }
+  text_char(&b, '\n');
+  return b.error ? b.error : (int)b.used;
+}
+
+// Gzip with mtime=0 of "# WHU-OS Linux ABI build configuration\n"
+// and "CONFIG_EVENTFD=y\n". linux_eventfd.c and eventfd2 are built on both
+// profiles. Publish only features defined and provided by this build.
+static const uchar proc_config[] = {
+  0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03,
+  0x53, 0x56, 0x08, 0xf7, 0x08, 0xd5, 0xf5, 0x0f, 0x56, 0xf0,
+  0xc9, 0xcc, 0x2b, 0xad, 0x50, 0x70, 0x74, 0xf2, 0x54, 0x48,
+  0x2a, 0xcd, 0xcc, 0x49, 0x51, 0x48, 0xce, 0xcf, 0x4b, 0xcb,
+  0x4c, 0x2f, 0x2d, 0x4a, 0x2c, 0xc9, 0xcc, 0xcf, 0xe3, 0x72,
+  0xf6, 0xf7, 0x73, 0xf3, 0x74, 0x8f, 0x77, 0x0d, 0x73, 0xf5,
+  0x0b, 0x71, 0x73, 0xb1, 0xad, 0xe4, 0x02, 0x00, 0x4d, 0x30,
+  0x04, 0x05, 0x38, 0x00, 0x00, 0x00,
+};
+
 int
 linux_proc_open(struct file *f, int kind, int pid)
 {
-  if (!f || f->type==FD_PROC || f->special_data || kind<PROC_ROOT || kind>PROC_MAPS ||
+  if (!f || f->type==FD_PROC || f->special_data || kind<PROC_ROOT || kind>PROC_SYSVSEM ||
       kind==PROC_SELF || kind==PROC_EXE) return -22;
   struct linux_process_info info;
   if ((kind == PROC_STAT || kind == PROC_STATUS || kind == PROC_COMM) &&
@@ -713,11 +822,11 @@ linux_proc_open(struct file *f, int kind, int pid)
   if (data) memset(data, 0, PGSIZE);
   int n;
   int indexed=kind == PROC_ROOT || kind == PROC_TASKS;
-  if (kind == PROC_MAPS) {
-    struct proc_maps_snapshot maps = {0};
-    int error = proc_maps_open(&maps, data, pid);
+  if (proc_is_paged_text(kind)) {
+    struct proc_text_snapshot maps = {0};
+    int error = kind == PROC_MAPS ? proc_maps_open(&maps, data, pid) : proc_sysvsem_open(&maps, data);
     kfree(data);
-    if (error) { proc_maps_free(maps.first); return error; }
+    if (error) { proc_text_free(maps.first); return error; }
     data = (void *)maps.first;
     n = maps.size;
   } else if (indexed) n = proc_indexed_directory((void *)data,kind == PROC_TASKS ? pid : 0);
@@ -733,7 +842,13 @@ linux_proc_open(struct file *f, int kind, int pid)
     n = b.error ? b.error : (int)b.used;
   }
   else if (kind == PROC_MEMINFO) n = proc_meminfo(data);
+  else if (kind == PROC_CPUINFO) n = proc_cpuinfo(data);
+  else if (kind == PROC_SEM_LIMITS) n = proc_sem_limits(data);
   else if (kind == PROC_MOUNTS) n = linux_mounts_text(data, PGSIZE);
+  else if (kind == PROC_CONFIG) {
+    memmove(data, proc_config, sizeof(proc_config));
+    n = sizeof(proc_config);
+  }
   else if (linux_proc_is_dir(kind)) n = proc_sys_directory(data,kind);
   else {
     struct text_buffer b={data,0,0};
@@ -745,7 +860,7 @@ linux_proc_open(struct file *f, int kind, int pid)
     text_char(&b,'\n');
     n=b.error ? b.error : (int)b.used;
   }
-  if (n < 0 || (kind != PROC_MAPS && !indexed && n > PGSIZE)) {
+  if (n < 0 || (!proc_is_paged_text(kind) && !indexed && n > PGSIZE)) {
     if (data) kfree(data);
     return n < 0 ? n : -75;
   }
@@ -769,7 +884,7 @@ linux_proc_open(struct file *f, int kind, int pid)
 void
 linux_proc_close(struct file *f)
 {
-  if (f->special_kind == PROC_MAPS) proc_maps_free((void *)f->special_data);
+  if (proc_is_paged_text(f->special_kind)) proc_text_free((void *)f->special_data);
   else if (f->special_data) kfree(f->special_data);
 }
 
@@ -783,9 +898,9 @@ linux_proc_read(struct file *f, uint64 address, int count)
   if (!count || f->off >= f->special_size) return 0;
   if (address > ~(uint64)0 - (uint)count) return -14;
   if ((uint)count > f->special_size - f->off) count = f->special_size - f->off;
-  const struct proc_maps_page *page = 0;
+  const struct proc_text_page *page = 0;
   uint offset = f->off;
-  if (f->special_kind == PROC_MAPS) {
+  if (proc_is_paged_text(f->special_kind)) {
     page = (const void *)f->special_data;
     while (offset >= sizeof(page->bytes)) {
       offset -= sizeof(page->bytes);
@@ -901,7 +1016,7 @@ int
 linux_proc_stat(struct file *f, uint64 *ino, uint *mode, uint64 *size)
 {
   if (!f || !ino || !mode || !size ||
-      f->special_kind < PROC_ROOT || f->special_kind > PROC_MAPS) return -22;
+      f->special_kind < PROC_ROOT || f->special_kind > PROC_SYSVSEM) return -22;
   if (f->special_kind == PROC_SELF || f->special_kind == PROC_EXE) {
     char target[MAXPATH + 11];
     int n = linux_proc_readlink(f->special_kind, f->special_pid, target, sizeof(target));
@@ -918,7 +1033,7 @@ linux_proc_stat(struct file *f, uint64 *ino, uint *mode, uint64 *size)
     *mode=0040500;*size=n;return 0;
   }
   *mode = directory ? 0040555 : 0100444;
-  *size = directory || f->special_kind == PROC_MAPS ? 0 : f->special_size;
+  *size = directory || proc_is_paged_text(f->special_kind) ? 0 : f->special_size;
   return 0;
 }
 
@@ -1005,12 +1120,11 @@ sys_linux_prlimit64(void)
     if (newaddr) return -95;
     limit = (struct linux_rlimit64){~0UL, ~0UL};
     break;
-  case RLIMIT_CORE: case RLIMIT_MEMLOCK: case RLIMIT_SIGPENDING:
-  case RLIMIT_MSGQUEUE: case RLIMIT_NICE:
-    // No coredumps, memory locking, queued-signal allocations, POSIX MQ
-    // or nice increases in this profile. Ordinary kill signals use a bit.
+  case RLIMIT_MEMLOCK: case RLIMIT_SIGPENDING: case RLIMIT_MSGQUEUE: case RLIMIT_NICE:
+    // No memory locking, queued-signal allocations, POSIX MQ or nice increases.
     limit = (struct linux_rlimit64){0, 0};
     break;
+  case RLIMIT_CORE: slot = &p->group->limits.core; break;
   case RLIMIT_STACK: slot = &p->group->limits.stack; break;
   case RLIMIT_RSS: slot = &p->group->limits.rss; break;
   case RLIMIT_NPROC: slot = &p->group->limits.nproc; break;
@@ -1034,7 +1148,9 @@ sys_linux_prlimit64(void)
     // Snapshot, old-value output and publication are atomic against setters
     // in the same thread group. A failed copyout leaves the limit unchanged.
     int error = 0;
-    if (newaddr && next.maximum > limit.maximum) error = -1;
+    // The guest has a single root identity. It may raise the core limit;
+    // the limit does not enable a core dump backend.
+    if (newaddr && next.maximum > limit.maximum && resource != RLIMIT_CORE) error = -1;
     if (!error && oldaddr && copyout(p->mm->root, p->mm->sz, oldaddr,
                                     (char *)&limit, sizeof(limit)) < 0) error = -14;
     if (slot) {

@@ -4,11 +4,11 @@
   "local_modifications": [
     {
       "path": "include/ext4.h",
-      "reason": "WHU full-precision timestamps and raw inode access through an open file identity; Add a WHU positional write entry with inode-table writeback; Declare extent preallocation; Declare sparse write, extension and extent-based file offset lookup"
+      "reason": "WHU full-precision timestamps and raw inode access through an open file identity; Add a WHU positional write entry with inode-table writeback; Declare extent preallocation; Declare sparse write, extension and extent-based file offset lookup; Add persistent FIFO inode creation"
     },
     {
       "path": "src/ext4.c",
-      "reason": "WHU full-precision timestamps and raw inode access through an open file identity; balance writeback depth after failed symlink data allocation or write; Use bounded inode writeback on successful writes from the opt-in entry; Allow ordinary extending writes to zero the final sector suffix; Preallocate regular-file extents and release reservations beyond EOF on truncate; Write sparse extents and clear the prior EOF tail before extending; Return complete attribute list lengths and release the volume after failed lookup; Use C11-compatible control flow for inode release"
+      "reason": "WHU full-precision timestamps and raw inode access through an open file identity; balance writeback depth after failed symlink data allocation or write; Use bounded inode writeback on successful writes from the opt-in entry; Allow ordinary extending writes to zero the final sector suffix; Preallocate regular-file extents and release reservations beyond EOF on truncate; Write sparse extents and clear the prior EOF tail before extending; Return complete attribute list lengths and release the volume after failed lookup; Use C11-compatible control flow for inode release; Add persistent FIFO inode creation"
     },
     {
       "path": "include/ext4_inode.h",
@@ -52,13 +52,13 @@
     },
     {
       "path": "src/ext4_xattr.c",
-      "reason": "Use correct inline and external attribute references and preserve a value after failed replacement"
+      "reason": "Use correct inline and external attribute references and preserve a value after failed replacement. Align in-memory list entries, terminate each attribute name and validate attribute table boundaries before enumeration."
     }
   ],
   "files": {
     "LICENSE": "969e219ae4d0e45a1fc0ca55ebc8f09eae67a2ccdddc1932e7a655dae4181a50",
     "README.md": "34968120e87f3aa0f2678a402c5106aab1885db67954ed3b3ba26bf35b040d3f",
-    "include/ext4.h": "5931a3d5e0e9cfec7a887ddad89b911ea6dc76a282d021cabb1e811bf023467f",
+    "include/ext4.h": "14f63ee9404c558ac389c969fe7e0ab2717d08debfcf7a74e26538c2de2864e6",
     "include/ext4_balloc.h": "3503f0b9411df125ec800172d0d83aa9a88ac2443077d874cee288b43bca8076",
     "include/ext4_bcache.h": "add3fa89e7a4fc1682978a438eee3f6b01458b75ea56725b05a52dd2a6e0c2a5",
     "include/ext4_bitmap.h": "a8fdb10d0a13bd8351b3b2b43bf00c307d0834b809c0a6c9b9dc9745b4f181cd",
@@ -87,7 +87,7 @@
     "include/misc/queue.h": "cc8e16d9224059f90a21d099f583846e46ec8064768dfe0d6bf1816046bd6f89",
     "include/misc/tree.h": "624a1078f719dacbc82f0271a2b3d0b571a947e3b75f9ad0eac15dd262fd36d4",
     "src/CMakeLists.txt": "0193db18370fa5f98fe68c754a229ffd1b84540c94ac33cfda7419d443b55e44",
-    "src/ext4.c": "d2d4aa408e8bae77dfc8fea409058bd8c03bdcde301fe319566b0272a23aa9f6",
+    "src/ext4.c": "5cdc14937642fc495ebab3097275b00650396347c8e18bdcddabf44e4ce443a1",
     "src/ext4_balloc.c": "d588d8222b3ef94203ad5654023a88fca12c94576ad08082195d27c02248d425",
     "src/ext4_bcache.c": "7a0e64cb5867a7be42d08503ccd92843bdabbe8c4b956d2e3b0196d0eecbbeed",
     "src/ext4_bitmap.c": "917c51fb9144a3a9af10922687ea47b771c362d00b19b150def0753e1d250c6a",
@@ -107,7 +107,7 @@
     "src/ext4_mkfs.c": "018c843f38f02a5fb36b1129deb1287fda30cccdf4163a2980b9026aa6ea1a33",
     "src/ext4_super.c": "cabed718012e8e8476a5e4ab71772da5acca05e0a6fef63a888052b6ab68e45a",
     "src/ext4_trans.c": "ed9078d54245ab9128510bdc69de58a4bc8cd665d8176adc5af79d39f3814728",
-    "src/ext4_xattr.c": "8e6da82cdb8c9322aee6eaf36b847ec0e1db75e77c0d5e20dea0141639358838"
+    "src/ext4_xattr.c": "78bef3d77fc02fede7f78ee09c34165041ea094478133af236f5631c9b98a91b"
   },
   "sources": [
     "src/ext4.c",

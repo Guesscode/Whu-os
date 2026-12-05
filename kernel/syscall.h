@@ -31,6 +31,9 @@
 #define LINUX_SYS_getxattr     8
 #define LINUX_SYS_lgetxattr    9
 #define LINUX_SYS_fgetxattr   10
+#define LINUX_SYS_listxattr   11
+#define LINUX_SYS_llistxattr  12
+#define LINUX_SYS_flistxattr  13
 #define LINUX_SYS_removexattr    14
 #define LINUX_SYS_lremovexattr   15
 #define LINUX_SYS_fremovexattr   16
@@ -44,6 +47,7 @@
 #define LINUX_SYS_dup3        24
 #define LINUX_SYS_fcntl       25
 #define LINUX_SYS_mkdirat     34
+#define LINUX_SYS_mknodat     33
 #define LINUX_SYS_unlinkat    35
 #define LINUX_SYS_truncate    45
 #define LINUX_SYS_ftruncate   46

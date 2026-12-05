@@ -14,6 +14,9 @@
 #define IPC_PRIVATE 0
 #define IPC_CREAT 01000U
 #define IPC_EXCL 02000U
+#define SHM_RDONLY 010000U
+#define SHM_RND 020000U
+#define SHM_REMAP 040000U
 #define IPC_64 0x100
 #define SHM_DEST 01000U
 #define SHM_LOCKED 02000U
@@ -267,21 +270,32 @@ uint64 sys_linux_shmget(void)
   if(s)segment_free(s);
   return result;
 }
-uint64 sys_linux_shmat(void)
+uint64
+sys_linux_shmat(void)
 {
-  int id,flags;uint64 address;
-  argint(0,&id);argaddr(1,&address);argint(2,&flags);
-  if((uint)flags&~(010000U|020000U))return -95; // READONLY; RND with NULL is inert.
-  if(address)return -95; // Automatic placement only; no SHM_REMAP/SHM_EXEC.
+  int id, flags;
+  uint64 address;
+  argint(0, &id);
+  argaddr(1, &address);
+  argint(2, &flags);
+  if ((uint)flags & ~(SHM_RDONLY | SHM_RND | SHM_REMAP)) return -95;
+  // The guest arena excludes the first page. Preserve the distinction
+  // between an explicit address rounding into that page and an automatic map.
+  if (address && address < PGSIZE) return -22;
+  // RV and LA use the page size as SHMLBA.
+  if (flags & SHM_RND) address = PGROUNDDOWN(address);
+  if (address % PGSIZE || (!address && (flags & SHM_REMAP))) return -22;
+
   acquire(&shm.lock);
-  struct shm_segment *s=segment_find(id);
-  if(s)s->refs++;
+  struct shm_segment *s = segment_find(id);
+  if (s) s->refs++;
   release(&shm.lock);
-  if(!s)return -22;
-  struct linux_shm_attachment *a=attachment_alloc(s,(flags&010000U)?1:3);
-  if(!a)return -12;
-  uint64 result=linux_shm_map(myproc(),a,s->size,a->prot);
-  linux_shm_put(a);return result;
+  if (!s) return -22;
+  struct linux_shm_attachment *a = attachment_alloc(s, (flags & SHM_RDONLY) ? 1 : 3);
+  if (!a) return -12;
+  uint64 result = linux_shm_map(myproc(), a, address, s->size, a->prot, flags & SHM_REMAP);
+  linux_shm_put(a);
+  return result;
 }
 static int
 shm_copyout(uint64 address, void *data, uint size)

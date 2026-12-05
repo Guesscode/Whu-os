@@ -2915,6 +2915,42 @@ Finish:
 	return r;
 }
 
+int ext4_fmkfifo(const char *path)
+{
+	struct ext4_mountpoint *mp = ext4_get_mount(path);
+	if (!mp)
+		return ENOENT;
+	if (mp->fs.read_only)
+		return EROFS;
+
+	EXT4_MP_LOCK(mp);
+	ext4_file file;
+	uint32_t offset = 0;
+	bool is_goal = false;
+	int r = ext4_generic_open2(&file, path, O_RDONLY, EXT4_DE_UNKNOWN,
+				  NULL, &offset);
+	if (r == EOK) {
+		ext4_fclose(&file);
+		EXT4_MP_UNLOCK(mp);
+		return EEXIST;
+	}
+	if (r != ENOENT || !ext4_path_check(path + offset, &is_goal) || !is_goal) {
+		EXT4_MP_UNLOCK(mp);
+		return r;
+	}
+	ext4_trans_start(mp);
+	r = ext4_generic_open2(&file, path, O_CREAT | O_RDWR,
+			      EXT4_DE_FIFO, NULL, NULL);
+	if (r == EOK)
+		r = ext4_fclose(&file);
+	if (r == EOK)
+		r = ext4_trans_stop(mp);
+	else
+		ext4_trans_abort(mp);
+	EXT4_MP_UNLOCK(mp);
+	return r;
+}
+
 int ext4_readlink(const char *path, char *buf, size_t bufsize, size_t *rcnt)
 {
 	struct ext4_mountpoint *mp = ext4_get_mount(path);

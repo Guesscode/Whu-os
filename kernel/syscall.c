@@ -142,9 +142,13 @@ extern uint64 sys_linux_fremovexattr(void);
 extern uint64 sys_linux_getxattr(void);
 extern uint64 sys_linux_lgetxattr(void);
 extern uint64 sys_linux_fgetxattr(void);
+extern uint64 sys_linux_listxattr(void);
+extern uint64 sys_linux_llistxattr(void);
+extern uint64 sys_linux_flistxattr(void);
 extern uint64 sys_linux_execve(void);
 extern uint64 sys_linux_execveat(void);
 extern uint64 sys_linux_mkdirat(void);
+extern uint64 sys_linux_mknodat(void);
 extern uint64 sys_linux_fchmod(void);
 extern uint64 sys_linux_fchmodat(void);
 extern uint64 sys_linux_fchownat(void);
@@ -318,10 +322,14 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_getxattr] = sys_linux_getxattr,
   [LINUX_SYS_lgetxattr] = sys_linux_lgetxattr,
   [LINUX_SYS_fgetxattr] = sys_linux_fgetxattr,
+  [LINUX_SYS_listxattr] = sys_linux_listxattr,
+  [LINUX_SYS_llistxattr] = sys_linux_llistxattr,
+  [LINUX_SYS_flistxattr] = sys_linux_flistxattr,
   [LINUX_SYS_dup] = sys_linux_dup,
   [LINUX_SYS_dup3] = sys_linux_dup3,
   [LINUX_SYS_fcntl] = sys_linux_fcntl,
   [LINUX_SYS_mkdirat] = sys_linux_mkdirat,
+  [LINUX_SYS_mknodat] = sys_linux_mknodat,
   [LINUX_SYS_fchmod] = sys_linux_fchmod,
   [LINUX_SYS_fchmodat] = sys_linux_fchmodat,
   [LINUX_SYS_fchownat] = sys_linux_fchownat,

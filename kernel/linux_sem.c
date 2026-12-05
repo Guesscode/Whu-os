@@ -7,6 +7,7 @@
 #include "proc.h"
 #include "defs.h"
 #include "linux_signal.h"
+#include "linux_sem.h"
 #include "boot/boot.h"
 
 #define SEM_SLOTS 128
@@ -91,6 +92,33 @@ linux_sem_init(void)
 {
   initlock(&table.lock, "SysV semaphores");
   table.highest = -1;
+}
+
+void
+linux_sem_limits(uint limits[4])
+{
+  limits[0] = SEM_MAX_PER_SET;
+  limits[1] = SEM_SLOTS * SEM_MAX_PER_SET;
+  limits[2] = SEM_MAX_OPS;
+  limits[3] = SEM_SLOTS;
+}
+
+int
+linux_sem_proc_info(uint slot, struct linux_sem_proc_info *out)
+{
+  if (slot >= SEM_SLOTS) return 0;
+  acquire(&table.lock);
+  const struct sem_set *set = table.slots[slot];
+  if (set) {
+    const struct sem_perm64 *perm = &set->status.perm;
+    *out = (struct linux_sem_proc_info){
+      .key = perm->key, .id = set->id, .mode = perm->mode,
+      .uid = perm->uid, .gid = perm->gid, .cuid = perm->cuid, .cgid = perm->cgid,
+      .count = set->status.count, .operation = set->status.operation, .changed = set->status.changed,
+    };
+  }
+  release(&table.lock);
+  return set != 0;
 }
 
 static long

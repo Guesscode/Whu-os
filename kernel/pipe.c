@@ -20,15 +20,14 @@ _Static_assert(PIPE_PACKET_SIZE <= PGSIZE, "packet fits one page");
 struct pipe_buffer {
   uint capacity;
   char *pages[LINUX_PIPE_MAX_SIZE / PGSIZE];
-  uint packet_size[LINUX_PIPE_MAX_SIZE / PGSIZE];
+  uint end[LINUX_PIPE_MAX_SIZE / PGSIZE];
 };
 
 _Static_assert(sizeof(struct pipe_buffer) <= PGSIZE, "pipe page table fits one page");
 
 struct pipe {
   struct spinlock lock;
-  char data[PIPESIZE];
-  uint nread;    // bytes for streams, slots for packets
+  uint nread;    // Bytes for native pipes, page slots for Linux pipes.
   uint nwrite;
   uint readers_waiting;
   uint writers_waiting;
@@ -36,10 +35,21 @@ struct pipe {
   int readopen;  // read fd is still open
   int writeopen; // write fd is still open
   int packet_mode; // Set before either endpoint is published.
+  int linux_stream;
   uint default_capacity;
+  uint head_offset;
+  uint stream_end;
   char *stream_page;
-  struct pipe_buffer *buffer; // Packets and explicitly resized streams.
+  struct pipe_buffer *buffer;
+  struct pipe *fifo_next;
+  uint64 fifo_key;
+  uint64 readers_opened, writers_opened;
+  uint open_waiters;
+  char data[PIPESIZE];
 };
+
+static struct spinlock fifo_lock;
+static struct pipe *fifo_pipes;
 
 static uint
 pipe_capacity_locked(struct pipe *pi)
@@ -50,27 +60,46 @@ pipe_capacity_locked(struct pipe *pi)
 static uint
 pipe_queue_capacity(struct pipe *pi, uint capacity)
 {
-  return pi->packet_mode ? capacity / PGSIZE : capacity;
+  return pi->packet_mode || pi->linux_stream ? capacity / PGSIZE : capacity;
 }
 
 static char *
-pipe_page_span(struct pipe_buffer *buffer, char *page, uint cursor, uint *len)
+pipe_page_span(struct pipe_buffer *buffer, uint cursor, uint *len)
 {
-  uint capacity = buffer ? buffer->capacity : PGSIZE;
-  uint offset = cursor & (capacity - 1);
+  uint offset = cursor & (buffer->capacity - 1);
   uint in_page = offset % PGSIZE;
   if (*len > PGSIZE - in_page) *len = PGSIZE - in_page;
-  return (buffer ? buffer->pages[offset / PGSIZE] : page) + in_page;
+  return buffer->pages[offset / PGSIZE] + in_page;
 }
 
 static char *
 pipe_stream_span(struct pipe *pi, uint cursor, uint *len)
 {
-  if (pi->buffer || pi->stream_page)
-    return pipe_page_span(pi->buffer, pi->stream_page, cursor, len);
+  if (pi->buffer)
+    return pipe_page_span(pi->buffer, cursor, len);
   uint offset = cursor % PIPESIZE;
   if (*len > PIPESIZE - offset) *len = PIPESIZE - offset;
   return pi->data + offset;
+}
+
+static uint
+pipe_slot_index(struct pipe_buffer *buffer, uint cursor)
+{
+  return cursor & (buffer->capacity / PGSIZE - 1);
+}
+
+static uint *
+pipe_slot_end(struct pipe *pi, uint cursor)
+{
+  return pi->buffer ? &pi->buffer->end[pipe_slot_index(pi->buffer, cursor)] : &pi->stream_end;
+}
+
+static char *
+pipe_slot_data(struct pipe *pi, uint cursor)
+{
+  if (pi->buffer)
+    return pi->buffer->pages[pipe_slot_index(pi->buffer, cursor)];
+  return pi->stream_page ? pi->stream_page : pi->data;
 }
 
 static void
@@ -119,11 +148,11 @@ pipe_unread_bytes(struct pipe *pi)
 {
   acquire(&pi->lock);
   uint count = pi->nwrite - pi->nread;
-  if (pi->packet_mode) {
-    uint mask = pi->buffer->capacity / PGSIZE - 1;
+  if (pi->packet_mode || pi->linux_stream) {
     count = 0;
     for (uint slot = pi->nread; slot != pi->nwrite; slot++)
-      count += pi->buffer->packet_size[slot & mask];
+      count += *pipe_slot_end(pi, slot);
+    count -= pi->head_offset;
   }
   release(&pi->lock);
   return count;
@@ -139,54 +168,66 @@ pipe_resize_check_locked(struct pipe *pi, uint capacity)
 }
 
 static void
-pipe_migrate_stream_locked(struct pipe *pi, struct pipe_buffer *next, char *page, uint occupied)
+pipe_migrate_bytes_locked(struct pipe *pi, struct pipe_buffer *next, uint occupied)
 {
   for (uint copied = 0; copied < occupied;) {
     uint len = occupied - copied;
     char *from = pipe_stream_span(pi, pi->nread + copied, &len);
-    char *to = pipe_page_span(next, page, copied, &len);
+    char *to = pipe_page_span(next, copied, &len);
     memmove(to, from, len);
     copied += len;
   }
 }
 
 static void
-pipe_migrate_packets_locked(struct pipe *pi, struct pipe_buffer *next, uint occupied)
+pipe_migrate_slots_locked(struct pipe *pi, struct pipe_buffer *next, uint occupied)
 {
   struct pipe_buffer *old = pi->buffer;
-  uint slots = old->capacity / PGSIZE;
+  if (!old) {
+    if (occupied) {
+      next->end[0] = pi->stream_end;
+      memmove(next->pages[0] + pi->head_offset, pipe_slot_data(pi, pi->nread) + pi->head_offset,
+              pi->stream_end - pi->head_offset);
+    }
+    return;
+  }
   for (uint i = 0; i < occupied; i++) {
-    uint slot = (pi->nread + i) & (slots - 1);
+    uint slot = pipe_slot_index(old, pi->nread + i);
     char *empty = next->pages[i];
     next->pages[i] = old->pages[slot];
-    next->packet_size[i] = old->packet_size[slot];
+    next->end[i] = old->end[slot];
     old->pages[slot] = empty;
   }
 }
 
-// Keep short streams in the inline ring or one page. Allocate the full
-// stream ring only when a write needs more than can fit in one page.
+// Keep short streams inline or in one page. The full ring is required
+// only when a writer needs a second occupied slot.
 static int
-pipe_promote_stream_locked(struct pipe *pi, uint bytes)
+pipe_promote_stream_locked(struct pipe *pi, int second_slot)
 {
-  uint capacity = pi->stream_page ? pi->default_capacity : PGSIZE;
   release(&pi->lock);
-  struct pipe_buffer *buffer = capacity > PGSIZE ? pipe_buffer_alloc(capacity) : 0;
-  char *page = capacity == PGSIZE ? kalloc() : 0;
+  struct pipe_buffer *buffer = second_slot ? pipe_buffer_alloc(pi->default_capacity) : 0;
+  char *page = second_slot ? 0 : kalloc();
   acquire(&pi->lock);
   uint occupied = pi->nwrite - pi->nread;
-  uint storage = pi->stream_page ? PGSIZE : PIPESIZE;
   char *old_page = 0;
-  if (pi->readopen && !pi->buffer && capacity > storage && bytes > storage - occupied) {
-    if (!buffer && !page) return -12;
-    pipe_migrate_stream_locked(pi, buffer, page, occupied);
-    old_page = pi->stream_page;
-    pi->stream_page = page;
-    pi->buffer = buffer;
-    pi->nread = 0;
-    pi->nwrite = occupied;
-    page = 0;
-    buffer = 0;
+  if (pi->readopen && !pi->buffer) {
+    if (second_slot && occupied) {
+      if (!buffer) return -12;
+      pipe_migrate_slots_locked(pi, buffer, occupied);
+      old_page = pi->stream_page;
+      pi->stream_page = 0;
+      pi->buffer = buffer;
+      pi->nread = 0;
+      pi->nwrite = occupied;
+      buffer = 0;
+    } else if (!second_slot && !pi->stream_page) {
+      if (!page) return -12;
+      if (occupied)
+        memmove(page + pi->head_offset, pi->data + pi->head_offset, pi->stream_end - pi->head_offset);
+      pi->stream_page = page;
+      page = 0;
+    }
   }
   if (buffer || page || old_page) {
     release(&pi->lock);
@@ -222,8 +263,8 @@ pipe_set_capacity(struct pipe *pi, uint requested)
     struct pipe_buffer *old = pi->buffer;
     uint old_capacity = pipe_capacity_locked(pi);
     uint occupied = pi->nwrite - pi->nread;
-    if (pi->packet_mode) pipe_migrate_packets_locked(pi, next, occupied);
-    else pipe_migrate_stream_locked(pi, next, 0, occupied);
+    if (pi->packet_mode || pi->linux_stream) pipe_migrate_slots_locked(pi, next, occupied);
+    else pipe_migrate_bytes_locked(pi, next, occupied);
     old_page = pi->stream_page;
     pi->stream_page = 0;
     pi->buffer = next;
@@ -259,28 +300,58 @@ pipe_wait(struct pipe *pi, uint *waiters, void *channel)
 }
 
 int
-pipepoll_sequence(struct pipe *pi, int readable, int writable, uint64 *sequence)
+pipepoll_sequence(struct file *file, uint64 *sequence)
 {
+  struct pipe *pi = file->pipe;
   int ready = 0;
   acquire(&pi->lock);
-  if (readable) {
+  if (file->readable) {
     if (pi->nread != pi->nwrite) ready |= LINUX_POLLIN | LINUX_POLLRDNORM;
-    if (!pi->writeopen) ready |= LINUX_POLLHUP;
+    if (!pi->writeopen && file->fifo_hup_generation != pi->writers_opened)
+      ready |= LINUX_POLLHUP;
   }
-  if (writable) {
+  if (file->writable) {
     uint capacity = pipe_queue_capacity(pi, pipe_capacity_locked(pi));
     if (pi->nwrite - pi->nread < capacity) ready |= LINUX_POLLOUT | LINUX_POLLWRNORM;
     if (!pi->readopen) ready |= LINUX_POLLERR;
   }
-  if (sequence) *sequence = readable ? pi->read_events : pi->write_events;
+  if (sequence)
+    *sequence = (file->readable ? pi->read_events : 0) +
+                (file->writable ? pi->write_events : 0);
   release(&pi->lock);
   return ready;
 }
 
 int
-pipepoll(struct pipe *pi, int readable, int writable)
+pipepoll(struct file *file)
 {
-  return pipepoll_sequence(pi, readable, writable, 0);
+  return pipepoll_sequence(file, 0);
+}
+
+static struct pipe *
+pipe_new(uint status_flags, int linux_stream)
+{
+  struct pipe *pi = (struct pipe *)kalloc();
+  if (!pi) return 0;
+  memset(pi, 0, __builtin_offsetof(struct pipe, data));
+  pi->packet_mode = !!(status_flags & LINUX_O_DIRECT);
+  pi->linux_stream = linux_stream;
+  pi->default_capacity = linux_stream ? PIPE_STREAM_DEFAULT : PIPESIZE;
+  pi->writers_opened = 1;
+  if (pi->packet_mode && !(pi->buffer = pipe_buffer_alloc(PIPE_PACKET_DEFAULT))) {
+    kfree((char *)pi);
+    return 0;
+  }
+  initlock(&pi->lock, "pipe");
+  return pi;
+}
+
+static void
+pipe_free(struct pipe *pi)
+{
+  pipe_buffer_free(pi->buffer);
+  if (pi->stream_page) kfree(pi->stream_page);
+  kfree((char *)pi);
 }
 
 int
@@ -293,26 +364,12 @@ pipealloc(struct file **f0, struct file **f1, uint status_flags, int linux_strea
   *f0 = *f1 = 0;
   if ((*f0 = filealloc()) == 0 || (*f1 = filealloc()) == 0)
     goto bad;
-  if ((pi = (struct pipe *)kalloc()) == 0) {
+  if (!(pi = pipe_new(status_flags, linux_stream))) {
     error = -12; // ENOMEM
-    goto bad;
-  }
-  pi->packet_mode = !!(status_flags & LINUX_O_DIRECT);
-  pi->default_capacity = linux_stream ? PIPE_STREAM_DEFAULT : PIPESIZE;
-  pi->stream_page = 0;
-  pi->buffer = pi->packet_mode ? pipe_buffer_alloc(PIPE_PACKET_DEFAULT) : 0;
-  if (pi->packet_mode && !pi->buffer) {
-    error = -12;
     goto bad;
   }
   pi->readopen = 1;
   pi->writeopen = 1;
-  pi->nwrite = 0;
-  pi->nread = 0;
-  pi->read_events = pi->write_events = 0;
-  pi->readers_waiting = 0;
-  pi->writers_waiting = 0;
-  initlock(&pi->lock, "pipe");
   (*f0)->type = FD_PIPE;
   (*f0)->readable = 1;
   (*f0)->writable = 0;
@@ -326,10 +383,6 @@ pipealloc(struct file **f0, struct file **f1, uint status_flags, int linux_strea
   return 0;
 
 bad:
-  if (pi) {
-    pipe_buffer_free(pi->buffer);
-    kfree((char *)pi);
-  }
   if (*f0)
     fileclose(*f0);
   if (*f1)
@@ -337,26 +390,111 @@ bad:
   return error;
 }
 
+static void
+pipe_drop_ends_locked(struct pipe *pi, int readable, int writable)
+{
+  if (writable && !--pi->writeopen) {
+    pi->read_events++;
+    pipe_wake(pi->readers_waiting, &pi->nread);
+  }
+  if (readable && !--pi->readopen) {
+    pi->write_events++;
+    pipe_wake(pi->writers_waiting, &pi->nwrite);
+  }
+}
+
 void
 pipeclose(struct pipe *pi, int writable)
 {
   acquire(&pi->lock);
-  if (writable) {
-    pi->writeopen = 0;
-    pi->read_events++;
-    pipe_wake(pi->readers_waiting, &pi->nread);
-  } else {
-    pi->readopen = 0;
-    pi->write_events++;
-    pipe_wake(pi->writers_waiting, &pi->nwrite);
+  pipe_drop_ends_locked(pi, !writable, writable);
+  int last = !pi->readopen && !pi->writeopen;
+  release(&pi->lock);
+  if (last) pipe_free(pi);
+}
+
+void
+pipe_fifo_init(void)
+{
+  initlock(&fifo_lock, "named pipes");
+}
+
+// The backing file holds the inode reference through teardown. No namespace,
+// mount or registry lock may remain held while an opener waits for its peer.
+int
+pipe_fifo_open(struct file *file)
+{
+  uint64 key = file->rw_handle ? (1UL << 63) | file->rw_stat.ino
+                             : ((uint64)file->ip->dev << 32) | file->ip->inum;
+  int nonblock = !!(file->status_flags & LINUX_O_NONBLOCK);
+  acquire(&fifo_lock);
+  struct pipe *pi;
+  for (pi = fifo_pipes; pi && pi->fifo_key != key; pi = pi->fifo_next) {}
+  if (!pi && file->writable && !file->readable && nonblock) {
+    release(&fifo_lock);
+    return -6;
   }
-  if (pi->readopen == 0 && pi->writeopen == 0) {
+  if (!pi) {
+    pi = pipe_new(0, 1);
+    if (!pi) {
+      release(&fifo_lock);
+      return -12;
+    }
+    pi->fifo_key = key;
+    pi->fifo_next = fifo_pipes;
+    fifo_pipes = pi;
+  }
+  acquire(&pi->lock);
+  release(&fifo_lock);
+  if (file->writable && !file->readable && nonblock && !pi->readopen) {
     release(&pi->lock);
-    pipe_buffer_free(pi->buffer);
-    if (pi->stream_page) kfree(pi->stream_page);
-    kfree((char *)pi);
-  } else
-    release(&pi->lock);
+    return -6;
+  }
+  if (file->readable) {
+    pi->readers_opened++;
+    if (!pi->readopen++) pi->write_events++;
+  }
+  if (file->writable) {
+    pi->writers_opened++;
+    pi->writeopen++;
+  }
+  file->pipe = pi;
+  file->type = FD_PIPE;
+  pipe_wake(pi->open_waiters, &pi->fifo_key);
+
+  int rc = 0;
+  uint64 *peer = file->readable ? &pi->writers_opened : &pi->readers_opened;
+  if (!(file->readable ? pi->writeopen : pi->readopen)) {
+    if (nonblock) {
+      file->fifo_hup_generation = *peer;
+    } else {
+      uint64 initial = *peer;
+      while (*peer == initial) {
+        rc = pipe_wait(pi, &pi->open_waiters, &pi->fifo_key);
+        if (rc < 0) break;
+      }
+    }
+  }
+  release(&pi->lock);
+  return rc == -4 ? -LINUX_ERESTARTSYS : rc;
+}
+
+void
+pipe_fifo_close(struct file *file)
+{
+  struct pipe *pi = file->pipe;
+  acquire(&fifo_lock);
+  acquire(&pi->lock);
+  pipe_drop_ends_locked(pi, file->readable, file->writable);
+  int last = !pi->readopen && !pi->writeopen;
+  if (last) {
+    struct pipe **entry = &fifo_pipes;
+    while (*entry != pi) entry = &(*entry)->fifo_next;
+    *entry = pi->fifo_next;
+  }
+  release(&pi->lock);
+  release(&fifo_lock);
+  if (last) pipe_free(pi);
 }
 
 static int
@@ -396,8 +534,8 @@ struct pipe_iov_cursor {
 };
 
 static int
-pipe_copy_packet(struct proc *pr, struct file_iovec **pages, int count,
-                 struct pipe_iov_cursor *cursor, char *data, uint size, int writing)
+pipe_copy_slot(struct proc *pr, struct file_iovec **pages, int count,
+               struct pipe_iov_cursor *cursor, char *data, uint size, int writing)
 {
   while (size) {
     if (cursor->index == count) return -14;
@@ -423,50 +561,71 @@ pipe_copy_packet(struct proc *pr, struct file_iovec **pages, int count,
 }
 
 static int
-pipe_packet_vector(struct pipe *pi, struct file_iovec **pages, int count, int total,
-                   int writing, int nonblock)
+pipe_slot_vector(struct pipe *pi, struct file_iovec **pages, int count, int total,
+                 int writing, int nonblock)
 {
   struct proc *pr = myproc();
   struct pipe_iov_cursor cursor = {0};
   int done = 0, error = 0;
+  uint merge = pi->packet_mode ? 0 : total % PGSIZE;
   acquire(&pi->lock);
   while (done < total) {
-    struct pipe_buffer *buffer = pi->buffer;
-    uint slots = buffer->capacity / PGSIZE;
+    uint slots = pipe_queue_capacity(pi, pipe_capacity_locked(pi));
     uint queued = pi->nwrite - pi->nread;
     if (writing) {
       error = pipe_write_error(pi, pr);
       if (error) break;
-      if (queued < slots) {
-        uint slot = pi->nwrite & (slots - 1);
-        uint size = total - done;
-        if (size > PIPE_PACKET_SIZE) size = PIPE_PACKET_SIZE;
-        error = pipe_copy_packet(pr, pages, count, &cursor, buffer->pages[slot], size, 1);
+      // Linux can merge the non-page-aligned prefix into the last slot.
+      // Reading part of that slot never makes its consumed prefix writable.
+      uint end = queued && merge ? *pipe_slot_end(pi, pi->nwrite - 1) : 0;
+      int append = end && merge <= PGSIZE - end;
+      if (append || queued < slots) {
+        uint slot = pi->nwrite - append;
+        uint max = pi->packet_mode ? PIPE_PACKET_SIZE : PGSIZE;
+        uint size = append ? merge : total - done;
+        if (size > max) size = max;
+        if (!pi->buffer) {
+          int second_slot = queued && !append;
+          if (second_slot || (!pi->stream_page && (append ? end : 0) + size > PIPESIZE)) {
+            error = pipe_promote_stream_locked(pi, second_slot);
+            if (error) break;
+            continue;
+          }
+        }
+        uint offset = append ? end : 0;
+        error = pipe_copy_slot(pr, pages, count, &cursor, pipe_slot_data(pi, slot) + offset, size, 1);
         if (error) break;
-        buffer->packet_size[slot] = size;
-        pi->nwrite++;
+        *pipe_slot_end(pi, slot) = offset + size;
+        if (!append) pi->nwrite++;
         pi->read_events++;
         done += size;
+        merge = 0;
         continue;
       }
+      merge = 0;
       if (nonblock) { error = -11; break; }
       pipe_wake(pi->readers_waiting, &pi->nread);
       error = pipe_wait(pi, &pi->writers_waiting, &pi->nwrite);
     } else {
       if (queued) {
-        uint slot = pi->nread & (slots - 1);
-        uint queued_size = buffer->packet_size[slot];
-        uint size = queued_size < (uint)total ? queued_size : (uint)total;
-        error = pipe_copy_packet(pr, pages, count, &cursor, buffer->pages[slot], size, 0);
-        if (!error) {
-          // A successful read consumes exactly one packet, including any tail.
+        uint slot = pi->nread;
+        uint unread = *pipe_slot_end(pi, slot) - pi->head_offset;
+        uint size = total - done;
+        if (size > unread) size = unread;
+        error = pipe_copy_slot(pr, pages, count, &cursor, pipe_slot_data(pi, slot) + pi->head_offset, size, 0);
+        if (error) break;
+        if (pi->packet_mode || size == unread) {
           pi->nread++;
-          pi->write_events++;
-          done = size;
+          pi->head_offset = 0;
+          if (pi->packet_mode || queued == slots) pi->write_events++;
+        } else {
+          pi->head_offset += size;
         }
-        break;
+        done += size;
+        if (pi->packet_mode) break;
+        continue;
       }
-      if (!pi->writeopen) break;
+      if (done || !pi->writeopen) break;
       if (nonblock) { error = -11; break; }
       if (killed(pr)) { error = -1; break; }
       error = pipe_wait(pi, &pi->readers_waiting, &pi->nread);
@@ -489,8 +648,8 @@ pipevector(struct pipe *pi, struct file_iovec **pages, int count, int total,
   int done = 0, error = 0, index = 0;
   uint64 position = 0;
   if (!total) return 0;
-  if (pi->packet_mode)
-    return pipe_packet_vector(pi, pages, count, total, writing, nonblock);
+  if (pi->packet_mode || pi->linux_stream)
+    return pipe_slot_vector(pi, pages, count, total, writing, nonblock);
   acquire(&pi->lock);
   while (done < total) {
     while (index < count && position == file_iov_at(pages, index)->len) {
@@ -527,19 +686,6 @@ pipevector(struct pipe *pi, struct file_iovec **pages, int count, int total,
           error = pr->syscall_abi == ABI_LINUX ? -LINUX_ERESTARTSYS : -1;
           break;
         }
-        continue;
-      }
-      uint pending = total - done;
-      if (pending > free) pending = free;
-      uint storage = pi->stream_page ? PGSIZE : PIPESIZE;
-      // Keep a large-write prefix if expansion subsequently fails.
-      if (!pi->buffer && pi->stream_page && (uint)total > atomic && occupied < storage) {
-        if (chunk > storage - occupied) chunk = storage - occupied;
-        pending = chunk;
-      }
-      if (!pi->buffer && pending > storage - occupied) {
-        error = pipe_promote_stream_locked(pi, pending);
-        if (error) break;
         continue;
       }
       if (chunk > free) chunk = free;

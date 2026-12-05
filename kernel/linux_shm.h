@@ -18,7 +18,7 @@ uint linux_shm_prot(struct linux_shm_attachment *);
 uint64 linux_shm_start(struct linux_shm_attachment *);
 void linux_shm_set_start(struct linux_shm_attachment *, uint64);
 int linux_shm_vmas(const struct linux_vma_table *, const struct linux_vma_table *, uint64, uint64, int, int);
-uint64 linux_shm_map(struct proc *, struct linux_shm_attachment *, uint64, uint);
+uint64 linux_shm_map(struct proc *, struct linux_shm_attachment *, uint64, uint64, uint, int);
 int linux_shm_detach(struct proc *, uint64);
 uint64 sys_linux_shmget(void);
 uint64 sys_linux_shmat(void);

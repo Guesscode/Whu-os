@@ -22,26 +22,29 @@
 #include "linux_mount.h"
 #include "disk.h"
 #include "linux_socket.h"
+#include "lwext4/backend/alloc.h"
 
-// Allocate a file descriptor for the given file.
-// Takes over file reference from caller on success.
+static int
+fdavailable_locked(struct files_context *files, int first)
+{
+  for (int fd = first; fd < files->nofile_cur; fd++)
+    if (!files->ofile[fd] && !files->reserved[fd]) return fd;
+  return -1;
+}
+
+// Takes over the caller's file reference on success.
 int
 fdalloc_from(struct file *f, int first, int cloexec)
 {
-  int fd;
-  struct proc *p = myproc();
-
-  acquire(&p->files->lock);
-  for (fd = first; fd < p->files->nofile_cur; fd++) {
-    if (p->files->ofile[fd] == 0 && !p->files->reserved[fd]) {
-      p->files->ofile[fd] = f;
-      p->files->cloexec[fd] = cloexec;
-      release(&p->files->lock);
-      return fd;
-    }
+  struct files_context *files = myproc()->files;
+  acquire(&files->lock);
+  int fd = fdavailable_locked(files, first);
+  if (fd >= 0) {
+    files->ofile[fd] = f;
+    files->cloexec[fd] = cloexec;
   }
-  release(&p->files->lock);
-  return -1;
+  release(&files->lock);
+  return fd;
 }
 
 static int
@@ -829,11 +832,15 @@ linux_metadata_at(int dirfd, const char *input, int flags, struct file *metadata
       struct file *f = proc_fdget_any(myproc(), dirfd);
       if (!f) return -9;
       metadata->type = f->type;
-      if (f->type == FD_INODE || f->type == FD_DEVICE) metadata->ip = idup(f->ip);
+      if (f->type == FD_INODE || f->type == FD_DEVICE || (f->type == FD_PIPE && f->ip)) {
+        if (f->type == FD_PIPE) metadata->type = FD_INODE;
+        metadata->ip = idup(f->ip);
+      }
       else if (f->type == FD_EXT4) {
         metadata->ext4_volume = f->ext4_volume;
         metadata->ext4_inode = f->ext4_inode;
-      } else if(f->type==FD_EXT4_RW) {
+      } else if(f->type==FD_EXT4_RW || (f->type == FD_PIPE && f->rw_handle)) {
+        metadata->type = FD_EXT4_RW;
         metadata->rw_handle=f->rw_handle;metadata->rw_stat=f->rw_stat;
         safestrcpy(metadata->linux_path,f->linux_path,MAXPATH);ext4_rw_get(metadata);
       } else if(f->type==FD_FAT) {
@@ -913,7 +920,8 @@ linux_truncate_impl(void)
   if(ext4_rw_covered(resolved)) {
     memset(&metadata,0,sizeof(metadata));
     result=ext4_rw_open_path(resolved,1,0,&metadata);if(result)return result;
-    result=ext4_rw_truncate(&metadata,size);int error=ext4_rw_put(&metadata);
+    result=(metadata.rw_stat.mode & 0170000) == 0010000 ? -22 : ext4_rw_truncate(&metadata,size);
+    int error=ext4_rw_put(&metadata);
     return result?result:error;
   }
   result = linux_metadata_at(LINUX_AT_FDCWD, path, 0, &metadata);
@@ -936,7 +944,7 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
 {
   memset(st,0,sizeof(*st));
   if (time_valid) *time_valid = 0;
-  if(f->type==FD_EXT4_RW) {
+  if(f->type==FD_EXT4_RW || (f->type == FD_PIPE && f->rw_handle)) {
     struct ext4_rw_stat s;int rc=ext4_rw_stat(f,&s);if(rc)return rc;
     st->dev=5;st->ino=s.ino;st->mode=s.mode;st->nlink=s.nlink;st->uid=s.uid;st->gid=s.gid;
     st->size=s.size;st->blocks=s.blocks;st->blksize=4096;
@@ -970,13 +978,14 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
     st->blksize = f->ext4_volume.geometry.block_size; st->blocks = in->blocks;
     st->atime = in->atime; st->mtime = in->mtime; st->ctime = in->ctime;
     if (time_valid) *time_valid = INODE_TIME_ATIME | INODE_TIME_MTIME | INODE_TIME_CTIME;
-  } else if (f->type == FD_INODE || f->type == FD_DEVICE) {
+  } else if (f->type == FD_INODE || f->type == FD_DEVICE || (f->type == FD_PIPE && f->ip)) {
     ilock(f->ip);
     st->dev = f->ip->dev; st->ino = f->ip->inum; st->nlink = f->ip->nlink;
     st->uid = f->ip->uid; st->gid = f->ip->gid;
     st->mode = (f->ip->type == T_DIR ? 0040000 :
                f->ip->type == T_DEVICE ? 0020000 :
-               f->ip->type == T_BLOCK ? 0060000 : f->ip->type == T_SYMLINK ? 0120000 : 0100000) | f->ip->mode;
+               f->ip->type == T_BLOCK ? 0060000 : f->ip->type == T_SYMLINK ? 0120000 :
+               f->ip->type == T_FIFO ? 0010000 : 0100000) | f->ip->mode;
     st->size = f->ip->size; st->blksize = BSIZE;
     st->blocks = iblocks(f->ip);
     if ((f->ip->type == T_DEVICE || f->ip->type == T_BLOCK)) {
@@ -1119,7 +1128,8 @@ static int
 linux_setattr(struct file *metadata, int mode, uint uid, uint gid)
 {
   int rc = 0;
-  if (metadata->type == FD_INODE || metadata->type == FD_DEVICE) {
+  if (metadata->type == FD_INODE || metadata->type == FD_DEVICE ||
+      (metadata->type == FD_PIPE && metadata->ip)) {
     struct inode *ip = metadata->ip;
     begin_op();
     ilock(ip);
@@ -1136,7 +1146,7 @@ linux_setattr(struct file *metadata, int mode, uint uid, uint gid)
     iupdate(ip); // Also updates ctime when both IDs are unchanged.
     iunlock(ip);
     end_op();
-  } else if (metadata->type == FD_EXT4_RW) {
+  } else if (metadata->type == FD_EXT4_RW || (metadata->type == FD_PIPE && metadata->rw_handle)) {
     uint64 now;
     rc = boot_realtime_ns(&now);
     if (!rc) rc = ext4_rw_setattr(metadata, mode, uid, gid, now);
@@ -1813,6 +1823,62 @@ linux_mkdirat_impl(void)
   return 0;
 }
 
+static int
+linux_mknodat_impl(void)
+{
+  char input[MAXPATH], path[MAXPATH];
+  int dirfd, mode;
+  argint(0, &dirfd);
+  argint(2, &mode);
+  int type = mode & 0170000;
+  switch (type) {
+  case 0: case 0100000: case 0010000:
+    break;
+  case 0040000:
+    return -1;
+  case 0020000: case 0060000: case 0140000:
+    return -95;
+  default:
+    return -22;
+  }
+  int rc = linux_argpath(1, input);
+  if (rc) return rc;
+  rc = linux_resolve_at_flags(dirfd, input, path, -1);
+  if (rc) return rc;
+  uint length = strlen(path);
+  if (length > 1 && path[length - 1] == '/') return -2;
+  if (!strncmp(path, "/proc", 5) && (!path[5] || path[5] == '/')) return -30;
+
+  int fifo = type == 0010000;
+  mode = linux_creation_mode(mode);
+  rc = ext4_rw_create_node(path, mode, fifo);
+  if (rc != 1) return rc;
+
+  struct linux_mount *mount;
+  struct fat16_node node;
+  if (fifo) {
+    rc = linux_fat_lookup(path, &mount, &node);
+    if (!rc) { linux_mount_put(mount); return -17; }
+    if (rc != 1) return rc == -2 ? -95 : rc;
+  } else {
+    rc = linux_fat_create(path, 0, 1, &mount, &node);
+    if (!rc) { linux_mount_put(mount); return 0; }
+    if (rc != 1) return rc;
+  }
+  if (!linux_overlay_compatible(path)) return -36;
+  struct ext4_ro_volume volume;
+  struct ext4_ro_inode inode;
+  rc = linux_ext4_open(path, &volume, &inode);
+  if (!rc) return -17;
+  if (rc != EXT4_RO_NOT_FOUND && rc != EXT4_RO_NOT_DIR) return linux_metadata_error(rc);
+  if (linux_overlay_parent(path) < 0) return -28;
+  begin_op();
+  struct inode *ip = create_linux(path, fifo ? T_FIFO : T_FILE, mode, 1, &rc);
+  if (ip) { iunlockput(ip); rc = 0; }
+  end_op();
+  return rc;
+}
+
 uint64
 sys_linux_getcwd(void)
 {
@@ -1918,7 +1984,7 @@ fail:
 }
 
 static uint64
-linux_openat_impl(int dirfd, int flags, int permissions)
+linux_openat_impl(int dirfd, int flags, int permissions, struct file **fifo)
 {
   char input[MAXPATH], path[MAXPATH];
   struct file *f;
@@ -1973,6 +2039,10 @@ linux_openat_impl(int dirfd, int flags, int permissions)
   if(rc!=1) {
     if(rc){fileclose(f);return rc;}
     f->status_flags=(flags&3)|(flags&(LINUX_O_APPEND|LINUX_O_NONBLOCK|LINUX_O_LARGEFILE|0x10000));
+    if ((f->rw_stat.mode & 0170000) == 0010000) {
+      *fifo = f;
+      return 0;
+    }
     int fd=fdalloc_from(f,0,!!(flags&LINUX_O_CLOEXEC));if(fd<0){fileclose(f);return -24;}
     return fd;
   }
@@ -2068,6 +2138,10 @@ linux_openat_impl(int dirfd, int flags, int permissions)
     f->ext4_inode = inode;
   }
   end_op();
+  if (ip && ip->type == T_FIFO) {
+    *fifo = f;
+    return 0;
+  }
   int fd = fdalloc_from(f, 0, !!(flags & LINUX_O_CLOEXEC));
   if (fd < 0) { fileclose(f); return -24; }
   return fd;
@@ -2085,21 +2159,27 @@ struct linux_xattr_read {
   uint64 name_address;
   uint64 value_address;
   uint capacity;
+  int listing;
   char *buffer;
 };
 
 static void
-linux_xattr_prepare(struct linux_xattr_read *read)
+linux_xattr_prepare(struct linux_xattr_read *read, int listing)
 {
   uint64 requested;
-  argaddr(1, &read->name_address);
-  argaddr(2, &read->value_address);
-  argaddr(3, &requested);
-  // The writable p3 profile rejects external EA inodes and tops out at a
-  // 4 KiB block. A value accepted by this backend fits one scratch page.
-  read->capacity = requested > PGSIZE ? PGSIZE : requested;
+  read->listing = listing;
+  if (!listing) {
+    argaddr(1, &read->name_address);
+    linux_mmap_prepare_user(myproc(), read->name_address, 256, 1);
+  }
+  argaddr(listing ? 1 : 2, &read->value_address);
+  argaddr(listing ? 2 : 3, &requested);
+  // A value fits in one ext4 block. A list can include names stored in
+  // both the inode and an external attribute block. Each on-disk entry
+  // has room for its supported prefix and trailing NUL in the output.
+  uint limit = listing ? 2 * PGSIZE : PGSIZE;
+  read->capacity = requested > limit ? limit : requested;
   read->buffer = 0;
-  linux_mmap_prepare_user(myproc(), read->name_address, 256, 1);
   linux_mmap_prepare_user(myproc(), read->value_address, read->capacity, 2);
 }
 
@@ -2107,15 +2187,18 @@ static int
 linux_xattr_read_file(struct file *f, struct linux_xattr_read *read)
 {
   char name[256];
-  int rc = copy_user_string(read->name_address, name, sizeof(name), -34);
-  if (rc) return rc;
-  if (!name[0]) return -34;
-  if (f->type != FD_EXT4_RW || strncmp(name, "user.", 5)) return -95;
+  if (!read->listing) {
+    int rc = copy_user_string(read->name_address, name, sizeof(name), -34);
+    if (rc) return rc;
+    if (!name[0]) return -34;
+  }
+  if (f->type != FD_EXT4_RW && !(f->type == FD_PIPE && f->rw_handle)) return -95;
   if (read->capacity) {
-    read->buffer = kalloc();
+    read->buffer = read->capacity > PGSIZE ? ext4_user_malloc(read->capacity) : kalloc();
     if (!read->buffer) return -12;
   }
-  return ext4_rw_get_user_xattr(f, name, read->buffer, read->capacity);
+  return read->listing ? ext4_rw_list_xattr(f, read->buffer, read->capacity) :
+                         ext4_rw_get_user_xattr(f, name, read->buffer, read->capacity);
 }
 
 static uint64
@@ -2126,20 +2209,23 @@ linux_xattr_finish(struct linux_xattr_read *read, int rc)
     if (rc > 0 && copyout(p->mm->root, p->mm->sz, read->value_address,
                           read->buffer, rc) < 0)
       rc = -14;
-    kfree(read->buffer);
+    if (read->capacity > PGSIZE)
+      ext4_user_free(read->buffer);
+    else
+      kfree(read->buffer);
   }
   return rc;
 }
 
 static uint64
-linux_getxattr_path(int flags)
+linux_getxattr_path(int flags, int listing)
 {
   char path[MAXPATH];
   struct linux_xattr_read read;
   prepare_path(0);
   int rc = linux_argpath(0, path);
   if (rc) return rc;
-  linux_xattr_prepare(&read);
+  linux_xattr_prepare(&read, listing);
   struct file metadata;
   // A resolved path metadata handle pins the mount. Hold its namespace
   // stable until the inode-backed query completes.
@@ -2155,26 +2241,44 @@ linux_getxattr_path(int flags)
 
 uint64 sys_linux_getxattr(void)
 {
-  return linux_getxattr_path(0);
+  return linux_getxattr_path(0, 0);
 }
 
 uint64 sys_linux_lgetxattr(void)
 {
-  return linux_getxattr_path(LINUX_AT_SYMLINK_NOFOLLOW);
+  return linux_getxattr_path(LINUX_AT_SYMLINK_NOFOLLOW, 0);
 }
 
-uint64 sys_linux_fgetxattr(void)
+uint64 sys_linux_listxattr(void)
+{
+  return linux_getxattr_path(0, 1);
+}
+
+uint64 sys_linux_llistxattr(void)
+{
+  return linux_getxattr_path(LINUX_AT_SYMLINK_NOFOLLOW, 1);
+}
+
+static uint64
+linux_getxattr_fd(int listing)
 {
   int fd;
   argint(0, &fd);
   struct file *f = proc_fdget(myproc(), fd);
   if (!f) return -9;
+  if (filegetflags(f) & LINUX_O_PATH) {
+    fileclose(f);
+    return -9;
+  }
   struct linux_xattr_read read;
-  linux_xattr_prepare(&read);
+  linux_xattr_prepare(&read, listing);
   int rc = linux_xattr_read_file(f, &read);
   fileclose(f);
   return linux_xattr_finish(&read, rc);
 }
+
+uint64 sys_linux_fgetxattr(void) { return linux_getxattr_fd(0); }
+uint64 sys_linux_flistxattr(void) { return linux_getxattr_fd(1); }
 
 struct linux_xattr_change {
   char name[256];
@@ -2216,7 +2320,7 @@ static int
 linux_xattr_change_file(struct file *f, const struct linux_xattr_change *change)
 {
   if (f->type == FD_EXT4 || f->type == FD_PROC) return -30;
-  if (f->type != FD_EXT4_RW || strncmp(change->name, "user.", 5)) return -95;
+  if (f->type != FD_EXT4_RW && !(f->type == FD_PIPE && f->rw_handle)) return -95;
   uint64 now;
   int rc = boot_realtime_ns(&now);
   if (rc) return rc;
@@ -2254,6 +2358,10 @@ linux_xattr_change_fd(int remove)
   argint(0, &fd);
   struct file *f = proc_fdget(myproc(), fd);
   if (!f) return -9;
+  if (filegetflags(f) & LINUX_O_PATH) {
+    fileclose(f);
+    return -9;
+  }
   struct linux_xattr_change change = {0};
   int rc = linux_xattr_copy_change(&change, remove);
   if (!rc) rc = linux_xattr_change_file(f, &change);
@@ -2300,13 +2408,47 @@ uint64 sys_linux_mkdirat(void) {
   prepare_path(1);
   linux_namespace_lock(); uint64 rc = linux_mkdirat_impl(); linux_namespace_unlock(); return rc;
 }
+uint64
+sys_linux_mknodat(void)
+{
+  prepare_path(1);
+  linux_namespace_lock();
+  int rc = linux_mknodat_impl();
+  linux_namespace_unlock();
+  return rc;
+}
+
+static int
+linux_fifo_install(struct file *file, int cloexec)
+{
+  struct files_context *files = myproc()->files;
+  acquire(&files->lock);
+  int fd = fdavailable_locked(files, 0);
+  if (fd >= 0) files->reserved[fd] = 1;
+  release(&files->lock);
+  if (fd < 0) { fileclose(file); return -24; }
+
+  int rc = pipe_fifo_open(file);
+  acquire(&files->lock);
+  if (!rc) {
+    files->ofile[fd] = file;
+    files->cloexec[fd] = cloexec;
+  }
+  files->reserved[fd] = 0;
+  release(&files->lock);
+  if (rc) fileclose(file);
+  return rc ? rc : fd;
+}
+
 static uint64
 linux_openat(int dirfd, int flags, int permissions)
 {
   prepare_path(1);
+  struct file *fifo = 0;
   linux_namespace_lock();
-  uint64 result = linux_openat_impl(dirfd, flags, permissions);
+  uint64 result = linux_openat_impl(dirfd, flags, permissions, &fifo);
   linux_namespace_unlock();
+  if (fifo) return linux_fifo_install(fifo, !!(flags & LINUX_O_CLOEXEC));
   return result;
 }
 
@@ -2769,6 +2911,10 @@ native_open_impl(void)
   iunlock(ip);
   end_op();
 
+  if (ip->type == T_FIFO) {
+    fd = linux_fifo_install(f, 0);
+    return fd < 0 ? -1 : fd;
+  }
   fd = fdalloc(f);
   if (fd < 0) { fileclose(f); return -1; }
   return fd;

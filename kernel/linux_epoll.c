@@ -177,7 +177,7 @@ watch_ready(struct epoll_watch *watch, uint64 *sequence, uint64 walk)
   }
   uint ready;
   if (watch->mask & EP_EDGE)
-    ready = pipepoll_sequence(target->pipe, target->readable, target->writable, sequence);
+    ready = pipepoll_sequence(target, sequence);
   else ready = filepoll(target);
   // Other registered backends can do their final put under the graph lock.
   fileclose(target);

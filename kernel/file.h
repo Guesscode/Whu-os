@@ -21,6 +21,7 @@ struct file {
   struct task_group *pidfd_group;
   struct linux_socket *socket; // FD_SOCKET; owned by the open description
   struct pipe *pipe; // FD_PIPE
+  uint64 fifo_hup_generation; // Last writer seen by an unpaired nonblocking FIFO open.
   struct inode *ip;  // FD_INODE and FD_DEVICE
   int special_kind, special_pid; // FD_PROC
   char *special_data;
@@ -86,6 +87,6 @@ extern struct devsw devsw[];
 
 uint64 file_generation(struct file *);
 struct file *filedup_live(struct file *, uint64);
-int pipepoll_sequence(struct pipe *, int, int, uint64 *);
+int pipepoll_sequence(struct file *, uint64 *);
 
 #define CONSOLE 1

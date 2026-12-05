@@ -28,7 +28,8 @@ enum {
   SO_RCVTIMEO_OLD = 20, SO_SNDTIMEO_OLD = 21,
   SO_PROTOCOL = 38, SO_DOMAIN = 39, SO_RCVTIMEO_NEW = 66, SO_SNDTIMEO_NEW = 67,
   UDP_LIMIT = 65507, UDP_QUEUE_LIMIT = 32, UDP_BYTES_LIMIT = 256 * 1024,
-  STREAM_LIMIT = 64 * 1024, LOOPBACK_MSS = 32768,
+  STREAM_LIMIT = 64 * 1024, IPV4_TCP_DEFAULT_WINDOW = 256 * 1024,
+  LOOPBACK_MSS = 32768,
   BACKLOG_LIMIT = 32, EPHEMERAL_FIRST = 32768, EPHEMERAL_LAST = 60999,
 };
 #define LOCAL_ADDRESS 0x7f000001U
@@ -73,9 +74,13 @@ struct linux_socket {
   uint packets, bytes;
   struct linux_socket *peer, *pending_head, *pending_tail, *pending_next;
   struct linux_socket *connect_head, *connect_tail, *connect_next, *connecting_to;
+  struct linux_socket_poll_watch *poll_watches;
   uint pending_count, backlog;
   char *stream[STREAM_LIMIT / PGSIZE];
   uint stream_start, stream_count;
+  int stream_extended;
+  uint stream_extra_slots;
+  char *stream_extra[];
 };
 
 // Holds the registry, queue links, and all peer pointers. User copying here
@@ -90,7 +95,38 @@ static struct {
 _Static_assert(sizeof(struct sockaddr_in) == 16, "Linux sockaddr_in");
 _Static_assert(sizeof(struct socket_time) == 16, "Linux socket timeout");
 _Static_assert(sizeof(struct udp_chunk) == PGSIZE, "UDP chunk layout");
-_Static_assert(sizeof(struct linux_socket) <= PGSIZE, "socket allocation");
+_Static_assert(IPV4_TCP_DEFAULT_WINDOW >= STREAM_LIMIT, "IPv4 stream capacity");
+_Static_assert(!(IPV4_TCP_DEFAULT_WINDOW & (IPV4_TCP_DEFAULT_WINDOW - 1)) &&
+               !(STREAM_LIMIT & (STREAM_LIMIT - 1)), "stream rings need power-of-two capacity");
+_Static_assert(sizeof(struct linux_socket) +
+               (IPV4_TCP_DEFAULT_WINDOW - STREAM_LIMIT) / PGSIZE * sizeof(char *) <= PGSIZE,
+               "socket allocation");
+
+static uint
+stream_capacity(const struct linux_socket *s)
+{
+  return s->stream_extended ? IPV4_TCP_DEFAULT_WINDOW : STREAM_LIMIT;
+}
+
+static char **
+stream_slot(struct linux_socket *s, uint offset)
+{
+  uint index = offset / PGSIZE;
+  if (index < NELEM(s->stream)) return &s->stream[index];
+  index -= NELEM(s->stream);
+  while (s->stream_extra_slots <= index)
+    s->stream_extra[s->stream_extra_slots++] = 0;
+  return &s->stream_extra[index];
+}
+
+static void
+stream_extend_empty(struct linux_socket *s, uint window)
+{
+  // Explicit SO_*BUF requests are capped at STREAM_LIMIT. Only an IPv4
+  // connection retaining both default buffers can need this tail storage.
+  if (s->stream_count || s->stream_extended || window <= STREAM_LIMIT) return;
+  s->stream_extended = 1;
+}
 
 void
 linux_socket_init(void)
@@ -248,7 +284,7 @@ new_socket(int domain, int type)
   s->type = type;
   uint buffer = UDP_BYTES_LIMIT;
   if (type == SOCK_STREAM)
-    buffer = domain == AF_INET ? STREAM_LIMIT : PGSIZE;
+    buffer = domain == AF_INET ? IPV4_TCP_DEFAULT_WINDOW : PGSIZE;
   s->send_buffer = s->receive_buffer = buffer;
   s->inode = ++loopback.next_inode;
   s->next = loopback.sockets;
@@ -273,6 +309,13 @@ unlink_connect_waiter(struct linux_socket *s)
 }
 
 static void
+socket_poll_notify(struct linux_socket *s, int events)
+{
+  for (struct linux_socket_poll_watch *watch = s->poll_watches; watch; watch = watch->next)
+    if (watch->events & events) proc_wake_on(watch->task, &ticks);
+}
+
+static void
 close_endpoint(struct linux_socket *s)
 {
   struct linux_socket **link = &loopback.sockets;
@@ -284,11 +327,13 @@ close_endpoint(struct linux_socket *s)
     struct linux_socket *client = s->connect_head;
     unlink_connect_waiter(client);
     client->error = 111;
+    socket_poll_notify(client, LINUX_POLLERR | LINUX_POLLHUP | WRITE_EVENTS);
     wakeup(client);
   }
   if (s->peer) {
     s->peer->peer = 0;
     if (s->stream_count) s->peer->error = 104;
+    socket_poll_notify(s->peer, READ_EVENTS | WRITE_EVENTS | LINUX_POLLHUP | LINUX_POLLERR);
     wakeup(s->peer);
   }
   while (s->pending_head) {
@@ -298,8 +343,17 @@ close_endpoint(struct linux_socket *s)
     close_endpoint(pending);
   }
   discard_packets(s);
-  for (uint i = 0; i < NELEM(s->stream); i++)
-    if (s->stream[i]) kfree(s->stream[i]);
+  uint slots = NELEM(s->stream) + s->stream_extra_slots;
+  for (uint index = 0; index < slots; index++) {
+    char *page = *stream_slot(s, index * PGSIZE);
+    if (page) kfree(page);
+  }
+  while (s->poll_watches) {
+    struct linux_socket_poll_watch *watch = s->poll_watches;
+    s->poll_watches = watch->next;
+    watch->socket = 0;
+    proc_wake_on(watch->task, &ticks);
+  }
   wakeup(s);
   kfree(s);
 }
@@ -325,10 +379,9 @@ stream_window(struct linux_socket *s)
   return s->send_buffer < receive ? s->send_buffer : receive;
 }
 
-int
-linux_socket_poll(struct linux_socket *s)
+static int
+socket_poll_events(struct linux_socket *s)
 {
-  acquire(&loopback.lock);
   int events = s->error ? LINUX_POLLERR : 0;
   if (s->type == SOCK_DGRAM) {
     if (s->head || s->read_closed) events |= READ_EVENTS;
@@ -344,8 +397,64 @@ linux_socket_poll(struct linux_socket *s)
   } else if (!s->connecting_to) {
     events |= WRITE_EVENTS | LINUX_POLLHUP;
   }
+  return events;
+}
+
+int
+linux_socket_poll(struct linux_socket *s)
+{
+  acquire(&loopback.lock);
+  int events = socket_poll_events(s);
   release(&loopback.lock);
   return events;
+}
+
+int
+linux_socket_poll_watchable(struct file *file)
+{
+  return file->type == FD_SOCKET && file->socket->domain == AF_INET &&
+         file->socket->type == SOCK_STREAM;
+}
+
+// Each entry arrives with a socket file reference. The caller has already
+// registered on &ticks on the blocking path. Recheck under the producer lock
+// to close the race with the last readiness scan, then drop the file pins.
+void
+linux_socket_poll_wait(struct linux_socket_poll_watch *watches, uint count, int block)
+{
+  if (block) {
+    struct proc *task = myproc();
+    acquire(&loopback.lock);
+    for (uint i = 0; i < count; i++) {
+      struct linux_socket_poll_watch *watch = &watches[i];
+      struct linux_socket *socket = watch->file->socket;
+      if (socket_poll_events(socket) & watch->events) {
+        proc_wake_on(task, &ticks);
+        break;
+      }
+      watch->task = task;
+      watch->socket = socket;
+      watch->next = socket->poll_watches;
+      socket->poll_watches = watch;
+    }
+    release(&loopback.lock);
+  }
+
+  for (uint i = 0; i < count; i++) fileclose(watches[i].file);
+  if (!block) return;
+  sleep();
+
+  acquire(&loopback.lock);
+  for (uint i = 0; i < count; i++) {
+    struct linux_socket_poll_watch *watch = &watches[i];
+    if (!watch->socket) continue; // Final close may have detached this watch.
+    struct linux_socket_poll_watch **link = &watch->socket->poll_watches;
+    while (*link && *link != watch) link = &(*link)->next;
+    if (!*link) panic("socket poll watch missing");
+    *link = watch->next;
+    watch->socket = 0;
+  }
+  release(&loopback.lock);
 }
 
 static struct file *
@@ -594,6 +703,8 @@ establish_stream(struct linux_socket *s, struct linux_socket *listener,
   else listener->pending_head = peer;
   listener->pending_tail = peer;
   listener->pending_count++;
+  if (listener->pending_count == 1) socket_poll_notify(listener, READ_EVENTS);
+  socket_poll_notify(s, WRITE_EVENTS);
   wakeup(listener);
   wakeup(s);
   return 0;
@@ -608,6 +719,7 @@ advance_connections(struct linux_socket *listener)
     int result = establish_stream(client, listener, client->remote);
     if (result) {
       client->error = -result;
+      socket_poll_notify(client, LINUX_POLLERR | LINUX_POLLHUP | WRITE_EVENTS);
       wakeup(client);
     }
   }
@@ -902,9 +1014,10 @@ send_stream(struct linux_socket *s, struct socket_iov *iov, uint len, int nonblo
       if (error) return done ? (long)done : error;
       continue;
     }
-    uint end = (peer->stream_start + peer->stream_count) % STREAM_LIMIT;
+    stream_extend_empty(peer, window);
+    uint end = (peer->stream_start + peer->stream_count) & (stream_capacity(peer) - 1);
     uint offset = end % PGSIZE;
-    char **page = &peer->stream[end / PGSIZE];
+    char **page = stream_slot(peer, end);
     if (!*page && !(*page = kalloc())) return done ? (long)done : -12;
     uint n = window - peer->stream_count;
     if (n > PGSIZE - offset) n = PGSIZE - offset;
@@ -913,6 +1026,8 @@ send_stream(struct linux_socket *s, struct socket_iov *iov, uint len, int nonblo
     if (error) return done ? (long)done : error;
     peer->stream_count += n;
     done += n;
+    if (peer->stream_count == n && peer->poll_watches)
+      socket_poll_notify(peer, READ_EVENTS);
     wakeup(peer);
   }
   return done;
@@ -947,18 +1062,27 @@ receive_stream(struct linux_socket *s, struct socket_iov *iov, uint len,
         write_address(address, length, s->remote);
       if (error) return error;
     }
-    uint start = (s->stream_start + skipped) % STREAM_LIMIT;
+    uint capacity = stream_capacity(s);
+    uint start = (s->stream_start + skipped) & (capacity - 1);
     uint offset = start % PGSIZE;
     uint n = PGSIZE - offset;
     if (n > ready) n = ready;
     if (n > len - done) n = len - done;
-    int error = socket_copy(iov, s->stream[start / PGSIZE] + offset, n, 1);
+    int error = socket_copy(iov, *stream_slot(s, start) + offset, n, 1);
     if (error) return done ? (long)done : error;
     if (!(flags & MSG_PEEK)) {
-      s->stream_start = (s->stream_start + n) % STREAM_LIMIT;
+      uint before = s->stream_count;
+      s->stream_start = (s->stream_start + n) & (capacity - 1);
       s->stream_count -= n;
       if (!s->stream_count) s->stream_start = 0;
-      if (s->peer) wakeup(s->peer);
+      if (s->peer) {
+        if (s->peer->poll_watches) {
+          uint window = stream_window(s->peer);
+          if (before >= window && s->stream_count < window)
+            socket_poll_notify(s->peer, WRITE_EVENTS);
+        }
+        wakeup(s->peer);
+      }
     }
     done += n;
     if (done == len) break;
@@ -1095,10 +1219,15 @@ set_socket_int(struct linux_socket *s, int level, int option, int value)
   if (size < PGSIZE) size = PGSIZE;
   if (option == SO_SNDBUF) {
     s->send_buffer = size;
+    if (s->poll_watches) socket_poll_notify(s, socket_poll_events(s) & WRITE_EVENTS);
     wakeup(s);
   } else {
     s->receive_buffer = size;
-    if (s->peer) wakeup(s->peer);
+    if (s->peer) {
+      if (s->peer->poll_watches)
+        socket_poll_notify(s->peer, socket_poll_events(s->peer) & WRITE_EVENTS);
+      wakeup(s->peer);
+    }
   }
 }
 
@@ -1242,8 +1371,12 @@ sys_linux_shutdown(void)
       discard_packets(s);
     }
     if (how != 0) s->write_closed = 1;
+    if (s->poll_watches) socket_poll_notify(s, socket_poll_events(s));
     wakeup(s);
-    if (s->peer) wakeup(s->peer);
+    if (s->peer) {
+      if (s->peer->poll_watches) socket_poll_notify(s->peer, socket_poll_events(s->peer));
+      wakeup(s->peer);
+    }
   }
   release(&loopback.lock);
   fileclose(file);

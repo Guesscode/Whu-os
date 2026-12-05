@@ -61,6 +61,8 @@ int whu_lwext4_change_user_xattr(struct whu_lwext4_volume *, uint32_t, const cha
 int whu_lwext4_unlink(struct whu_lwext4_volume *volume, const char *path);
 int whu_lwext4_create_file(struct whu_lwext4_volume *volume, const char *path,
                            uint32_t mode);
+int whu_lwext4_create_fifo(struct whu_lwext4_volume *volume, const char *path,
+                           uint32_t mode);
 int whu_lwext4_lookup(struct whu_lwext4_volume *volume, const char *path,
                       uint32_t *inode, uint32_t *mode);
 int whu_lwext4_mkdir(struct whu_lwext4_volume *volume, const char *path);
@@ -79,6 +81,7 @@ int whu_lwext4_readlink(struct whu_lwext4_volume *volume, const char *path,
 /* Read user.* metadata from a pinned inode; capacity zero queries the size. */
 int whu_lwext4_get_user_xattr(struct whu_lwext4_volume *volume, uint32_t inode,
                               const char *name, void *buffer, size_t capacity);
+int whu_lwext4_list_xattr(struct whu_lwext4_volume *, uint32_t, char *, size_t);
 /* cookie is the next lwext4 directory byte offset; returns 1 entry, 0 EOF. */
 int whu_lwext4_readdir(struct whu_lwext4_volume *volume, const char *path,
                        uint64_t *cookie, struct whu_lwext4_dirent *entry);

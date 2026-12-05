@@ -116,7 +116,8 @@ int ext4_rw_lookup(const char *path,int *type,char *target)
   if(!rc)rc=lookup_locked(internal,&inode,&mode);
   if(!rc) {
     mode&=0170000;
-    *type=mode==0040000?T_DIR:mode==0120000?T_SYMLINK:mode==0100000?T_FILE:T_DEVICE;
+    *type=mode==0040000?T_DIR:mode==0120000?T_SYMLINK:mode==0100000?T_FILE:
+          mode==0010000?T_FIFO:T_DEVICE;
     if(target && *type==T_SYMLINK) {
       size_t n=0;rc=whu_lwext4_readlink(&rw.volume,internal,target,MAXPATH,&n);
       if(!rc){if(n>=MAXPATH)rc=-36;else if(!n)rc=-2;else {target[n]=0;if(strlen(target)!=n)rc=-5;}}
@@ -127,7 +128,8 @@ int ext4_rw_lookup(const char *path,int *type,char *target)
 int
 ext4_rw_setattr(struct file *metadata, int mode, uint uid, uint gid, uint64 now_ns)
 {
-  if (!metadata || metadata->type != FD_EXT4_RW) return -9;
+  if (!metadata || (metadata->type != FD_EXT4_RW &&
+                    !(metadata->type == FD_PIPE && metadata->rw_handle))) return -9;
   lock(0);
   // Namespace callers keep the lookup locked; an OFD pins its own inode.
   uint64 ino = metadata->rw_handle ? metadata->rw_handle->stat.ino : metadata->rw_stat.ino;
@@ -194,12 +196,14 @@ int ext4_rw_open_path(const char *path,int flags,uint permissions,struct file *f
   if(!missing && (s.mode&0170000)==0120000){rc=-40;goto done;}
   if((flags&0x10000) && (missing || (s.mode&0170000)!=0040000)){rc=-20;goto done;}
   int directory=!missing && (s.mode&0170000)==0040000;
+  int fifo=!missing && (s.mode&0170000)==0010000;
   if(directory && ((flags&3)||(flags&0x40))){rc=-21;goto done;}
-  if(!missing && !directory && (s.mode&0170000)!=0100000){rc=-95;goto done;}
+  if(!missing && !directory && !fifo && (s.mode&0170000)!=0100000){rc=-95;goto done;}
   struct ext4_rw_handle *h=(void *)kalloc();
   if(!h){rc=-12;goto done;}
   memset(h,0,sizeof(*h));h->refs=1;
   if(directory)rc=whu_lwext4_dir_open(&rw.volume,internal,&h->dir);
+  else if(fifo)rc=whu_lwext4_open_path(&rw.volume,internal,&h->file);
   // B refreshes size via an internal read even for WriteAt/truncate/append.
   // Keep that capability on the private handle; the public OFD still rejects
   // reads on O_WRONLY before reaching the backend.
@@ -254,6 +258,16 @@ ext4_rw_get_user_xattr(struct file *f, const char *name, void *buffer, uint size
   uint64 inode = f->rw_handle ? f->rw_handle->stat.ino : f->rw_stat.ino;
   int rc = !rw.active || !rw.leased || !inode || inode > UINT32_MAX ? -116 :
     whu_lwext4_get_user_xattr(&rw.volume, inode, name, buffer, size);
+  unlock(0);
+  return rc;
+}
+int
+ext4_rw_list_xattr(struct file *f, char *buffer, uint size)
+{
+  lock(0);
+  uint64 inode = f->rw_handle ? f->rw_handle->stat.ino : f->rw_stat.ino;
+  int rc = !rw.active || !rw.leased || !inode || inode > UINT32_MAX ? -116 :
+    whu_lwext4_list_xattr(&rw.volume, inode, buffer, size);
   unlock(0);
   return rc;
 }
@@ -684,6 +698,18 @@ int ext4_rw_mkdir(const char *path,uint mode)
   if(!rc)rc=whu_lwext4_mkdir(&rw.volume,internal);
   if(!rc)rc=whu_lwext4_chmod(&rw.volume,internal,mode);
   unlock(0);return rc;
+}
+int
+ext4_rw_create_node(const char *path, uint mode, int fifo)
+{
+  char internal[MAXPATH+5];
+  lock(0);
+  int rc = path_locked(path, internal);
+  if (!rc)
+    rc = fifo ? whu_lwext4_create_fifo(&rw.volume, internal, mode)
+              : whu_lwext4_create_file(&rw.volume, internal, mode);
+  unlock(0);
+  return rc;
 }
 int ext4_rw_unlink(const char *path,int directory)
 {

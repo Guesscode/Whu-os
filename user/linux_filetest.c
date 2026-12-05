@@ -287,15 +287,30 @@ static void pipe_tests(void)
   CHECK(call(64,fd[1],(word)data,1,0,0,0)==-11);
   read_bytes(fd[0],received,100);
   CHECK(unread_pipe(fd[0]) == PAGE-100 && unread_pipe(fd[1]) == PAGE-100);
-  CHECK(call(64,fd[1],(word)data,128,0,0,0)==-11); // Small writes are all-or-none.
+  CHECK(call(64,fd[1],(word)data,1,0,0,0)==-11); // The head slot is still occupied.
   read_bytes(fd[0],received,PAGE-100);CHECK(equal(data,received,PAGE-100));
   CHECK(call(64,fd[1],(word)data,PAGE+1,0,0,0)==PAGE);
   struct iovec64 v[2]={{(word)received,128},{(word)(received+128),PAGE+1-128}};
   CHECK(call(65,fd[0],(word)v,2,0,0,0)==PAGE && equal(data,received,PAGE));
-  write_bytes(fd[1],data,PAGE);read_bytes(fd[0],received,100);
-  CHECK(call(64,fd[1],(word)data,PAGE+1,0,0,0)==100);
-  read_bytes(fd[0],received,PAGE);CHECK(equal(data,received,PAGE));
+  write_bytes(fd[1],data,PAGE-1);read_bytes(fd[0],received,100);
+  CHECK(call(64,fd[1],(word)"z!",2,0,0,0)==-11);
+  CHECK(call(64,fd[1],(word)"z",1,0,0,0)==1);
+  CHECK(call(64,fd[1],(word)data,PAGE+1,0,0,0)==-11);
+  read_bytes(fd[0],received,PAGE-100);
+  CHECK(equal(data,received,PAGE-101) && received[PAGE-101]=='z');
   close_fd(fd[1]);CHECK(call(63,fd[0],(word)received,1,0,0,0)==0);close_fd(fd[0]);
+
+  // Two occupied slots cannot shrink to one page, even with few unread bytes.
+  pipe_new(fd);
+  CHECK(ctl(fd[1],F_SETPIPE_SZ,2*PAGE)==2*PAGE);
+  write_bytes(fd[1],data,PAGE-1);read_bytes(fd[0],received,PAGE-2);
+  write_bytes(fd[1],"ab",2);
+  CHECK(unread_pipe(fd[0])==3 && ctl(fd[1],F_SETPIPE_SZ,PAGE)==-16);
+  CHECK(ctl(fd[1],F_SETPIPE_SZ,4*PAGE)==4*PAGE);
+  read_bytes(fd[0],received,1);CHECK(received[0]=='p');
+  CHECK(ctl(fd[1],F_SETPIPE_SZ,PAGE)==PAGE);
+  read_bytes(fd[0],received,2);CHECK(equal(received,"ab",2));
+  close_fd(fd[1]);close_fd(fd[0]);
 
   // Keep a writer open: exhaustion after one iovec must return progress.
   // A delayed fallback makes a broken second-iovec wait fail instead of hang.
@@ -929,6 +944,99 @@ openat2_tests(void)
   quit(0);
 }
 
+static int
+fifo_events(int fd)
+{
+  struct pollfd64 poll = {fd, 1, 0};
+  struct timespec64 timeout = {0, 0};
+  long rc = call(LINUX_SYS_ppoll, (word)&poll, 1, (word)&timeout, 0, 0, 0);
+  CHECK(rc == !!poll.revents);
+  return poll.revents;
+}
+
+static void
+fifo_directory(const char *path, int p3)
+{
+  int dir = open_file(path, DIRECTORY, 0);
+  CHECK(call(LINUX_SYS_mknodat, dir, (word)"queue", 0010600, 0, 0, 0) == 0);
+  CHECK(call(LINUX_SYS_mknodat, dir, (word)"queue", 0010600, 0, 0, 0) == -17);
+  CHECK(open_at(dir, "queue", WRONLY | NONBLOCK, 0) == -6);
+  CHECK(call(LINUX_SYS_linkat, dir, (word)"queue", dir, (word)"alias", 0, 0) == 0);
+  int reader = open_at(dir, "queue", RDONLY | NONBLOCK, 0);
+  CHECK(reader >= 0 && fifo_events(reader) == 0);
+  char data[3];
+  CHECK(call(LINUX_SYS_read, reader, (word)data, 1, 0, 0, 0) == 0);
+  int writer = open_at(dir, "alias", WRONLY | NONBLOCK, 0);
+  CHECK(writer >= 0);
+  struct stat64 a, b;
+  stat_fd(reader, &a);stat_at(dir, "alias", 0, &b);
+  CHECK(a.ino == b.ino && a.dev == b.dev && (a.mode & 0170000) == 0010000);
+  const char attribute[] = "security.whu_probe";
+  if (p3) {
+    char names[sizeof(attribute)] = {0};
+    CHECK(call(LINUX_SYS_fsetxattr, reader, (word)attribute, (word)"tag", 3, 0, 0) == 0);
+    CHECK(call(LINUX_SYS_flistxattr, reader, (word)names, sizeof(names), 0, 0, 0) == sizeof(names));
+    CHECK(equal(names, attribute, sizeof(names)));
+  }
+  CHECK(seek(reader, 0, 0) == -29 && call(82, reader, 0, 0, 0, 0, 0) == -22);
+  CHECK(call(LINUX_SYS_unlinkat, dir, (word)"queue", 0, 0, 0, 0) == 0);
+  CHECK(call(LINUX_SYS_mknodat, dir, (word)"queue", 0010600, 0, 0, 0) == 0);
+  CHECK(open_at(dir, "queue", WRONLY | NONBLOCK, 0) == -6);
+  struct stat64 replacement;
+  stat_at(dir, "queue", 0, &replacement);CHECK(replacement.ino != a.ino);
+  if (p3) {
+    char value[3] = {0};
+    CHECK(call(LINUX_SYS_fgetxattr, reader, (word)attribute, (word)value, sizeof(value), 0, 0) == sizeof(value));
+    CHECK(equal(value, "tag", sizeof(value)));
+  }
+  write_bytes(writer, "abc", sizeof(data));
+  close_fd(writer);
+  CHECK(fifo_events(reader) == (1 | 16));
+  read_bytes(reader, data, sizeof(data));CHECK(equal(data, "abc", sizeof(data)));
+  CHECK(fifo_events(reader) == 16);
+  int later = open_at(dir, "alias", RDONLY | NONBLOCK, 0);
+  CHECK(later >= 0 && fifo_events(later) == 0);
+  close_fd(later);
+  close_fd(reader);
+  CHECK(call(LINUX_SYS_unlinkat, dir, (word)"alias", 0, 0, 0, 0) == 0);
+
+  int ready[2];pipe_new(ready);
+  long child = fork_child();
+  if (!child) {
+    close_fd(ready[0]);byte_send(ready[1]);close_fd(ready[1]);
+    int fd = open_at(dir, "queue", WRONLY, 0);CHECK(fd >= 0);
+    write_bytes(fd, "x", 1);close_fd(fd);close_fd(dir);quit(0);
+  }
+  close_fd(ready[1]);byte_get(ready[0]);close_fd(ready[0]);
+  reader = open_at(dir, "queue", RDONLY, 0);CHECK(reader >= 0);
+  read_bytes(reader, data, 1);CHECK(data[0] == 'x');
+  wait_ok(child);
+  CHECK(call(LINUX_SYS_read, reader, (word)data, 1, 0, 0, 0) == 0);
+  close_fd(reader);
+  int both = open_at(dir, "queue", RDWR | NONBLOCK, 0);CHECK(both >= 0);
+  write_bytes(both, "d", 1);close_fd(both);
+  both = open_at(dir, "queue", RDWR | NONBLOCK, 0);CHECK(both >= 0);
+  CHECK(call(LINUX_SYS_read, both, (word)data, 1, 0, 0, 0) == -11);
+  close_fd(both);
+  CHECK(call(LINUX_SYS_unlinkat, dir, (word)"queue", 0, 0, 0, 0) == 0);
+  close_fd(dir);
+}
+
+static void
+fifo_probe(void)
+{
+  group = "fifo-native";
+  mkdir_name("/fifo-probe");
+  fifo_directory("/fifo-probe", 0);
+  group = "fifo-p3";
+  CHECK(call(LINUX_SYS_mount, (word)"/dev/vda3", (word)"/fifo-probe", (word)"ext4", 0, 0, 0) == 0);
+  fifo_directory("/fifo-probe", 1);
+  CHECK(call(LINUX_SYS_umount2, (word)"/fifo-probe", 0, 0, 0, 0, 0) == 0);
+  CHECK(call(LINUX_SYS_unlinkat, CWD, (word)"/fifo-probe", REMOVEDIR, 0, 0, 0) == 0);
+  print("linux_filetest: PASS native and p3 FIFO lifetime and rendezvous\n");
+  quit(0);
+}
+
 void __attribute__((noreturn)) file_entry(word *stack)
 {
   long argc=stack[0];char **argv=(void *)(stack+1);CHECK(argc>0 && argv[0]);
@@ -936,6 +1044,11 @@ void __attribute__((noreturn)) file_entry(word *stack)
   if (argc == 2 && same(argv[1], "--sem-undo")) semundo_tests();
   if (argc == 2 && same(argv[1], "--pidfd")) pidfd_tests();
   if (argc == 2 && same(argv[1], "--pidfd-signal")) pidfd_signal_tests();
+  if (argc == 2 && same(argv[1], "--fifo-probe")) fifo_probe();
+  if (argc == 2 && same(argv[1], "--pipe-only")) {
+    pipe_tests();atomic_pipe_tests();
+    print("linux_filetest: PASS page-slot capacity, resize and atomic pipe writes\n");quit(0);
+  }
   if (argc == 2 && same(argv[1], "--noreplace")) noreplace_tests();
   if (argc == 2 && same(argv[1], "--openat2")) openat2_tests();
   if(argc==2 && same(argv[1],"--persist-check"))persistence(0);

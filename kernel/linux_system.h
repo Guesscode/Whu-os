@@ -24,7 +24,8 @@ enum { PROC_ROOT=1, PROC_PID, PROC_STAT, PROC_MEMINFO, PROC_MOUNTS,
        PROC_SELF, PROC_EXE, PROC_SYS, PROC_SYS_KERNEL, PROC_PID_MAX, PROC_STATUS,
        PROC_TASKS, PROC_TASK, PROC_TASK_STAT, PROC_TASK_COMM, PROC_COMM,
        PROC_SCHED_RR_MS, PROC_SYS_FS, PROC_PIPE_MAX_SIZE, PROC_SHMMAX, PROC_SHMMNI, PROC_SHMALL,
-       PROC_FDS, PROC_MAPS };
+       PROC_FDS, PROC_MAPS, PROC_CONFIG, PROC_CPUINFO, PROC_SEM_LIMITS,
+       PROC_SYSVIPC, PROC_SYSVSEM };
 // Proc file contents are bounded per-open snapshots. SELF is a dynamic link;
 // EXE follows the current task's pinned object, never its displayed pathname.
 int linux_proc_lookup(const char*, int*, int*);

@@ -37,7 +37,7 @@ enum syscall_abi { ABI_XV6, ABI_LINUX };
 
 struct linux_rlimit64 { uint64 current, maximum; };
 struct group_limits {
-  struct linux_rlimit64 stack, rss, nproc, locks, rtprio;
+  struct linux_rlimit64 stack, core, rss, nproc, locks, rtprio;
 };
 
 enum group_phase { GROUP_RUNNING, GROUP_EXEC_PREPARE, GROUP_EXEC_COMMIT, GROUP_EXITING };

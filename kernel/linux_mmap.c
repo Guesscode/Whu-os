@@ -1568,11 +1568,17 @@ uint linux_cached_pages(void)
 }
 
 
-uint64 linux_shm_map(struct proc *p,struct linux_shm_attachment *shm,uint64 size,uint prot)
+uint64
+linux_shm_map(struct proc *p, struct linux_shm_attachment *shm,
+              uint64 address, uint64 size, uint prot, int remap)
 {
-  int own=vm_begin(p);
-  uint64 result=mmap_locked(p,0,size,prot,LINUX_MAP_SHARED|LINUX_MAP_ANONYMOUS,0,0,shm);
-  vm_end(p,own);return result;
+  uint64 flags = LINUX_MAP_SHARED | LINUX_MAP_ANONYMOUS;
+  if (address) flags |= remap ? LINUX_MAP_FIXED : LINUX_MAP_FIXED_NOREPLACE;
+  int own = vm_begin(p);
+  uint64 result = mmap_locked(p, address, size, prot, flags, 0, 0, shm);
+  vm_end(p, own);
+  // Linux shmat reports occupied user ranges as EINVAL.
+  return result == (uint64)-17 ? -22 : result;
 }
 int linux_shm_detach(struct proc *p,uint64 address)
 {

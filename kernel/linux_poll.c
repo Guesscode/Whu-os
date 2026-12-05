@@ -5,11 +5,12 @@
 #include "param.h"
 #include "spinlock.h"
 #include "sleeplock.h"
+#include "proc.h"
 #include "fs.h"
 #include "file.h"
-#include "proc.h"
 #include "linux_poll.h"
 #include "linux_signal.h"
+#include "linux_socket.h"
 #include "syscall.h"
 
 struct linux_pollfd {
@@ -22,11 +23,18 @@ struct poll_time {
 };
 
 #define SELECT_WORDS ((NOFILE + 63) / 64)
+enum { SELECT_TCP_WATCHES = 8 };
 struct select_bits {
   uint64 input[3][SELECT_WORDS];
   uint64 output[3][SELECT_WORDS];
 };
 _Static_assert(sizeof(struct select_bits) <= PGSIZE, "select sets fit one scratch page");
+
+static const int select_masks[] = {
+  LINUX_POLLIN | LINUX_POLLRDNORM | LINUX_POLLRDBAND | LINUX_POLLHUP | LINUX_POLLERR,
+  LINUX_POLLOUT | LINUX_POLLWRNORM | LINUX_POLLWRBAND | LINUX_POLLERR,
+  LINUX_POLLPRI,
+};
 
 _Static_assert(sizeof(struct linux_pollfd) == 8, "Linux pollfd size");
 _Static_assert(__builtin_offsetof(struct linux_pollfd, revents) == 6,
@@ -84,7 +92,7 @@ poll_scan(struct proc *p, struct linux_pollfd *fds, uint nfds)
 }
 
 static int
-select_scan(struct proc *p, struct select_bits *sets, uint nfds)
+select_scan(struct proc *p, struct select_bits *sets, uint nfds, int *has_socket)
 {
   if (!nfds) return 0;
   memset(sets->output, 0, sizeof(sets->output));
@@ -98,24 +106,43 @@ select_scan(struct proc *p, struct select_bits *sets, uint nfds)
     // survives a sleep or internal exec pause; wait_reset remains pure kfree.
     struct file *f = proc_fdget_any(p, fd);
     if (!f) return -9;
+    if (!f->path_only && f->type == FD_SOCKET) *has_socket = 1;
     // select reports every requested set for a valid path-only descriptor;
     // ppoll samples through the ordinary lookup and returns POLLNVAL.
     int events = f->path_only ? LINUX_POLLIN | LINUX_POLLOUT | LINUX_POLLPRI : filepoll(f);
     fileclose(f);
     if (events & LINUX_POLLNVAL) return -9;
-    const int masks[3] = {
-      LINUX_POLLIN | LINUX_POLLRDNORM | LINUX_POLLRDBAND | LINUX_POLLHUP | LINUX_POLLERR,
-      LINUX_POLLOUT | LINUX_POLLWRNORM | LINUX_POLLWRBAND | LINUX_POLLERR,
-      LINUX_POLLPRI,
-    };
     for (int i = 0; i < 3; i++) {
-      if ((sets->input[i][slot] & bit) && (events & masks[i])) {
+      if ((sets->input[i][slot] & bit) && (events & select_masks[i])) {
         sets->output[i][slot] |= bit;
         ready++;
       }
     }
   }
   return ready;
+}
+
+static uint
+select_tcp_watches(struct proc *p, const struct select_bits *sets, uint nfds,
+                   struct linux_socket_poll_watch watches[SELECT_TCP_WATCHES])
+{
+  uint count = 0;
+  for (uint fd = 0; fd < nfds && count < SELECT_TCP_WATCHES; fd++) {
+    uint slot = fd / 64;
+    uint64 bit = 1UL << (fd % 64);
+    int events = 0;
+    for (int i = 0; i < 3; i++)
+      if (sets->input[i][slot] & bit) events |= select_masks[i];
+    if (!events) continue;
+
+    struct file *file = proc_fdget(p, fd);
+    if (!file) continue;
+    if (linux_socket_poll_watchable(file))
+      watches[count++] = (struct linux_socket_poll_watch){.file = file, .events = events};
+    else
+      fileclose(file);
+  }
+  return count;
 }
 
 static uint64
@@ -180,7 +207,8 @@ poll_wait(uint64 address,uint64 count,uint64 timeaddr,uint64 maskaddr,uint64 mas
   fds = saved->buffer;
 
   for (;;) {
-    result = setaddr ? select_scan(p, saved->buffer, (uint)count) :
+    int has_socket = 0;
+    result = setaddr ? select_scan(p, saved->buffer, (uint)count, &has_socket) :
                        poll_scan(p, fds, (uint)count);
     if (result || (timeaddr && !poll_time_left(start, &requested, &left)))
       break;
@@ -206,22 +234,23 @@ poll_wait(uint64 address,uint64 count,uint64 timeaddr,uint64 maskaddr,uint64 mas
       sleep();continue;
     }
 
-    // Readiness is sampled without tickslock. Tick wakeups bound observation
-    // latency to one existing tick; signals wake the interruptible channel
-    // immediately. Registration under tickslock prevents a lost tick wakeup.
+    // Pin TCP files before preparing to sleep. The socket side rechecks their
+    // readiness and uses the same channel as the fallback tick.
+    struct linux_socket_poll_watch watches[SELECT_TCP_WATCHES];
+    uint watched = has_socket ? select_tcp_watches(p, saved->buffer, (uint)count, watches) : 0;
     acquire(&tickslock);
-    if (timeaddr && !poll_time_left(start, &requested, &left)) {
-      release(&tickslock);
-      break;
-    }
-    int error = sleep_prepare_interruptible(&ticks);
+    int expired = timeaddr && !poll_time_left(start, &requested, &left);
+    int error = expired ? 0 : sleep_prepare_interruptible(&ticks);
     release(&tickslock);
+    int block = !expired && !error;
+    if (watched) linux_socket_poll_wait(watches, watched, block);
+    else if (block) sleep();
+    if (expired) break;
     if (error < 0) {
       result = error;
       if(result==-4 && p->trapframe->a7==LINUX_SYS_pselect6 && linux_signal_futex_stop(p))continue;
       break;
     }
-    sleep();
   }
 
   // Preserve the copied input, temporary mask and deadline until an internal
