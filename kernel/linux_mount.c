@@ -41,6 +41,13 @@ void linux_mount_put(struct linux_mount *m) {
 static int prefix(const char *path,const char *root) {
   uint n=strlen(root);return !strncmp(path,root,n)&&(!path[n]||path[n]=='/');
 }
+int linux_fat_covered(const char *path) {
+  struct linux_mount *m = &fat_mount;
+  acquire(&m->ref_lock);
+  int covered = m->active && prefix(path, m->path);
+  release(&m->ref_lock);
+  return covered;
+}
 static struct linux_mount *pin_path(const char *path) {
   struct linux_mount *m=&fat_mount;
   acquire(&m->ref_lock);

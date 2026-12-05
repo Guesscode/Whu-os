@@ -96,14 +96,33 @@ lookup_raw(const char *path, int *type, char *target)
 }
 
 static int
-resolve_from(const char *cwd, const char *input, char *out, int follow_final)
+path_mount(const char *path)
+{
+  enum { ROOT_MOUNT, EXT4_RW_MOUNT, FAT_MOUNT, PROC_MOUNT };
+  if (ext4_rw_covered(path)) return EXT4_RW_MOUNT;
+  if (linux_fat_covered(path)) return FAT_MOUNT;
+  if (!strncmp(path, "/proc", 5) && (!path[5] || path[5] == '/')) return PROC_MOUNT;
+  return ROOT_MOUNT;
+}
+
+static int
+resolve_from(const char *cwd, const char *input, char *out, int follow_final,
+             uint resolve)
 {
   if (!input || !*input) return -2;
   if (strlen(input) >= MAXPATH || strlen(cwd) >= MAXPATH) return -36;
+  // Filesystem lookups can sleep. There is no cache-only path walker.
+  if (resolve & LINUX_RESOLVE_CACHED) return -11;
+  int beneath = resolve & LINUX_RESOLVE_BENEATH;
+  int in_root = resolve & LINUX_RESOLVE_IN_ROOT;
+  int no_xdev = resolve & LINUX_RESOLVE_NO_XDEV;
+  int no_symlinks = resolve & LINUX_RESOLVE_NO_SYMLINKS;
   char pending[MAXPATH], target[MAXPATH], expanded[MAXPATH];
   safestrcpy(pending, input, sizeof(pending));
-  safestrcpy(out, *input == '/' ? "/" : cwd, MAXPATH);
+  safestrcpy(out, *input == '/' && !in_root ? "/" : cwd, MAXPATH);
   int n = strlen(out), links = 0, force_directory = 0;
+  int scope_end = beneath || in_root ? n : 1;
+  int start_mount = no_xdev ? path_mount(out) : 0;
   char *path = pending;
   while (*path) {
     while (*path == '/') path++;
@@ -117,11 +136,16 @@ resolve_from(const char *cwd, const char *input, char *out, int follow_final)
     int more = *rest != 0;
     if (len == 1 && part[0] == '.') continue;
     if (len == 2 && part[0] == '.' && part[1] == '.') {
+      if (n == scope_end) {
+        if (beneath) return -18;
+        continue;
+      }
       if (n > 1) {
         while (n > 1 && out[n-1] != '/') n--;
         if (n > 1) n--;
       }
       out[n] = 0;
+      if (no_xdev && path_mount(out) != start_mount) return -18;
       continue;
     }
     int parent = n;
@@ -130,13 +154,17 @@ resolve_from(const char *cwd, const char *input, char *out, int follow_final)
     memmove(out + n, part, len);
     n += len;
     out[n] = 0;
+    if (no_xdev && path_mount(out) != start_mount) return -18;
     int type = 0;
     // -1 is used by namespace mutations: a final link with a trailing slash
     // is ENOTDIR, rather than an instruction to mutate its target directory.
     int follow = more || follow_final > 0 ||
                  (follow_final == 0 && (slash || force_directory));
-    int error = lookup_raw(out, &type, follow ? target : 0);
+    int error = lookup_raw(out, &type, follow && !no_symlinks ? target : 0);
     if (error == 1) {
+      if (resolve & LINUX_RESOLVE_NO_MAGICLINKS) return -40;
+      // Proc's executable link jumps to an object outside the proc mount.
+      if (no_xdev || beneath || in_root) return -18;
       if (more || slash || force_directory) return -20;
       return 0; // Final /proc/PID/exe is followed by the object consumer.
     }
@@ -152,14 +180,22 @@ resolve_from(const char *cwd, const char *input, char *out, int follow_final)
     if (error) return error;
     if (!more && follow_final < 0 && slash && type == T_SYMLINK) return -20;
     if (type == T_SYMLINK && follow) {
+      if (no_symlinks) return -40;
       if (++links > 40) return -40;
       int length = strlen(target), tail = strlen(rest);
       if (length + !!tail + tail >= MAXPATH) return -36;
       memmove(expanded, target, length);
       if (tail) expanded[length++] = '/';
       memmove(expanded + length, rest, tail + 1);
-      if (target[0] == '/') { out[0] = '/'; out[1] = 0; n = 1; }
-      else { n = parent; out[n] = 0; }
+      if (target[0] == '/') {
+        if (beneath) return -18;
+        n = scope_end;
+        out[n] = 0;
+        if (no_xdev && path_mount(out) != start_mount) return -18;
+      } else {
+        n = parent;
+        out[n] = 0;
+      }
       if (!more && slash) force_directory = 1;
       safestrcpy(pending, expanded, sizeof(pending));
       path = pending;
@@ -174,7 +210,7 @@ resolve_from(const char *cwd, const char *input, char *out, int follow_final)
 int
 linux_abspath_from(const char *cwd, const char *path, char *out)
 {
-  return resolve_from(cwd, path, out, 1);
+  return resolve_from(cwd, path, out, 1, 0);
 }
 
 int
@@ -186,9 +222,22 @@ linux_abspath(const char *path, char *out)
 int
 linux_resolve_at_flags(int dirfd, const char *input, char *out, int follow_final)
 {
+  return linux_resolve_at_open(dirfd, input, out, follow_final, 0);
+}
+
+static int
+resolve_from_fd(struct file *f, const char *input, char *out, int follow_final,
+                uint resolve);
+
+int
+linux_resolve_at_open(int dirfd, const char *input, char *out, int follow_final,
+                      uint resolve)
+{
   char cwd[MAXPATH];
   struct proc *p = myproc();
-  if (input[0] == '/') safestrcpy(cwd, "/", sizeof(cwd));
+  if (input[0] == '/' && (resolve & LINUX_RESOLVE_BENEATH)) return -18;
+  if (input[0] == '/' && !(resolve & LINUX_RESOLVE_IN_ROOT))
+    safestrcpy(cwd, "/", sizeof(cwd));
   else if (dirfd == LINUX_AT_FDCWD) {
     struct inode *cwd_ip;
     int backend, valid;
@@ -206,16 +255,23 @@ linux_resolve_at_flags(int dirfd, const char *input, char *out, int follow_final
   } else {
     struct file *f = proc_fdget_any(p, dirfd);
     if (!f) return -9;
-    int rc = linux_resolve_from_fd(f, input, out, follow_final);
+    int rc = resolve_from_fd(f, input, out, follow_final, resolve);
     fileclose(f);
     return rc;
   }
-  return resolve_from(cwd, input, out, follow_final);
+  return resolve_from(cwd, input, out, follow_final, resolve);
 }
 
 // The caller holds the directory reference while resolving its operand.
 int
 linux_resolve_from_fd(struct file *f, const char *input, char *out, int follow_final)
+{
+  return resolve_from_fd(f, input, out, follow_final, 0);
+}
+
+static int
+resolve_from_fd(struct file *f, const char *input, char *out, int follow_final,
+                uint resolve)
 {
   char cwd[MAXPATH];
   if (filegetpath(f, cwd) < 0) return -20;
@@ -230,7 +286,7 @@ linux_resolve_from_fd(struct file *f, const char *input, char *out, int follow_f
     directory = !!(f->fat_node.attr & FAT16_ATTR_DIRECTORY);
   } else if (f->type == FD_EXT4_RW) {
     directory = (f->rw_stat.mode & 0170000) == 0040000;
-    if (directory) {
+    if (directory && !(resolve & LINUX_RESOLVE_CACHED)) {
       struct ext4_rw_stat s;
       int error = ext4_rw_stat(f, &s);
       if (error) return error == -116 ? -2 : error;
@@ -244,7 +300,7 @@ linux_resolve_from_fd(struct file *f, const char *input, char *out, int follow_f
   }
   if (removed) return -2;
   if (!directory) return -20;
-  return resolve_from(cwd, input, out, follow_final);
+  return resolve_from(cwd, input, out, follow_final, resolve);
 }
 
 // Native lookup also rejects long components. Keep this explicit check so

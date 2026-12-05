@@ -404,10 +404,10 @@ sys_linux_uname(void)
   struct { char name[6][65]; } u;
   uint64 addr;
   memset(&u, 0, sizeof(u));
-  safestrcpy(u.name[0], "Linux", 65);
+  safestrcpy(u.name[0], LINUX_UTS_SYSNAME, 65);
   safestrcpy(u.name[1], "xv6", 65);
-  safestrcpy(u.name[2], "5.10.0", 65);
-  safestrcpy(u.name[3], "xv6 Linux ABI", 65);
+  safestrcpy(u.name[2], LINUX_UTS_RELEASE, 65);
+  safestrcpy(u.name[3], LINUX_UTS_VERSION, 65);
   safestrcpy(u.name[4], ARCH_NAME, 65);
   argaddr(0, &addr);
   struct proc *p = myproc();

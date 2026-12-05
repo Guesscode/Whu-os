@@ -73,6 +73,7 @@ proc_ino(int kind, int pid)
   if (kind == PROC_FDS) return ((uint64)(uint)pid << 8) | 25;
   if (kind == PROC_CONFIG) return 27;
   if (kind == PROC_CPUINFO) return 28;
+  if (kind == PROC_VERSION) return 40;
   if (kind == PROC_SELF) return 4;
   if (kind >= PROC_SYS) return kind - 3;
   return kind == PROC_ROOT ? 1 : kind == PROC_MEMINFO ? 2 : 3;
@@ -206,7 +207,8 @@ linux_proc_lookup(const char *path, int *kind, int *pid)
   int special = component(name, n, "meminfo") ? PROC_MEMINFO :
                 component(name, n, "mounts") ? PROC_MOUNTS :
                 component(name, n, "config.gz") ? PROC_CONFIG :
-                component(name, n, "cpuinfo") ? PROC_CPUINFO : 0;
+                component(name, n, "cpuinfo") ? PROC_CPUINFO :
+                component(name, n, "version") ? PROC_VERSION : 0;
   if (special) {
     if (*p) return -20;
     *kind = special; *pid = 0;
@@ -418,6 +420,7 @@ static const struct {
   {PROC_CONFIG, 8, "config.gz"},
   {PROC_CPUINFO, 8, "cpuinfo"},
   {PROC_SYSVIPC, 4, "sysvipc"},
+  {PROC_VERSION, 8, "version"},
 };
 
 struct proc_directory_snapshot {
@@ -862,7 +865,7 @@ static const uchar proc_config[] = {
 int
 linux_proc_open(struct file *f, int kind, int pid)
 {
-  if (!f || f->type==FD_PROC || f->special_data || kind<PROC_ROOT || kind>PROC_SYSVMSG ||
+  if (!f || f->type==FD_PROC || f->special_data || kind<PROC_ROOT || kind>=PROC_KIND_END ||
       kind==PROC_SELF || kind==PROC_EXE) return -22;
   struct linux_process_info info;
   if ((kind == PROC_STAT || kind == PROC_STATUS || kind == PROC_COMM) &&
@@ -899,6 +902,12 @@ linux_proc_open(struct file *f, int kind, int pid)
   }
   else if (kind == PROC_MEMINFO) n = proc_meminfo(data);
   else if (kind == PROC_CPUINFO) n = proc_cpuinfo(data);
+  else if (kind == PROC_VERSION) {
+    static const char version[] = LINUX_UTS_SYSNAME " version " LINUX_UTS_RELEASE
+                                  " (" LINUX_UTS_VERSION ") " ARCH_NAME "\n";
+    n = sizeof(version) - 1;
+    memmove(data, version, n);
+  }
   else if (kind == PROC_SEM_LIMITS) n = proc_sem_limits(data);
   else if (kind == PROC_MSGMNI) n = proc_msg_limit_text(data);
   else if (kind == PROC_MOUNTS) n = linux_mounts_text(data, PGSIZE);
@@ -1145,7 +1154,7 @@ int
 linux_proc_stat(struct file *f, uint64 *ino, uint *mode, uint64 *size)
 {
   if (!f || !ino || !mode || !size ||
-      f->special_kind < PROC_ROOT || f->special_kind > PROC_SYSVMSG) return -22;
+      f->special_kind < PROC_ROOT || f->special_kind >= PROC_KIND_END) return -22;
   if (f->special_kind == PROC_SELF || f->special_kind == PROC_EXE) {
     char target[MAXPATH + 11];
     int n = linux_proc_readlink(f->special_kind, f->special_pid, target, sizeof(target));

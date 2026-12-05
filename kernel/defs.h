@@ -116,6 +116,7 @@ void            kinit(void);
 int             linux_abspath(const char*, char*);
 int             linux_abspath_from(const char*, const char*, char*);
 int             linux_resolve_at_flags(int, const char*, char*, int);
+int             linux_resolve_at_open(int, const char*, char*, int, uint);
 int             linux_resolve_from_fd(struct file*, const char*, char*, int);
 void            linux_fs_init(void);
 int             linux_overlay_dirs(char*);

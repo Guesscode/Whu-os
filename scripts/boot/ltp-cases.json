@@ -484,7 +484,8 @@
     "llistxattr03", "lgetxattr01", "lgetxattr02", "unlink05", "mknod09",
     "waitpid07", "waitpid12", "semget05",
     "fchmod04", "mknod02",
-    "msgget03"
+    "msgget03",
+    "openat201", "openat202"
   ],
   "deferred": [
     {

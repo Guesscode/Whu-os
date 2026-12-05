@@ -1939,11 +1939,11 @@ static long linux_fat_open_path(char *path,int flags)
                             LINUX_O_APPEND | LINUX_O_NONBLOCK)
 
 static uint64
-linux_open_pathfd(int dirfd, const char *input, int flags)
+linux_open_pathfd(int dirfd, const char *input, int flags, uint resolve)
 {
   const int directory = 0x10000, nofollow = 0x20000;
   char path[MAXPATH];
-  int rc = linux_resolve_at_flags(dirfd, input, path, !(flags & nofollow));
+  int rc = linux_resolve_at_open(dirfd, input, path, !(flags & nofollow), resolve);
   if (rc) return rc;
   struct file *f = filealloc();
   if (!f) return -23;
@@ -1985,7 +1985,7 @@ fail:
 }
 
 static uint64
-linux_openat_impl(int dirfd, int flags, int permissions, struct file **fifo)
+linux_openat_impl(int dirfd, int flags, int permissions, uint resolve, struct file **fifo)
 {
   char input[MAXPATH], path[MAXPATH];
   struct file *f;
@@ -1994,7 +1994,7 @@ linux_openat_impl(int dirfd, int flags, int permissions, struct file **fifo)
   struct ext4_ro_inode inode;
   int path_error = linux_argpath(1, input);
   if (path_error) return path_error;
-  if (flags & LINUX_O_PATH) return linux_open_pathfd(dirfd, input, flags);
+  if (flags & LINUX_O_PATH) return linux_open_pathfd(dirfd, input, flags, resolve);
   if ((flags & ~LINUX_OPENAT_FLAGS) ||
       (flags & 3) == 3) return -22;
   int mode = flags & 3, create_flag = flags & 0x40;
@@ -2002,8 +2002,8 @@ linux_openat_impl(int dirfd, int flags, int permissions, struct file **fifo)
   if (create_flag)
     permissions = linux_creation_mode(permissions);
   if (trunc && !mode) return -22;
-  int rc = linux_resolve_at_flags(dirfd, input, path,
-                                    !(exclusive || (flags & 0x20000)));
+  int rc = linux_resolve_at_open(dirfd, input, path,
+                                !(exclusive || (flags & 0x20000)), resolve);
   if (rc) return rc;
   if (!strncmp(path,"/proc",5) && (!path[5] || path[5]=='/')) {
     int kind,pid;
@@ -2444,12 +2444,12 @@ linux_fifo_install(struct file *file, int cloexec)
 }
 
 static uint64
-linux_openat(int dirfd, int flags, int permissions)
+linux_openat(int dirfd, int flags, int permissions, uint resolve)
 {
   prepare_path(1);
   struct file *fifo = 0;
   linux_namespace_lock();
-  uint64 result = linux_openat_impl(dirfd, flags, permissions, &fifo);
+  uint64 result = linux_openat_impl(dirfd, flags, permissions, resolve, &fifo);
   linux_namespace_unlock();
   if (fifo) return linux_fifo_install(fifo, !!(flags & LINUX_O_CLOEXEC));
   return result;
@@ -2462,7 +2462,7 @@ sys_linux_openat(void)
   argint(0, &dirfd);
   argint(2, &flags);
   argint(3, &permissions);
-  return linux_openat(dirfd, flags, permissions);
+  return linux_openat(dirfd, flags, permissions, 0);
 }
 
 struct linux_open_how { uint64 flags, mode, resolve; };
@@ -2492,7 +2492,10 @@ copy_open_how(uint64 address, uint64 size, struct linux_open_how *how)
 uint64
 sys_linux_openat2(void)
 {
-  enum { CREATE = 0x40, DIRECTORY = 0x10000, SCOPED = 0x18, RESOLVE_MASK = 0x3f };
+  enum { CREATE = 0x40, TRUNC = 0x200, DIRECTORY = 0x10000, NOFOLLOW = 0x20000 };
+  const uint scoped = LINUX_RESOLVE_BENEATH | LINUX_RESOLVE_IN_ROOT;
+  const uint resolve_mask = LINUX_RESOLVE_NO_XDEV | LINUX_RESOLVE_NO_MAGICLINKS |
+                            LINUX_RESOLVE_NO_SYMLINKS | scoped | LINUX_RESOLVE_CACHED;
   int dirfd;
   uint64 address, size;
   argint(0, &dirfd);
@@ -2501,14 +2504,17 @@ sys_linux_openat2(void)
   struct linux_open_how how;
   int error = copy_open_how(address, size, &how);
   if (error) return error;
-  if ((how.flags & ~(uint64)LINUX_OPENAT_FLAGS) ||
-      (how.resolve & ~((uint64)RESOLVE_MASK)) || (how.resolve & SCOPED) == SCOPED ||
+  uint allowed = (how.flags & LINUX_O_PATH)
+    ? LINUX_O_PATH | LINUX_O_CLOEXEC | DIRECTORY | NOFOLLOW : LINUX_OPENAT_FLAGS;
+  if ((how.flags & ~(uint64)allowed) || (how.flags & 3) == 3 ||
+      (how.resolve & ~(uint64)resolve_mask) || (how.resolve & scoped) == scoped ||
       (how.mode & ~07777UL) || (!(how.flags & CREATE) && how.mode) ||
       (how.flags & (CREATE | DIRECTORY)) == (CREATE | DIRECTORY))
     return -22;
-  // This namespace resolver does not implement restricted traversal yet.
-  if (how.resolve) return -95;
-  return linux_openat(dirfd, how.flags | LINUX_O_LARGEFILE, how.mode);
+  if ((how.resolve & LINUX_RESOLVE_CACHED) && (how.flags & (CREATE | TRUNC)))
+    return -11;
+  if (!(how.flags & LINUX_O_PATH)) how.flags |= LINUX_O_LARGEFILE;
+  return linux_openat(dirfd, how.flags, how.mode, how.resolve);
 }
 
 static uint64
