@@ -62,7 +62,7 @@ void winode(uint, struct dinode *);
 void rinode(uint inum, struct dinode *ip);
 void rsect(uint sec, void *buf);
 uint ialloc(ushort type);
-void iappend(uint inum, void *p, int n);
+void iappend(uint inum, const void *p, int n);
 void die(const char *);
 
 // convert to riscv byte order
@@ -88,19 +88,73 @@ xint(uint x)
   return y;
 }
 
+static void
+append_dirent(uint directory, const char *name, uint inum)
+{
+  struct dirent entry;
+  size_t len = strlen(name);
+  assert(len <= DIRSIZ);
+  memset(&entry, 0, sizeof(entry));
+  entry.inum = xshort(inum);
+  memcpy(entry.name, name, len);
+  iappend(directory, &entry, sizeof(entry));
+}
+
+static void
+append_account_file(uint directory, const char *name, const char *contents)
+{
+  struct dinode inode;
+  uint inum = ialloc(T_FILE);
+  rinode(inum, &inode);
+  inode.mode = xshort(0644);
+  winode(inum, &inode);
+  iappend(inum, contents, strlen(contents));
+  append_dirent(directory, name, inum);
+}
+
+static void
+append_account_database(uint root)
+{
+  struct dinode inode;
+  uint etc = ialloc(T_DIR);
+  rinode(etc, &inode);
+  inode.mode = xshort(0755);
+  winode(etc, &inode);
+  append_dirent(etc, ".", etc);
+  append_dirent(etc, "..", root);
+
+  // Native image system accounts. Password authentication is disabled.
+  append_account_file(etc, "passwd",
+                      "root:*:0:0:root:/:/sh\n"
+                      "nobody:*:65534:65534:Unprivileged account:/nonexistent:/usr/sbin/nologin\n");
+  append_account_file(etc, "group",
+                      "root:*:0:\n"
+                      "daemon:*:1:\n"
+                      "users:*:100:\n"
+                      "nogroup:*:65534:\n");
+  append_dirent(root, "etc", etc);
+  rinode(root, &inode);
+  inode.nlink = xshort(xshort(inode.nlink) + 1);
+  winode(root, &inode);
+}
+
 int
 main(int argc, char *argv[])
 {
   int i, cc, fd;
   uint rootino, inum, off;
-  struct dirent de;
   char buf[BSIZE];
   struct dinode din;
+  int accounts = argc > 1 && strcmp(argv[1], "--accounts") == 0;
+  if (accounts) {
+    argc--;
+    argv++;
+  }
 
   static_assert(sizeof(int) == 4, "Integers must be 4 bytes!");
 
   if (argc < 2) {
-    fprintf(stderr, "Usage: mkfs fs.img files...\n");
+    fprintf(stderr, "Usage: mkfs [--accounts] fs.img files...\n");
     exit(1);
   }
 
@@ -153,15 +207,8 @@ main(int argc, char *argv[])
   rootino = ialloc(T_DIR);
   assert(rootino == ROOTINO);
 
-  bzero(&de, sizeof(de));
-  de.inum = xshort(rootino);
-  strcpy(de.name, ".");
-  iappend(rootino, &de, sizeof(de));
-
-  bzero(&de, sizeof(de));
-  de.inum = xshort(rootino);
-  strcpy(de.name, "..");
-  iappend(rootino, &de, sizeof(de));
+  append_dirent(rootino, ".", rootino);
+  append_dirent(rootino, "..", rootino);
 
   for (i = 2; i < argc; i++) {
     // get rid of "user/"
@@ -170,9 +217,6 @@ main(int argc, char *argv[])
 
     assert(index(shortname, '/') == 0);
 
-    if ((fd = open(argv[i], 0)) < 0)
-      die(argv[i]);
-
     // Skip leading _ in name when writing to file system.
     // The binaries are named _rm, _cat, etc. to keep the
     // build operating system from trying to execute them
@@ -180,14 +224,15 @@ main(int argc, char *argv[])
     if (shortname[0] == '_')
       shortname += 1;
 
-    assert(strlen(shortname) <= DIRSIZ);
+    if (accounts && strcmp(shortname, "etc") == 0) {
+      fprintf(stderr, "mkfs: --accounts reserves the root name etc\n");
+      exit(1);
+    }
+    if ((fd = open(argv[i], 0)) < 0)
+      die(argv[i]);
 
     inum = ialloc(T_FILE);
-
-    bzero(&de, sizeof(de));
-    de.inum = xshort(inum);
-    strncpy(de.name, shortname, DIRSIZ);
-    iappend(rootino, &de, sizeof(de));
+    append_dirent(rootino, shortname, inum);
 
     while ((cc = read(fd, buf, sizeof(buf))) > 0)
       iappend(inum, buf, cc);
@@ -196,6 +241,9 @@ main(int argc, char *argv[])
     if (close(fd) < 0)
       die("close input");
   }
+
+  if (accounts)
+    append_account_database(rootino);
 
   // fix size of root inode dir
   rinode(rootino, &din);
@@ -298,9 +346,9 @@ balloc(int used)
 #define min(a, b) ((a) < (b) ? (a) : (b))
 
 void
-iappend(uint inum, void *xp, int n)
+iappend(uint inum, const void *xp, int n)
 {
-  char *p = (char *)xp;
+  const char *p = xp;
   uint fbn, off, n1;
   struct dinode din;
   char buf[BSIZE];

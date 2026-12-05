@@ -305,7 +305,7 @@ $(B)/host/mkfs: mkfs/mkfs.c kernel/fs.h kernel/param.h
 	gcc -Wno-unknown-attributes -I. -o $@ $<
 $(NATIVE_FS_IMAGE): $(B)/host/mkfs README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE) $(SCHED_RUNTIME)
 	@mkdir -p $(@D)
-	@test -e $@ || $(B)/host/mkfs $@ README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE) $(SCHED_RUNTIME)
+	@test -e $@ || $(B)/host/mkfs --accounts $@ README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE) $(SCHED_RUNTIME)
 $(FS_IMAGE): $(NATIVE_FS_IMAGE) scripts/mkaux.py
 	@mkdir -p $(@D)
 ifeq ($(origin FS_IMAGE),file)

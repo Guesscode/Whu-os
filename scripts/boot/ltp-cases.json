@@ -482,7 +482,8 @@
     "epoll_wait06", "clock_gettime04", "flistxattr01", "flistxattr02", "flistxattr03",
     "listxattr01", "listxattr02", "listxattr03", "llistxattr01", "llistxattr02",
     "llistxattr03", "lgetxattr01", "lgetxattr02", "unlink05", "mknod09",
-    "waitpid07", "waitpid12", "semget05"
+    "waitpid07", "waitpid12", "semget05",
+    "fchmod04", "mknod02"
   ],
   "deferred": [
     {
