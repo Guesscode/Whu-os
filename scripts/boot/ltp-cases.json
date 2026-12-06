@@ -525,7 +525,8 @@
     "getsockopt02", "inotify01", "inotify02", "inotify03", "inotify04", "inotify05", "inotify_init1_01", "inotify_init1_02",
     "llseek01", "madvise02", "memfd_create01", "memfd_create02", "mincore04", "mount04", "nice01", "nice02",
     "nice03", "personality01", "personality02", "sched_setaffinity01", "sched_setscheduler04", "setpriority01", "setpriority02", "setrlimit04",
-    "shmctl04", "truncate03_64", "umount03", "wait402"
+    "shmctl04", "truncate03_64", "umount03", "wait402",
+    "copy_file_range03", "nice05"
   ],
   "test_volume": [
     "copy_file_range02", "inotify03", "mount04", "umount03",
