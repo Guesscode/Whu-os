@@ -512,9 +512,18 @@
     "creat04", "creat08", "faccessat202", "fchmod03", "kill05", "pidfd_send_signal02", "readlink01", "sched_setparam05",
     "setegid02", "setfsgid01", "setfsgid02", "setfsuid02", "setgid02", "setregid02", "setregid03", "setresgid03",
     "setresuid04", "setresuid05", "setreuid02", "setreuid05", "setreuid07", "setrlimit02", "shmat02", "shmctl02",
-    "shmget04", "stat01", "stat01_64"
+    "shmget04", "stat01", "stat01_64",
+    "access04", "bind02", "capget01", "capget02", "capset01", "capset02", "capset03", "capset04",
+    "chdir01", "chmod06", "chown04", "creat06", "fchmod06", "fchown04", "fcntl37", "fcntl37_64",
+    "flock01", "flock02", "flock03", "flock04", "flock06", "getxattr02", "lstat02", "lstat02_64",
+    "mknod01", "rename12", "sched_setscheduler02", "sendfile07", "sendfile07_64", "setxattr02", "splice01", "splice02",
+    "splice03", "splice04", "splice07", "stat03", "stat03_64", "statfs03", "statfs03_64", "statx01",
+    "tee01", "tee02", "timer_delete01", "timer_delete02", "timer_getoverrun01", "timer_gettime01", "timer_settime01", "timer_settime02",
+    "utime02", "utime03", "utime05", "utime06", "utimes01", "vmsplice01", "vmsplice02", "vmsplice03",
+    "vmsplice04"
   ],
   "test_volume": [
+    "access04", "chdir01", "chmod06", "chown04", "creat06", "fchmod06", "fchown04", "getxattr02", "rename12", "utime02", "utime03", "utime05", "utime06", "utimes01",
     "fstatfs01_64", "link08", "mkdir03", "mkdir09", "mkdirat02", "rmdir02", "statfs01_64",
     "fstatfs01", "fgetxattr01", "fremovexattr01", "fremovexattr02", "fsetxattr01", "fsync01", "getxattr03", "ioctl05", "mount01", "rename01", "rename03", "rename04", "rename05", "rename06", "rename07", "rename08", "rename10", "rename13", "setxattr01", "statfs01", "statx12", "umount01", "umount02", "utime01", "utime04", "utimensat01"
   ],
