@@ -140,7 +140,7 @@ volume_mount_locked(struct whu_lwext4_volume *volume,
                     const struct whu_lwext4_sector_ops *device_ops,
                     void *device_context, uint64_t sector_count,
                     const char *device_name, const char *mount_path,
-                    bool allow_ext_attr)
+                    bool allow_ext_attr, bool readonly)
 {
   struct ext4_sblock superblock;
   int error;
@@ -185,7 +185,7 @@ volume_mount_locked(struct whu_lwext4_volume *volume,
     return cleanup_failed_mount(volume, error);
   volume->state = WHU_LWEXT4_VOLUME_REGISTERED;
 
-  error = ext4_mount(volume->device_name, volume->mount_path, false);
+  error = ext4_mount(volume->device_name, volume->mount_path, readonly);
   if (error)
     return cleanup_failed_mount(volume, error);
   volume->state = WHU_LWEXT4_VOLUME_MOUNTED;
@@ -193,7 +193,7 @@ volume_mount_locked(struct whu_lwext4_volume *volume,
   error = ext4_mount_setup_locks(volume->mount_path, &mount_callbacks);
   if (error)
     return cleanup_failed_mount(volume, error);
-  error = whu_lwext4_orphan_recover(volume);
+  if (!readonly) error = whu_lwext4_orphan_recover(volume);
   if (error)
     return cleanup_failed_mount(volume, error);
   return 0;
@@ -210,30 +210,38 @@ whu_lwext4_volume_mount(struct whu_lwext4_volume *volume,
   mount_lock();
   int error = volume_mount_locked(volume, device_ops, device_context,
                                   sector_count, device_name, mount_path,
-                                  false);
+                                  false, false);
   mount_unlock();
   return error;
 }
 
 int
-whu_lwext4_volume_mount_disk(
+whu_lwext4_volume_mount_disk_mode(
     struct whu_lwext4_volume *volume, uint minor,
-    const char *device_name, const char *mount_path)
+    const char *device_name, const char *mount_path, bool readonly)
 {
   if (!registry.locks || !volume)
     return -22;
   mount_lock();
   int error = -22;
   if (volume->state == WHU_LWEXT4_VOLUME_EMPTY) {
-    error = whu_lwext4_disk_bridge_init(&volume->disk_bridge, minor);
+    error = whu_lwext4_disk_bridge_init_mode(&volume->disk_bridge, minor, readonly);
     if (!error)
       error = volume_mount_locked(
           volume, &volume->disk_bridge.sector_ops, &volume->disk_bridge,
           volume->disk_bridge.capacity_bytes / DISK_SECTOR_SIZE,
-          device_name, mount_path, minor == DISK_TEST);
+          device_name, mount_path, minor == DISK_TEST, readonly);
   }
   mount_unlock();
   return error;
+}
+
+int
+whu_lwext4_volume_mount_disk(struct whu_lwext4_volume *volume, uint minor,
+                           const char *device_name, const char *mount_path)
+{
+  return whu_lwext4_volume_mount_disk_mode(volume, minor, device_name, mount_path,
+                                         false);
 }
 
 int

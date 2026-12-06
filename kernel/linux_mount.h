@@ -6,6 +6,7 @@ struct file;
 struct inode;
 struct linux_mount;
 #define LINUX_BLOCK_MAJOR 4
+#define LINUX_MS_RDONLY 1UL
 #define LINUX_MS_NODEV 4UL
 
 void linux_mount_init(void);

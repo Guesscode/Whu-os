@@ -132,7 +132,7 @@ static int fat_time(void *unused,uint64 *now) { (void)unused;return boot_realtim
 
 static long mount_impl(void) {
   char source[MAXPATH],input[MAXPATH],path[MAXPATH],type[16];uint64 flags,data;
-  const uint64 remount = 32UL, readonly = 1UL;
+  const uint64 remount = 32UL, readonly = LINUX_MS_RDONLY;
   argaddr(3,&flags);argaddr(4,&data);
   if (flags & remount) {
     if (flags != (remount | readonly) || data) return -95;
@@ -179,12 +179,17 @@ static long mount_impl(void) {
   if(rc){if(covered)iput(covered);end_op();return rc;}
   end_op();
   uint64 capacity;rc=disk_capacity(minor,&capacity);
-  int ro=disk_readonly(minor);if(!rc && ro<0)rc=ro;
-  if(!rc && ro && !(flags&1))rc=-30;
   linux_mount_lock(m);
   if(!rc) {
-    struct fat16_io io={.read=fat_read,.write=(flags&1)?0:fat_write,.now_ns=fat_time,.capacity=capacity};
-    rc=fat16_mount(&m->volume,&io);
+    rc=disk_claim(minor, !(flags & readonly));
+    if (!rc) {
+      struct fat16_io io = {
+        .read = fat_read, .write = (flags & readonly) ? 0 : fat_write,
+        .now_ns = fat_time, .capacity = capacity,
+      };
+      rc=fat16_mount(&m->volume,&io);
+      if (rc) disk_release(minor);
+    }
   }
   if(rc){linux_mount_unlock(m);begin_op();iput(covered);end_op();return rc;}
   acquire(&m->ref_lock);
@@ -231,6 +236,7 @@ static long umount_impl(void) {
     release(&m->ref_lock);
     if(!rc) {
       struct inode *covered=m->covered;m->covered=0;
+      disk_release(DISK_FAT);
       begin_op();iput(covered);end_op();
     }
   }
@@ -273,8 +279,13 @@ int
 linux_block_ioctl(uint minor, uint request, uint64 address)
 {
   enum {
+    LINUX_BLKROSET = 0x125d,
     LINUX_BLKROGET = 0x125e,
     LINUX_BLKGETSIZE = 0x1260,
+    LINUX_BLKRASET = 0x1262,
+    LINUX_BLKRAGET = 0x1263,
+    LINUX_BLKFRASET = 0x1264,
+    LINUX_BLKFRAGET = 0x1265,
     LINUX_BLKSSZGET = 0x1268,
     LINUX_BLKGETSIZE64 = 0x80081272U,
   };
@@ -283,6 +294,24 @@ linux_block_ioctl(uint minor, uint request, uint64 address)
   void *data;
   uint length;
   switch (request) {
+  case LINUX_BLKROSET:
+    if (!(myproc()->caps.effective & LINUX_CAP_SYS_ADMIN)) return -13;
+    linux_mmap_prepare_user(myproc(), address, sizeof(scalar), 1);
+    if (either_copyin(&scalar, 1, address, sizeof(scalar)) < 0) return -14;
+    return disk_set_readonly(minor, scalar);
+  case LINUX_BLKRASET:
+  case LINUX_BLKFRASET:
+    if (!(myproc()->caps.effective & LINUX_CAP_SYS_ADMIN)) return -13;
+    return disk_set_readahead(minor, address);
+  case LINUX_BLKRAGET:
+  case LINUX_BLKFRAGET: {
+    if (!address) return -22;
+    int error = disk_get_readahead(minor, &capacity);
+    if (error) return error;
+    data = &capacity;
+    length = sizeof(capacity);
+    break;
+  }
   case LINUX_BLKGETSIZE:
   case LINUX_BLKGETSIZE64: {
     int error = disk_capacity(minor, &capacity);

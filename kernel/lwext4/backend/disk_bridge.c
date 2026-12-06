@@ -44,6 +44,7 @@ static int bridge_write(void *context, uint64 sector, const void *buffer,
   uint bytes;
   int error;
   if (!buffer) return -22;
+  if (bridge && bridge->readonly) return -30;
   error = bridge_range(bridge, sector, count, &offset, &bytes);
   if (error) return error;
   if (bridge->buffered_write)
@@ -55,23 +56,25 @@ static int bridge_flush(void *context)
 {
   struct whu_lwext4_disk_bridge *bridge = context;
   if (!bridge) return -22;
+  if (bridge->readonly) return 0;
   return disk_flush(bridge->minor);
 }
 
-int whu_lwext4_disk_bridge_init(struct whu_lwext4_disk_bridge *bridge,
-                                uint minor)
+int whu_lwext4_disk_bridge_init_mode(struct whu_lwext4_disk_bridge *bridge,
+                                   uint minor, bool readonly)
 {
   uint64 capacity;
-  int error, readonly;
+  int error;
   if (!bridge) return -22;
   error = disk_capacity(minor, &capacity);
   if (error) return error;
-  readonly = disk_readonly(minor);
-  if (readonly < 0) return readonly;
-  if (readonly) return -30;
+  int media_readonly = disk_readonly(minor);
+  if (media_readonly < 0) return media_readonly;
+  if (media_readonly && !readonly) return -30;
   if (!capacity || capacity % DISK_SECTOR_SIZE)
     return -22;
   bridge->minor = minor;
+  bridge->readonly = readonly;
   bridge->buffered_write = 0;
   bridge->prefetch_read = 0;
   bridge->capacity_bytes = capacity;
@@ -79,4 +82,10 @@ int whu_lwext4_disk_bridge_init(struct whu_lwext4_disk_bridge *bridge,
   bridge->sector_ops.write = bridge_write;
   bridge->sector_ops.flush = bridge_flush;
   return 0;
+}
+
+int whu_lwext4_disk_bridge_init(struct whu_lwext4_disk_bridge *bridge,
+                                uint minor)
+{
+  return whu_lwext4_disk_bridge_init_mode(bridge, minor, false);
 }

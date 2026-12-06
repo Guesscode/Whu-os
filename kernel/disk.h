@@ -19,6 +19,9 @@ int disk_partitions_init(void);
 int disk_capacity(uint minor, uint64 *bytes);
 // Returns 0/1 for a valid disk slice, or a negative errno.
 int disk_readonly(uint minor);
+int disk_set_readonly(uint minor, int readonly);
+int disk_get_readahead(uint minor, uint64 *sectors);
+int disk_set_readahead(uint minor, uint64 sectors);
 // Kernel byte buffers; unaligned offsets/lengths are supported. Returns 0 on
 // a complete transfer or a negative errno. On error reads may contain a prefix
 // and writes may already have reached earlier sectors; there is no rollback.
@@ -33,7 +36,7 @@ void disk_enable_writeback(uint minor);
 int disk_buffered_write(uint minor, uint64 offset, const void *data, uint length);
 // A filesystem lease excludes raw writes, including descriptors opened before
 // mount. Claim/release and raw-write permission share the device IO lock.
-int disk_claim(uint minor);
+int disk_claim(uint minor, int writable);
 void disk_release(uint minor);
 int disk_raw_write(uint minor, uint64 offset, const void *data, uint length);
 // Flush the device's volatile write cache, or return -95 if unavailable.

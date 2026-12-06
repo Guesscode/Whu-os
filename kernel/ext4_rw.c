@@ -1424,7 +1424,8 @@ static void drop_covered(struct ext4_rw_mount *owner)
 
 int ext4_rw_mount(const char *source,const char *path,int ext2,uint64 flags)
 {
-  if(flags & ~LINUX_MS_NODEV)return -95;
+  if(flags & ~(LINUX_MS_NODEV | LINUX_MS_RDONLY))return -95;
+  int readonly = !!(flags & LINUX_MS_RDONLY);
   if(!strncmp(path,"/",2)||(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/')))return -16;
   if(linux_mount_protected(path)||linux_fat_covered(path)||
      linux_mount_cover_busy(path)||linux_cwd_under(path))return -16;
@@ -1477,7 +1478,7 @@ int ext4_rw_mount(const char *source,const char *path,int ext2,uint64 flags)
     end_op();
   }
   if (rc) goto unpin;
-  rc = disk_claim(minor);
+  rc = disk_claim(minor, !readonly);
   if (rc) goto unpin;
   if (ext2) {
     struct ext4_sblock sb;
@@ -1492,14 +1493,15 @@ int ext4_rw_mount(const char *source,const char *path,int ext2,uint64 flags)
   owner->nodev = !!(flags & LINUX_MS_NODEV);
   safestrcpy(owner->path,path,MAXPATH);
   safestrcpy(owner->source,device,MAXPATH);
-  rc = whu_lwext4_volume_mount_disk(&owner->volume,minor,
-      minor == DISK_EXT4 ? "aux-ext4" : "aux-p4", minor == DISK_EXT4 ? "/rw/" : "/r4/");
+  rc = whu_lwext4_volume_mount_disk_mode(&owner->volume, minor,
+      minor == DISK_EXT4 ? "aux-ext4" : "aux-p4",
+      minor == DISK_EXT4 ? "/rw/" : "/r4/", readonly);
   if (!rc) {
     owner->volume.blockdev.device.fs->init_created_inode = init_created_inode;
     owner->volume.has_inode_listener = linux_inotify_active;
     owner->volume.inode_event = inotify_inode_event;
     owner->volume.unmounted = inotify_volume_unmounted;
-    if (minor == DISK_EXT4 && owner->volume.block_size == PGSIZE)
+    if (!readonly && minor == DISK_EXT4 && owner->volume.block_size == PGSIZE)
       disk_enable_writeback(minor);
     owner->active = 1;
   } else if (owner->volume.state == WHU_LWEXT4_VOLUME_EMPTY) {

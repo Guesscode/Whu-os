@@ -61,6 +61,9 @@ int whu_lwext4_volume_mount(struct whu_lwext4_volume *volume,
 int whu_lwext4_volume_mount_disk(struct whu_lwext4_volume *volume, uint minor,
                                  const char *device_name,
                                  const char *mount_path);
+int whu_lwext4_volume_mount_disk_mode(struct whu_lwext4_volume *volume,
+                                     uint minor, const char *device_name,
+                                     const char *mount_path, bool readonly);
 int whu_lwext4_volume_sync(struct whu_lwext4_volume *volume);
 /* Keep the existing mount and readable inode references. Returns EBUSY
  * while any open writer, writable mapping or live orphan remains. */
