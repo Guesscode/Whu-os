@@ -723,12 +723,18 @@ ltp_entry(word *stack)
     { .path = "/usr" },
     { .path = "/usr/lib64" },
     { .path = "/usr/lib64/libc.so.6", .target = library },
+#if defined(PLATFORM_SUBMISSION)
+    { .path = "/usr/lib64/libgcc_s.so.1", .target = "/libgcc_s.so.1" },
+#endif
     { .path = "/lib64" },
     { .path = "/lib64/ld-linux-loongarch-lp64d.so.1",
       .target = "/glibc/lib/ld-linux-loongarch-lp64d.so.1" },
 #else
     { .path = "/lib" },
     { .path = "/lib/libc.so.6", .target = library },
+#if defined(PLATFORM_SUBMISSION)
+    { .path = "/lib/libgcc_s.so.1", .target = "/libgcc_s.so.1" },
+#endif
     { .path = "/lib/ld-linux-riscv64-lp64d.so.1",
       .target = "/glibc/lib/ld-linux-riscv64-lp64d.so.1" },
 #endif
