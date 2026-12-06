@@ -23,7 +23,7 @@ struct poll_time {
 };
 
 #define SELECT_WORDS ((NOFILE + 63) / 64)
-enum { SELECT_TCP_WATCHES = 8 };
+enum { SELECT_SOCKET_WATCHES = 8 };
 struct select_bits {
   uint64 input[3][SELECT_WORDS];
   uint64 output[3][SELECT_WORDS];
@@ -123,11 +123,11 @@ select_scan(struct proc *p, struct select_bits *sets, uint nfds, int *has_socket
 }
 
 static uint
-select_tcp_watches(struct proc *p, const struct select_bits *sets, uint nfds,
-                   struct linux_socket_poll_watch watches[SELECT_TCP_WATCHES])
+select_socket_watches(struct proc *p, const struct select_bits *sets, uint nfds,
+                   struct linux_socket_poll_watch watches[SELECT_SOCKET_WATCHES])
 {
   uint count = 0;
-  for (uint fd = 0; fd < nfds && count < SELECT_TCP_WATCHES; fd++) {
+  for (uint fd = 0; fd < nfds && count < SELECT_SOCKET_WATCHES; fd++) {
     uint slot = fd / 64;
     uint64 bit = 1UL << (fd % 64);
     int events = 0;
@@ -234,10 +234,10 @@ poll_wait(uint64 address,uint64 count,uint64 timeaddr,uint64 maskaddr,uint64 mas
       sleep();continue;
     }
 
-    // Pin TCP files before preparing to sleep. The socket side rechecks their
+    // Pin IPv4 socket files before preparing to sleep. The socket side rechecks their
     // readiness and uses the same channel as the fallback tick.
-    struct linux_socket_poll_watch watches[SELECT_TCP_WATCHES];
-    uint watched = has_socket ? select_tcp_watches(p, saved->buffer, (uint)count, watches) : 0;
+    struct linux_socket_poll_watch watches[SELECT_SOCKET_WATCHES];
+    uint watched = has_socket ? select_socket_watches(p, saved->buffer, (uint)count, watches) : 0;
     acquire(&tickslock);
     int expired = timeaddr && !poll_time_left(start, &requested, &left);
     int error = expired ? 0 : sleep_prepare_interruptible(&ticks);

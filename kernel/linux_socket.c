@@ -28,7 +28,8 @@ enum {
   TCP_NODELAY = 1, TCP_MAXSEG = 2, TCP_INFO = 11, TCP_CONGESTION = 13,
   SO_RCVTIMEO_OLD = 20, SO_SNDTIMEO_OLD = 21,
   SO_PROTOCOL = 38, SO_DOMAIN = 39, SO_RCVTIMEO_NEW = 66, SO_SNDTIMEO_NEW = 67,
-  DATAGRAM_QUEUE_LIMIT = 32, UDP_BYTES_LIMIT = 256 * 1024,
+  UNIX_DGRAM_QUEUE_LIMIT = 32, UDP_QUEUE_LIMIT = 64, UDP_BYTES_LIMIT = 256 * 1024,
+  UDP_DEFAULT_RCVBUF = 2 * 1024 * 1024,
   UNIX_DGRAM_OVERHEAD = 32,
   STREAM_LIMIT = 64 * 1024, IPV4_TCP_DEFAULT_WINDOW = 256 * 1024,
   LOOPBACK_MSS = 32768,
@@ -288,7 +289,9 @@ new_socket(int domain, int type)
   uint buffer = UDP_BYTES_LIMIT;
   if (type == SOCK_STREAM)
     buffer = domain == AF_INET ? IPV4_TCP_DEFAULT_WINDOW : PGSIZE;
-  s->send_buffer = s->receive_buffer = buffer;
+  s->send_buffer = buffer;
+  s->receive_buffer = domain == AF_INET && type == SOCK_DGRAM ?
+                      UDP_DEFAULT_RCVBUF : buffer;
   s->inode = ++loopback.next_inode;
   s->next = loopback.sockets;
   loopback.sockets = s;
@@ -387,7 +390,7 @@ stream_window(struct linux_socket *s)
 static int
 unix_datagram_room(struct linux_socket *sender, struct linux_socket *receiver, uint len)
 {
-  return receiver->packets < DATAGRAM_QUEUE_LIMIT &&
+  return receiver->packets < UNIX_DGRAM_QUEUE_LIMIT &&
     receiver->bytes + (receiver->packets + 1) * UNIX_DGRAM_OVERHEAD + len <= sender->send_buffer;
 }
 
@@ -431,8 +434,7 @@ linux_socket_poll(struct linux_socket *s)
 int
 linux_socket_poll_watchable(struct file *file)
 {
-  return file->type == FD_SOCKET && file->socket->domain == AF_INET &&
-         file->socket->type == SOCK_STREAM;
+  return file->type == FD_SOCKET && file->socket->domain == AF_INET;
 }
 
 // Each entry arrives with a socket file reference. The caller has already
@@ -989,11 +991,13 @@ make_datagram(struct socket_iov *iov, uint len, struct inet_address from, int *e
 static void
 queue_datagram(struct linux_socket *dest, struct udp_packet *packet)
 {
+  int was_empty = dest->domain == AF_INET && !dest->head;
   if (dest->tail) dest->tail->next = packet;
   else dest->head = packet;
   dest->tail = packet;
   dest->packets++;
   dest->bytes += packet->len;
+  if (was_empty) socket_poll_notify(dest, READ_EVENTS);
   wakeup(dest);
 }
 
@@ -1020,6 +1024,12 @@ send_unix_datagram(struct linux_socket *s, struct socket_iov *iov, uint len, int
   if (!packet) return error;
   queue_datagram(dest, packet);
   return len;
+}
+
+static int
+udp_queue_full(const struct linux_socket *s, uint len)
+{
+  return s->packets >= UDP_QUEUE_LIMIT || s->bytes + len > s->receive_buffer;
 }
 
 static long
@@ -1050,11 +1060,25 @@ send_datagram(struct linux_socket *s, struct socket_iov *iov, uint len,
   int error;
   struct udp_packet *packet = make_datagram(iov, len, from, &error);
   if (!packet) return error;
-  if (!dest || dest->read_closed || dest->packets >= DATAGRAM_QUEUE_LIMIT ||
-      dest->bytes + len > dest->receive_buffer) {
+  if (dest && dest != s && !dest->read_closed && len <= dest->receive_buffer &&
+      udp_queue_full(dest, len) && !nonblock && boot_info.cpu_count == 1 &&
+      proc_sched_policy(0) == SCHED_OTHER) {
+    // The file pins the sender. Resolve the receiver again after dropping
+    // the registry lock because it can close or rebind during the yield.
+    release(&loopback.lock);
+    yield();
+    acquire(&loopback.lock);
+    if (s->write_closed) {
+      free_packet(packet);
+      return -32;
+    }
+    dest = udp_destination(remote, from);
+  }
+  if (!dest || dest->read_closed || udp_queue_full(dest, len)) {
     if (!dest && s->connected &&
         remote.ip == s->remote.ip && remote.port == s->remote.port) {
       s->error = 111;
+      socket_poll_notify(s, LINUX_POLLERR);
       wakeup(s);
     }
     free_packet(packet);
