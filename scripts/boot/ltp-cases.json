@@ -487,7 +487,8 @@
     "msgget03",
     "openat201", "openat202",
     "shmget02", "shmget03",
-    "getgid01", "setgid01", "setgid03", "setegid01", "setregid01", "setregid04", "setresgid02", "fchmod02", "chmod07"
+    "getgid01", "setgid01", "setgid03", "setegid01", "setregid01", "setregid04", "setresgid02", "fchmod02", "chmod07",
+    "getrlimit03"
   ],
   "deferred": [
     {

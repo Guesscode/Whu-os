@@ -1284,17 +1284,10 @@ _Static_assert(sizeof(struct linux_rlimit64) == 16 &&
                "Linux rlimit64 ABI");
 _Static_assert(USERSTACK <= LINUX_USERSTACK, "private stack within Linux cap");
 
-uint64
-sys_linux_prlimit64(void)
+static int
+linux_rlimit(uint resource, uint64 newaddr, uint64 oldaddr)
 {
-  int pid, raw_resource;
-  uint64 newaddr, oldaddr;
-  argint(0, &pid); argint(1, &raw_resource);
-  argaddr(2, &newaddr); argaddr(3, &oldaddr);
-  uint resource = (uint)raw_resource;
-  if (resource >= RLIMIT_COUNT || pid < 0) return -22;
   struct proc *p = myproc();
-  if (pid && pid != proc_tgid(p)) return -95;
   struct linux_rlimit64 limit, next, *slot = 0;
   // A missing per-process cap is distinct from the machine's RAM, file
   // backend or task-table capacity. Reject setters we cannot enforce.
@@ -1369,6 +1362,47 @@ sys_linux_prlimit64(void)
   }
   return 0;
 }
+
+uint64
+sys_linux_prlimit64(void)
+{
+  int pid, resource;
+  uint64 newaddr, oldaddr;
+  argint(0, &pid);
+  argint(1, &resource);
+  argaddr(2, &newaddr);
+  argaddr(3, &oldaddr);
+  if ((uint)resource >= RLIMIT_COUNT || pid < 0) return -22;
+  if (pid && pid != proc_tgid(myproc())) return -95;
+  return linux_rlimit(resource, newaddr, oldaddr);
+}
+
+#if defined(__riscv)
+// The RV64 rlimit ABI uses two unsigned longs, as in rlimit64.
+uint64
+sys_linux_getrlimit(void)
+{
+  int resource;
+  uint64 address;
+  argint(0, &resource);
+  argaddr(1, &address);
+  if ((uint)resource >= RLIMIT_COUNT) return -22;
+  if (!address) return -14;
+  return linux_rlimit(resource, 0, address);
+}
+
+uint64
+sys_linux_setrlimit(void)
+{
+  int resource;
+  uint64 address;
+  argint(0, &resource);
+  argaddr(1, &address);
+  if (!address) return -14;
+  if ((uint)resource >= RLIMIT_COUNT) return -22;
+  return linux_rlimit(resource, address, 0);
+}
+#endif
 
 int
 linux_random_read(int user, uint64 address, int count)

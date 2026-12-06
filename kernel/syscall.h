@@ -138,6 +138,10 @@
 #define LINUX_SYS_getpgid     155
 #define LINUX_SYS_getsid      156
 #define LINUX_SYS_uname       160
+#if defined(__riscv)
+#define LINUX_SYS_getrlimit   163
+#define LINUX_SYS_setrlimit   164
+#endif
 #define LINUX_SYS_getrusage   165
 #define LINUX_SYS_umask       166
 #define LINUX_SYS_prctl       167

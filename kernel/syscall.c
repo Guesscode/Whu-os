@@ -237,6 +237,10 @@ extern uint64 sys_linux_mount(void);
 extern uint64 sys_linux_syslog(void);
 extern uint64 sys_linux_sysinfo(void);
 extern uint64 sys_linux_prlimit64(void);
+#if defined(__riscv)
+extern uint64 sys_linux_getrlimit(void);
+extern uint64 sys_linux_setrlimit(void);
+#endif
 extern uint64 sys_linux_getrandom(void);
 extern uint64 sys_linux_statfs(void);
 extern uint64 sys_linux_fstatfs(void);
@@ -316,6 +320,10 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_syslog] = sys_linux_syslog,
   [LINUX_SYS_sysinfo] = sys_linux_sysinfo,
   [LINUX_SYS_prlimit64] = sys_linux_prlimit64,
+#if defined(__riscv)
+  [LINUX_SYS_getrlimit] = sys_linux_getrlimit,
+  [LINUX_SYS_setrlimit] = sys_linux_setrlimit,
+#endif
   [LINUX_SYS_getrandom] = sys_linux_getrandom,
   [LINUX_SYS_statfs] = sys_linux_statfs,
   [LINUX_SYS_fstatfs] = sys_linux_fstatfs,
