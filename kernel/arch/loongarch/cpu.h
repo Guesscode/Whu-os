@@ -12,6 +12,8 @@
 #define PTE_NONE (1UL << 9) // software: resident PROT_NONE, distinct from a guard
 #define PTE_R (1UL << 10)
 #define PTE_X (1UL << 11)
+// Linux LoongArch VM_EXEC permissions also allow loads.
+#define PTE_LINUX_EXEC (PTE_R | PTE_X)
 #define PTE_FLAGS(p) ((p) & 0xfffUL)
 #define PAMASK 0x0000fffffffff000UL
 #define PA2PTE(p) ((uint64)(p) & PAMASK)

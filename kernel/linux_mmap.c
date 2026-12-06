@@ -431,13 +431,20 @@ find_vma(struct proc *p, uint64 va)
   return 0;
 }
 
-// VM metadata describes requested access. For a read fault, hardware treats
-// write-only mappings as readable on both supported targets.
+// Both targets allow reads through write-only Linux mappings. Architecture
+// policy also describes whether PROT_EXEC permits data loads.
+static int
+mapping_permissions(uint prot)
+{
+  return ((prot & 3) ? PTE_R : 0) | ((prot & 2) ? PTE_W : 0) |
+    ((prot & 4) ? PTE_LINUX_EXEC : 0);
+}
+
 static int
 vma_allows(const struct linux_vma *v, uint access)
 {
   uint prot = v->prot;
-  if (prot & 2) prot |= 1;
+  if (mapping_permissions(prot) & PTE_R) prot |= 1;
   return (prot & access) == access;
 }
 
@@ -470,8 +477,7 @@ linux_mmap_fault_locked(struct proc *p, uint64 address, uint access)
   char *page = kalloc();
   if (!page) return 0;
   memset(page, 0, PGSIZE);
-  int perm = PTE_U | ((v->prot & 3) ? PTE_R : 0) |
-    ((v->prot & 2) ? PTE_W : 0) | ((v->prot & 4) ? PTE_X : 0);
+  int perm = PTE_U | mapping_permissions(v->prot);
   // Clear stale instructions before another CPU can observe the new X PTE.
   // The existing fence mailbox/SBI path never takes VM, task or FS locks.
   if (v->prot & 4) arch_icache_sync();
@@ -537,11 +543,12 @@ linux_mmap_file_fault(struct proc *p, uint64 address, uint access)
     goto unlock;
   }
   if (*pte & PTE_V) panic("p3 shared fault remap");
-  int perm = PTE_U | PTE_R;
-  if (v->prot & 2) {
+  int perm = PTE_U | mapping_permissions(v->prot);
+  if (perm & PTE_W)
     ext4_rw_shared_mark_writable(v->rw_mapping, off);
-    perm |= PTE_W;
-  }
+  // A lazy instruction fault publishes X only after the cached bytes are
+  // visible to instruction fetch on every CPU.
+  if (perm & PTE_X) arch_icache_sync();
   __atomic_store_n(pte, pte_leaf(kva_to_pa((uint64)page), perm), __ATOMIC_RELEASE);
   tlb_flush_mm_range(mm, va, PGSIZE);
   mm->published_resident_pages++;
@@ -706,8 +713,7 @@ populate(pagetable_t root, struct linux_vma *v, uint64 *prepared)
   char *scratch = 0;
   int result = -12;
   if (f && f->type == FD_EXT4 && !(scratch = kalloc())) return -12;
-  int perm = PTE_R | ((v->prot & 2) ? PTE_W : 0) | ((v->prot & 4) ? PTE_X : 0);
-  perm |= v->prot ? PTE_U : PTE_NONE;
+  int perm = v->prot ? PTE_U | mapping_permissions(v->prot) : PTE_R | PTE_NONE;
   for (uint64 a = v->start; a < v->end; a += PGSIZE) {
     uint64 off = v->offset + a - v->start;
     if (file_eof_page(v, a) || (!f && !v->prot && !v->shm)) {
@@ -1106,10 +1112,8 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
 {
   if(!len || len>LINUX_RESERVE_LIMIT || (prot&~7UL) || off%PGSIZE ||
      off>~0UL-PGROUNDUP(len))return -22;
-  int unsupported_prot=prot && !(prot&3);
   int anonymous=flags&LINUX_MAP_ANONYMOUS;
   int noreplace = !!(flags & LINUX_MAP_FIXED_NOREPLACE);
-  if(anonymous && unsupported_prot)return -95;
   uint type=flags&LINUX_MAP_SHARED_VALIDATE;
   uint64 unsupported=flags&~(LINUX_MAP_SHARED_VALIDATE|LINUX_MAP_ANONYMOUS|
                              LINUX_MAP_FIXED|LINUX_MAP_FIXED_NOREPLACE|LINUX_MAP_DENYWRITE|LINUX_MAP_STACK|
@@ -1153,12 +1157,10 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
     if(f->type==FD_FAT || f->type==FD_PROC)error=-95;
     else if(f->type!=FD_INODE && f->type!=FD_EXT4 && f->type!=FD_EXT4_RW)error=-19;
     else if(!f->readable || (type==LINUX_MAP_SHARED && (prot&2) && !f->writable))error=-13;
-    else if(unsupported_prot)error=-95;
     if(error) {result=error;goto done;}
     if(f->type==FD_EXT4_RW) {
-      if(type==LINUX_MAP_SHARED && (prot&4))error=-95;
-      else error=ext4_rw_mapping_pin(f,off,size,type==LINUX_MAP_SHARED && f->writable,
-                                     &v.rw_mapping);
+      error=ext4_rw_mapping_pin(f,off,size,type==LINUX_MAP_SHARED && f->writable,
+                               &v.rw_mapping);
     } else if(f->type==FD_EXT4) {
       if((f->ext4_inode.mode&0170000)!=0100000)error=-19;
       else if(type==LINUX_MAP_SHARED && (prot&2))error=-13;
@@ -1279,7 +1281,6 @@ int
 linux_mprotect(struct proc *p,uint64 start,uint64 len,uint64 prot)
 {
   if(start%PGSIZE || start>=SIGTRAMP || (prot&~7UL) || len>SIGTRAMP-start)return -22;
-  if(prot && !(prot&3))return -95;
   if(!len)return 0;
   uint64 end=start+PGROUNDUP(len);if(end>SIGTRAMP)return -22;
   struct linux_vma_table next,old;
@@ -1306,7 +1307,6 @@ linux_mprotect(struct proc *p,uint64 start,uint64 len,uint64 prot)
        (prot&~linux_shm_prot(v->shm))) {result=-13;goto done;}
     if(v->end && v->start<end && v->end>start && v->file && v->flags==LINUX_MAP_SHARED) {
       if((prot&2) && !v->file->writable) {result=-13;goto done;}
-      if((prot&4) && v->rw_mapping) {result=-95;goto done;}
     }
   }
   result=range_vmas(p,&next,start,end,VMA_PROTECT,prot);if(result)goto done;
@@ -1323,7 +1323,7 @@ linux_mprotect(struct proc *p,uint64 start,uint64 len,uint64 prot)
   old=p->mm->vma;
   commit_vmas(p, &next, start, end, 0, 0);
   merge_anonymous(p);
-  int perm=((prot&3)?PTE_R:0)|((prot&2)?PTE_W:0)|((prot&4)?PTE_X:0);
+  int perm=mapping_permissions(prot);
   for(uint64 a=start;a<end;a+=PGSIZE) {
     pte_t *pte=walk(p->mm->root,a,0);
     if (!pte) continue;
