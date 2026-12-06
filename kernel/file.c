@@ -87,8 +87,9 @@ filesetflags(struct file *f, uint64 flags, int may_set_noatime)
   const uint direct = f->type == FD_PIPE && f->writable ? LINUX_O_DIRECT : 0;
   if (flags & ~(ignored | changeable | direct)) return -22;
   if (f->type == FD_DEVICE) {
-    int rc = f->major==LINUX_BLOCK_MAJOR ? linux_block_check(f->ip->minor,filegetflags(f)&3) :
-      linux_device_check(f->major,f->ip->minor,filegetflags(f)&3,flags);
+    int minor = file_device_minor(f), access = filegetflags(f) & 3;
+    int rc = f->major == LINUX_BLOCK_MAJOR ? linux_block_check(minor, access) :
+      linux_device_check(f->major, minor, access, flags);
     if (rc) return rc;
   }
   acquire(&ftable.lock);
@@ -115,8 +116,10 @@ filepoll(struct file *f)
   if (f->type == FD_EVENTFD) return linux_eventfd_poll(f->eventfd);
   if (f->type == FD_PIDFD) return linux_pidfd_poll(f->pidfd_group);
   if (f->type == FD_PIPE) return pipepoll(f);
-  if (f->type == FD_DEVICE)
-    return f->major==LINUX_BLOCK_MAJOR ? linux_block_poll(f->ip->minor) : linux_device_poll(f->major,f->ip->minor);
+  if (f->type == FD_DEVICE) {
+    int minor = file_device_minor(f);
+    return f->major == LINUX_BLOCK_MAJOR ? linux_block_poll(minor) : linux_device_poll(f->major, minor);
+  }
   if (f->type == FD_INODE || f->type == FD_EXT4 || f->type == FD_PROC || f->type == FD_FAT || f->type == FD_EXT4_RW)
     return LINUX_POLLIN | LINUX_POLLOUT | LINUX_POLLRDNORM | LINUX_POLLWRNORM;
   return LINUX_POLLNVAL;
@@ -237,7 +240,7 @@ fileclose(struct file *f)
     else pipeclose(ff.pipe, ff.writable);
   }
   int error = 0;
-  if (ff.type == FD_EXT4_RW || (ff.type == FD_PIPE && ff.rw_handle))
+  if (ff.rw_mount)
     error = ext4_rw_put(&ff);
   if (ff.type == FD_SOCKET) linux_socket_close(ff.socket);
   if (ff.type == FD_EPOLL) linux_epoll_close(ff.epoll);
@@ -246,7 +249,7 @@ fileclose(struct file *f)
   if (ff.pidfd_group) linux_pidfd_close(ff.pidfd_group);
   if (ff.type == FD_FAT) linux_mount_put(ff.mount);
   if (ff.type == FD_PROC) linux_proc_close(&ff);
-  if (ff.type == FD_INODE || ff.type == FD_DEVICE || (ff.type == FD_PIPE && ff.ip)) {
+  if (ff.ip) {
     begin_op();
     iput(ff.ip);
     end_op();
@@ -262,7 +265,7 @@ filestat(struct file *f, uint64 addr)
   struct proc *p = myproc();
   struct stat st;
 
-  if (f->type == FD_INODE || f->type == FD_DEVICE || (f->type == FD_PIPE && f->ip)) {
+  if (f->ip) {
     ilock(f->ip);
     stati(f->ip, &st);
     iunlock(f->ip);

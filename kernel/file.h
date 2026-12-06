@@ -23,7 +23,7 @@ struct file {
   struct pipe *pipe; // FD_PIPE
   uint synthetic_gid; // Inode group of a socket or unnamed pipe.
   uint64 fifo_hup_generation; // Last writer seen by an unpaired nonblocking FIFO open.
-  struct inode *ip;  // FD_INODE and FD_DEVICE
+  struct inode *ip;  // Native inode, including native devices and named pipes.
   int special_kind, special_pid; // FD_PROC
   char *special_data;
   uint special_size;
@@ -78,6 +78,13 @@ struct inode {
   uint atime_ns, mtime_ns, ctime_ns;
   uint addrs[NDIRECT + 1];
 };
+
+static inline int
+file_device_minor(const struct file *f)
+{
+  // Ext4-backed character devices pin their inode through rw_handle.
+  return f->ip ? f->ip->minor : 0;
+}
 
 // map major device number to device functions.
 struct devsw {

@@ -14,6 +14,7 @@
 #include "fcntl.h"
 #include "linux_dac.h"
 #include "linux_mount.h"
+#include "linux_device.h"
 #include "ext4_rw.h"
 #include "lwext4/backend/alloc.h"
 #include "lwext4/backend/volume.h"
@@ -52,7 +53,7 @@ struct ext4_rw_shared_page {
 };
 struct ext4_rw_mount {
   uint minor, refs, mkdir_mode;
-  int active, leased, ext2;
+  int active, leased, ext2, nodev;
   struct inode *covered;
   struct file *covered_file;
   char path[MAXPATH], source[MAXPATH];
@@ -156,6 +157,11 @@ int ext4_rw_file_readonly(const struct file *f)
   int readonly = f->rw_mount->volume.blockdev.device.fs->read_only;
   unlock(0);
   return readonly;
+}
+int ext4_rw_file_nodev(const struct file *f)
+{
+  // The mount is pinned by this reference and nodev is immutable while mounted.
+  return f->rw_mount->nodev;
 }
 int ext4_rw_is_root_inode(uint64 inode)
 {
@@ -300,9 +306,11 @@ ext4_rw_open_access(const char *path, int flags, uint permissions, struct file *
   if((flags&0x10000) && (missing || (s.mode&0170000)!=0040000)){rc=-20;goto done;}
   int directory=!missing && (s.mode&0170000)==0040000;
   int fifo=!missing && (s.mode&0170000)==0010000;
+  int character=!missing && (s.mode&0170000)==0020000;
+  int device = 0;
   if(directory && ((flags&3)||(flags&0x40))){rc=-21;goto done;}
-  if(!missing && !directory && !fifo && (s.mode&0170000)!=0100000){rc=-95;goto done;}
-  if (!directory && !fifo && owner->volume.blockdev.device.fs->read_only) {
+  if(!missing && !directory && !fifo && !character && (s.mode&0170000)!=0100000){rc=-95;goto done;}
+  if (!directory && !fifo && !character && owner->volume.blockdev.device.fs->read_only) {
     if (missing || (flags & (3 | truncate))) { rc = -30; goto done; }
     flags &= ~create; // An existing inode can be opened read-only with O_CREAT.
   }
@@ -310,11 +318,18 @@ ext4_rw_open_access(const char *path, int flags, uint permissions, struct file *
     rc = linux_dac_open(cred, s.uid, s.gid, s.mode, flags);
     if (rc) goto done;
   }
+  if (character) {
+    if (owner->nodev) { rc = -13; goto done; }
+    device = linux_device_from_rdev(s.rdev);
+    if (device < 0) { rc = device; goto done; }
+    rc = linux_device_check(device, 0, flags & 3, flags);
+    if (rc) goto done;
+  }
   struct ext4_rw_handle *h=(void *)kalloc();
   if(!h){rc=-12;goto done;}
   memset(h,0,sizeof(*h));h->refs=1;
   if(directory)rc=whu_lwext4_dir_open(&owner->volume,internal,&h->dir);
-  else if(fifo)rc=whu_lwext4_open_path(&owner->volume,internal,&h->file);
+  else if(fifo || character)rc=whu_lwext4_open_path(&owner->volume,internal,&h->file);
   // B refreshes size via an internal read even for WriteAt/truncate/append.
   // Keep that capability on the private handle; the public OFD still rejects
   // reads on O_WRONLY before reaching the backend.
@@ -325,7 +340,9 @@ ext4_rw_open_access(const char *path, int flags, uint permissions, struct file *
     if(!rc)rc=whu_lwext4_stat_open(h->file,&s);
     if(rc){int e=whu_lwext4_open_put(h->file);kfree(h);if(e)rc=e;goto done;}
   }
-  convert(&h->stat,&s);f->rw_stat=h->stat;f->rw_handle=h;f->rw_mount=owner;f->type=FD_EXT4_RW;
+  convert(&h->stat,&s);f->rw_stat=h->stat;f->rw_handle=h;f->rw_mount=owner;
+  f->type = character ? FD_DEVICE : FD_EXT4_RW;
+  if (character) f->major = device;
   f->readable=(flags&3)!=1;f->writable=(flags&3)!=0;owner->refs++;
   safestrcpy(f->linux_path,path,MAXPATH);
 done:
@@ -976,7 +993,7 @@ static void drop_covered(struct ext4_rw_mount *owner)
 
 int ext4_rw_mount(const char *source,const char *path,int ext2,uint64 flags)
 {
-  if(flags)return -95;
+  if(flags & ~LINUX_MS_NODEV)return -95;
   if(!strncmp(path,"/",2)||(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/')))return -16;
   if(linux_mount_protected(path)||linux_fat_covered(path)||
      linux_mount_cover_busy(path)||linux_cwd_under(path))return -16;
@@ -1040,6 +1057,7 @@ int ext4_rw_mount(const char *source,const char *path,int ext2,uint64 flags)
 
   owner->leased = 1;
   owner->ext2 = ext2;
+  owner->nodev = !!(flags & LINUX_MS_NODEV);
   safestrcpy(owner->path,path,MAXPATH);
   safestrcpy(owner->source,device,MAXPATH);
   rc = whu_lwext4_volume_mount_disk(&owner->volume,minor,
@@ -1105,7 +1123,8 @@ int ext4_rw_mount_text(char *out,uint capacity)
     struct ext4_rw_mount *owner = &mounts[mount];
     if (!owner->active) continue;
     const char *parts[]={owner->source," ",owner->path,owner->ext2?" ext2 ":" ext4 ",
-                         owner->volume.blockdev.device.fs->read_only?"ro 0 0\n":"rw 0 0\n"};
+                         owner->volume.blockdev.device.fs->read_only?"ro":"rw",
+                         owner->nodev?",nodev":""," 0 0\n"};
     for(uint i=0;i<NELEM(parts);i++)for(const uchar *p=(void *)parts[i];*p;p++) {
       int escape=(i==0||i==2)&&(*p==' '||*p=='\t'||*p=='\n'||*p=='\\');
       if(capacity-n<=(uint)(escape?4:1)){unlock(0);return -75;}

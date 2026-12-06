@@ -35,6 +35,7 @@ uint ext4_rw_mount_id(const char *);
 uint ext4_rw_file_dev(const struct file *);
 uint ext4_rw_file_block_size(const struct file *);
 int ext4_rw_file_readonly(const struct file *);
+int ext4_rw_file_nodev(const struct file *);
 int ext4_rw_is_root_inode(uint64);
 int ext4_rw_protected(const char *);
 int ext4_rw_mount(const char *,const char *,int,uint64);

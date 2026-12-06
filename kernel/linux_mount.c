@@ -144,12 +144,13 @@ static long mount_impl(void) {
   if (!rc) rc = linux_argpath(1, input);
   if (rc) return rc;
   if (argstr(2, type, sizeof(type)) < 0) return -14;
-  if(flags&~1UL)return -22;
+  if(flags & ~(readonly | LINUX_MS_NODEV))return -22;
   if(data)return -95;
   int ext2 = !strncmp(type,"ext2",5);
   if(strncmp(type,"vfat",5) && strncmp(type,"ext4",5) && !ext2)return -19;
   rc=linux_abspath(input,path);if(rc)return rc;
   if(ext2 || !strncmp(type,"ext4",5))return ext4_rw_mount(source,path,ext2,flags);
+  if(flags & LINUX_MS_NODEV)return -22;
   if(ext4_rw_covered(path)||ext4_rw_protected(path))return -16;
   if(!strncmp(path,"/",2)||(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/')))return -16;
   if(linux_mount_cover_busy(path)||linux_native_cwd_busy(path))return -16;

@@ -91,6 +91,17 @@ linux_device_init(void)
 }
 
 int
+linux_device_from_rdev(uint rdev)
+{
+  // Exact Linux device numbers, independent of native devsw slots.
+  switch (rdev) {
+  case 0x103: return LINUX_DEVICE_NULL;
+  case 0x105: return LINUX_DEVICE_ZERO;
+  default: return -6; // ENXIO for an unregistered device.
+  }
+}
+
+int
 linux_device_check(int major, int minor, int access, uint flags)
 {
   if (minor != 0 || (major != CONSOLE && major != LINUX_DEVICE_NULL &&

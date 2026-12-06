@@ -392,7 +392,9 @@ static uint64
 flock_inode_key(const struct file *f)
 {
   switch (f->type) {
-  case FD_DEVICE: return (uint64)f->ip;
+  case FD_DEVICE:
+    return f->rw_mount ? ((uint64)ext4_rw_file_dev(f) << 32) | f->rw_stat.ino :
+                         (uint64)f->ip;
   case FD_PIPE:   return (uint64)f->pipe;
   case FD_SOCKET: return (uint64)f->socket;
   default:        return inode_key(f);

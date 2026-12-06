@@ -1065,17 +1065,17 @@ linux_metadata_at_dac(int dirfd, const char *input, int flags, struct file *meta
       if (!f) return -9;
       metadata->type = f->type;
       metadata->synthetic_gid = f->synthetic_gid;
-      if (f->type == FD_INODE || f->type == FD_DEVICE || (f->type == FD_PIPE && f->ip)) {
+      if (f->rw_mount) {
+        metadata->type = FD_EXT4_RW;
+        metadata->rw_handle=f->rw_handle;metadata->rw_mount=f->rw_mount;metadata->rw_stat=f->rw_stat;
+        safestrcpy(metadata->linux_path,f->linux_path,MAXPATH);ext4_rw_get(metadata);
+      } else if (f->ip) {
         if (f->type == FD_PIPE) metadata->type = FD_INODE;
         metadata->ip = idup(f->ip);
       }
       else if (f->type == FD_EXT4) {
         metadata->ext4_volume = f->ext4_volume;
         metadata->ext4_inode = f->ext4_inode;
-      } else if(f->type==FD_EXT4_RW || (f->type == FD_PIPE && f->rw_handle)) {
-        metadata->type = FD_EXT4_RW;
-        metadata->rw_handle=f->rw_handle;metadata->rw_mount=f->rw_mount;metadata->rw_stat=f->rw_stat;
-        safestrcpy(metadata->linux_path,f->linux_path,MAXPATH);ext4_rw_get(metadata);
       } else if(f->type==FD_FAT) {
         metadata->mount=f->mount;linux_mount_get(f->mount);metadata->fat_node=f->fat_node;
       } else if (f->type == FD_PROC) {
@@ -1242,7 +1242,7 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
 {
   memset(st,0,sizeof(*st));
   if (time_valid) *time_valid = 0;
-  if(f->type==FD_EXT4_RW || (f->type == FD_PIPE && f->rw_handle)) {
+  if(f->rw_mount) {
     struct ext4_rw_stat s;int rc=ext4_rw_stat(f,&s);if(rc)return rc;
     st->dev=ext4_rw_file_dev(f);st->ino=s.ino;st->mode=s.mode;st->nlink=s.nlink;st->uid=s.uid;st->gid=s.gid;
     st->size=s.size;st->blocks=s.blocks;st->blksize=ext4_rw_file_block_size(f);
@@ -1277,7 +1277,7 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
     st->blksize = f->ext4_volume.geometry.block_size; st->blocks = in->blocks;
     st->atime = in->atime; st->mtime = in->mtime; st->ctime = in->ctime;
     if (time_valid) *time_valid = INODE_TIME_ATIME | INODE_TIME_MTIME | INODE_TIME_CTIME;
-  } else if (f->type == FD_INODE || f->type == FD_DEVICE || (f->type == FD_PIPE && f->ip)) {
+  } else if (f->ip) {
     ilock(f->ip);
     st->dev = f->ip->dev; st->ino = f->ip->inum; st->nlink = f->ip->nlink;
     st->uid = f->ip->uid; st->gid = f->ip->gid;
@@ -1591,9 +1591,8 @@ static int
 linux_setattr(struct file *metadata, int mode, uint uid, uint gid, const struct linux_dac_cred *cred)
 {
   int rc = 0;
-  int native = metadata->type == FD_INODE || metadata->type == FD_DEVICE ||
-               (metadata->type == FD_PIPE && metadata->ip);
-  int ext4 = metadata->type == FD_EXT4_RW || (metadata->type == FD_PIPE && metadata->rw_handle);
+  int native = metadata->ip != 0;
+  int ext4 = metadata->rw_mount != 0;
   if (ext4 && ext4_rw_file_readonly(metadata)) return -30;
   uint bypass = mode < 0 ? LINUX_CAP_CHOWN : LINUX_CAP_FOWNER | LINUX_CAP_FSETID;
   if ((native || ext4) && (cred->caps & bypass) != bypass) {
@@ -2812,7 +2811,7 @@ linux_xattr_read_file(struct file *f, struct linux_xattr_read *read,
     if (rc) return rc;
     if (!name[0]) return -34;
   }
-  if (f->type != FD_EXT4_RW && !(f->type == FD_PIPE && f->rw_handle)) return -95;
+  if (!f->rw_mount) return -95;
   if (!read->listing) {
     int rc = linux_xattr_permission(f, name, LINUX_DAC_READ, cred);
     if (rc) return rc;
@@ -2949,7 +2948,7 @@ linux_xattr_change_file(struct file *f, const struct linux_xattr_change *change,
                         const struct linux_dac_cred *cred)
 {
   if (f->type == FD_EXT4 || f->type == FD_PROC) return -30;
-  if (f->type != FD_EXT4_RW && !(f->type == FD_PIPE && f->rw_handle)) return -95;
+  if (!f->rw_mount) return -95;
   int rc = linux_xattr_permission(f, change->name, LINUX_DAC_WRITE, cred);
   if (rc) return rc;
   uint64 now;
@@ -4017,8 +4016,9 @@ uint64 sys_linux_ioctl(void)
   if ((f=proc_fdget(p,fd))==0) return -9;
   int rc = -25;
   if (f->type == FD_DEVICE) {
-    if (f->ip->type == T_BLOCK) rc = linux_block_ioctl(f->ip->minor, (uint)request, address);
-    else rc = linux_device_ioctl(f->major, f->ip->minor, (uint)request, address);
+    int minor = file_device_minor(f);
+    if (f->major == LINUX_BLOCK_MAJOR) rc = linux_block_ioctl(minor, (uint)request, address);
+    else rc = linux_device_ioctl(f->major, minor, (uint)request, address);
   } else if (f->type == FD_PIPE && request == LINUX_FIONREAD) {
     int count = pipe_unread_bytes(f->pipe);
     rc = copyout(p->mm->root, p->mm->sz, address, (char *)&count, sizeof(count)) < 0 ? -14 : 0;
@@ -4048,12 +4048,13 @@ static int linux_file_statfs(struct file *f,struct linux_statfs *out)
     out->namelen = 255;
     return 0;
   }
-  // Named pipes still report the filesystem that carries their inode.
-  if(f->type==FD_EXT4_RW || (f->type==FD_PIPE && f->rw_handle)) {
+  // Special nodes report the filesystem that carries their inode.
+  if(f->rw_mount) {
     struct ext4_rw_space space;int rc=ext4_rw_space(f,&space);if(rc)return rc;
     out->type=0xef53;out->bsize=out->frsize=space.block_size;out->blocks=space.blocks;
     out->bfree=out->bavail=space.free;out->files=space.files;out->ffree=space.ffree;
     if (ext4_rw_file_readonly(f)) out->flags |= 1;
+    if (ext4_rw_file_nodev(f)) out->flags |= 4; // ST_NODEV
     out->namelen=254;out->fsid[0]=ext4_rw_file_dev(f);return 0;
   }
   if(f->type==FD_FAT) {
