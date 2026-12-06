@@ -3374,7 +3374,14 @@ static int linux_file_statfs(struct file *f,struct linux_statfs *out)
     out->type=0x9fa0;out->bsize=out->frsize=PGSIZE;out->namelen=255;out->flags|=1;
     out->fsid[0]=3;return 0;
   }
-  if(f->type==FD_EXT4_RW) {
+  if (f->type == FD_PIPE && !f->ip && !f->rw_handle) {
+    out->type = 0x50495045; // PIPEFS_MAGIC
+    out->bsize = out->frsize = PGSIZE;
+    out->namelen = 255;
+    return 0;
+  }
+  // Named pipes still report the filesystem that carries their inode.
+  if(f->type==FD_EXT4_RW || (f->type==FD_PIPE && f->rw_handle)) {
     struct ext4_rw_space space;int rc=ext4_rw_space(f,&space);if(rc)return rc;
     out->type=0xef53;out->bsize=out->frsize=space.block_size;out->blocks=space.blocks;
     out->bfree=out->bavail=space.free;out->files=space.files;out->ffree=space.ffree;
@@ -3391,7 +3398,8 @@ static int linux_file_statfs(struct file *f,struct linux_statfs *out)
     }
     linux_mount_unlock(f->mount);return rc;
   }
-  if(f->type!=FD_INODE&&f->type!=FD_EXT4&&f->type!=FD_DEVICE)return -95;
+  if(f->type!=FD_INODE&&f->type!=FD_EXT4&&f->type!=FD_DEVICE&&
+     !(f->type==FD_PIPE&&f->ip))return -95;
   // The finite native/lower union is a single root namespace. Space available
   // for creating files comes from its real writable native filesystem.
   struct native_space space;int rc=native_statfs(&space);if(rc)return rc;
