@@ -113,6 +113,7 @@ struct fs_context {
   int linux_cwd_valid, linux_cwd_backend;
   // A zero inode while backend 3 is selected means the p3 cwd lost its name.
   uint cwd_ext4_ino;
+  struct ext4_rw_mount *cwd_rw_mount;
   struct linux_mount *cwd_mount;
   uint64 cwd_fat_entry;
 };

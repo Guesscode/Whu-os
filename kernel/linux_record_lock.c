@@ -47,7 +47,7 @@ record_lock_init(void)
   initlock(&records.lock, "record locks");
 }
 
-// Open descriptors pin native inodes, the sole x0 volume and the mounted p3
+// Open descriptors pin native inodes, the sole x0 volume and their writable ext4
 // volume. The identity survives independent opens, hard links and renames.
 static uint64
 inode_key(const struct file *f)
@@ -55,7 +55,7 @@ inode_key(const struct file *f)
   switch (f->type) {
   case FD_INODE:   return (uint64)f->ip;
   case FD_EXT4:    return f->ext4_inode.number;
-  case FD_EXT4_RW: return f->rw_stat.ino;
+  case FD_EXT4_RW: return ((uint64)ext4_rw_file_dev(f) << 32) | f->rw_stat.ino;
   default:         return 0;
   }
 }

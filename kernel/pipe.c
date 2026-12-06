@@ -426,7 +426,7 @@ pipe_fifo_init(void)
 int
 pipe_fifo_open(struct file *file)
 {
-  uint64 key = file->rw_handle ? (1UL << 63) | file->rw_stat.ino
+  uint64 key = file->rw_handle ? (1UL << 63) | ((uint64)ext4_rw_file_dev(file) << 32) | file->rw_stat.ino
                              : ((uint64)file->ip->dev << 32) | file->ip->inum;
   int nonblock = !!(file->status_flags & LINUX_O_NONBLOCK);
   acquire(&fifo_lock);

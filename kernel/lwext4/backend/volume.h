@@ -27,7 +27,6 @@ enum whu_lwext4_volume_state {
 struct whu_lwext4_volume {
   struct whu_lwext4_disk_bridge disk_bridge;
   struct whu_lwext4_blockdev blockdev;
-  struct ext4_lock mount_locks;
   const struct whu_lwext4_sleep_lock_ops *sleep_locks;
   void *lock_context;
   enum whu_lwext4_volume_state state;
@@ -39,21 +38,19 @@ struct whu_lwext4_volume {
   char mount_path[CONFIG_EXT4_MAX_MP_NAME + 1];
 };
 
-/* The pinned lwext4 registry and lock callbacks are global; this first runtime
- * slice intentionally allows one volume. allocator_init must already have run. */
+/* Initialize once before mounting. The recursive lock serializes lwext4's
+ * global device/mount tables and backend object table across all volumes. */
+int whu_lwext4_registry_init(const struct whu_lwext4_sleep_lock_ops *locks,
+                            void *context);
 int whu_lwext4_volume_mount(struct whu_lwext4_volume *volume,
                             const struct whu_lwext4_sector_ops *device_ops,
                             void *device_context, uint64_t sector_count,
-                            const char *device_name, const char *mount_path,
-                            const struct whu_lwext4_sleep_lock_ops *sleep_locks,
-                            void *lock_context);
+                            const char *device_name, const char *mount_path);
 /* Mount directly from the kernel disk.h minor API. The bridge and callbacks
  * live in the volume, so their context stays valid through unmount. */
-int whu_lwext4_volume_mount_disk(
-    struct whu_lwext4_volume *volume, uint minor,
-    const char *device_name, const char *mount_path,
-    const struct whu_lwext4_sleep_lock_ops *sleep_locks,
-    void *lock_context);
+int whu_lwext4_volume_mount_disk(struct whu_lwext4_volume *volume, uint minor,
+                                 const char *device_name,
+                                 const char *mount_path);
 int whu_lwext4_volume_sync(struct whu_lwext4_volume *volume);
 int whu_lwext4_volume_unmount(struct whu_lwext4_volume *volume);
 

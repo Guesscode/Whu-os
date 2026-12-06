@@ -423,7 +423,7 @@ sys_linux_fallocate(void)
     rc = -29;
   else if (f->type == FD_EXT4_RW && (mode == 0 || mode == 1)) {
     struct ext4_rw_space space;
-    rc = ext4_rw_space(&space);
+    rc = ext4_rw_space(f,&space);
     if (!rc) {
       // Preserve early ENOSPC for reservations larger than the entire volume.
       if (!space.block_size)
@@ -842,7 +842,7 @@ linux_metadata_at(int dirfd, const char *input, int flags, struct file *metadata
         metadata->ext4_inode = f->ext4_inode;
       } else if(f->type==FD_EXT4_RW || (f->type == FD_PIPE && f->rw_handle)) {
         metadata->type = FD_EXT4_RW;
-        metadata->rw_handle=f->rw_handle;metadata->rw_stat=f->rw_stat;
+        metadata->rw_handle=f->rw_handle;metadata->rw_mount=f->rw_mount;metadata->rw_stat=f->rw_stat;
         safestrcpy(metadata->linux_path,f->linux_path,MAXPATH);ext4_rw_get(metadata);
       } else if(f->type==FD_FAT) {
         metadata->mount=f->mount;linux_mount_get(f->mount);metadata->fat_node=f->fat_node;
@@ -947,8 +947,8 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
   if (time_valid) *time_valid = 0;
   if(f->type==FD_EXT4_RW || (f->type == FD_PIPE && f->rw_handle)) {
     struct ext4_rw_stat s;int rc=ext4_rw_stat(f,&s);if(rc)return rc;
-    st->dev=5;st->ino=s.ino;st->mode=s.mode;st->nlink=s.nlink;st->uid=s.uid;st->gid=s.gid;
-    st->size=s.size;st->blocks=s.blocks;st->blksize=4096;
+    st->dev=ext4_rw_file_dev(f);st->ino=s.ino;st->mode=s.mode;st->nlink=s.nlink;st->uid=s.uid;st->gid=s.gid;
+    st->size=s.size;st->blocks=s.blocks;st->blksize=ext4_rw_file_block_size(f);
     st->atime=s.atime;st->mtime=s.mtime;st->ctime=s.ctime;
     st->atime_ns=s.atime_ns;st->mtime_ns=s.mtime_ns;st->ctime_ns=s.ctime_ns;
     if(time_valid)*time_valid=INODE_TIME_ATIME|INODE_TIME_MTIME|INODE_TIME_CTIME;
@@ -1056,6 +1056,26 @@ struct linux_statx {
 };
 _Static_assert(sizeof(struct linux_statx)==256,"Linux statx ABI size");
 _Static_assert(__builtin_offsetof(struct linux_statx,atime)==64,"Linux statx time ABI");
+
+static int
+linux_statx_mount_root(const struct file *file, const struct linux_stat *stat)
+{
+  if ((stat->mode & 0170000) != 0040000)
+    return 0;
+  switch (file->type) {
+  case FD_INODE:
+    return stat->ino == ROOTINO;
+  case FD_PROC:
+    return file->special_kind == PROC_ROOT;
+  case FD_FAT:
+    return file->fat_node.entry_offset == FAT16_ROOT_ENTRY;
+  case FD_EXT4_RW:
+    return ext4_rw_is_root_inode(stat->ino);
+  default:
+    return 0;
+  }
+}
+
 uint64 sys_linux_statx(void)
 {
   int dirfd,flags,mask;uint64 address;char input[MAXPATH];
@@ -1068,9 +1088,13 @@ uint64 sys_linux_statx(void)
   if(rc)return rc;
   struct linux_stat st;uint valid;
   rc=linux_file_stat(&metadata,&st,&valid);
+  int mount_root = !rc && linux_statx_mount_root(&metadata, &st);
   linux_metadata_put(&metadata);
   if(rc)return rc;
+  const uint64 mount_root_flag = 0x2000; // STATX_ATTR_MOUNT_ROOT
   struct linux_statx sx;memset(&sx,0,sizeof(sx));
+  sx.attributes_mask = mount_root_flag;
+  if (mount_root) sx.attributes |= mount_root_flag;
   sx.mask=0x71f | ((valid&INODE_TIME_ATIME)?0x20:0) |
           ((valid&INODE_TIME_MTIME)?0x40:0) | ((valid&INODE_TIME_CTIME)?0x80:0);
   sx.blksize=st.blksize;
@@ -1719,7 +1743,7 @@ linux_overlay_parent(char *path)
 static void
 linux_install_cwd(const char *path, enum linux_cwd_backend backend,
                   struct inode *ip, struct linux_mount *mount,
-                  uint64 fat_entry, uint ext4_ino)
+                  uint64 fat_entry, uint ext4_ino, struct ext4_rw_mount *rw_mount)
 {
   struct fs_context *fs = myproc()->fs;
   struct inode *old_cwd = 0;
@@ -1732,6 +1756,7 @@ linux_install_cwd(const char *path, enum linux_cwd_backend backend,
   fs->cwd_mount = mount;
   fs->cwd_fat_entry = fat_entry;
   fs->cwd_ext4_ino = ext4_ino;
+  fs->cwd_rw_mount = rw_mount;
   fs->linux_cwd_backend = backend;
   fs->linux_cwd_valid = path != 0;
   if (path) safestrcpy(fs->linux_cwd, path, MAXPATH);
@@ -1755,7 +1780,7 @@ linux_chdir_impl(void)
   if(rw!=1) {
     if(rw)return rw;
     if((metadata.rw_stat.mode&0170000)!=0040000){ext4_rw_put(&metadata);return -20;}
-    linux_install_cwd(path, CWD_EXT4_RW, 0, 0, 0, metadata.rw_stat.ino);
+    linux_install_cwd(path, CWD_EXT4_RW, 0, 0, 0, metadata.rw_stat.ino, metadata.rw_mount);
     ext4_rw_put(&metadata);
     return 0;
   }
@@ -1772,14 +1797,14 @@ linux_chdir_impl(void)
     backend=CWD_PROC;
   }
   if(backend) {
-    linux_install_cwd(path, backend, 0, mount, backend == CWD_FAT ? node.entry_offset : 0, 0);
+    linux_install_cwd(path, backend, 0, mount, backend == CWD_FAT ? node.entry_offset : 0, 0, 0);
     return 0;
   }
   if (!linux_overlay_compatible(path)) {
     rc = linux_ext4_open(path, &volume, &inode);
     if (rc) return rc == EXT4_RO_NOT_FOUND ? -36 : linux_metadata_error(rc);
     if ((inode.mode & 0170000) != 0040000) return -20;
-    linux_install_cwd(path, CWD_EXT4_RO, 0, 0, 0, 0);
+    linux_install_cwd(path, CWD_EXT4_RO, 0, 0, 0, 0, 0);
     return 0;
   }
   begin_op();
@@ -1797,7 +1822,7 @@ linux_chdir_impl(void)
   ilock(ip);
   if (ip->type != T_DIR) { iunlockput(ip); end_op(); return -20; }
   iunlock(ip);
-  linux_install_cwd(path, CWD_NATIVE, ip, 0, 0, 0);
+  linux_install_cwd(path, CWD_NATIVE, ip, 0, 0, 0, 0);
   end_op();
   return 0;
 }
@@ -1972,6 +1997,7 @@ linux_open_pathfd(int dirfd, const char *input, int flags, uint resolve)
     f->fat_node = metadata.fat_node;
     f->mount = metadata.mount;
     f->rw_handle = metadata.rw_handle;
+    f->rw_mount = metadata.rw_mount;
     f->rw_stat = metadata.rw_stat;
     f->special_kind = metadata.special_kind;
     f->special_pid = metadata.special_pid;
@@ -3030,7 +3056,7 @@ linux_fchdir_file(struct file *f)
       // Even an unlinked directory remains a valid cwd. Its held inode
       // makes getcwd and relative creation detect the missing name.
       int named = linked ? native_cwd_path(f->ip, path) : filegetpath(f, path);
-      linux_install_cwd(named == 0 ? path : 0, CWD_NATIVE, idup(f->ip), 0, 0, 0);
+      linux_install_cwd(named == 0 ? path : 0, CWD_NATIVE, idup(f->ip), 0, 0, 0, 0);
     }
     end_op();
     return directory ? 0 : -20;
@@ -3043,22 +3069,22 @@ linux_fchdir_file(struct file *f)
     // An open directory may have lost its name. The p3 cwd model
     // records a detached directory with inode zero and retains its mount.
     if (rc && rc != -116 && rc != -2) return rc;
-    linux_install_cwd(path, CWD_EXT4_RW, 0, 0, 0, rc || !st.nlink ? 0 : st.ino);
+    linux_install_cwd(path, CWD_EXT4_RW, 0, 0, 0, rc || !st.nlink ? 0 : st.ino, f->rw_mount);
   } else if (f->type == FD_FAT) {
     if (!(f->fat_node.attr & FAT16_ATTR_DIRECTORY)) return -20;
     // An open FAT entry blocks unlink. The cwd takes its own mount pin.
     linux_mount_get(f->mount);
-    linux_install_cwd(path, CWD_FAT, 0, f->mount, f->fat_node.entry_offset, 0);
+    linux_install_cwd(path, CWD_FAT, 0, f->mount, f->fat_node.entry_offset, 0, 0);
   } else if (f->type == FD_PROC) {
     if (!linux_proc_is_dir(f->special_kind)) return -20;
     int kind, pid;
     int rc = linux_proc_lookup(path, &kind, &pid);
     if (rc) return rc;
     if (kind != f->special_kind || pid != f->special_pid) return -2;
-    linux_install_cwd(path, CWD_PROC, 0, 0, 0, 0);
+    linux_install_cwd(path, CWD_PROC, 0, 0, 0, 0, 0);
   } else if (f->type == FD_EXT4) {
     if ((f->ext4_inode.mode & 0170000) != 0040000) return -20;
-    linux_install_cwd(path, CWD_EXT4_RO, 0, 0, 0, 0);
+    linux_install_cwd(path, CWD_EXT4_RO, 0, 0, 0, 0, 0);
   } else {
     return -20;
   }
@@ -3091,7 +3117,7 @@ native_chdir_impl(void)
   if (ip->type != T_DIR) { iunlockput(ip); end_op(); return -1; }
   iunlock(ip);
   int cached = native_cwd_path(ip, path) == 0;
-  linux_install_cwd(cached ? path : 0, CWD_NATIVE, ip, 0, 0, 0);
+  linux_install_cwd(cached ? path : 0, CWD_NATIVE, ip, 0, 0, 0, 0);
   end_op();
   return 0;
 }
@@ -3307,9 +3333,10 @@ uint64 sys_linux_ioctl(void)
   argint(0,&fd);argint(1,&request);argaddr(2,&address);
   if ((f=proc_fdget(p,fd))==0) return -9;
   int rc = -25;
-  if (f->type == FD_DEVICE)
-    rc = linux_device_ioctl(f->major, f->ip->minor, (uint)request, address);
-  else if (f->type == FD_PIPE && request == LINUX_FIONREAD) {
+  if (f->type == FD_DEVICE) {
+    if (f->ip->type == T_BLOCK) rc = linux_block_ioctl(f->ip->minor, (uint)request, address);
+    else rc = linux_device_ioctl(f->major, f->ip->minor, (uint)request, address);
+  } else if (f->type == FD_PIPE && request == LINUX_FIONREAD) {
     int count = pipe_unread_bytes(f->pipe);
     rc = copyout(p->mm->root, p->mm->sz, address, (char *)&count, sizeof(count)) < 0 ? -14 : 0;
   }
@@ -3333,10 +3360,10 @@ static int linux_file_statfs(struct file *f,struct linux_statfs *out)
     out->fsid[0]=3;return 0;
   }
   if(f->type==FD_EXT4_RW) {
-    struct ext4_rw_space space;int rc=ext4_rw_space(&space);if(rc)return rc;
+    struct ext4_rw_space space;int rc=ext4_rw_space(f,&space);if(rc)return rc;
     out->type=0xef53;out->bsize=out->frsize=space.block_size;out->blocks=space.blocks;
     out->bfree=out->bavail=space.free;out->files=space.files;out->ffree=space.ffree;
-    out->namelen=254;out->fsid[0]=5;return 0;
+    out->namelen=254;out->fsid[0]=ext4_rw_file_dev(f);return 0;
   }
   if(f->type==FD_FAT) {
     linux_mount_lock(f->mount);struct fat16_space space;

@@ -9,11 +9,12 @@
 #define DISK_NATIVE 1U
 #define DISK_FAT    2U
 #define DISK_EXT4   3U
+#define DISK_TEST   4U
 #define DISK_SECTOR_SIZE 512U
 
 // Call once in a sleepable process context before the native fs reads its
 // superblock. Accepts bounded, non-overlapping MBR primary partitions:
-// p1 native, p2 FAT16, optional p3 ext4; no extended/GPT partitions.
+// p1 native, p2 FAT16, optional p3 ext4 and optional p4 test volume.
 int disk_partitions_init(void);
 int disk_capacity(uint minor, uint64 *bytes);
 // Returns 0/1 for a valid disk slice, or a negative errno.

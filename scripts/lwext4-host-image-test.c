@@ -1658,8 +1658,7 @@ static int short_read_and_object_key(struct whu_lwext4_volume *volume)
 /* Imitate a process that died after committing a hidden keep-alive name.
  * The public API refuses these names, so the setup uses the upstream rename
  * calls directly. The next mount must delete both the file and the directory. */
-static int recover_stale_orphans(struct whu_lwext4_volume *volume,
-                                 const struct whu_lwext4_sleep_lock_ops *locks)
+static int recover_stale_orphans(struct whu_lwext4_volume *volume)
 {
   uint32_t inode, mode;
   int error;
@@ -1674,8 +1673,7 @@ static int recover_stale_orphans(struct whu_lwext4_volume *volume,
       whu_lwext4_volume_sync(volume) != 0 ||
       whu_lwext4_volume_unmount(volume) != 0)
     return EIO;
-  error = whu_lwext4_volume_mount_disk(volume, 7, "hostdisk", "/whu/",
-                                       locks, &mount_mutex);
+  error = whu_lwext4_volume_mount_disk(volume, 7, "hostdisk", "/whu/");
   if (error) return error;
   if (raw_internal_entries_exist("/whu/") ||
       whu_lwext4_lookup(volume, "/whu/kept", &inode, &mode) != 0 ||
@@ -1720,16 +1718,16 @@ int main(int argc, char **argv)
   disk.writes = 0;
   disk.flushes = 0;
   kernel_disk = &disk;
-  if (whu_lwext4_allocator_init() != 0) return 2;
+  if (whu_lwext4_allocator_init() != 0 ||
+      whu_lwext4_registry_init(&lock_ops, &mount_mutex) != 0) return 2;
   check(timestamp_decode_test() == 0,
         "ext4 timestamp epoch and nanosecond decoding");
 
-  error = whu_lwext4_volume_mount_disk(&volume, 7, "hostdisk", "/whu/",
-                                        &lock_ops, &mount_mutex);
+  error = whu_lwext4_volume_mount_disk(&volume, 7, "hostdisk", "/whu/");
   if (error) fprintf(stderr, "volume_mount_disk returned %d\n", error);
   check(error == 0, "mount admitted private image");
   if (!error && !check_time_fixture && !check_time_reject) {
-    error = recover_stale_orphans(&volume, &lock_ops);
+    error = recover_stale_orphans(&volume);
     if (error) fprintf(stderr, "stale orphan recovery returned %d\n", error);
     check(error == 0, "stale orphan names are removed on the next mount");
   }
@@ -1788,8 +1786,7 @@ int main(int argc, char **argv)
       check(whu_lwext4_volume_unmount(&volume) == 0 &&
                 volume.state == WHU_LWEXT4_VOLUME_EMPTY,
             "retry unregister releases the volume registration");
-      check(whu_lwext4_volume_mount_disk(&volume, 7, "hostdisk", "/whu/",
-          &lock_ops, &mount_mutex) == 0,
+      check(whu_lwext4_volume_mount_disk(&volume, 7, "hostdisk", "/whu/") == 0,
           "remount same image");
       check(verify_after_remount(&volume) == 0,
             "verify contents after close and remount");

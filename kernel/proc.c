@@ -1292,6 +1292,7 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
     np->fs->linux_cwd_valid=p->fs->linux_cwd_valid;
     np->fs->linux_cwd_backend=p->fs->linux_cwd_backend;
     np->fs->cwd_ext4_ino=p->fs->cwd_ext4_ino;
+    np->fs->cwd_rw_mount=p->fs->cwd_rw_mount;
     np->fs->cwd_mount=p->fs->cwd_mount;np->fs->cwd_fat_entry=p->fs->cwd_fat_entry;
     if(np->fs->cwd_mount)linux_mount_get(np->fs->cwd_mount);
     np->fs->cwd=idup(p->fs->cwd);
@@ -2637,13 +2638,14 @@ int linux_mount_cwd_busy(struct linux_mount *m,const struct fat16_node *node)
 }
 // The namespace lock spans the directory operation and publication to every
 // cwd, including a child copied by clone but not yet runnable.
-void linux_cwd_ext4_removed(uint ino, const char *mountpoint)
+void linux_cwd_ext4_removed(struct ext4_rw_mount *mount, uint ino, const char *mountpoint)
 {
   for(struct proc *p=proc;p<proc+NPROC;p++) {
     acquire(&p->lock);
     if(p->state!=UNUSED && p->fs) {
       acquire(&p->fs->lock);
-      if(p->fs->linux_cwd_backend==3 && p->fs->cwd_ext4_ino==ino) {
+      if(p->fs->linux_cwd_backend==CWD_EXT4_RW && p->fs->cwd_rw_mount==mount &&
+         p->fs->cwd_ext4_ino==ino) {
         p->fs->cwd_ext4_ino=0;
         // A detached cwd retains only its mount for the busy check.
         safestrcpy(p->fs->linux_cwd,mountpoint,sizeof(p->fs->linux_cwd));

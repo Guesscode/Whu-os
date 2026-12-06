@@ -10,6 +10,9 @@
 #include "kernel/fcntl.h"
 #include "kernel/linux_device.h"
 #include "kernel/linux_mount.h"
+#if defined(LTP_AUX_P4)
+#include "kernel/disk.h"
+#endif
 
 #ifdef PLATFORM_SUBMISSION
 char *argv[] = {"contest", 0};
@@ -38,6 +41,9 @@ main(void)
   mknod("/dev/vda1",LINUX_BLOCK_MAJOR,1);
   mknod("/dev/vda2",LINUX_BLOCK_MAJOR,2);
   mknod("/dev/vda3",LINUX_BLOCK_MAJOR,3);
+#if defined(LTP_AUX_P4)
+  mknod("/dev/vda4", LINUX_BLOCK_MAJOR, DISK_TEST);
+#endif
   dup(0); // stdout
   dup(0); // stderr
 

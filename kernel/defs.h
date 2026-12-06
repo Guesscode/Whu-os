@@ -114,6 +114,7 @@ void            kinit(void);
 
 // linux_fs.c
 int             linux_abspath(const char*, char*);
+int             linux_lookup_existing_path(const char*);
 int             linux_abspath_from(const char*, const char*, char*);
 int             linux_resolve_at_flags(int, const char*, char*, int);
 int             linux_resolve_at_open(int, const char*, char*, int, uint);
@@ -125,7 +126,8 @@ void            linux_namespace_unlock(void);
 int             filegetpath(struct file*, char*);
 int             filerebasepaths(const char*, const char*, int);
 int             linux_cwd_rebase(const char*, const char*, int);
-void            linux_cwd_ext4_removed(uint, const char*);
+struct ext4_rw_mount;
+void            linux_cwd_ext4_removed(struct ext4_rw_mount *, uint, const char*);
 int             linux_overlay_compatible(const char*);
 int             linux_ext4_open(const char*, struct ext4_ro_volume*, struct ext4_ro_inode*);
 

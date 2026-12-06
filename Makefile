@@ -15,6 +15,13 @@ ifneq ($(SUBMISSION),1)
 $(error SUBMISSION 必须为 0 或 1)
 endif
 endif
+LTP_AUX_P4 ?= $(SUBMISSION)
+ifeq ($(LTP_AUX_P4),1)
+MK_AUX_FLAGS := --ltp-partition
+AUX_COPY_FLAGS := --sparse=always
+else ifneq ($(LTP_AUX_P4),0)
+$(error LTP_AUX_P4 必须为 0 或 1)
+endif
 WHU_SUBMISSION_LMBENCH ?= 1
 ifneq ($(WHU_SUBMISSION_LMBENCH),0)
 ifneq ($(WHU_SUBMISSION_LMBENCH),1)
@@ -39,6 +46,9 @@ BASE_FLAGS := -O2 -g -std=gnu11 -Wall -Werror -Wno-unknown-attributes -Wno-main 
 CFLAGS := $(BASE_FLAGS) $(KERNEL_ARCH_FLAGS) -DNCPU=$(MAX_CPUS)
 ASFLAGS := -MMD -MP -g -I. -Ikernel -DNCPU=$(MAX_CPUS) $(ASM_ARCH_FLAGS)
 UFLAGS := $(BASE_FLAGS) $(USER_ARCH_FLAGS)
+ifeq ($(LTP_AUX_P4),1)
+UFLAGS += -DLTP_AUX_P4
+endif
 ifeq ($(SUBMISSION),1)
 CFLAGS += -DPLATFORM_SUBMISSION
 UFLAGS += -DPLATFORM_SUBMISSION
@@ -83,7 +93,7 @@ submission: build
 	@test '$(SUBMISSION)' = 1 || { echo '请使用 make all，或 make submission SUBMISSION=1 PROFILE=...'; exit 1; }
 	cp $(KERNEL) $(SUBMIT_KERNEL).tmp
 	mv $(SUBMIT_KERNEL).tmp $(SUBMIT_KERNEL)
-	cp $(FS_IMAGE) $(SUBMIT_DISK).tmp
+	cp $(AUX_COPY_FLAGS) $(FS_IMAGE) $(SUBMIT_DISK).tmp
 	mv $(SUBMIT_DISK).tmp $(SUBMIT_DISK)
 
 # 分离内核/用户配置，诊断开关不改写已有用户镜像。
@@ -151,6 +161,36 @@ UPROGS := $(addprefix $(B)/user/_,$(NAMES))
 ULIB := $(addprefix $(B)/user/,ulib.o usys.o printf.o umalloc.o)
 KERNEL_HEADERS := $(shell find kernel -type f -name '*.h' | sort)
 USER_INPUTS := $(filter-out user/usys.S,$(wildcard user/*.c user/*.h user/*.S user/*.pl user/*.ld))
+ifeq ($(LTP_AUX_P4),1)
+ifneq ($(filter linux_ltp,$(NAMES)),)
+MKFS_EXT2_CC := $(if $(filter riscv,$(ARCH)),riscv64,loongarch64)-linux-musl-gcc
+MKFS_EXT2_LIBC := $(shell $(MKFS_EXT2_CC) -print-file-name=libc.a)
+MKFS_EXT2_TOOL := $(shell command -v $(MKFS_EXT2_CC))
+ifeq ($(and $(wildcard $(MKFS_EXT2_LIBC)),$(MKFS_EXT2_TOOL)),)
+$(error 缺少 $(MKFS_EXT2_CC) 或其静态 libc，请使用规定 Docker 镜像)
+endif
+MKFS_EXT2_C := $(wildcard $(LWEXT4_BASE)/upstream/src/*.c) $(LWEXT4_BASE)/backend/blockdev.c
+MKFS_EXT2_INPUTS := $(MKFS_EXT2_C) $(LWEXT4_BASE)/upstream.json $(MKFS_EXT2_TOOL) $(MKFS_EXT2_LIBC)
+MKFS_EXT2_DIR := $(B)/runtime/mkfs-ext2
+MKFS_EXT2_OBJECTS := $(addprefix $(MKFS_EXT2_DIR)/,$(MKFS_EXT2_C:.c=.o))
+MKFS_EXT2_FLAGS := -Os -std=gnu11 -fno-pie -ffunction-sections -fdata-sections \
+  -MMD -MP -I. -iquote $(LWEXT4_BASE)/port -I$(LWEXT4_BASE)/port/generated \
+  -I$(LWEXT4_BASE)/upstream/include \
+  $(USER_ARCH_FLAGS)
+MKFS_EXT2 := $(MKFS_EXT2_DIR)/mkfs.ext2
+$(MKFS_EXT2_DIR)/%.o: %.c $(B)/user-config.stamp $(MKFS_EXT2_TOOL) $(B)/lwext4-verified.stamp
+	@mkdir -p $(@D)
+	$(MKFS_EXT2_CC) $(MKFS_EXT2_FLAGS) -fno-builtin -I$(LWEXT4_BASE)/port \
+	  -Werror=implicit-function-declaration -Werror=incompatible-pointer-types -c -o $@ $<
+$(MKFS_EXT2_DIR)/main.o: user/mkfs_ext2.c $(B)/user-config.stamp $(MKFS_EXT2_TOOL)
+	@mkdir -p $(@D)
+	$(MKFS_EXT2_CC) $(MKFS_EXT2_FLAGS) -Wall -Wextra -Werror -c -o $@ $<
+$(MKFS_EXT2): $(MKFS_EXT2_OBJECTS) $(MKFS_EXT2_DIR)/main.o $(MKFS_EXT2_LIBC)
+	$(MKFS_EXT2_CC) $(USER_ARCH_FLAGS) -static -no-pie \
+	  -Wl,--gc-sections,--strip-all,--build-id=none,-z,max-page-size=4096 -o $@ $(filter %.o,$^)
+-include $(MKFS_EXT2_OBJECTS:.o=.d) $(MKFS_EXT2_DIR)/main.d
+endif
+endif
 ifeq ($(ARCH),loongarch)
 ifneq ($(filter linux_cyclictest linux_ltp,$(NAMES)),)
 SCHED_RUNTIME := $(B)/runtime/linux-sched.so
@@ -201,7 +241,7 @@ $(LOCALE_FILE): | locale-runtime-check
 	@test -f $@
 endif
 LTP_INPUTS := scripts/boot/ltp_runtest.py scripts/boot/ltp-cases.json
-FS_KEY := $(shell { printf '%s\n' '$(CC)' '$(DYN_LD)' '$(UFLAGS)' '$(LDFLAGS)' '$(NAMES)' '$(UNWIND_KEY)' '$(LOCALE_KEY)'; $(CC) -dumpfullversion; python3 scripts/mkaux.py --tool-id; sha256sum $(USER_INPUTS) $(if $(filter linux_ltp,$(NAMES)),$(LTP_INPUTS)) $(KERNEL_HEADERS) Makefile README mkfs/mkfs.c scripts/mkaux.py mk/platform/$(PROFILE).mk; } | sha256sum | cut -c1-12)
+FS_KEY := $(shell { printf '%s\n' '$(CC)' '$(DYN_LD)' '$(UFLAGS)' '$(LDFLAGS)' '$(NAMES)' '$(UNWIND_KEY)' '$(LOCALE_KEY)'; $(CC) -dumpfullversion; python3 scripts/mkaux.py --tool-id; sha256sum $(USER_INPUTS) $(if $(filter linux_ltp,$(NAMES)),$(LTP_INPUTS)) $(KERNEL_HEADERS) $(MKFS_EXT2_INPUTS) Makefile README mkfs/mkfs.c scripts/mkaux.py mk/platform/$(PROFILE).mk; } | sha256sum | cut -c1-12)
 NATIVE_FS_IMAGE := $(B)/native-fs-$(FS_KEY).img
 FS_IMAGE ?= $(B)/fs-$(FS_KEY).img
 # FS_IMAGE 在目标声明前展开；build 依赖在此补入。
@@ -303,15 +343,15 @@ $(B)/user/_dyninterp: $(B)/user/dyninterp.o user/dyninterp.ld
 $(B)/host/mkfs: mkfs/mkfs.c kernel/fs.h kernel/param.h
 	@mkdir -p $(@D)
 	gcc -Wno-unknown-attributes -I. -o $@ $<
-$(NATIVE_FS_IMAGE): $(B)/host/mkfs README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE) $(SCHED_RUNTIME)
+$(NATIVE_FS_IMAGE): $(B)/host/mkfs README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE) $(SCHED_RUNTIME) $(MKFS_EXT2)
 	@mkdir -p $(@D)
-	@test -e $@ || $(B)/host/mkfs --accounts $@ README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE) $(SCHED_RUNTIME)
+	@test -e $@ || $(B)/host/mkfs --accounts $@ README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE) $(SCHED_RUNTIME) $(MKFS_EXT2)
 $(FS_IMAGE): $(NATIVE_FS_IMAGE) scripts/mkaux.py
 	@mkdir -p $(@D)
 ifeq ($(origin FS_IMAGE),file)
-	@test -e $@ || python3 scripts/mkaux.py --native $(NATIVE_FS_IMAGE) --output $@
+	@test -e $@ || python3 scripts/mkaux.py --native $(NATIVE_FS_IMAGE) --output $@ $(MK_AUX_FLAGS)
 else
-	python3 scripts/mkaux.py --native $(NATIVE_FS_IMAGE) --output $@
+	python3 scripts/mkaux.py --native $(NATIVE_FS_IMAGE) --output $@ $(MK_AUX_FLAGS)
 endif
 
 ifeq ($(ARCH),riscv)

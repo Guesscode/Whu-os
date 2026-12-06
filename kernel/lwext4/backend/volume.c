@@ -6,8 +6,37 @@
 #include <stddef.h>
 #include <string.h>
 
-static struct whu_lwext4_volume *active_volume;
-static uint64_t next_generation;
+static struct {
+  const struct whu_lwext4_sleep_lock_ops *locks;
+  void *context;
+  struct whu_lwext4_volume *volumes[CONFIG_EXT4_MOUNTPOINTS_COUNT];
+  uint64_t next_generation;
+} registry;
+
+int
+whu_lwext4_registry_init(const struct whu_lwext4_sleep_lock_ops *locks,
+                        void *context)
+{
+  if (registry.locks || !locks || !locks->lock || !locks->unlock)
+    return -22;
+  registry.locks = locks;
+  registry.context = context;
+  return 0;
+}
+
+static void mount_lock(void)
+{
+  registry.locks->lock(registry.context);
+}
+
+static void mount_unlock(void)
+{
+  registry.locks->unlock(registry.context);
+}
+
+static const struct ext4_lock mount_callbacks = {
+  .lock = mount_lock, .unlock = mount_unlock,
+};
 
 static int unregister_device(struct whu_lwext4_volume *volume)
 {
@@ -23,18 +52,32 @@ static void clear_volume_registration(struct whu_lwext4_volume *volume)
 {
   volume->state = WHU_LWEXT4_VOLUME_EMPTY;
   volume->block_size = 0;
-  if (active_volume == volume)
-    active_volume = 0;
+  for (unsigned i = 0; i < CONFIG_EXT4_MOUNTPOINTS_COUNT; i++)
+    if (registry.volumes[i] == volume) {
+      registry.volumes[i] = 0;
+      break;
+    }
 }
 
-static void mount_lock(void)
+// The pinned library's mount lookup uses the first matching prefix.
+static int reserve_slot(const char *device_name, const char *mount_path)
 {
-  active_volume->sleep_locks->lock(active_volume->lock_context);
-}
-
-static void mount_unlock(void)
-{
-  active_volume->sleep_locks->unlock(active_volume->lock_context);
+  int slot = -16;
+  size_t path_length = strlen(mount_path);
+  for (unsigned i = 0; i < CONFIG_EXT4_MOUNTPOINTS_COUNT; i++) {
+    struct whu_lwext4_volume *other = registry.volumes[i];
+    if (!other) {
+      if (slot < 0)
+        slot = i;
+      continue;
+    }
+    size_t other_length = strlen(other->mount_path);
+    size_t shorter = path_length < other_length ? path_length : other_length;
+    if (!strcmp(device_name, other->device_name) ||
+        !strncmp(mount_path, other->mount_path, shorter))
+      return -16;
+  }
+  return slot;
 }
 
 static int valid_name(const char *name, size_t max_length, int require_slash)
@@ -89,45 +132,44 @@ static int finish_unmount(struct whu_lwext4_volume *volume)
   return 0;
 }
 
-int
-whu_lwext4_volume_mount(struct whu_lwext4_volume *volume,
-                        const struct whu_lwext4_sector_ops *device_ops,
-                        void *device_context, uint64_t sector_count,
-                        const char *device_name, const char *mount_path,
-                        const struct whu_lwext4_sleep_lock_ops *sleep_locks,
-                        void *lock_context)
+static int
+volume_mount_locked(struct whu_lwext4_volume *volume,
+                    const struct whu_lwext4_sector_ops *device_ops,
+                    void *device_context, uint64_t sector_count,
+                    const char *device_name, const char *mount_path,
+                    bool allow_ext_attr)
 {
   struct ext4_sblock superblock;
   int error;
 
-  if (!volume || volume->state != WHU_LWEXT4_VOLUME_EMPTY || active_volume ||
+  if (!volume || volume->state != WHU_LWEXT4_VOLUME_EMPTY ||
       !valid_name(device_name, CONFIG_EXT4_MAX_BLOCKDEV_NAME, 0) ||
       !valid_name(mount_path, CONFIG_EXT4_MAX_MP_NAME, 1) ||
       !device_ops || !device_ops->read || !device_ops->write ||
-      !sleep_locks || !sleep_locks->lock || !sleep_locks->unlock ||
       sector_count < 4 || sector_count > UINT64_MAX / WHU_LWEXT4_SECTOR_SIZE)
     return -22;
 
+  int slot = reserve_slot(device_name, mount_path);
+  if (slot < 0)
+    return slot;
   error = device_ops->read(device_context, 2, &superblock, 2);
   if (error)
     return -5;
   error = whu_lwext4_admit_writable(&superblock,
                                     sector_count * WHU_LWEXT4_SECTOR_SIZE,
-                                    &volume->block_size);
+                                    allow_ext_attr, &volume->block_size);
   if (error)
     return whu_lwext4_to_linux_errno(error);
 
-  volume->sleep_locks = sleep_locks;
-  volume->lock_context = lock_context;
+  volume->sleep_locks = registry.locks;
+  volume->lock_context = registry.context;
   volume->open_handles = 0;
   volume->live_objects = 0;
-  if (++next_generation == 0) ++next_generation;
-  volume->generation = next_generation;
+  if (++registry.next_generation == 0) ++registry.next_generation;
+  volume->generation = registry.next_generation;
   strcpy(volume->device_name, device_name);
   strcpy(volume->mount_path, mount_path);
-  volume->mount_locks.lock = mount_lock;
-  volume->mount_locks.unlock = mount_unlock;
-  active_volume = volume;
+  registry.volumes[slot] = volume;
 
   error = whu_lwext4_blockdev_init(&volume->blockdev, device_ops,
                                    device_context, sector_count);
@@ -144,7 +186,7 @@ whu_lwext4_volume_mount(struct whu_lwext4_volume *volume,
     return cleanup_failed_mount(volume, error);
   volume->state = WHU_LWEXT4_VOLUME_MOUNTED;
 
-  error = ext4_mount_setup_locks(volume->mount_path, &volume->mount_locks);
+  error = ext4_mount_setup_locks(volume->mount_path, &mount_callbacks);
   if (error)
     return cleanup_failed_mount(volume, error);
   error = whu_lwext4_orphan_recover(volume);
@@ -154,37 +196,56 @@ whu_lwext4_volume_mount(struct whu_lwext4_volume *volume,
 }
 
 int
+whu_lwext4_volume_mount(struct whu_lwext4_volume *volume,
+                        const struct whu_lwext4_sector_ops *device_ops,
+                        void *device_context, uint64_t sector_count,
+                        const char *device_name, const char *mount_path)
+{
+  if (!registry.locks)
+    return -22;
+  mount_lock();
+  int error = volume_mount_locked(volume, device_ops, device_context,
+                                  sector_count, device_name, mount_path,
+                                  false);
+  mount_unlock();
+  return error;
+}
+
+int
 whu_lwext4_volume_mount_disk(
     struct whu_lwext4_volume *volume, uint minor,
-    const char *device_name, const char *mount_path,
-    const struct whu_lwext4_sleep_lock_ops *sleep_locks,
-    void *lock_context)
+    const char *device_name, const char *mount_path)
 {
-  int error;
-  if (!volume || volume->state != WHU_LWEXT4_VOLUME_EMPTY)
+  if (!registry.locks || !volume)
     return -22;
-  error = whu_lwext4_disk_bridge_init(&volume->disk_bridge, minor);
-  if (error) return error;
-  return whu_lwext4_volume_mount(
-      volume, &volume->disk_bridge.sector_ops, &volume->disk_bridge,
-      volume->disk_bridge.capacity_bytes / DISK_SECTOR_SIZE,
-      device_name, mount_path, sleep_locks, lock_context);
+  mount_lock();
+  int error = -22;
+  if (volume->state == WHU_LWEXT4_VOLUME_EMPTY) {
+    error = whu_lwext4_disk_bridge_init(&volume->disk_bridge, minor);
+    if (!error)
+      error = volume_mount_locked(
+          volume, &volume->disk_bridge.sector_ops, &volume->disk_bridge,
+          volume->disk_bridge.capacity_bytes / DISK_SECTOR_SIZE,
+          device_name, mount_path, minor == DISK_TEST);
+  }
+  mount_unlock();
+  return error;
 }
 
 int
 whu_lwext4_volume_sync(struct whu_lwext4_volume *volume)
 {
   int error;
-  if (!volume || volume->state != WHU_LWEXT4_VOLUME_MOUNTED)
+  if (!registry.locks || !volume)
     return -22;
-  volume->sleep_locks->lock(volume->lock_context);
+  mount_lock();
   if (volume->state != WHU_LWEXT4_VOLUME_MOUNTED) {
-    volume->sleep_locks->unlock(volume->lock_context);
+    mount_unlock();
     return -22;
   }
   error = whu_lwext4_blockdev_retry_pending(&volume->blockdev);
   if (error) {
-    volume->sleep_locks->unlock(volume->lock_context);
+    mount_unlock();
     return whu_lwext4_to_linux_errno(error);
   }
   error = ext4_cache_flush(volume->mount_path);
@@ -194,7 +255,7 @@ whu_lwext4_volume_sync(struct whu_lwext4_volume *volume)
   }
   if (!error)
     error = whu_lwext4_blockdev_flush(&volume->blockdev);
-  volume->sleep_locks->unlock(volume->lock_context);
+  mount_unlock();
   return whu_lwext4_to_linux_errno(error);
 }
 
@@ -202,48 +263,45 @@ int
 whu_lwext4_volume_unmount(struct whu_lwext4_volume *volume)
 {
   int error;
-  if (!volume)
+  if (!registry.locks || !volume)
     return -22;
-  if (!volume->sleep_locks || !volume->sleep_locks->lock ||
-      !volume->sleep_locks->unlock)
-    return -22;
-  volume->sleep_locks->lock(volume->lock_context);
+  mount_lock();
   if (volume->state == WHU_LWEXT4_VOLUME_UNMOUNTED_REGISTERED) {
     int result = finish_unmount(volume);
-    volume->sleep_locks->unlock(volume->lock_context);
+    mount_unlock();
     return result;
   }
   if (volume->state == WHU_LWEXT4_VOLUME_UNREGISTER_FAILED) {
     error = unregister_device(volume);
     if (!error)
       clear_volume_registration(volume);
-    volume->sleep_locks->unlock(volume->lock_context);
+    mount_unlock();
     return whu_lwext4_to_linux_errno(error);
   }
   if (volume->state == WHU_LWEXT4_VOLUME_UNMOUNTING) {
     error = whu_lwext4_blockdev_retry_pending(&volume->blockdev);
     if (error) {
-      volume->sleep_locks->unlock(volume->lock_context);
+      mount_unlock();
       return whu_lwext4_to_linux_errno(error);
     }
     goto unmount;
   }
   if (volume->state != WHU_LWEXT4_VOLUME_MOUNTED) {
-    volume->sleep_locks->unlock(volume->lock_context);
+    mount_unlock();
     return -22;
   }
   error = whu_lwext4_object_reap(volume);
   if (error) {
-    volume->sleep_locks->unlock(volume->lock_context);
+    mount_unlock();
     return error;
   }
   if (volume->open_handles || volume->live_objects) {
-    volume->sleep_locks->unlock(volume->lock_context);
+    mount_unlock();
     return -16;
   }
   error = whu_lwext4_volume_sync(volume);
   if (error) {
-    volume->sleep_locks->unlock(volume->lock_context);
+    mount_unlock();
     return error;
   }
   // The clean superblock may reach media even when the write reports EIO.
@@ -252,11 +310,11 @@ whu_lwext4_volume_unmount(struct whu_lwext4_volume *volume)
 unmount:
   error = ext4_umount(volume->mount_path);
   if (error) {
-    volume->sleep_locks->unlock(volume->lock_context);
+    mount_unlock();
     return whu_lwext4_to_linux_errno(error);
   }
   volume->state = WHU_LWEXT4_VOLUME_UNMOUNTED_REGISTERED;
   error = finish_unmount(volume);
-  volume->sleep_locks->unlock(volume->lock_context);
+  mount_unlock();
   return error;
 }

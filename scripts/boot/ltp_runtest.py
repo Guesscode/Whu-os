@@ -6,9 +6,9 @@ import re
 
 MANIFEST = Path(__file__).with_name('ltp-cases.json')
 CASE_BUDGET = 30
-LONG_CASES = {'pipe04': 75, 'gettimeofday02': 18, 'link05': 30, 'write01': 12}
+LONG_CASES = {'pipe04': 75, 'gettimeofday02': 18, 'link05': 30, 'write01': 12, 'mlock03': 8}
 SYSCALL_CASE_BUDGET = 8
-GROUP_BUDGET = 6350
+GROUP_BUDGET = 6680
 REAP_BUDGET = 2
 CLEANUP_BUDGET = 15
 REAP_RESERVE = 6
@@ -63,7 +63,9 @@ if __name__ == '__main__':
     print(f'#define LTP_REAP_RESERVE_SECONDS {REAP_RESERVE}')
     print('#ifdef LTP_DEFINE_CASES')
     print('static const struct ltp_case ltp_cases[] = {')
+    test_volume = set(json.loads(MANIFEST.read_text()).get('test_volume', []))
     for words, seconds in selection():
-        print(f'  {{ {{{", ".join(map(json.dumps, words))}, 0}}, {seconds} }},')
+        fixture = int(words[0] in test_volume)
+        print(f'  {{ {{{", ".join(map(json.dumps, words))}, 0}}, {seconds}, {fixture} }},')
     print('};')
     print('#endif')

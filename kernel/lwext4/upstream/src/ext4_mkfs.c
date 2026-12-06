@@ -737,7 +737,8 @@ int ext4_mkfs(struct ext4_fs *fs, struct ext4_blockdev *bd,
 
 	switch (fs_type) {
 	case F_SET_EXT2:
-		info->feat_compat = EXT2_SUPPORTED_FCOM;
+		info->feat_compat = EXT2_SUPPORTED_FCOM |
+				    (info->feat_compat & EXT4_FCOM_EXT_ATTR);
 		info->feat_ro_compat = EXT2_SUPPORTED_FRO_COM;
 		info->feat_incompat = EXT2_SUPPORTED_FINCOM;
 		break;

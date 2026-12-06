@@ -35,6 +35,7 @@ __asm__(".global _start\n_start:\n .option push\n .option norelax\n lla gp, __gl
 struct ltp_case {
   const char *words[9]; // runtest tag, executable, arguments, NULL
   int seconds;
+  int test_volume;
 };
 #define LTP_DEFINE_CASES
 #include "ltp_runtest.h"
@@ -507,6 +508,49 @@ remove_owned_tree(const char *path, const struct dir_identity *owned, int progre
   return rc != 0;
 }
 
+#if defined(LTP_AUX_P4)
+static int
+release_test_volume(const char *tmpdir)
+{
+  static const char device[] = "/dev/vda4 ";
+  long fd = call(LINUX_SYS_openat, AT_FDCWD, (word)"/proc/mounts", O_CLOEXEC, 0, 0);
+  if (fd < 0) return fd;
+  char mounts[4096];
+  long used = 0;
+  while (used < (long)sizeof(mounts) - 1) {
+    long got = call(LINUX_SYS_read, fd, (word)(mounts + used), sizeof(mounts) - 1 - used, 0, 0);
+    if (got == -EINTR) continue;
+    if (got < 0) { used = got; break; }
+    if (!got) break;
+    if (got > (long)sizeof(mounts) - 1 - used) { used = -EIO; break; }
+    used += got;
+  }
+  call(LINUX_SYS_close, fd, 0, 0, 0, 0);
+  if (used < 0) return used;
+  if (used == sizeof(mounts) - 1) return -EIO;
+  mounts[used] = '\0';
+  for (char *line = mounts; *line;) {
+    char *next = line;
+    while (*next && *next != '\n') next++;
+    char *target = line;
+    const char *name = device;
+    while (*name && *target == *name) { target++; name++; }
+    if (!*name) {
+      char *end = target;
+      while (end < next && *end != ' ') end++;
+      const char *root = tmpdir;
+      char *child = target;
+      while (*root && *child == *root) { root++; child++; }
+      if (end == next || *root || *child != '/' || child + 1 >= end) return -EXDEV;
+      *end = '\0';
+      return call(LINUX_SYS_umount2, (word)target, 0, 0, 0, 0);
+    }
+    line = *next ? next + 1 : next;
+  }
+  return 0;
+}
+#endif
+
 static int
 release_tmp(const struct dir_identity *owned_mountpoint)
 {
@@ -658,13 +702,22 @@ ltp_entry(word *stack)
   // paths encoded by their original links and executable headers.
   const char *busybox = musl ? "/musl/busybox" : "/glibc/busybox";
   static const char library[] = "/glibc/lib/libc.so.6";
-  enum { CAT_RESOURCE = 1, SHELL_RESOURCE, COPY_RESOURCE, ZCAT_RESOURCE, APPLET_RESOURCE_COUNT };
+  enum {
+    CAT_RESOURCE = 1, SHELL_RESOURCE, COPY_RESOURCE, ZCAT_RESOURCE,
+#if defined(LTP_AUX_P4)
+    MKFS_RESOURCE,
+#endif
+    APPLET_RESOURCE_COUNT
+  };
   static struct resource resources[] = {
     { .path = "/bin" },
     [CAT_RESOURCE] = { .path = "/bin/cat", .allow_existing_program = 1 },
     [SHELL_RESOURCE] = { .path = "/bin/sh" },
     [COPY_RESOURCE] = { .path = "/bin/cp" },
     [ZCAT_RESOURCE] = { .path = "/bin/zcat", .allow_existing_program = 1 },
+#if defined(LTP_AUX_P4)
+    [MKFS_RESOURCE] = { .path = "/bin/mkfs.ext2", .target = "/mkfs.ext2" },
+#endif
 #if defined(__loongarch__)
     { .path = "/usr" },
     { .path = "/usr/lib64" },
@@ -720,12 +773,15 @@ ltp_entry(word *stack)
     musl ? "LD_LIBRARY_PATH=/musl/lib" : "LD_LIBRARY_PATH=/glibc/lib",
     musl ? "LTPROOT=/musl/ltp" : "LTPROOT=/glibc/ltp",
     tmpdir_env, "LC_ALL=C", "TERM=vt100",
-#if defined(__loongarch__)
-    musl ? "LD_PRELOAD=/linux-sched.so" : 0,
-#endif
-    0
+    0, 0, 0, 0
   };
+  unsigned fixture_env = 0;
+  while (env[fixture_env]) fixture_env++;
+#if defined(__loongarch__)
+  if (musl) env[fixture_env++] = "LD_PRELOAD=/linux-sched.so";
+#endif
   char line[128];
+  int rotation_failed = 0;
   copy(copy(copy(line, "#### OS COMP TEST GROUP START ltp-"), libc), " ####\n");
   print(line);
   for (unsigned position = 0; position < CASE_COUNT; position++) {
@@ -735,6 +791,11 @@ ltp_entry(word *stack)
     print(line);
     char program[128];
     copy(copy(copy(program, directory), "/ltp/testcases/bin/"), commands[i][0]);
+#if defined(LTP_AUX_P4)
+    int test_volume = ltp_cases[i].test_volume;
+    env[fixture_env] = test_volume ? "LTP_DEV=/dev/vda4" : 0;
+    env[fixture_env + 1] = test_volume ? "LTP_SINGLE_FS_TYPE=ext2" : 0;
+#endif
     int code = run_child(program, commands[i], env, ltp_cases[i].seconds, tag, 0);
     if (code < 0) {
       print("linux-ltp: could not verify process cleanup\n");
@@ -742,6 +803,16 @@ ltp_entry(word *stack)
     }
     copy(number(copy(copy(copy(line, "FAIL LTP CASE "), tag), " : "), code), "\n");
     print(line);
+#if defined(LTP_AUX_P4)
+    if (test_volume) {
+      int unmounted = release_test_volume(tmpdir);
+      if (unmounted) {
+        report("test-volume-umount", tmpdir, unmounted);
+        rotation_failed = 1;
+        break;
+      }
+    }
+#endif
   }
   // Every workload has closed. Reuse the same reap contract for cleanup, and
   // keep cleanup independent of the loader that launches workload programs.
@@ -773,7 +844,7 @@ ltp_entry(word *stack)
     print("linux-ltp: /tmp cleanup failed\n");
     finish(2);
   }
-  if (resources_failed) finish(2);
+  if (resources_failed || rotation_failed) finish(2);
   copy(copy(copy(line, "#### OS COMP TEST GROUP END ltp-"), libc), " ####\n");
   print(line);
   finish(0);

@@ -9,6 +9,7 @@
 #include "proc.h"
 #include "defs.h"
 #include "disk.h"
+#include "linux_mmap.h"
 #include "linux_mount.h"
 #include "linux_poll.h"
 #include "boot/boot.h"
@@ -137,9 +138,10 @@ static long mount_impl(void) {
   argaddr(3,&flags);argaddr(4,&data);
   if(flags&~1UL)return -22;
   if(data)return -95;
-  if(strncmp(type,"vfat",5) && strncmp(type,"ext4",5))return -19;
+  int ext2 = !strncmp(type,"ext2",5);
+  if(strncmp(type,"vfat",5) && strncmp(type,"ext4",5) && !ext2)return -19;
   rc=linux_abspath(input,path);if(rc)return rc;
-  if(!strncmp(type,"ext4",5))return ext4_rw_mount(source,path,flags);
+  if(ext2 || !strncmp(type,"ext4",5))return ext4_rw_mount(source,path,ext2,flags);
   if(ext4_rw_covered(path)||ext4_rw_protected(path))return -16;
   if(!strncmp(path,"/",2)||(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/')))return -16;
   if(linux_mount_cover_busy(path)||linux_native_cwd_busy(path))return -16;
@@ -196,6 +198,11 @@ static long umount_impl(void) {
   if(!m->active||strncmp(path,m->path,MAXPATH))rc=-22;
   else if(m->refs)rc=-16;
   release(&m->ref_lock);
+  if (rc == -22) {
+    // The resolver allows a missing final component for creation callers.
+    int found = linux_lookup_existing_path(path);
+    return found < 0 ? found : -22;
+  }
   if(rc)return rc;
   linux_mount_lock(m);
   if(m->volume.faulted)rc=-5;
@@ -236,9 +243,51 @@ int linux_block_check(uint minor,int access) {
   int ro=disk_readonly(minor);if(ro<0)return ro;if(access && ro)return -30;
   return 0;
 }
+
+int
+linux_block_ioctl(uint minor, uint request, uint64 address)
+{
+  enum {
+    LINUX_BLKROGET = 0x125e,
+    LINUX_BLKGETSIZE = 0x1260,
+    LINUX_BLKSSZGET = 0x1268,
+    LINUX_BLKGETSIZE64 = 0x80081272U,
+  };
+  uint64 capacity;
+  int scalar;
+  void *data;
+  uint length;
+  switch (request) {
+  case LINUX_BLKGETSIZE:
+  case LINUX_BLKGETSIZE64: {
+    int error = disk_capacity(minor, &capacity);
+    if (error) return error;
+    if (request == LINUX_BLKGETSIZE) capacity /= DISK_SECTOR_SIZE;
+    data = &capacity;
+    length = sizeof(capacity);
+    break;
+  }
+  case LINUX_BLKROGET:
+    scalar = disk_readonly(minor);
+    if (scalar < 0) return scalar;
+    data = &scalar;
+    length = sizeof(scalar);
+    break;
+  case LINUX_BLKSSZGET:
+    scalar = DISK_SECTOR_SIZE;
+    data = &scalar;
+    length = sizeof(scalar);
+    break;
+  default:
+    return -25;
+  }
+  linux_mmap_prepare_user(myproc(), address, length, 2);
+  return either_copyout(1, address, data, length) < 0 ? -14 : 0;
+}
+
 int linux_block_poll(uint minor) { return linux_block_check(minor,0)?LINUX_POLLERR:LINUX_POLLIN|LINUX_POLLOUT; }
 int linux_block_sync(uint minor) {
-  if(minor==DISK_EXT4)return disk_flush(minor);
+  if (minor == DISK_EXT4 || minor == DISK_TEST) return disk_flush(minor);
   if(minor!=DISK_FAT)return -95;
   linux_mount_lock(&fat_mount);
   int rc=disk_flush(minor);
@@ -250,7 +299,11 @@ int linux_block_io(struct file *f,uint64 address,int length,int writing) {
   if(writing) {
     linux_mount_lock(&fat_mount);
     acquire(&fat_mount.ref_lock);int active=fat_mount.active;release(&fat_mount.ref_lock);
-    if((minor!=DISK_FAT && minor!=DISK_EXT4) || (minor==DISK_FAT && active)){linux_mount_unlock(&fat_mount);return -16;} // root/cache and active FAT are live
+    if ((minor != DISK_FAT && minor != DISK_EXT4 && minor != DISK_TEST) ||
+        (minor == DISK_FAT && active)) {
+      linux_mount_unlock(&fat_mount);
+      return -16; // Root disk/cache and active FAT are live.
+    }
   }
   if(f->off>=size){if(writing)linux_mount_unlock(&fat_mount);return writing?-28:0;}
   if((uint64)length>size-f->off)length=size-f->off;

@@ -19,6 +19,11 @@ NATIVE_START, NATIVE_SECTORS = 2048, 4000
 FAT_START, FAT_SECTORS = 6144, 65536
 EXT4_START, EXT4_SECTORS = FAT_START + FAT_SECTORS, 262144
 DISK_SECTORS = EXT4_START + EXT4_SECTORS
+LTP_START, LTP_SECTORS = DISK_SECTORS, 614400
+PARTITIONS = ((0x7f, NATIVE_START, NATIVE_SECTORS),
+              (0x0e, FAT_START, FAT_SECTORS),
+              (0x83, EXT4_START, EXT4_SECTORS),
+              (0x83, LTP_START, LTP_SECTORS))
 EXT4_ARGS = ['-q', '-F', '-b', '4096', '-I', '256', '-m', '0',
              '-U', '57485533-0000-4000-8000-000000000003',
              '-O', '^has_journal,^ext_attr,^resize_inode,^dir_index,^64bit,^flex_bg,^huge_file,^dir_nlink,^metadata_csum',
@@ -61,17 +66,17 @@ def inspect(path):
         mbr = stream.read(SECTOR)
         if len(mbr) != SECTOR or mbr[510:] != b'\x55\xaa':
             raise ValueError('invalid auxiliary MBR')
+        has_ltp_partition = any(mbr[494:510])
+        partitions = PARTITIONS if has_ltp_partition else PARTITIONS[:3]
         parts = []
-        for index, (kind, start, sectors) in enumerate(
-                ((0x7f, NATIVE_START, NATIVE_SECTORS),
-                 (0x0e, FAT_START, FAT_SECTORS),
-                 (0x83, EXT4_START, EXT4_SECTORS))):
+        for index, (kind, start, sectors) in enumerate(partitions):
             entry = struct.unpack_from('<B3sB3sII', mbr, 446 + index*16)
             if entry[0] or entry[2:] != (kind, b'\xfe\xff\xff', start, sectors):
                 raise ValueError('unexpected auxiliary partition layout')
             parts.append(dict(minor=index+1, type=kind, start_lba=start, sectors=sectors))
-        if any(mbr[494:510]) or Path(path).stat().st_size != DISK_SECTORS*SECTOR:
-            raise ValueError('unexpected auxiliary size or extra partition')
+        disk_bytes = (DISK_SECTORS + (LTP_SECTORS if has_ltp_partition else 0))*SECTOR
+        if os.fstat(stream.fileno()).st_size != disk_bytes:
+            raise ValueError('unexpected auxiliary size')
         native = native_header(stream, NATIVE_START*SECTOR)
         stream.seek(FAT_START*SECTOR)
         bpb = stream.read(SECTOR)
@@ -95,13 +100,13 @@ def inspect(path):
                 blocks*4096!=EXT4_SECTORS*SECTOR or compat or incompat&~0x42 or ro&~0x43 or
                 struct.unpack_from('<H',sb,58)[0]!=1 or struct.unpack_from('<I',sb,232)[0]):
             raise ValueError('ext4 geometry/features/state outside writable admission')
-    return dict(bytes=DISK_SECTORS*SECTOR, sector_size=SECTOR, partitions=parts,
+    return dict(bytes=disk_bytes, sector_size=SECTOR, partitions=parts,
                 native_magic=hex(native[0]), native_blocks=native[1],
                 fat=dict(variant=16, sectors_per_cluster=spc, clusters=clusters,
                          sectors_per_fat=fat_sectors))
 
 
-def build(native, output):
+def build(native, output, *, ltp_partition=False):
     native, output = Path(native), Path(output)
     if native.stat().st_size != NATIVE_SECTORS*SECTOR:
         raise ValueError('native partition must retain all 2000 1024-byte blocks')
@@ -121,14 +126,14 @@ def build(native, output):
         subprocess.run(['mkfs.ext4', *EXT4_ARGS, str(ext4)], check=True)
         subprocess.run(['e2fsck', '-fn', str(ext4)], check=True)
         mbr = bytearray(SECTOR)
-        for index, (kind, start, sectors) in enumerate(
-                ((0x7f,NATIVE_START,NATIVE_SECTORS),(0x0e,FAT_START,FAT_SECTORS),
-                 (0x83,EXT4_START,EXT4_SECTORS))):
+        partitions = PARTITIONS if ltp_partition else PARTITIONS[:3]
+        for index, (kind, start, sectors) in enumerate(partitions):
             struct.pack_into('<B3sB3sII',mbr,446+index*16,
                              0,b'\xfe\xff\xff',kind,b'\xfe\xff\xff',start,sectors)
         mbr[510:] = b'\x55\xaa'
         with combined.open('xb') as stream:
-            stream.truncate(DISK_SECTORS*SECTOR)
+            # Leave the optional test device blank for the guest formatter.
+            stream.truncate((DISK_SECTORS + (LTP_SECTORS if ltp_partition else 0))*SECTOR)
             stream.seek(0); stream.write(mbr)
             for source, start in ((native,NATIVE_START),(fat,FAT_START),(ext4,EXT4_START)):
                 stream.seek(start*SECTOR)
@@ -152,7 +157,11 @@ def main():
     group.add_argument('--inspect', metavar='DISK')
     group.add_argument('--native', metavar='PARTITION')
     parser.add_argument('--output')
+    parser.add_argument('--ltp-partition', action='store_true',
+                        help='append a blank, sparse 300 MiB Linux partition for LTP')
     args = parser.parse_args()
+    if args.ltp_partition and not args.native:
+        parser.error('--ltp-partition requires --native')
     if args.tool_id:
         print(tool_id())
     elif args.inspect:
@@ -160,7 +169,8 @@ def main():
     else:
         if not args.output:
             parser.error('--native requires --output')
-        print(json.dumps(build(args.native, args.output), sort_keys=True))
+        print(json.dumps(build(args.native, args.output,
+                               ltp_partition=args.ltp_partition), sort_keys=True))
 
 
 if __name__ == '__main__':

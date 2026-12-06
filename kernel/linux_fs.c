@@ -95,11 +95,20 @@ lookup_raw(const char *path, int *type, char *target)
   return 0;
 }
 
+// The caller holds the namespace lock and has resolved the path already.
+int
+linux_lookup_existing_path(const char *path)
+{
+  int type;
+  return lookup_raw(path, &type, 0);
+}
+
 static int
 path_mount(const char *path)
 {
-  enum { ROOT_MOUNT, EXT4_RW_MOUNT, FAT_MOUNT, PROC_MOUNT };
-  if (ext4_rw_covered(path)) return EXT4_RW_MOUNT;
+  enum { ROOT_MOUNT, FAT_MOUNT, PROC_MOUNT };
+  uint mount = ext4_rw_mount_id(path);
+  if (mount) return mount;
   if (linux_fat_covered(path)) return FAT_MOUNT;
   if (!strncmp(path, "/proc", 5) && (!path[5] || path[5] == '/')) return PROC_MOUNT;
   return ROOT_MOUNT;

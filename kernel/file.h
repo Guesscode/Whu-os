@@ -30,6 +30,7 @@ struct file {
   struct linux_mount *mount;
   struct fat16_node fat_node;
   struct ext4_rw_handle *rw_handle;
+  struct ext4_rw_mount *rw_mount;
   struct ext4_rw_stat rw_stat;
   uint64 off;        // Shared open-description position; nonnegative signed off_t.
   short major;       // FD_DEVICE

@@ -51,6 +51,10 @@
       "reason": "Reserve unwritten extents and preserve extent-tree and block-cache consistency on conversion; Scan initialized extents and zero new blocks before partial writes"
     },
     {
+      "path": "src/ext4_mkfs.c",
+      "reason": "Preserve an explicitly requested ext_attr feature when formatting the ext2 test device"
+    },
+    {
       "path": "src/ext4_xattr.c",
       "reason": "Use correct inline and external attribute references and preserve a value after failed replacement. Align in-memory list entries, terminate each attribute name and validate attribute table boundaries before enumeration."
     }
@@ -104,7 +108,7 @@
     "src/ext4_inode.c": "17ae2c34fc350e2a961b7706d71a6bbb7589266d50094c60e9dbc87728d6a7c4",
     "src/ext4_journal.c": "988696bddc4f854aa9cc2a60286aaff9540b19c60f4b64ef122cb5c07104b850",
     "src/ext4_mbr.c": "c8c3933ba5cfa330b1fdd6a29f2a049c4a3b5a329ef9f22c7d9883c5180bf8d0",
-    "src/ext4_mkfs.c": "018c843f38f02a5fb36b1129deb1287fda30cccdf4163a2980b9026aa6ea1a33",
+    "src/ext4_mkfs.c": "48030f158c7b93257cb7c2fd80a8ef26b8932aa08b0fb6e9262901fd7cf1f4fe",
     "src/ext4_super.c": "cabed718012e8e8476a5e4ab71772da5acca05e0a6fef63a888052b6ab68e45a",
     "src/ext4_trans.c": "ed9078d54245ab9128510bdc69de58a4bc8cd665d8176adc5af79d39f3814728",
     "src/ext4_xattr.c": "78bef3d77fc02fede7f78ee09c34165041ea094478133af236f5631c9b98a91b"

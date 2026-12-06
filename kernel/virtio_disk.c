@@ -72,7 +72,7 @@ static struct disk {
   // Serialize data and flush requests through descriptor reclamation. Raw
   // partial-sector writes also hold this lock across read-modify-write.
   struct sleeplock io_lock;
-  struct disk_slice slice[4];
+  struct disk_slice slice[DISK_TEST + 1];
   uint claimed;
   int ready;
   int partitions_ready;
@@ -281,7 +281,7 @@ disk_flush_request(void)
 static int
 slice_valid(uint minor)
 {
-  if (minor > DISK_EXT4) return -22;
+  if (minor > DISK_TEST) return -22;
   if (!disk.ready || (minor && !disk.partitions_ready)) return -5;
   if (!disk.slice[minor].size) return -19;
   return 0;
@@ -489,9 +489,10 @@ disk_bytes(uint minor, uint64 offset, void *data, uint length, int write)
     uint n = DISK_SECTOR_SIZE - inside;
     if (n > length) n = length;
     uint transfer = DISK_SECTOR_SIZE;
-    // A p3 block is typically 4 KiB. Transfer whole sectors together, while
-    // preserving the single-sector read-modify-write for partial sectors.
-    if (minor == DISK_EXT4 && !inside && length >= DISK_SECTOR_SIZE) {
+    // The writable ext4 and test slices use whole-sector transfers when
+    // aligned. Partial sectors retain read-modify-write.
+    if ((minor == DISK_EXT4 || minor == DISK_TEST) && !inside &&
+        length >= DISK_SECTOR_SIZE) {
       transfer = length - length % DISK_SECTOR_SIZE;
       if (transfer > sizeof(disk_bounce)) transfer = sizeof(disk_bounce);
       n = transfer;
@@ -562,7 +563,7 @@ int disk_claim(uint minor)
 {
   acquiresleep(&disk.io_lock);
   int rc=slice_valid(minor);
-  if(!rc && minor!=DISK_EXT4)rc=-22;
+  if (!rc && minor != DISK_EXT4 && minor != DISK_TEST) rc = -22;
   if(!rc && (disk.claimed&(1U<<minor)))rc=-16;
   if(!rc)disk.claimed|=1U<<minor;
   releasesleep(&disk.io_lock);return rc;
@@ -570,9 +571,12 @@ int disk_claim(uint minor)
 void disk_release(uint minor)
 {
   acquiresleep(&disk.io_lock);
-  if(minor!=DISK_EXT4 || !(disk.claimed&(1U<<minor)))panic("disk lease");
-  if (writeback.used) panic("release dirty p3 writeback");
-  writeback.enabled = 0;
+  if ((minor != DISK_EXT4 && minor != DISK_TEST) || !(disk.claimed & (1U << minor)))
+    panic("disk lease");
+  if (minor == DISK_EXT4) {
+    if (writeback.used) panic("release dirty p3 writeback");
+    writeback.enabled = 0;
+  }
   disk.claimed&=~(1U<<minor);
   releasesleep(&disk.io_lock);
 }
@@ -617,14 +621,14 @@ disk_partitions_init(void)
     rc = -22;
     goto out;
   }
-  struct disk_slice parsed[3];
+  struct disk_slice parsed[DISK_TEST];
   memset(parsed,0,sizeof(parsed));
-  for (uint i = 0; i < 4; i++) {
+  for (uint i = 0; i < NELEM(parsed); i++) {
     const uchar *entry = disk_bounce + 446 + 16 * i;
     uint64 start = partition_u32(entry + 8);
     uint64 count = partition_u32(entry + 12);
-    if (i >= 3 || (i==2 && !entry[4] && !start && !count)) {
-      // Older two-partition images remain readable; absent p3 has no device.
+    if (i >= 2 && !entry[4] && !start && !count) {
+      // Absent optional entries are fully zero in older auxiliary images.
       for (uint j = 0; j < 16; j++)
         if (entry[j]) { rc = -22; goto out; }
       continue;
@@ -640,12 +644,11 @@ disk_partitions_init(void)
     parsed[i].size = count * DISK_SECTOR_SIZE;
   }
   if (parsed[0].size < (uint64)FSSIZE * BSIZE) {rc=-22;goto out;}
-  for(uint i=0;i<3;i++)for(uint j=i+1;j<3;j++)
+  for(uint i=0;i<NELEM(parsed);i++)for(uint j=i+1;j<NELEM(parsed);j++)
     if(parsed[i].size && parsed[j].size && parsed[i].start<parsed[j].start+parsed[j].size &&
        parsed[j].start<parsed[i].start+parsed[i].size) {rc=-22;goto out;}
-  disk.slice[DISK_NATIVE] = parsed[0];
-  disk.slice[DISK_FAT] = parsed[1];
-  disk.slice[DISK_EXT4] = parsed[2];
+  for (uint i = 0; i < NELEM(parsed); i++)
+    disk.slice[DISK_NATIVE + i] = parsed[i];
   disk.partitions_ready = 1;
 out:
   releasesleep(&disk.io_lock);

@@ -272,7 +272,7 @@ linux_proc_exe_copy(struct file *out, int pid)
     out->ext4_volume = source->ext4_volume;
     out->ext4_inode = source->ext4_inode;
   } else if(source->type==FD_EXT4_RW) {
-    out->rw_handle=source->rw_handle;out->rw_stat=source->rw_stat;
+    out->rw_handle=source->rw_handle;out->rw_mount=source->rw_mount;out->rw_stat=source->rw_stat;
     ext4_rw_get(out);
   } else { fileclose(source); return -95; }
   out->readable = 1; out->writable = 0; out->off = 0;
@@ -692,7 +692,7 @@ proc_maps_line(struct proc_text_snapshot *maps, char *data, uint64 start,
   if (file) {
     if (file->type == FD_INODE) { dev = file->ip->dev; ino = file->ip->inum; }
     else if (file->type == FD_EXT4) { dev = 2; ino = file->ext4_inode.number; }
-    else if (file->type == FD_EXT4_RW) { dev = 5; ino = file->rw_stat.ino; }
+    else if (file->type == FD_EXT4_RW) { dev = ext4_rw_file_dev(file); ino = file->rw_stat.ino; }
     if (!filegetpath(file, path)) label = path;
   }
   struct text_buffer b = {data, 0, 0};

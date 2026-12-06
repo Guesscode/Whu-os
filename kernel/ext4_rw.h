@@ -4,6 +4,7 @@
 struct file;
 struct ext4_rw_handle;
 struct ext4_rw_mapping;
+struct ext4_rw_mount;
 struct ext4_rw_stat {
   uint64 ino,size,blocks;
   long atime,mtime,ctime;
@@ -28,8 +29,12 @@ int ext4_rw_symlink(const char *,const char *);
 int ext4_rw_readlink(const char *,char *,uint);
 int ext4_rw_readlink_file(struct file *,char *,uint);
 int ext4_rw_covered(const char *);
+uint ext4_rw_mount_id(const char *);
+uint ext4_rw_file_dev(const struct file *);
+uint ext4_rw_file_block_size(const struct file *);
+int ext4_rw_is_root_inode(uint64);
 int ext4_rw_protected(const char *);
-int ext4_rw_mount(const char *,const char *,uint64);
+int ext4_rw_mount(const char *,const char *,int,uint64);
 int ext4_rw_umount(const char *);
 int ext4_rw_mount_text(char *,uint);
 void ext4_rw_get(struct file *);
@@ -60,7 +65,7 @@ void ext4_rw_shared_mark_writable(struct ext4_rw_mapping *,uint64);
 int ext4_rw_shared_flush(struct ext4_rw_mapping *,uint64,uint64);
 int ext4_rw_shared_sync(struct ext4_rw_mapping *,uint64,uint64);
 uint ext4_rw_shared_pages(void);
-int ext4_rw_space(struct ext4_rw_space *);
+int ext4_rw_space(const struct file *,struct ext4_rw_space *);
 int ext4_rw_readdir(struct file *,uint64,struct ext4_rw_dirent *);
 int linux_cwd_under(const char *);
 #endif
