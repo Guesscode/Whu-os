@@ -46,6 +46,7 @@ enum group_phase { GROUP_RUNNING, GROUP_EXEC_PREPARE, GROUP_EXEC_COMMIT, GROUP_E
 struct linux_cpu_itimer {
   uint64 remaining, interval;
 };
+struct linux_posix_timers;
 // Relationship/state fields use wait_lock. Signal pending has its own inner
 // lock, ordered wait_lock -> task lock -> sig_lock -> sighand lock.
 struct task_group {
@@ -72,6 +73,8 @@ struct task_group {
   int alarm_armed;
   struct linux_cpu_itimer cpu_itimer[2]; // ITIMER_VIRTUAL and ITIMER_PROF.
   uint cpu_itimer_active; // Published atomically for the timer interrupt.
+  struct linux_posix_timers *posix_timers;
+  uint posix_timer_nextid, posix_cpu_active;
   struct spinlock sig_lock;
   uint64 pending;
   struct linux_rt_pending *rt_pending;
@@ -207,6 +210,8 @@ struct task_group *linux_pidfd_get_group(int);
 int linux_pidfd_poll(struct task_group *);
 void linux_pidfd_close(struct task_group *);
 int proc_group_timer_locked(struct task_group *, int);
+int proc_group_timer_event_locked(struct task_group *, int, struct linux_signal_info, int *);
+void proc_group_cpu_ticks_locked(struct task_group *, struct linux_cpu_usage *);
 void proc_group_kick(void);
 void proc_signal_lock(void);
 void proc_signal_unlock(void);

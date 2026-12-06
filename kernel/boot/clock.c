@@ -5,6 +5,7 @@
 #include "kernel/defs.h"
 #include "kernel/futex.h"
 #include "kernel/linux_itimer.h"
+#include "kernel/linux_posix_timer.h"
 #include "kernel/linux_timerfd.h"
 #include "boot.h"
 #include "kernel/linux_system.h"
@@ -110,6 +111,8 @@ void boot_clock_rearm(void)
   if(futex && futex<next)next=futex;
   uint64 alarm=linux_itimer_next_deadline();
   if(alarm && alarm<next)next=alarm;
+  uint64 posix=linux_posix_timer_next_deadline();
+  if(posix && posix<next)next=posix;
   uint64 timerfd=linux_timerfd_next_deadline();
   if(timerfd && timerfd<next)next=timerfd;
   uint64 sleep=__atomic_load_n(&clock_wait_earliest,__ATOMIC_ACQUIRE);
@@ -129,12 +132,14 @@ void boot_clock_tick(int user)
       if (user) p->user_ticks += elapsed;
       else p->system_ticks += elapsed;
       linux_itimer_cpu_tick(p->group, user, elapsed * interval);
+      linux_posix_timer_cpu_tick(p);
     }
     if(slot==boot_hartid){acquire(&tickslock);ticks+=elapsed;linux_load_tick(ticks);wakeup(&ticks);release(&tickslock);}
   }
   expire_clock_waiters(now);
   futex_clock_tick(now);
   linux_itimer_clock_tick(now);
+  linux_posix_timer_clock_tick(now);
   linux_timerfd_clock_tick(now);
   boot_clock_rearm();
 }

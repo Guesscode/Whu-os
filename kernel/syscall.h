@@ -107,6 +107,11 @@
 #define LINUX_SYS_nanosleep   101
 #define LINUX_SYS_getitimer   102
 #define LINUX_SYS_setitimer   103
+#define LINUX_SYS_timer_create 107
+#define LINUX_SYS_timer_gettime 108
+#define LINUX_SYS_timer_getoverrun 109
+#define LINUX_SYS_timer_settime 110
+#define LINUX_SYS_timer_delete 111
 #define LINUX_SYS_clock_gettime 113
 #define LINUX_SYS_clock_getres 114
 #define LINUX_SYS_clock_nanosleep 115

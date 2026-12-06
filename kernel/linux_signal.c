@@ -10,6 +10,7 @@
 #include "defs.h"
 #include "linux_signal.h"
 #include "linux_itimer.h"
+#include "linux_posix_timer.h"
 #include "syscall.h"
 #include "boot/boot.h"
 
@@ -32,10 +33,58 @@ struct linux_rt_entry {
 // Each signal's head occupies its existing info slot. Allocate this page only
 // if another instance must wait behind a head in the same pending scope.
 struct linux_rt_pending {
-  uint count;
+  uint count, timer_slots;
   struct linux_rt_entry entries[RT_EXTRA_CAPACITY];
 };
 _Static_assert(sizeof(struct linux_rt_pending) <= PGSIZE, "realtime pending fits one page");
+
+static struct linux_rt_pending *
+signal_queue(struct linux_rt_pending **extra)
+{
+  if (!*extra) {
+    struct linux_rt_pending *queue = kalloc();
+    if (!queue) return 0;
+    queue->count = queue->timer_slots = 0;
+    *extra = queue;
+  }
+  return *extra;
+}
+
+static void
+drop_empty_queue(struct linux_rt_pending **extra)
+{
+  struct linux_rt_pending *queue = *extra;
+  if (queue && !queue->count && !queue->timer_slots) {
+    *extra = 0;
+    kfree(queue);
+  }
+}
+
+int
+linux_signal_timer_slot_reserve_locked(struct task_group *group)
+{
+  acquire(&group->sig_lock);
+  struct linux_rt_pending *queue = signal_queue(&group->rt_pending);
+  int result = -11;
+  if (queue && queue->count + queue->timer_slots < RT_EXTRA_CAPACITY) {
+    queue->timer_slots++;
+    result = 0;
+  }
+  release(&group->sig_lock);
+  return result;
+}
+
+void
+linux_signal_timer_slots_release_locked(struct task_group *group, uint count)
+{
+  if (!count) return;
+  acquire(&group->sig_lock);
+  struct linux_rt_pending *queue = group->rt_pending;
+  if (!queue || queue->timer_slots < count) panic("POSIX timer signal reservation");
+  queue->timer_slots -= count;
+  drop_empty_queue(&group->rt_pending);
+  release(&group->sig_lock);
+}
 
 static int
 post_signal(uint64 *pending, struct linux_signal_info *heads,
@@ -47,19 +96,17 @@ post_signal(uint64 *pending, struct linux_signal_info *heads,
     *pending |= bit;
     return 0;
   }
-  if (sig < LINUX_RT_SIGNAL_MIN)
-    return 0;
-  struct linux_rt_pending *queue = *extra;
-  if (!queue) {
-    queue = kalloc();
-    if (queue) {
-      queue->count = 0;
-      *extra = queue;
-    }
+  if (sig < LINUX_RT_SIGNAL_MIN && info.code != LINUX_SI_TIMER) {
+    if (heads[sig - 1].code != LINUX_SI_TIMER) return 0;
+    struct linux_rt_pending *queue = *extra;
+    for (uint i = 0; queue && i < queue->count; i++)
+      if (queue->entries[i].sig == sig && queue->entries[i].info.code != LINUX_SI_TIMER) return 0;
   }
+  struct linux_rt_pending *queue = signal_queue(extra);
   // kill can preserve the existing pending bit when memory is exhausted.
   // Directed realtime sends report that the new instance could not queue.
-  if (!queue || queue->count == RT_EXTRA_CAPACITY)
+  uint reserve = queue && info.code != LINUX_SI_TIMER ? queue->timer_slots : 0;
+  if (!queue || queue->count + reserve >= RT_EXTRA_CAPACITY)
     return info.code == 0 ? 0 : -11;
   queue->entries[queue->count++] = (struct linux_rt_entry){sig, info};
   return 0;
@@ -71,7 +118,7 @@ take_signal(uint64 *pending, struct linux_signal_info *heads,
 {
   struct linux_signal_info result = heads[sig - 1];
   struct linux_rt_pending *queue = *extra;
-  if (sig >= LINUX_RT_SIGNAL_MIN && queue) {
+  if (queue) {
     for (uint i = 0; i < queue->count; i++) {
       if (queue->entries[i].sig != sig)
         continue;
@@ -79,10 +126,7 @@ take_signal(uint64 *pending, struct linux_signal_info *heads,
       queue->count--;
       memmove(&queue->entries[i], &queue->entries[i + 1],
               (queue->count - i) * sizeof(queue->entries[0]));
-      if (!queue->count) {
-        *extra = 0;
-        kfree(queue);
-      }
+      drop_empty_queue(extra);
       return result;
     }
   }
@@ -102,10 +146,7 @@ linux_signal_discard_realtime(struct linux_rt_pending **extra, uint64 mask)
     if (!(mask & SIGNAL_BIT(queue->entries[i].sig)))
       queue->entries[left++] = queue->entries[i];
   queue->count = left;
-  if (!left) {
-    *extra = 0;
-    kfree(queue);
-  }
+  drop_empty_queue(extra);
 }
 
 struct signal_info {
@@ -120,6 +161,7 @@ struct signal_info {
       uint uid;
       uint64 value;
     } queued;
+    struct { int id, overrun; uint64 value; } timer;
     uint64 address;
     char padding[112];
   } data;
@@ -294,7 +336,8 @@ claim_pending_locked(struct proc *p, uint64 wanted, int *rearm, int peek_alarm)
     if (!(ready & bit)) continue;
     // The futex stop check should leave a pending interval timer or
     // realtime instance available to actual signal delivery.
-    if (peek_alarm && (sig == LINUX_SIGALRM || sig >= LINUX_RT_SIGNAL_MIN) &&
+    if (peek_alarm && (sig == LINUX_SIGALRM || sig >= LINUX_RT_SIGNAL_MIN ||
+        (!(private & bit) && p->group->info[sig - 1].code == LINUX_SI_TIMER)) &&
         !ignored(&p->signals, sig)) {
       release(&p->group->sig_lock);
       return bit;
@@ -304,7 +347,7 @@ claim_pending_locked(struct proc *p, uint64 wanted, int *rearm, int peek_alarm)
       p->signals.pending |= bit;
       p->signals.info[sig - 1] = take_signal(&p->group->pending, p->group->info,
                                              &p->group->rt_pending, sig);
-      group_alarm = sig == LINUX_SIGALRM;
+      group_alarm = sig == LINUX_SIGALRM && p->signals.info[sig - 1].code != LINUX_SI_TIMER;
     }
     release(&p->group->sig_lock);
     // Callers that can claim a group SIGALRM hold wait_lock.
@@ -494,6 +537,70 @@ linux_signal_group_post_locked(struct proc *p, int sig, const struct linux_signa
   if (error) return error;
   wake_signal_locked(p);
   return 0;
+}
+
+static int
+timer_pending_update(struct linux_signal_info *queued, const struct linux_signal_info *add)
+{
+  if (queued->code != LINUX_SI_TIMER || queued->sender != add->sender) return 0;
+  if (queued->utime != add->utime) {
+    *queued = *add;
+  } else {
+    uint64 count = (uint64)queued->status + add->status + 1;
+    queued->status = count > 0x7fffffffU ? 0x7fffffffU : count;
+    queued->stime = add->stime;
+  }
+  return 1;
+}
+
+int
+linux_signal_group_timer_queue_locked(struct proc *p, int sig, struct linux_signal_info info)
+{
+  int error = linux_signal_can_queue_locked(p, sig);
+  if (error || p->state == ZOMBIE) return error;
+  uint64 bit = SIGNAL_BIT(sig);
+  if (!(p->signals.blocked & bit) && ignored(&p->signals, sig)) return 0;
+  struct task_group *g = p->group;
+  acquire(&g->sig_lock);
+  int merged = (g->pending & bit) && timer_pending_update(&g->info[sig - 1], &info);
+  struct linux_rt_pending *queue = g->rt_pending;
+  for (uint i = 0; !merged && queue && i < queue->count; i++)
+    if (queue->entries[i].sig == sig)
+      merged = timer_pending_update(&queue->entries[i].info, &info);
+  if (!merged) error = post_signal(&g->pending, g->info, &g->rt_pending, sig, info);
+  release(&g->sig_lock);
+  if (!error) wake_signal_locked(p);
+  return error ? error : 1 + merged;
+}
+
+static void
+discard_timer_signals(uint64 *pending, struct linux_signal_info *heads,
+                      struct linux_rt_pending **extra)
+{
+  struct linux_rt_pending *queue = *extra;
+  if (queue) {
+    uint left = 0;
+    for (uint i = 0; i < queue->count; i++)
+      if (queue->entries[i].info.code != LINUX_SI_TIMER)
+        queue->entries[left++] = queue->entries[i];
+    queue->count = left;
+    drop_empty_queue(extra);
+  }
+  uint64 remaining = *pending;
+  for (int sig = 1; remaining; sig++, remaining >>= 1)
+    if ((remaining & 1) && heads[sig - 1].code == LINUX_SI_TIMER)
+      take_signal(pending, heads, extra, sig);
+}
+
+void
+linux_signal_posix_exec_locked(struct proc *p)
+{
+  acquire(&p->lock);
+  discard_timer_signals(&p->signals.pending, p->signals.info, &p->signals.rt_pending);
+  acquire(&p->group->sig_lock);
+  discard_timer_signals(&p->group->pending, p->group->info, &p->group->rt_pending);
+  release(&p->group->sig_lock);
+  release(&p->lock);
 }
 
 int
@@ -787,7 +894,11 @@ save_info(struct signal_info *info, int sig, struct linux_signal_info *pending)
   info->signo = sig;
   info->error = pending->error;
   info->code = pending->code;
-  if (pending->code < 0) {
+  if (pending->code == LINUX_SI_TIMER) {
+    info->data.timer.id = pending->sender;
+    info->data.timer.overrun = pending->status;
+    info->data.timer.value = pending->address;
+  } else if (pending->code < 0) {
     info->data.queued.pid = pending->sender;
     info->data.queued.uid = pending->uid;
     info->data.queued.value = pending->value;
@@ -869,6 +980,7 @@ sys_linux_rt_sigtimedwait(void)
       if (alarm) proc_signal_unlock();
       else if (timed) release(&tickslock);
       if (rearm) boot_clock_rearm();
+      linux_posix_timer_dequeued(p->group, &pending);
       // Like Linux, output EFAULT occurs after consumption. Do not discard
       // wait4's independent child-state event when consuming SIGCHLD here.
       if (infoaddr) {
@@ -1104,6 +1216,7 @@ linux_signal_deliver(struct proc *p)
     release(&p->lock);
     proc_signal_unlock();
     if (rearm) boot_clock_rearm();
+    linux_posix_timer_dequeued(p->group, &info);
 
     uint64 restorer = (action.flags & LINUX_SA_RESTORER) ? action.restorer : SIGNAL_USER_TOP;
     uint64 top = p->trapframe->sp;
@@ -1353,7 +1466,7 @@ decode_queued_signal(const struct signal_info *wire, int self,
   if ((wire->code >= 0 || wire->code == LINUX_SI_TKILL) && !self) return -1;
   // Queue and sender layouts are supported here. Timer, poll, and positive
   // kernel codes have different payloads.
-  if (wire->code > 0 || wire->code == -2 || wire->code == -5 ||
+  if (wire->code > 0 || wire->code == LINUX_SI_TIMER || wire->code == -5 ||
       (wire->code < -7 && wire->code != -60)) return -95;
   *info = (struct linux_signal_info){
     .sender = wire->data.queued.pid,

@@ -13,6 +13,7 @@
 #include "linux_socket.h"
 #include "linux_itimer.h"
 #include "linux_timerfd.h"
+#include "linux_posix_timer.h"
 
 extern uint64 sys_linux_set_robust_list(void);
 extern uint64 sys_linux_get_robust_list(void);
@@ -414,6 +415,11 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_nanosleep] = sys_linux_nanosleep,
   [LINUX_SYS_getitimer] = sys_linux_getitimer,
   [LINUX_SYS_setitimer] = sys_linux_setitimer,
+  [LINUX_SYS_timer_create] = sys_linux_timer_create,
+  [LINUX_SYS_timer_gettime] = sys_linux_timer_gettime,
+  [LINUX_SYS_timer_getoverrun] = sys_linux_timer_getoverrun,
+  [LINUX_SYS_timer_settime] = sys_linux_timer_settime,
+  [LINUX_SYS_timer_delete] = sys_linux_timer_delete,
   [LINUX_SYS_clock_gettime] = sys_linux_clock_gettime,
   [LINUX_SYS_clock_getres] = sys_linux_clock_getres,
   [LINUX_SYS_sched_yield] = sys_linux_sched_yield,

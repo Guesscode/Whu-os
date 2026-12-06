@@ -3,6 +3,8 @@
 
 #include "types.h"
 
+struct task_group;
+
 #define LINUX_NSIG 64
 #define LINUX_RT_SIGNAL_MIN 34 // 32/33 retain their directed libc semantics.
 #define LINUX_SIGKILL 9
@@ -32,6 +34,7 @@
 #define LINUX_CLD_CONTINUED 6
 #define LINUX_SI_KERNEL 128
 #define LINUX_SI_TKILL (-6)
+#define LINUX_SI_TIMER (-2)
 #define LINUX_ERESTARTSYS 512
 #define LINUX_EQUIESCE 513 // Internal safe-point retry; never a user errno.
 #define LINUX_ERESTARTNOHAND 514
@@ -98,6 +101,10 @@ int linux_signal_can_queue_locked(struct proc *, int);
 // caller wakes all members after enqueue so any eligible task can consume it.
 int linux_signal_group_queue_locked(struct proc *, int, int, int, int);
 int linux_signal_group_post_locked(struct proc *, int, const struct linux_signal_info *);
+int linux_signal_group_timer_queue_locked(struct proc *, int, struct linux_signal_info);
+int linux_signal_timer_slot_reserve_locked(struct task_group *);
+void linux_signal_timer_slots_release_locked(struct task_group *, uint);
+void linux_signal_posix_exec_locked(struct proc *);
 void linux_signal_discard_realtime(struct linux_rt_pending **, uint64);
 // 调用者持 wait_lock；返回是否应自动回收，实际回收由 proc 生命周期负责。
 int linux_signal_notify_parent(struct proc *, int, int);

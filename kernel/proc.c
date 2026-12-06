@@ -1,6 +1,7 @@
 #include "types.h"
 #include "futex.h"
 #include "linux_itimer.h"
+#include "linux_posix_timer.h"
 #include "syscall.h"
 #include "param.h"
 #include "memlayout.h"
@@ -296,7 +297,7 @@ static void group_put(struct task_group *g)
   int remaining=__atomic_sub_fetch(&g->ref,1,__ATOMIC_ACQ_REL);
   if(remaining<0)panic("group reference");
   if(!remaining) {
-    if(g->alarm_armed || g->alarm_next || g->alarm_interval)
+    if(g->alarm_armed || g->alarm_next || g->alarm_interval || g->posix_timers)
       panic("freeing group with interval timer");
     linux_signal_discard_realtime(&g->rt_pending, ~0UL);
     kfree(g);
@@ -620,6 +621,7 @@ static void
 group_exit_request_locked(struct task_group *g,int status,int fatal)
 {
   linux_itimer_cancel_locked(g);
+  linux_posix_timer_cancel_locked(g);
   if(!g->exit_kind) {g->exit_kind=1;g->exit_status=status;g->fatal_signum=fatal;}
   if(g->phase!=GROUP_EXEC_COMMIT)g->phase=GROUP_EXITING;
   g->epoch++;
@@ -760,6 +762,10 @@ proc_group_exec_commit(struct proc *p)
     if(old==initproc)initproc=p;
     acquire(&old->lock);freeproc(old);release(&old->lock);
     acquire(&p->lock);p->pid=g->tgid;p->start_clock=g->start_clock;release(&p->lock);
+  }
+  if(g->posix_timer_nextid) {
+    linux_posix_timer_cancel_locked(g);
+    linux_signal_posix_exec_locked(p);
   }
   release(&wait_lock);return 0;
 }
@@ -1858,7 +1864,12 @@ kexit(int status)
   }
   p->exiting=1;p->exec_parked=0;g->live--;g->draining++;
   int last_group=!g->live;
-  if(last_group)linux_itimer_cancel_locked(g);
+  if(last_group) {
+    linux_itimer_cancel_locked(g);
+    linux_posix_timer_cancel_locked(g);
+  } else {
+    linux_posix_timer_thread_exit_locked(p);
+  }
   if(p->group_stopped) {p->group_stopped=0;if(g->stopped)g->stopped--;}
   if(!g->exit_kind && !g->live) {g->exit_status=status;g->phase=GROUP_EXITING;g->epoch++;}
   release(&p->lock);wakeup(g);release(&wait_lock);
@@ -1900,8 +1911,8 @@ task_retire(struct proc *p,uint64 cookie)
   wakeup(g);group_finalize_locked(g);release(&wait_lock);
 }
 // wait_lock serializes group retirement and already-reaped child accounting.
-static void
-group_cpu_ticks_locked(struct task_group *g, struct linux_cpu_usage *usage)
+void
+proc_group_cpu_ticks_locked(struct task_group *g, struct linux_cpu_usage *usage)
 {
   usage->user = g->user_ticks;
   usage->system = g->system_ticks;
@@ -1932,7 +1943,7 @@ linux_rusage_ticks(int who, struct linux_cpu_usage *usage)
     usage->user = p->group->child_user_ticks;
     usage->system = p->group->child_system_ticks;
   } else {
-    group_cpu_ticks_locked(p->group, usage);
+    proc_group_cpu_ticks_locked(p->group, usage);
   }
   release(&wait_lock);
 }
@@ -2001,7 +2012,7 @@ wait_common(uint64 addr,int target,int pgid,int options,int linux_status,struct 
       }
       release(&q->lock);
       if (usage && !exited) {
-        group_cpu_ticks_locked(g, usage);
+        proc_group_cpu_ticks_locked(g, usage);
         usage->user += g->child_user_ticks;
         usage->system += g->child_system_ticks;
       }
@@ -2170,13 +2181,17 @@ group_continue_locked(struct task_group *g)
     acquire(&p->lock);
     if(p->group==g && p->state!=UNUSED && p->state!=USED && p->state!=ZOMBIE) {
       p->signals.pending&=~stops;p->signals.stop_pending=0;
+      linux_signal_discard_realtime(&p->signals.rt_pending,stops);
       p->group_stopped=p->exec_restore_stopped=0;
       if(g->phase==GROUP_RUNNING)p->exec_interrupt=0;
       if(p->state==STOPPED) {resumed=1;proc_make_runnable_locked(p);p->chan=0;}
     }
     release(&p->lock);
   }
-  acquire(&g->sig_lock);g->pending&=~stops;release(&g->sig_lock);
+  acquire(&g->sig_lock);
+  g->pending&=~stops;
+  linux_signal_discard_realtime(&g->rt_pending,stops);
+  release(&g->sig_lock);
   if(resumed)g->continued_pending=1;
   return resumed;
 }
@@ -2216,7 +2231,9 @@ post_task_group_locked(struct task_group *g,int sig,const struct linux_signal_in
   }
   int resumed=sig==LINUX_SIGCONT?group_continue_locked(g):0;
   acquire(&target->lock);
-  int result=linux_signal_group_post_locked(target,sig,info);
+  int result = info->code == LINUX_SI_TIMER ?
+      linux_signal_group_timer_queue_locked(target, sig, *info) :
+      linux_signal_group_post_locked(target,sig,info);
   release(&target->lock);
   proc_group_wake_locked(g);
   if(resumed)linux_signal_notify_parent(target,LINUX_CLD_CONTINUED,LINUX_SIGCONT);
@@ -2272,6 +2289,13 @@ proc_signal_queue_info(int tid, int sig, const struct linux_signal_info *info)
   return result;
 }
 
+int
+proc_group_timer_event_locked(struct task_group *g, int sig, struct linux_signal_info info, int *queued)
+{
+  int kick = 0;
+  *queued = post_task_group_locked(g, sig, &info, &kick);
+  return kick;
+}
 int
 linux_kill(int pid,int sig)
 {
@@ -2752,7 +2776,7 @@ linux_process_info(int pid,struct linux_process_info *out)
       release(&g->anchor->lock);
     }
     struct linux_cpu_usage usage;
-    group_cpu_ticks_locked(g, &usage);
+    proc_group_cpu_ticks_locked(g, &usage);
     out->user_ticks=usage.user;out->system_ticks=usage.system;
     out->child_user_ticks=g->child_user_ticks;out->child_system_ticks=g->child_system_ticks;
     found=1;
