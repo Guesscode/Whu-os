@@ -10,6 +10,7 @@
 #include "fs.h"
 #include "file.h"
 #include "stat.h"
+#include "boot/boot.h"
 #include "disk.h"
 #include "fcntl.h"
 #include "linux_dac.h"
@@ -91,6 +92,8 @@ init_created_inode(const struct ext4_inode_ref *parent, struct ext4_inode_ref *c
   uint gid = (parent_mode & 02000) ? ext4_inode_get_gid(parent->inode) : owner.gid;
   ext4_inode_set_uid(child->inode, owner.uid);
   ext4_inode_set_gid(child->inode, gid);
+  uint64 now;
+  if (!boot_realtime_ns(&now)) whu_lwext4_init_inode_times(child, now);
   uint mode = ext4_inode_get_mode(sb, child->inode);
   if ((mode & 0170000) == 0040000) {
     for (uint i = 0; i < NELEM(mounts); i++)

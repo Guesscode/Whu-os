@@ -1279,6 +1279,50 @@ encode_inode_time(int64_t sec, uint32_t nsec, bool has_extra, struct inode_time 
   return ext4_inode_encode_time_extra(sec, nsec, &encoded->extra);
 }
 
+static int
+write_inode_times(struct ext4_inode_ref *ref, const struct whu_lwext4_stat *times)
+{
+  struct ext4_inode *inode = ref->inode;
+  struct ext4_sblock *sb = &ref->fs->sb;
+  uint16_t extra_size = ext4_inode_get_extra_isize(sb, inode);
+  bool atime_extra = extra_size >= offsetof(struct ext4_inode, atime_extra) + sizeof(uint32_t) - 128U;
+  bool mtime_extra = extra_size >= offsetof(struct ext4_inode, mtime_extra) + sizeof(uint32_t) - 128U;
+  bool ctime_extra = extra_size >= offsetof(struct ext4_inode, ctime_extra) + sizeof(uint32_t) - 128U;
+  bool set_atime = times->valid & WHU_LWEXT4_STAT_ATIME;
+  bool set_mtime = times->valid & WHU_LWEXT4_STAT_MTIME;
+  struct inode_time atime, mtime, ctime;
+  if ((set_atime && encode_inode_time(times->atime, times->atime_nsec, atime_extra, &atime)) ||
+      (set_mtime && encode_inode_time(times->mtime, times->mtime_nsec, mtime_extra, &mtime)) ||
+      encode_inode_time(times->ctime, times->ctime_nsec, ctime_extra, &ctime)) {
+    return -22;
+  }
+  if (set_atime) {
+    ext4_inode_set_access_time(inode, atime.seconds);
+    if (atime_extra) inode->atime_extra = atime.extra;
+  }
+  if (set_mtime) {
+    ext4_inode_set_modif_time(inode, mtime.seconds);
+    if (mtime_extra) inode->mtime_extra = mtime.extra;
+  }
+  ext4_inode_set_change_inode_time(inode, ctime.seconds);
+  if (ctime_extra) inode->ctime_extra = ctime.extra;
+  ref->dirty = true;
+  return 0;
+}
+
+void
+whu_lwext4_init_inode_times(struct ext4_inode_ref *ref, uint64_t now_ns)
+{
+  int64_t sec = now_ns / 1000000000U;
+  uint32_t nsec = now_ns % 1000000000U;
+  const struct whu_lwext4_stat times = {
+    .atime = sec, .mtime = sec, .ctime = sec,
+    .atime_nsec = nsec, .mtime_nsec = nsec, .ctime_nsec = nsec,
+    .valid = WHU_LWEXT4_STAT_ATIME | WHU_LWEXT4_STAT_MTIME,
+  };
+  (void)write_inode_times(ref, &times);
+}
+
 int
 whu_lwext4_set_times_inode(struct whu_lwext4_volume *volume, uint32_t ino,
                          const struct whu_lwext4_stat *times)
@@ -1292,36 +1336,12 @@ whu_lwext4_set_times_inode(struct whu_lwext4_volume *volume, uint32_t ino,
   result = writable_inode_ref(volume, ino, &ref);
   if (result) goto out;
   struct ext4_inode *inode = ref.inode;
-  struct ext4_sblock *sb = &volume->blockdev.device.fs->sb;
   // An open orphan retains a hidden link until the final handle is released.
-  if (!ext4_inode_get_mode(sb, inode) || !ext4_inode_get_links_cnt(inode)) {
+  if (!ext4_inode_get_mode(&ref.fs->sb, inode) || !ext4_inode_get_links_cnt(inode)) {
     result = -116;
     goto put;
   }
-  uint16_t extra_size = ext4_inode_get_extra_isize(sb, inode);
-  bool atime_extra = extra_size >= offsetof(struct ext4_inode, atime_extra) + sizeof(uint32_t) - 128U;
-  bool mtime_extra = extra_size >= offsetof(struct ext4_inode, mtime_extra) + sizeof(uint32_t) - 128U;
-  bool ctime_extra = extra_size >= offsetof(struct ext4_inode, ctime_extra) + sizeof(uint32_t) - 128U;
-  bool set_atime = times->valid & WHU_LWEXT4_STAT_ATIME;
-  bool set_mtime = times->valid & WHU_LWEXT4_STAT_MTIME;
-  struct inode_time atime, mtime, ctime;
-  if ((set_atime && encode_inode_time(times->atime, times->atime_nsec, atime_extra, &atime)) ||
-      (set_mtime && encode_inode_time(times->mtime, times->mtime_nsec, mtime_extra, &mtime)) ||
-      encode_inode_time(times->ctime, times->ctime_nsec, ctime_extra, &ctime)) {
-    result = -22;
-    goto put;
-  }
-  if (set_atime) {
-    ext4_inode_set_access_time(inode, atime.seconds);
-    if (atime_extra) inode->atime_extra = atime.extra;
-  }
-  if (set_mtime) {
-    ext4_inode_set_modif_time(inode, mtime.seconds);
-    if (mtime_extra) inode->mtime_extra = mtime.extra;
-  }
-  ext4_inode_set_change_inode_time(inode, ctime.seconds);
-  if (ctime_extra) inode->ctime_extra = ctime.extra;
-  ref.dirty = true;
+  result = write_inode_times(&ref, times);
 put:
   {
     int error = ext4_fs_put_inode_ref(&ref);
