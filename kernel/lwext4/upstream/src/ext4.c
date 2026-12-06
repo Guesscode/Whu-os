@@ -2053,7 +2053,7 @@ static int ext4_partial_write_block(struct ext4_inode_ref *ref, ext4_lblk_t inde
 }
 
 static int ext4_fwrite_internal(ext4_file *file, const void *buf, size_t size,
-                                size_t *wcnt, bool defer_inode)
+                                size_t *wcnt, bool *gap)
 {
 	uint32_t unalg;
 	uint32_t iblk_idx;
@@ -2067,6 +2067,7 @@ static int ext4_fwrite_internal(ext4_file *file, const void *buf, size_t size,
 
 	struct ext4_inode_ref ref;
 	const uint8_t *u8_buf = buf;
+	bool defer_inode = gap != NULL;
 	int r, rr = EOK;
 
 	ext4_assert(file && file->mp);
@@ -2098,6 +2099,10 @@ static int ext4_fwrite_internal(ext4_file *file, const void *buf, size_t size,
 
 	/*Sync file size*/
 	file->fsize = ext4_inode_get_size(sb, ref.inode);
+	if (gap && file->fpos > file->fsize) {
+		*gap = true;
+		goto Finish;
+	}
 	block_size = ext4_sb_get_block_size(sb);
 
 	/* The volume lock protects the old EOF from concurrent changes. */
@@ -2249,13 +2254,14 @@ Finish:
 
 int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 {
-	return ext4_fwrite_internal(file, buf, size, wcnt, false);
+	return ext4_fwrite_internal(file, buf, size, wcnt, NULL);
 }
 
 int ext4_fwrite_defer_inode(ext4_file *file, const void *buf, size_t size,
-                           size_t *wcnt)
+                           size_t *wcnt, bool *gap)
 {
-	return ext4_fwrite_internal(file, buf, size, wcnt, true);
+	*gap = false;
+	return ext4_fwrite_internal(file, buf, size, wcnt, gap);
 }
 
 int ext4_fwrite_sparse(ext4_file *file, const void *buf, size_t size, size_t *wcnt)

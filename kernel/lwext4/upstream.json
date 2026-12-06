@@ -4,11 +4,11 @@
   "local_modifications": [
     {
       "path": "include/ext4.h",
-      "reason": "WHU full-precision timestamps and raw inode access through an open file identity; Add a WHU positional write entry with inode-table writeback; Declare extent preallocation; Declare sparse write, extension and extent-based file offset lookup; Add persistent FIFO inode creation"
+      "reason": "WHU full-precision timestamps and raw inode access through an open file identity; Add a WHU positional write entry with inode-table writeback; Declare extent preallocation; Declare sparse write, extension and extent-based file offset lookup; Add persistent FIFO inode creation; Reuse the writer's inode reference to report a forward gap"
     },
     {
       "path": "src/ext4.c",
-      "reason": "WHU full-precision timestamps and raw inode access through an open file identity; balance writeback depth after failed symlink data allocation or write; Use bounded inode writeback on successful writes from the opt-in entry; Allow ordinary extending writes to zero the final sector suffix; Preallocate regular-file extents and release reservations beyond EOF on truncate; Write sparse extents and clear the prior EOF tail before extending; Return complete attribute list lengths and release the volume after failed lookup; Use C11-compatible control flow for inode release; Add persistent FIFO inode creation; Initialize group ownership and inherited directory mode before linking new inodes"
+      "reason": "WHU full-precision timestamps and raw inode access through an open file identity; balance writeback depth after failed symlink data allocation or write; Use bounded inode writeback on successful writes from the opt-in entry; Allow ordinary extending writes to zero the final sector suffix; Preallocate regular-file extents and release reservations beyond EOF on truncate; Write sparse extents and clear the prior EOF tail before extending; Return complete attribute list lengths and release the volume after failed lookup; Use C11-compatible control flow for inode release; Add persistent FIFO inode creation; Initialize group ownership and inherited directory mode before linking new inodes; Reuse the writer's inode reference to report a forward gap"
     },
     {
       "path": "include/ext4_inode.h",
@@ -62,7 +62,7 @@
   "files": {
     "LICENSE": "969e219ae4d0e45a1fc0ca55ebc8f09eae67a2ccdddc1932e7a655dae4181a50",
     "README.md": "34968120e87f3aa0f2678a402c5106aab1885db67954ed3b3ba26bf35b040d3f",
-    "include/ext4.h": "14f63ee9404c558ac389c969fe7e0ab2717d08debfcf7a74e26538c2de2864e6",
+    "include/ext4.h": "6fd94950b0507d8b5af1453639c8aec205fc9320b600d603981a2f97d9e8c099",
     "include/ext4_balloc.h": "3503f0b9411df125ec800172d0d83aa9a88ac2443077d874cee288b43bca8076",
     "include/ext4_bcache.h": "add3fa89e7a4fc1682978a438eee3f6b01458b75ea56725b05a52dd2a6e0c2a5",
     "include/ext4_bitmap.h": "a8fdb10d0a13bd8351b3b2b43bf00c307d0834b809c0a6c9b9dc9745b4f181cd",
@@ -91,7 +91,7 @@
     "include/misc/queue.h": "cc8e16d9224059f90a21d099f583846e46ec8064768dfe0d6bf1816046bd6f89",
     "include/misc/tree.h": "624a1078f719dacbc82f0271a2b3d0b571a947e3b75f9ad0eac15dd262fd36d4",
     "src/CMakeLists.txt": "0193db18370fa5f98fe68c754a229ffd1b84540c94ac33cfda7419d443b55e44",
-    "src/ext4.c": "4e5ae73529e4158764898d07c555bfa878233bbadf87615ca3104e29aa4efa2a",
+    "src/ext4.c": "d1b49d08ad9c48423ef70a83951d7a28aeb3dcb2e85711ecf95f44c5d85eac57",
     "src/ext4_balloc.c": "d588d8222b3ef94203ad5654023a88fca12c94576ad08082195d27c02248d425",
     "src/ext4_bcache.c": "7a0e64cb5867a7be42d08503ccd92843bdabbe8c4b956d2e3b0196d0eecbbeed",
     "src/ext4_bitmap.c": "917c51fb9144a3a9af10922687ea47b771c362d00b19b150def0753e1d250c6a",

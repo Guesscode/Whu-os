@@ -365,9 +365,11 @@ int ext4_fread(ext4_file *file, void *buf, size_t size, size_t *rcnt);
  * @return  Standard error code.*/
 int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt);
 
-/* Write data now; the bounded cache may retain the successful inode update. */
+/* Write data now, retaining the inode update in the bounded cache when possible.
+ * If the position is beyond live EOF, report the gap and current fsize without
+ * writing. The caller can use its sparse-write or zero-fill path. */
 int ext4_fwrite_defer_inode(ext4_file *file, const void *buf, size_t size,
-                           size_t *wcnt);
+                           size_t *wcnt, bool *gap);
 
 /**@brief   File seek operation.
  *
