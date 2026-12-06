@@ -365,6 +365,12 @@
   ],
   "submission_extra": [
     {
+      "name": "mlock03",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "mlock03 mlock03 -i 20",
+      "source": "testcases/kernel/syscalls/mlock/mlock03.c"
+    },
+    {
       "name": "execve05",
       "runtest_file": "runtest/syscalls",
       "runtest_command": "execve05 execve05 -i 5 -n 32",
@@ -491,7 +497,13 @@
     "getrlimit03",
     "mprotect05",
     "select01", "sendfile04", "sendfile04_64", "shmat01", "accept03", "clone08", "sbrk01",
-    "tgkill01", "setgroups01", "setgroups02", "pipe13"
+    "tgkill01", "setgroups01", "setgroups02", "pipe13",
+    "rename01", "rename03", "utimensat01", "rename04", "rename05", "rename06", "rename07", "rename08", "rename10", "rename13", "fremovexattr01", "fremovexattr02", "fsetxattr01", "getxattr03", "setxattr01", "ioctl05", "fsync01", "statfs01", "mount01", "umount01", "umount02", "utime01", "utime04", "fgetxattr01", "statx12", "readahead01", "mlock01", "mlock04", "munlock01", "munlock02"
+,
+    "fstatfs01", "mlock203"
+  ],
+  "test_volume": [
+    "fstatfs01", "fgetxattr01", "fremovexattr01", "fremovexattr02", "fsetxattr01", "fsync01", "getxattr03", "ioctl05", "mount01", "rename01", "rename03", "rename04", "rename05", "rename06", "rename07", "rename08", "rename10", "rename13", "setxattr01", "statfs01", "statx12", "umount01", "umount02", "utime01", "utime04", "utimensat01"
   ],
   "deferred": [
     {
