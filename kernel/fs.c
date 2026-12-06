@@ -742,8 +742,9 @@ readi(struct inode *ip, int user_dst, uint64 dst, uint off, uint n)
 // Returns the number of bytes successfully written.
 // If the return value is less than the requested n,
 // there was an error of some kind.
-int
-writei(struct inode *ip, int user_src, uint64 src, uint off, uint n)
+static int
+writei_internal(struct inode *ip, int user_src, uint64 src, uint off, uint n,
+                int skip_unchanged)
 {
   uint tot, m;
   struct buf *bp;
@@ -762,16 +763,18 @@ writei(struct inode *ip, int user_src, uint64 src, uint off, uint n)
     if (addr == 0)
       break;
     bp = bread(ip->dev, addr);
+    char *dst = (char *)bp->data + off % BSIZE;
+    // bmap has already journaled the zeroing of newly allocated blocks.
+    int changed = !skip_unchanged || memcmp(dst, (const void *)src, m);
     // Each source fragment stays in one user page. copyin validates that page
     // before copying, so failure has changed neither buffer nor shared cache.
     // This relies on the current process having no CLONE_VM peer.
-    if (either_copyin(bp->data + off % BSIZE, user_src, src, m) < 0) {
+    if (changed && either_copyin(dst, user_src, src, m) < 0) {
       brelse(bp);
       break;
     }
-    linux_mmap_cached_write(ip, (const char *)bp->data + off % BSIZE,
-                           off, m, user_src ? 0 : src);
-    log_write(bp);
+    linux_mmap_cached_write(ip, dst, off, m, user_src ? 0 : src);
+    if (changed) log_write(bp);
     brelse(bp);
   }
 
@@ -787,6 +790,20 @@ writei(struct inode *ip, int user_src, uint64 src, uint off, uint n)
   }
 
   return tot;
+}
+
+int
+writei(struct inode *ip, int user_src, uint64 src, uint off, uint n)
+{
+  return writei_internal(ip, user_src, src, off, n, 0);
+}
+
+// src points into the pinned native shared page at off. Passing its identity
+// through to the cache prevents writeback from overwriting concurrent stores.
+int
+writei_mmap(struct inode *ip, const char *src, uint off, uint n)
+{
+  return writei_internal(ip, 0, (uint64)src, off, n, 1);
 }
 
 // Directories

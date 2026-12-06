@@ -104,6 +104,7 @@ struct inode*   nameiparent(char*, char*);
 int             readi(struct inode*, int, uint64, uint, uint);
 void            stati(struct inode*, struct stat*);
 int             writei(struct inode*, int, uint64, uint, uint);
+int             writei_mmap(struct inode*, const char*, uint, uint);
 int             inode_overwrite_prepare(struct inode*, uint, uint);
 void            inode_overwrite_commit(struct inode*, const void*, uint, uint);
 void            itrunc(struct inode*);

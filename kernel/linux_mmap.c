@@ -439,7 +439,7 @@ flush_range(struct linux_vma *v, uint64 start, uint64 end)
       uint n = off + j < ip->size ? ip->size - off - j : 0;
       if (n > PGSIZE - j) n = PGSIZE - j;
       if (n > chunk) n = chunk;
-      int rc = n ? writei(ip, 0, (uint64)s->data + j, off + j, n) : 0;
+      int rc = n ? writei_mmap(ip, s->data + j, off + j, n) : 0;
       iunlock(ip);
       end_op();
       if (rc != n) return -5;
