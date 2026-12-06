@@ -520,9 +520,15 @@
     "splice03", "splice04", "splice07", "stat03", "stat03_64", "statfs03", "statfs03_64", "statx01",
     "tee01", "tee02", "timer_delete01", "timer_delete02", "timer_getoverrun01", "timer_gettime01", "timer_settime01", "timer_settime02",
     "utime02", "utime03", "utime05", "utime06", "utimes01", "vmsplice01", "vmsplice02", "vmsplice03",
-    "vmsplice04"
+    "vmsplice04",
+    "bind01", "bind03", "copy_file_range02", "epoll_wait04", "fcntl35", "fcntl35_64", "getpriority01", "getpriority02",
+    "getsockopt02", "inotify01", "inotify02", "inotify03", "inotify04", "inotify05", "inotify_init1_01", "inotify_init1_02",
+    "llseek01", "madvise02", "memfd_create01", "memfd_create02", "mincore04", "mount04", "nice01", "nice02",
+    "nice03", "personality01", "personality02", "sched_setaffinity01", "sched_setscheduler04", "setpriority01", "setpriority02", "setrlimit04",
+    "shmctl04", "truncate03_64", "umount03", "wait402"
   ],
   "test_volume": [
+    "copy_file_range02", "inotify03", "mount04", "umount03",
     "access04", "chdir01", "chmod06", "chown04", "creat06", "fchmod06", "fchown04", "getxattr02", "rename12", "utime02", "utime03", "utime05", "utime06", "utimes01",
     "fstatfs01_64", "link08", "mkdir03", "mkdir09", "mkdirat02", "rmdir02", "statfs01_64",
     "fstatfs01", "fgetxattr01", "fremovexattr01", "fremovexattr02", "fsetxattr01", "fsync01", "getxattr03", "ioctl05", "mount01", "rename01", "rename03", "rename04", "rename05", "rename06", "rename07", "rename08", "rename10", "rename13", "setxattr01", "statfs01", "statx12", "umount01", "umount02", "utime01", "utime04", "utimensat01"
