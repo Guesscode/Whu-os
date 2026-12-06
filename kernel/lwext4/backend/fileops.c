@@ -91,6 +91,10 @@ whu_lwext4_open(struct whu_lwext4_volume *volume, const char *path,
   if (path_len >= WHU_LWEXT4_PATH_LIMIT) return -36;
   error = enter_volume(volume);
   if (error) return error;
+  if ((flags & (3 | O_CREAT | O_TRUNC)) && volume->blockdev.device.fs->read_only) {
+    leave_volume(volume);
+    return -30;
+  }
   open_file = ext4_user_malloc(sizeof(*open_file));
   if (!open_file) {
     leave_volume(volume);

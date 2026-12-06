@@ -146,6 +146,13 @@ uint ext4_rw_file_block_size(const struct file *f)
 {
   return f->rw_mount->volume.block_size;
 }
+int ext4_rw_file_readonly(const struct file *f)
+{
+  lock(0);
+  int readonly = f->rw_mount->volume.blockdev.device.fs->read_only;
+  unlock(0);
+  return readonly;
+}
 int ext4_rw_is_root_inode(uint64 inode)
 {
   return inode == EXT4_ROOT_INO;
@@ -252,6 +259,7 @@ ext4_rw_set_times(struct file *metadata, const struct ext4_rw_stat *times, uint 
 
 int ext4_rw_open_path(const char *path,int flags,uint permissions,struct file *f)
 {
+  const int create = 0x40, truncate = 0x200;
   char internal[MAXPATH+5];struct whu_lwext4_stat s;
   lock(0);
   struct ext4_rw_mount *owner = find_mount_locked(path);
@@ -288,6 +296,11 @@ int ext4_rw_open_path(const char *path,int flags,uint permissions,struct file *f
   int fifo=!missing && (s.mode&0170000)==0010000;
   if(directory && ((flags&3)||(flags&0x40))){rc=-21;goto done;}
   if(!missing && !directory && !fifo && (s.mode&0170000)!=0100000){rc=-95;goto done;}
+  if (!directory && !fifo && owner->volume.blockdev.device.fs->read_only) {
+    if (missing || (flags & (3 | truncate))) { rc = -30; goto done; }
+    // Linux can open an existing inode read-only with O_CREAT.
+    flags &= ~create;
+  }
   struct ext4_rw_handle *h=(void *)kalloc();
   if(!h){rc=-12;goto done;}
   memset(h,0,sizeof(*h));h->refs=1;
@@ -1026,6 +1039,22 @@ done:
   return rc;
 }
 
+int
+ext4_rw_remount_readonly(const char *path)
+{
+  lock(0);
+  struct ext4_rw_mount *owner = find_mount_locked(path);
+  int rc = -22;
+  if (owner && owner->active && !strncmp(path, owner->path, MAXPATH)) {
+    rc = 0;
+    if (__atomic_load_n(&owner->shared_pages, __ATOMIC_ACQUIRE))
+      rc = sync_shared(owner, 0, 0, ~0UL, 1);
+    if (!rc) rc = whu_lwext4_volume_remount_readonly(&owner->volume);
+  }
+  unlock(0);
+  return rc;
+}
+
 int ext4_rw_umount(const char *path)
 {
   lock(0);
@@ -1052,7 +1081,8 @@ int ext4_rw_mount_text(char *out,uint capacity)
   for (uint mount = 0; mount < NELEM(mounts); mount++) {
     struct ext4_rw_mount *owner = &mounts[mount];
     if (!owner->active) continue;
-    const char *parts[]={owner->source," ",owner->path,owner->ext2?" ext2 rw 0 0\n":" ext4 rw 0 0\n"};
+    const char *parts[]={owner->source," ",owner->path,owner->ext2?" ext2 ":" ext4 ",
+                         owner->volume.blockdev.device.fs->read_only?"ro 0 0\n":"rw 0 0\n"};
     for(uint i=0;i<NELEM(parts);i++)for(const uchar *p=(void *)parts[i];*p;p++) {
       int escape=(i==0||i==2)&&(*p==' '||*p=='\t'||*p=='\n'||*p=='\\');
       if(capacity-n<=(uint)(escape?4:1)){unlock(0);return -75;}

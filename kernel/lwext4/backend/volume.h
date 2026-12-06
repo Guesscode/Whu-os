@@ -33,6 +33,7 @@ struct whu_lwext4_volume {
   uint32_t block_size;
   uint32_t open_handles;
   uint32_t live_objects;
+  bool readonly_super_pending;
   uint64_t generation;
   char device_name[CONFIG_EXT4_MAX_BLOCKDEV_NAME + 1];
   char mount_path[CONFIG_EXT4_MAX_MP_NAME + 1];
@@ -52,6 +53,9 @@ int whu_lwext4_volume_mount_disk(struct whu_lwext4_volume *volume, uint minor,
                                  const char *device_name,
                                  const char *mount_path);
 int whu_lwext4_volume_sync(struct whu_lwext4_volume *volume);
+/* Keep the existing mount and readable inode references. Returns EBUSY
+ * while any open writer, writable mapping or live orphan remains. */
+int whu_lwext4_volume_remount_readonly(struct whu_lwext4_volume *volume);
 int whu_lwext4_volume_unmount(struct whu_lwext4_volume *volume);
 
 #endif

@@ -2,6 +2,7 @@
 #include "alloc.h"
 #include "errno.h"
 #include <ext4_errno.h>
+#include <ext4_fs.h>
 #include <string.h>
 
 struct whu_lwext4_object {
@@ -50,6 +51,15 @@ static unsigned object_slot(const struct whu_lwext4_object *object)
   for (unsigned i = 0; i < WHU_LWEXT4_OBJECT_LIMIT; i++)
     if (object_table[i] == object) return i;
   return WHU_LWEXT4_OBJECT_LIMIT;
+}
+
+static bool object_has_writer(const struct whu_lwext4_object *object)
+{
+  if (object->writable_handles) return true;
+  for (unsigned i = 0; i < WHU_LWEXT4_MAPPING_LIMIT; i++)
+    if (object->mappings[i].references && object->mappings[i].shared_writable)
+      return true;
+  return false;
 }
 
 static int remove_orphan_path(const char *path)
@@ -249,6 +259,10 @@ whu_lwext4_object_open_attach_mode(struct whu_lwext4_object *object,
   volume = object->volume;
   error = lock_volume(volume);
   if (error) return error;
+  if (writable && volume->blockdev.device.fs->read_only) {
+    unlock_volume(volume);
+    return -30;
+  }
   if (object_slot(object) == WHU_LWEXT4_OBJECT_LIMIT ||
       object->open_handles == UINT32_MAX) {
     unlock_volume(volume);
@@ -305,16 +319,7 @@ whu_lwext4_object_exec_pin(struct whu_lwext4_object *object)
   error = lock_volume(volume);
   if (error) return error;
   if (object_slot(object) == WHU_LWEXT4_OBJECT_LIMIT) error = -22;
-  else if (object->writable_handles) error = -26;
-  else {
-    error = 0;
-    for (unsigned i = 0; i < WHU_LWEXT4_MAPPING_LIMIT; i++)
-      if (object->mappings[i].references &&
-          object->mappings[i].shared_writable) {
-        error = -26;
-        break;
-      }
-  }
+  else if (object_has_writer(object)) error = -26;
   if (!error && (object->references == UINT32_MAX ||
                  object->exec_refs == UINT32_MAX))
     error = -24;
@@ -358,6 +363,10 @@ whu_lwext4_object_mapping_pin(struct whu_lwext4_object *object,
   volume = object->volume;
   error = lock_volume(volume);
   if (error) return error;
+  if (shared_writable && volume->blockdev.device.fs->read_only) {
+    unlock_volume(volume);
+    return -30;
+  }
   for (unsigned i = 0; i < WHU_LWEXT4_MAPPING_LIMIT; i++) {
     if (!object->mappings[i].references) {
       if (free_slot == WHU_LWEXT4_MAPPING_LIMIT) free_slot = i;
@@ -690,6 +699,24 @@ whu_lwext4_object_reap(struct whu_lwext4_volume *volume)
     if (!reaped) return 0;
     ext4_user_free(reaped);
   }
+}
+
+int
+whu_lwext4_object_prepare_readonly(struct whu_lwext4_volume *volume)
+{
+  int rc = lock_volume(volume);
+  if (rc) return rc;
+  rc = whu_lwext4_object_reap(volume);
+  for (unsigned i = 0; !rc && i < WHU_LWEXT4_OBJECT_LIMIT; i++) {
+    struct whu_lwext4_object *object = object_table[i];
+    if (!object || object->volume != volume) continue;
+    if (object_has_writer(object) || object->orphan_path[0]) {
+      rc = -16;
+      break;
+    }
+  }
+  unlock_volume(volume);
+  return rc;
 }
 
 int

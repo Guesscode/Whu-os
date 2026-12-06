@@ -9,6 +9,7 @@
 #include "proc.h"
 #include "defs.h"
 #include "disk.h"
+#include "fcntl.h"
 #include "linux_mmap.h"
 #include "linux_mount.h"
 #include "linux_poll.h"
@@ -131,11 +132,18 @@ static int fat_time(void *unused,uint64 *now) { (void)unused;return boot_realtim
 
 static long mount_impl(void) {
   char source[MAXPATH],input[MAXPATH],path[MAXPATH],type[16];uint64 flags,data;
+  const uint64 remount = 32UL, readonly = 1UL;
+  argaddr(3,&flags);argaddr(4,&data);
+  if (flags & remount) {
+    if (flags != (remount | readonly) || data) return -95;
+    int error = linux_argpath(1, input);
+    if (!error) error = linux_resolve_at_flags(LINUX_AT_FDCWD, input, path, 1);
+    return error ? error : ext4_rw_remount_readonly(path);
+  }
   int rc = linux_argpath(0, source);
   if (!rc) rc = linux_argpath(1, input);
   if (rc) return rc;
   if (argstr(2, type, sizeof(type)) < 0) return -14;
-  argaddr(3,&flags);argaddr(4,&data);
   if(flags&~1UL)return -22;
   if(data)return -95;
   int ext2 = !strncmp(type,"ext2",5);

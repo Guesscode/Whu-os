@@ -115,24 +115,30 @@ path_mount(const char *path)
 }
 
 static int
-resolve_from(const char *cwd, const char *input, char *out, int follow_final,
-             uint resolve)
+resolve_path(const char *cwd, const char *input, char *out, int follow_final,
+             uint resolve, char **pathname_page)
 {
   if (!input || !*input) return -2;
-  if (strlen(input) >= MAXPATH || strlen(cwd) >= MAXPATH) return -36;
+  uint length = strlen(input);
+  if (length >= PGSIZE || strlen(cwd) >= MAXPATH) return -36;
   // Filesystem lookups can sleep. There is no cache-only path walker.
   if (resolve & LINUX_RESOLVE_CACHED) return -11;
   int beneath = resolve & LINUX_RESOLVE_BENEATH;
   int in_root = resolve & LINUX_RESOLVE_IN_ROOT;
   int no_xdev = resolve & LINUX_RESOLVE_NO_XDEV;
   int no_symlinks = resolve & LINUX_RESOLVE_NO_SYMLINKS;
-  char pending[MAXPATH], target[MAXPATH], expanded[MAXPATH];
-  safestrcpy(pending, input, sizeof(pending));
+  char pending[MAXPATH], target[MAXPATH];
+  char *path = pending;
+  if (length >= sizeof(pending)) {
+    *pathname_page = kalloc();
+    if (!*pathname_page) return -12;
+    path = *pathname_page;
+  }
+  memmove(path, input, length + 1);
   safestrcpy(out, *input == '/' && !in_root ? "/" : cwd, MAXPATH);
   int n = strlen(out), links = 0, force_directory = 0;
   int scope_end = beneath || in_root ? n : 1;
   int start_mount = no_xdev ? path_mount(out) : 0;
-  char *path = pending;
   while (*path) {
     while (*path == '/') path++;
     if (!*path) break;
@@ -191,11 +197,20 @@ resolve_from(const char *cwd, const char *input, char *out, int follow_final,
     if (type == T_SYMLINK && follow) {
       if (no_symlinks) return -40;
       if (++links > 40) return -40;
-      int length = strlen(target), tail = strlen(rest);
-      if (length + !!tail + tail >= MAXPATH) return -36;
-      memmove(expanded, target, length);
-      if (tail) expanded[length++] = '/';
-      memmove(expanded + length, rest, tail + 1);
+      uint target_length = strlen(target), tail = strlen(rest);
+      uint prefix = target_length + !!tail;
+      if (prefix + tail >= PGSIZE) return -36;
+      char *expanded = pending;
+      if (prefix + tail >= sizeof(pending)) {
+        if (!*pathname_page) *pathname_page = kalloc();
+        if (!*pathname_page) return -12;
+        expanded = *pathname_page;
+      }
+      // The remainder can already point into this buffer. Move it before
+      // writing the target; otherwise expansion could overwrite its source.
+      memmove(expanded + prefix, rest, tail + 1);
+      memmove(expanded, target, target_length);
+      if (tail) expanded[target_length] = '/';
       if (target[0] == '/') {
         if (beneath) return -18;
         n = scope_end;
@@ -206,14 +221,25 @@ resolve_from(const char *cwd, const char *input, char *out, int follow_final,
         out[n] = 0;
       }
       if (!more && slash) force_directory = 1;
-      safestrcpy(pending, expanded, sizeof(pending));
-      path = pending;
+      path = expanded;
       continue;
     }
     if ((more || slash || force_directory) && type != T_DIR) return -20;
   }
   out[n] = 0;
   return 0;
+}
+
+static int
+resolve_from(const char *cwd, const char *input, char *out, int follow_final,
+             uint resolve)
+{
+  // Keep the backend's fixed-size canonical path. The raw operand and
+  // unconsumed symlink suffixes can use a full page independently of it.
+  char *pathname_page = 0;
+  int rc = resolve_path(cwd, input, out, follow_final, resolve, &pathname_page);
+  if (pathname_page) kfree(pathname_page);
+  return rc;
 }
 
 int

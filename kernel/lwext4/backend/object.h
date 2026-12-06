@@ -72,6 +72,7 @@ int whu_lwext4_object_clear_orphan(struct whu_lwext4_object *object);
 int whu_lwext4_object_get_orphan(struct whu_lwext4_object *object,
                                  char *buffer, unsigned capacity);
 int whu_lwext4_object_reap(struct whu_lwext4_volume *volume);
+int whu_lwext4_object_prepare_readonly(struct whu_lwext4_volume *volume);
 int whu_lwext4_path_is_internal(const char *path);
 uint32_t whu_lwext4_object_inode(const struct whu_lwext4_object *object);
 uint64_t whu_lwext4_object_generation(

@@ -45,6 +45,16 @@ static void leave(struct whu_lwext4_volume *volume)
   volume->sleep_locks->unlock(volume->lock_context);
 }
 
+static int enter_writable(struct whu_lwext4_volume *volume)
+{
+  int error = enter(volume);
+  if (!error && volume->blockdev.device.fs->read_only) {
+    leave(volume);
+    return -30;
+  }
+  return error;
+}
+
 int
 whu_lwext4_path_validate(const struct whu_lwext4_volume *volume,
                          const char *path)
@@ -130,7 +140,7 @@ whu_lwext4_unlink(struct whu_lwext4_volume *volume, const char *path)
   int error, result;
   error = whu_lwext4_path_validate(volume, path);
   if (error) return error;
-  error = enter(volume);
+  error = enter_writable(volume);
   if (error) return error;
   error = ext4_get_sblock(volume->mount_path, &superblock);
   if (!error) error = ext4_raw_inode_fill(path, &inode, &raw_inode);
@@ -185,7 +195,7 @@ create_node(struct whu_lwext4_volume *volume, const char *path, uint32_t mode,
   if (mode & ~07777U) return -22;
   error = whu_lwext4_path_validate(volume, path);
   if (error) return error;
-  error = enter(volume);
+  error = enter_writable(volume);
   if (error) return error;
   error = ext4_raw_inode_fill(path, &inode, &raw_inode);
   if (error == EOK) {
@@ -258,7 +268,7 @@ whu_lwext4_mkdir(struct whu_lwext4_volume *volume, const char *path)
   int error;
   error = whu_lwext4_path_validate(volume, path);
   if (error) return error;
-  error = enter(volume);
+  error = enter_writable(volume);
   if (error) return error;
   error = whu_lwext4_to_linux_errno(ext4_dir_mk(path));
   leave(volume);
@@ -275,7 +285,7 @@ whu_lwext4_rmdir(struct whu_lwext4_volume *volume, const char *path)
   int nonempty = 0, error, close_error;
   error = whu_lwext4_path_validate(volume, path);
   if (error) return error;
-  error = enter(volume);
+  error = enter_writable(volume);
   if (error) return error;
   error = ext4_dir_open(&directory, path);
   if (error != EOK) {
@@ -430,7 +440,7 @@ whu_lwext4_rename2(struct whu_lwext4_volume *volume, const char *old_path,
   if (error) return error;
   error = whu_lwext4_path_validate(volume, new_path);
   if (error) return error;
-  error = enter(volume);
+  error = enter_writable(volume);
   if (error) return error;
   error = path_entry(old_path, &source_inode, &source_type);
   if (error) goto out;
@@ -556,7 +566,7 @@ whu_lwext4_link(struct whu_lwext4_volume *volume, const char *old_path,
   if (error) return error;
   error = whu_lwext4_path_validate(volume, new_path);
   if (error) return error;
-  error = enter(volume);
+  error = enter_writable(volume);
   if (error) return error;
   error = whu_lwext4_to_linux_errno(ext4_flink(old_path, new_path));
   leave(volume);
@@ -572,7 +582,7 @@ whu_lwext4_symlink(struct whu_lwext4_volume *volume, const char *target,
   if (!target || !target[0]) return -22;
   error = whu_lwext4_path_validate(volume, path);
   if (error) return error;
-  error = enter(volume);
+  error = enter_writable(volume);
   if (error) return error;
   /* lwext4's create call replaces the contents of an existing symlink. */
   error = ext4_raw_inode_fill(path, 0, &raw_inode);
@@ -711,7 +721,7 @@ whu_lwext4_change_user_xattr(struct whu_lwext4_volume *volume, uint32_t number,
   int error = ext4_inode_encode_time_extra(sec, now_ns % 1000000000U, &extra);
   if (error) return whu_lwext4_to_linux_errno(error);
 
-  error = enter(volume);
+  error = enter_writable(volume);
   if (error) return error;
   struct ext4_fs *fs = volume->blockdev.device.fs;
   struct ext4_inode_ref inode;
@@ -1124,7 +1134,7 @@ whu_lwext4_chmod(struct whu_lwext4_volume *volume, const char *path,
   if (mode & ~07777U) return -22;
   error = whu_lwext4_path_validate(volume, path);
   if (error) return error;
-  error = enter(volume);
+  error = enter_writable(volume);
   if (error) return error;
   error = whu_lwext4_to_linux_errno(ext4_mode_set(path, mode));
   leave(volume);
@@ -1138,7 +1148,7 @@ whu_lwext4_chown(struct whu_lwext4_volume *volume, const char *path,
   int error;
   error = whu_lwext4_path_validate(volume, path);
   if (error) return error;
-  error = enter(volume);
+  error = enter_writable(volume);
   if (error) return error;
   error = whu_lwext4_to_linux_errno(ext4_owner_set(path, uid, gid));
   leave(volume);

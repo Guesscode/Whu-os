@@ -3,6 +3,9 @@
 #include "errno.h"
 #include "object.h"
 #include <ext4_errno.h>
+#include <ext4_fs.h>
+#include <ext4_misc.h>
+#include <ext4_super.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -165,6 +168,7 @@ volume_mount_locked(struct whu_lwext4_volume *volume,
   volume->lock_context = registry.context;
   volume->open_handles = 0;
   volume->live_objects = 0;
+  volume->readonly_super_pending = false;
   if (++registry.next_generation == 0) ++registry.next_generation;
   volume->generation = registry.next_generation;
   strcpy(volume->device_name, device_name);
@@ -253,10 +257,43 @@ whu_lwext4_volume_sync(struct whu_lwext4_volume *volume)
     int write_error = whu_lwext4_blockdev_check_write_error(&volume->blockdev);
     if (!error && write_error) error = write_error;
   }
+  if (!error && volume->readonly_super_pending) {
+    struct ext4_fs *fs = volume->blockdev.device.fs;
+    error = ext4_sb_write(fs->bdev, &fs->sb);
+  }
   if (!error)
     error = whu_lwext4_blockdev_flush(&volume->blockdev);
+  if (!error)
+    volume->readonly_super_pending = false;
   mount_unlock();
   return whu_lwext4_to_linux_errno(error);
+}
+
+int
+whu_lwext4_volume_remount_readonly(struct whu_lwext4_volume *volume)
+{
+  if (!registry.locks || !volume) return -22;
+  mount_lock();
+  int rc = -22;
+  if (volume->state != WHU_LWEXT4_VOLUME_MOUNTED) goto out;
+  struct ext4_fs *fs = volume->blockdev.device.fs;
+  if (fs->read_only) {
+    rc = volume->readonly_super_pending ? whu_lwext4_volume_sync(volume) : 0;
+    goto out;
+  }
+  rc = whu_lwext4_object_prepare_readonly(volume);
+  if (!rc) rc = whu_lwext4_volume_sync(volume);
+  if (rc) goto out;
+
+  // A failed superblock write or flush may have reached the disk. Once the
+  // clean state is staged, keep the write barrier in force until it is durable.
+  fs->read_only = true;
+  ext4_set16(&fs->sb, state, EXT4_SUPERBLOCK_STATE_VALID_FS);
+  volume->readonly_super_pending = true;
+  rc = whu_lwext4_volume_sync(volume);
+out:
+  mount_unlock();
+  return rc;
 }
 
 int

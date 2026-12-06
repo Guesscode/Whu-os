@@ -826,6 +826,48 @@ linux_argpath(int index, char *path)
   return copy_user_string(address, path, MAXPATH, -36);
 }
 
+// Long operands need at most one page. Backend paths are normalized into
+// the existing MAXPATH buffers separately.
+enum { LINUX_PATH_INPUT_MAX = 4096 };
+_Static_assert(MAXPATH < LINUX_PATH_INPUT_MAX && LINUX_PATH_INPUT_MAX <= PGSIZE,
+               "Linux pathname input fits one page");
+
+struct linux_path_input {
+  char small[MAXPATH];
+  char *name;
+};
+
+// Copy before the namespace lock so lazy file-backed pages can fault in.
+static int
+linux_copy_path(int index, struct linux_path_input *path, int allow_empty)
+{
+  uint64 address;
+  argaddr(index, &address);
+  path->name = path->small;
+  int rc = copy_user_string(address, path->small, sizeof(path->small), -36);
+  if (rc != -36)
+    return rc == 0 && !path->small[0] && !allow_empty ? -2 : rc;
+
+  if (address > ~(uint64)0 - sizeof(path->small)) return -14;
+  char *large = kalloc();
+  if (!large) return -12;
+  memmove(large, path->small, sizeof(path->small));
+  rc = copy_user_string(address + sizeof(path->small), large + sizeof(path->small),
+                        LINUX_PATH_INPUT_MAX - sizeof(path->small), -36);
+  if (rc) {
+    kfree(large);
+    return rc;
+  }
+  path->name = large;
+  return 0;
+}
+
+static void
+linux_free_path(struct linux_path_input *path)
+{
+  if (path->name != path->small) kfree(path->name);
+}
+
 static int
 linux_metadata_error(int error)
 {
@@ -1142,6 +1184,10 @@ linux_faccessat(int flags)
   rc = linux_file_stat(&metadata, &st, 0);
   int readonly = metadata.type == FD_EXT4 ||
                  (metadata.type == FD_PROC && !linux_proc_writable(metadata.special_kind));
+  if (!rc && metadata.type == FD_EXT4_RW &&
+      ((st.mode & 0170000) == 0100000 || (st.mode & 0170000) == 0040000 ||
+       (st.mode & 0170000) == 0120000))
+    readonly = ext4_rw_file_readonly(&metadata);
   if(metadata.type==FD_FAT){linux_mount_lock(metadata.mount);readonly=!linux_mount_volume(metadata.mount)->io.write;linux_mount_unlock(metadata.mount);}
   linux_metadata_put(&metadata);
   if (rc) return rc;
@@ -1558,15 +1604,12 @@ linux_final_dot(const char *path)
 }
 
 static uint64
-linux_unlinkat_impl(void)
+linux_unlinkat_impl(const char *input, int flags)
 {
-  char input[MAXPATH], path[MAXPATH];
-  int dirfd, flags;
-  argint(0, &dirfd); argint(2, &flags);
-  if (flags & ~0x200) return -22;
-  int rc = linux_argpath(1, input);
-  if (rc) return rc;
-  rc = linux_resolve_at_flags(dirfd, input, path, -1);
+  char path[MAXPATH];
+  int dirfd;
+  argint(0, &dirfd);
+  int rc = linux_resolve_at_flags(dirfd, input, path, -1);
   if (rc) return rc;
   int dot = linux_final_dot(input);
   if (dot) return !(flags & 0x200) ? -21 : dot == 1 ? -22 : -39;
@@ -1843,16 +1886,14 @@ linux_chdir_impl(void)
 }
 
 static uint64
-linux_mkdirat_impl(void)
+linux_mkdirat_impl(const char *input)
 {
-  char input[MAXPATH], path[MAXPATH];
+  char path[MAXPATH];
   int dirfd, mode, error;
   struct ext4_ro_volume volume;
   struct ext4_ro_inode inode;
   argint(0, &dirfd); argint(2, &mode);
-  int rc = linux_argpath(1, input);
-  if (rc) return rc;
-  rc = linux_resolve_at_flags(dirfd, input, path, 0);
+  int rc = linux_resolve_at_flags(dirfd, input, path, 0);
   if (rc) return rc;
   mode = linux_creation_mode(mode & 01777);
   int rw=ext4_rw_mkdir(path,mode);if(rw!=1)return rw;
@@ -2458,9 +2499,17 @@ uint64 sys_linux_chdir(void) {
   prepare_path(0);
   linux_namespace_lock(); uint64 rc = linux_chdir_impl(); linux_namespace_unlock(); return rc;
 }
-uint64 sys_linux_mkdirat(void) {
-  prepare_path(1);
-  linux_namespace_lock(); uint64 rc = linux_mkdirat_impl(); linux_namespace_unlock(); return rc;
+uint64
+sys_linux_mkdirat(void)
+{
+  struct linux_path_input input;
+  int rc = linux_copy_path(1, &input, 0);
+  if (rc) return rc;
+  linux_namespace_lock();
+  rc = linux_mkdirat_impl(input.name);
+  linux_namespace_unlock();
+  linux_free_path(&input);
+  return rc;
 }
 uint64
 sys_linux_mknodat(void)
@@ -2826,19 +2875,13 @@ linux_renameat_impl(int with_flags)
 }
 
 static int
-linux_linkat_impl(void)
+linux_linkat_impl(const char *oldinput, const char *newinput, int new_error, int flags)
 {
-  int oldfd, newfd, flags;
-  char oldinput[MAXPATH], newinput[MAXPATH], old[MAXPATH], new[MAXPATH];
-  argint(0, &oldfd); argint(2, &newfd); argint(4, &flags);
-  if (flags & ~(LINUX_AT_SYMLINK_FOLLOW | LINUX_AT_EMPTY_PATH)) return -22;
-  int rc = linux_argpath(1, oldinput);
-  if (!rc) rc = linux_argpath(3, newinput);
-  if (rc) return rc;
+  int oldfd, newfd;
+  char old[MAXPATH], new[MAXPATH];
+  argint(0, &oldfd); argint(2, &newfd);
   if (!oldinput[0] && (flags & LINUX_AT_EMPTY_PATH)) return -95;
-  rc = linux_resolve_at_flags(oldfd, oldinput, old,
-                                  !!(flags & LINUX_AT_SYMLINK_FOLLOW));
-  if (!rc) rc = linux_resolve_at_flags(newfd, newinput, new, -1);
+  int rc = linux_resolve_at_flags(oldfd, oldinput, old, !!(flags & LINUX_AT_SYMLINK_FOLLOW));
   if (rc) return rc;
 
   struct file metadata;
@@ -2847,6 +2890,10 @@ linux_linkat_impl(void)
   int type = metadata.type;
   linux_metadata_put(&metadata);
 
+  // Linux looks up the old operand before consuming errors from the new one.
+  if (new_error) return new_error;
+  rc = linux_resolve_at_flags(newfd, newinput, new, -1);
+  if (rc) return rc;
   rc = linux_metadata_at(LINUX_AT_FDCWD, new, LINUX_AT_SYMLINK_NOFOLLOW, &metadata);
   if (!rc) { linux_metadata_put(&metadata); return -17; }
   if (rc != -2) return rc;
@@ -2868,11 +2915,18 @@ linux_linkat_impl(void)
 uint64
 sys_linux_linkat(void)
 {
-  prepare_path(1);
-  prepare_path(3);
+  int flags;
+  argint(4, &flags);
+  if (flags & ~(LINUX_AT_SYMLINK_FOLLOW | LINUX_AT_EMPTY_PATH)) return -22;
+  struct linux_path_input old, new;
+  int rc = linux_copy_path(1, &old, flags & LINUX_AT_EMPTY_PATH);
+  if (rc) return rc;
+  int new_error = linux_copy_path(3, &new, 0);
   linux_namespace_lock();
-  int rc = linux_linkat_impl();
+  rc = linux_linkat_impl(old.name, new.name, new_error, flags);
   linux_namespace_unlock();
+  linux_free_path(&new);
+  linux_free_path(&old);
   return rc;
 }
 
@@ -3333,9 +3387,20 @@ uint64 sys_chdir(void) {
   linux_namespace_lock(); uint64 rc = native_chdir_impl(); linux_namespace_unlock(); return rc;
 }
 
-uint64 sys_linux_unlinkat(void) {
-  prepare_path(1);
-  linux_namespace_lock(); uint64 rc = linux_unlinkat_impl(); linux_namespace_unlock(); return rc;
+uint64
+sys_linux_unlinkat(void)
+{
+  int flags;
+  argint(2, &flags);
+  if (flags & ~0x200) return -22;
+  struct linux_path_input input;
+  int rc = linux_copy_path(1, &input, 0);
+  if (rc) return rc;
+  linux_namespace_lock();
+  rc = linux_unlinkat_impl(input.name, flags);
+  linux_namespace_unlock();
+  linux_free_path(&input);
+  return rc;
 }
 
 uint64 sys_linux_ioctl(void)
@@ -3385,6 +3450,7 @@ static int linux_file_statfs(struct file *f,struct linux_statfs *out)
     struct ext4_rw_space space;int rc=ext4_rw_space(f,&space);if(rc)return rc;
     out->type=0xef53;out->bsize=out->frsize=space.block_size;out->blocks=space.blocks;
     out->bfree=out->bavail=space.free;out->files=space.files;out->ffree=space.ffree;
+    if (ext4_rw_file_readonly(f)) out->flags |= 1;
     out->namelen=254;out->fsid[0]=ext4_rw_file_dev(f);return 0;
   }
   if(f->type==FD_FAT) {
