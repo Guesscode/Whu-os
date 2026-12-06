@@ -489,7 +489,8 @@
     "shmget02", "shmget03",
     "getgid01", "setgid01", "setgid03", "setegid01", "setregid01", "setregid04", "setresgid02", "fchmod02", "chmod07",
     "getrlimit03",
-    "mprotect05"
+    "mprotect05",
+    "select01", "sendfile04", "sendfile04_64", "shmat01", "accept03", "clone08", "sbrk01"
   ],
   "deferred": [
     {
