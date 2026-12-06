@@ -76,6 +76,7 @@ int             filepread(struct file*, uint64, int, uint64);
 int             filepwrite(struct file*, uint64, int, uint64);
 long            filesendfile(struct file*, struct file*, long*, uint64);
 int             filefadvise(struct file*, long, long, int);
+int             filereadahead(struct file*, long, uint64);
 int             filetruncate(struct file*, uint64);
 int             filesync(struct file*);
 int             filesyncrange(struct file*, uint64, uint64, int);

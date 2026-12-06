@@ -372,6 +372,21 @@ sys_linux_sendfile(void)
 }
 
 uint64
+sys_linux_readahead(void)
+{
+  int fd;
+  uint64 offset, count;
+  argint(0, &fd);
+  argaddr(1, &offset);
+  argaddr(2, &count);
+  struct file *f = proc_fdget(myproc(), fd);
+  if (!f) return -9;
+  int result = filereadahead(f, (long)offset, count);
+  fileclose(f);
+  return result;
+}
+
+uint64
 sys_linux_fadvise64(void)
 {
   int fd, advice;

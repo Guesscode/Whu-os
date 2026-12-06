@@ -168,6 +168,7 @@
 #define LINUX_SYS_shmctl 195
 #define LINUX_SYS_shmat 196
 #define LINUX_SYS_shmdt 197
+#define LINUX_SYS_readahead   213
 #define LINUX_SYS_brk         214
 #define LINUX_SYS_munmap      215
 #define LINUX_SYS_clone       220

@@ -204,6 +204,7 @@ extern uint64 sys_linux_getcpu(void);
 extern uint64 sys_linux_pread64(void);
 extern uint64 sys_linux_pwrite64(void);
 extern uint64 sys_linux_sendfile(void);
+extern uint64 sys_linux_readahead(void);
 extern uint64 sys_linux_fadvise64(void);
 extern uint64 sys_linux_preadv(void);
 extern uint64 sys_linux_pwritev(void);
@@ -427,6 +428,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_pread64] = sys_linux_pread64,
   [LINUX_SYS_pwrite64] = sys_linux_pwrite64,
   [LINUX_SYS_sendfile] = sys_linux_sendfile,
+  [LINUX_SYS_readahead] = sys_linux_readahead,
   [LINUX_SYS_fadvise64] = sys_linux_fadvise64,
   [LINUX_SYS_preadv] = sys_linux_preadv,
   [LINUX_SYS_pwritev] = sys_linux_pwritev,

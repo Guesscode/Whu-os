@@ -716,6 +716,17 @@ filefadvise(struct file *f, long offset, long length, int advice)
   return 0;
 }
 
+int
+filereadahead(struct file *f, long offset, uint64 count)
+{
+  if (!f->readable || (filegetflags(f) & LINUX_O_PATH)) return -9;
+  // Only these backends retain data fetched by the existing bounded hint.
+  if ((f->type != FD_INODE && f->type != FD_EXT4) || !file_regular(f))
+    return -22;
+  if (count > 0x7fffffffffffffffUL) return -22;
+  return filefadvise(f, offset, (long)count, LINUX_FADV_WILLNEED);
+}
+
 long
 filesendfile(struct file *out, struct file *in, long *position, uint64 count)
 {
