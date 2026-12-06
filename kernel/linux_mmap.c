@@ -383,14 +383,20 @@ flush_range(struct linux_vma *v, uint64 start, uint64 end)
   struct inode *ip = v->file->ip;
   for (uint64 va = start; va < end; va += PGSIZE) {
     uint off = v->offset + va - v->start;
-    for (uint j = 0; j < PGSIZE; j += BSIZE) {
+    // The mapping is block aligned. Reserve one inode block, a data and
+    // bitmap block per write, and two more if bmap may allocate an indirect
+    // block. A direct page fits in one transaction on the native profiles.
+    uint metadata = (uint64)off + PGSIZE <= NDIRECT * BSIZE ? 1 : 3;
+    uint chunk = ((MAXOPBLOCKS - metadata) / 2) * BSIZE;
+    for (uint j = 0; j < PGSIZE; j += chunk) {
       // Never wait for a transaction while holding an inode/cache lock.
       begin_op();
       ilock(ip);
       struct shared_page *s = cached(ip, off);
       if (!s || !s->data) panic("mmap flush missing page");
       uint n = off + j < ip->size ? ip->size - off - j : 0;
-      if (n > BSIZE) n = BSIZE;
+      if (n > PGSIZE - j) n = PGSIZE - j;
+      if (n > chunk) n = chunk;
       int rc = n ? writei(ip, 0, (uint64)s->data + j, off + j, n) : 0;
       iunlock(ip);
       end_op();
