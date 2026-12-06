@@ -379,14 +379,12 @@ whu_lwext4_stat_open(struct whu_lwext4_open *open_file,
   memset(stat, 0, sizeof(*stat));
   error = enter_volume(open_file->volume);
   if (error) return error;
-  error = open_file->path_only ? EOK : refresh_size(&open_file->file);
-  if (!error) error = ext4_raw_inode_fill_file(&open_file->file, &inode);
+  error = ext4_raw_inode_fill_file(&open_file->file, &inode);
   orphaned = whu_lwext4_object_get_orphan(open_file->object, orphan_path,
                                            sizeof(orphan_path)) == 0;
   if (error == EOK) {
-    size = open_file->path_only ?
-      ext4_inode_get_size(&open_file->volume->blockdev.device.fs->sb, &inode) :
-      open_file->file.fsize;
+    size = ext4_inode_get_size(&open_file->volume->blockdev.device.fs->sb, &inode);
+    if (!open_file->path_only) open_file->file.fsize = size;
     stat->inode = open_file->file.inode;
     stat->size = size;
     stat->mode = ext4_inode_get_mode(&open_file->volume->blockdev.device.fs->sb,
