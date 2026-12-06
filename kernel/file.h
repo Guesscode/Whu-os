@@ -15,7 +15,7 @@ struct file {
   char writable;
   char path_only; // Immutable after the file is published in a descriptor slot.
   uint status_flags; // Linux access/status bits, shared by dup/fork; ftable.lock
-  uint ofd_record_count; // Linux OFD byte-range records; record lock table.
+  uint ofd_record_count; // Linux OFD byte-range and flock records; record lock table.
   struct linux_timerfd *timerfd;
   struct linux_eventfd *eventfd;
   struct task_group *pidfd_group;

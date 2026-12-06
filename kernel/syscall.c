@@ -127,6 +127,7 @@ extern uint64 sys_linux_close_range(void);
 extern uint64 sys_linux_dup(void);
 extern uint64 sys_linux_dup3(void);
 extern uint64 sys_linux_fcntl(void);
+extern uint64 sys_linux_flock(void);
 extern uint64 sys_linux_pipe2(void);
 extern uint64 sys_linux_openat(void);
 extern uint64 sys_linux_openat2(void);
@@ -358,6 +359,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_dup] = sys_linux_dup,
   [LINUX_SYS_dup3] = sys_linux_dup3,
   [LINUX_SYS_fcntl] = sys_linux_fcntl,
+  [LINUX_SYS_flock] = sys_linux_flock,
   [LINUX_SYS_mkdirat] = sys_linux_mkdirat,
   [LINUX_SYS_mknodat] = sys_linux_mknodat,
   [LINUX_SYS_fchmod] = sys_linux_fchmod,

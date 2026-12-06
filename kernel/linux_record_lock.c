@@ -1,4 +1,4 @@
-// POSIX and open-file-description byte-range locks on native and ext4 inodes.
+// POSIX/OFD byte-range locks and whole-file flock locks.
 #include "types.h"
 #include "arch.h"
 #include "defs.h"
@@ -25,7 +25,7 @@ struct record {
   struct files_context *owner;
   struct file *ofd;
   uint64 inode, first, last;
-  int backend, pid, type;
+  int backend, pid, type, flock;
 };
 
 struct record_waiter {
@@ -63,7 +63,7 @@ inode_key(const struct file *f)
 static int
 same_inode(const struct record *a, const struct record *b)
 {
-  return a->backend == b->backend && a->inode == b->inode;
+  return a->flock == b->flock && a->backend == b->backend && a->inode == b->inode;
 }
 
 static int
@@ -258,6 +258,26 @@ set_record(struct record q, int *released)
   return 0;
 }
 
+// Linux drops the previous flock on an OFD before checking a conversion
+// against other owners. The caller announces any release, including on EAGAIN.
+static int
+set_flock(struct record q, int *released)
+{
+  for (int i = 0; i < records.count; i++) {
+    struct record *r = &records.entries[i];
+    if (!same_owner_inode(r, &q)) continue;
+    if (r->type == q.type) return 0;
+    remove_record(i);
+    *released = 1;
+    break;
+  }
+  if (q.type == UNLCK) return 0;
+  if (find_conflict(&q)) return -11;
+  if (records.count == NFILE) return -37;
+  add_record(q);
+  return 0;
+}
+
 static int
 record_request(int fd, struct file *f, struct record q, int get, struct linux_flock *fl,
                struct record_waiter *waiter)
@@ -282,7 +302,8 @@ record_request(int fd, struct file *f, struct record q, int get, struct linux_fl
       fl->len = r->last == OFFSET_MAX ? 0 : r->last - r->first + 1;
       fl->pid = r->pid;
     } else fl->type = UNLCK;
-  } else rc = set_record(q, &released);
+  } else if (q.flock) rc = set_flock(q, &released);
+  else rc = set_record(q, &released);
   if (waiter) {
     if (rc == -11 && record_deadlock(&q)) rc = -35;
     if (rc != -11) record_unqueue(waiter);
@@ -295,6 +316,29 @@ record_request(int fd, struct file *f, struct record q, int get, struct linux_fl
   release(&records.lock);
   if (q.owner) release(&q.owner->lock);
   if (released) record_wake();
+  return rc;
+}
+
+static int
+record_wait(struct proc *p, int fd, struct file *f, struct record q,
+            struct record_waiter *waiter)
+{
+  int rc = -11;
+  while (rc == -11) {
+    // Register before rechecking. A release between the recheck and sleep
+    // clears the channel, and one before the recheck is visible in records.
+    rc = sleep_prepare_interruptible(&records);
+    if (rc) break;
+    rc = record_request(fd, f, q, 0, 0, waiter);
+    if (rc != -11) {
+      proc_wake_on(p, &records);
+      break;
+    }
+    sleep();
+    rc = linux_signal_wait_interrupt(p);
+    if (rc) break;
+    rc = record_request(fd, f, q, 0, 0, waiter);
+  }
   return rc;
 }
 
@@ -328,23 +372,9 @@ record_fcntl(struct proc *p, int fd, struct file *f, int cmd, uint64 addr)
     return -9;
   struct record_waiter blocked = {.request = q};
   struct record_waiter *waiter = cmd == LINUX_F_SETLKW ? &blocked : 0;
-  int wait = waiter || cmd == LINUX_F_OFD_SETLKW;
   int rc = record_request(fd, f, q, get, &fl, waiter);
-  while (rc == -11 && wait) {
-    // Register before rechecking. A release between the recheck and sleep
-    // clears the channel, and one before the recheck is visible in records.
-    rc = sleep_prepare_interruptible(&records);
-    if (rc) break;
-    rc = record_request(fd, f, q, 0, &fl, waiter);
-    if (rc != -11) {
-      proc_wake_on(p, &records);
-      break;
-    }
-    sleep();
-    rc = linux_signal_wait_interrupt(p);
-    if (rc) break;
-    rc = record_request(fd, f, q, 0, &fl, waiter);
-  }
+  if (rc == -11 && (waiter || cmd == LINUX_F_OFD_SETLKW))
+    rc = record_wait(p, fd, f, q, waiter);
   if (blocked.queued) {
     acquire(&records.lock);
     record_unqueue(&blocked);
@@ -356,4 +386,46 @@ record_fcntl(struct proc *p, int fd, struct file *f, int cmd, uint64 addr)
     if (copyout(p->mm->root, p->mm->sz, addr, (char *)&fl, sizeof(fl)) < 0) return -14;
   }
   return rc;
+}
+
+static uint64
+flock_inode_key(const struct file *f)
+{
+  switch (f->type) {
+  case FD_DEVICE: return (uint64)f->ip;
+  case FD_PIPE:   return (uint64)f->pipe;
+  case FD_SOCKET: return (uint64)f->socket;
+  default:        return inode_key(f);
+  }
+}
+
+uint64
+sys_linux_flock(void)
+{
+  enum { LOCK_SH = 1, LOCK_EX = 2, LOCK_NB = 4, LOCK_UN = 8, LOCK_MAND = 32 };
+  int fd, cmd, type;
+  argint(0, &fd);
+  argint(1, &cmd);
+  // Linux ignores the retired mandatory-flock mode.
+  if (cmd & LOCK_MAND) return 0;
+  switch (cmd & ~LOCK_NB) {
+  case LOCK_SH: type = RDLCK; break;
+  case LOCK_EX: type = WRLCK; break;
+  case LOCK_UN: type = UNLCK; break;
+  default: return -22;
+  }
+
+  struct proc *p = myproc();
+  struct file *f = proc_fdget(p, fd);
+  if (!f) return -9;
+  struct record q = {.ofd = f, .backend = f->type, .inode = flock_inode_key(f),
+                     .type = type, .flock = 1, .last = OFFSET_MAX};
+  int rc = -95;
+  if (type != UNLCK && !f->readable && !f->writable) rc = -9;
+  else if (q.inode) {
+    rc = record_request(fd, f, q, 0, 0, 0);
+    if (rc == -11 && !(cmd & LOCK_NB)) rc = record_wait(p, fd, f, q, 0);
+  }
+  fileclose(f);
+  return rc == -4 ? -LINUX_ERESTARTSYS : rc;
 }

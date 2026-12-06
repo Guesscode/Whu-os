@@ -46,6 +46,7 @@
 #define LINUX_SYS_dup         23
 #define LINUX_SYS_dup3        24
 #define LINUX_SYS_fcntl       25
+#define LINUX_SYS_flock       32
 #define LINUX_SYS_mkdirat     34
 #define LINUX_SYS_mknodat     33
 #define LINUX_SYS_unlinkat    35
