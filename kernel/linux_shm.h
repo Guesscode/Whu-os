@@ -9,7 +9,15 @@
 struct linux_shm_attachment;
 struct linux_vma_table;
 struct proc;
+struct linux_shm_proc_info {
+  int key, id;
+  uint mode, cpid, lpid, uid, gid, cuid, cgid;
+  uint64 size, nattch, atime, dtime, ctime, rss;
+};
 void linux_shm_init(void);
+uint64 linux_shm_max_bytes(void);
+int linux_shm_set_max_bytes(uint64);
+int linux_shm_proc_info(uint slot, struct linux_shm_proc_info *);
 struct linux_shm_attachment *linux_shm_anon(uint64);
 void linux_shm_get(struct linux_shm_attachment *);
 void linux_shm_put(struct linux_shm_attachment *);

@@ -485,7 +485,8 @@
     "waitpid07", "waitpid12", "semget05",
     "fchmod04", "mknod02",
     "msgget03",
-    "openat201", "openat202"
+    "openat201", "openat202",
+    "shmget02", "shmget03"
   ],
   "deferred": [
     {

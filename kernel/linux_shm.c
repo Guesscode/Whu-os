@@ -77,11 +77,35 @@ static struct {
   struct spinlock lock;
   struct shm_segment *slot[SHM_SLOTS];
   struct shm_change change[SHM_SLOTS];
+  uint64 max_bytes;
   uint next_id;
 } shm;
 
 void linux_shm_init(void)
-{ initlock(&shm.lock,"SysV shared memory");shm.next_id=1; }
+{
+  initlock(&shm.lock, "SysV shared memory");
+  shm.max_bytes = LINUX_SHM_MAX_BYTES;
+  shm.next_id = 1;
+}
+
+uint64
+linux_shm_max_bytes(void)
+{
+  acquire(&shm.lock);
+  uint64 limit = shm.max_bytes;
+  release(&shm.lock);
+  return limit;
+}
+
+int
+linux_shm_set_max_bytes(uint64 limit)
+{
+  if (limit > LINUX_SHM_MAX_BYTES) return -22;
+  acquire(&shm.lock);
+  shm.max_bytes = limit;
+  release(&shm.lock);
+  return 0;
+}
 
 static long
 wall_seconds(void)
@@ -252,18 +276,18 @@ uint64 sys_linux_shmget(void)
 
   acquire(&shm.lock);
   int result=key_lookup_locked(key,size,flags);
+  if (!result && (!size || size > shm.max_bytes)) result = -22;
   release(&shm.lock);
   if(result)return result;
-  if(!size || size>LINUX_SHM_MAX_BYTES)return -22;
 
-  // Allocating and zeroing the pages can be expensive. Recheck the key after
-  // allocation so simultaneous creators cannot publish duplicate segments.
+  // Check the key and current limit again after allocating without the lock.
   struct shm_segment *s=segment_alloc(size);
   int pid = proc_tgid(myproc());
   acquire(&shm.lock);
   result=key_lookup_locked(key,size,flags);
   if(!result) {
-    result=s ? segment_publish_locked(s,key,flags,pid) : -12;
+    if (size > shm.max_bytes) result = -22;
+    else result=s ? segment_publish_locked(s,key,flags,pid) : -12;
     if(result>0)s=0;
   }
   release(&shm.lock);
@@ -305,12 +329,38 @@ shm_copyout(uint64 address, void *data, uint size)
   return copyout(p->mm->root, p->mm->sz, address, data, size) < 0 ? -14 : 0;
 }
 
+int
+linux_shm_proc_info(uint slot, struct linux_shm_proc_info *out)
+{
+  if (slot >= SHM_SLOTS) return 0;
+  acquire(&shm.lock);
+  struct shm_segment *segment = shm.slot[slot];
+  if (!segment) {
+    release(&shm.lock);
+    return 0;
+  }
+  const struct shm_status64 *status = &segment->status;
+  *out = (struct linux_shm_proc_info){
+    .key = status->perm.key, .id = segment->id, .mode = status->perm.mode,
+    .cpid = status->cpid, .lpid = status->lpid, .uid = status->perm.uid,
+    .gid = status->perm.gid, .cuid = status->perm.cuid, .cgid = status->perm.cgid,
+    .size = status->size, .nattch = status->nattch, .atime = status->atime,
+    .dtime = status->dtime, .ctime = status->ctime,
+    .rss = (uint64)segment->pages * PGSIZE,
+  };
+  release(&shm.lock);
+  return 1;
+}
+
 static int
 shm_information(int command, uint64 address)
 {
   struct shm_info64 info = {0};
+  struct shm_limits64 limits = { .min = 1, .ids = SHM_SLOTS, .segments = SHM_SLOTS,
+    .pages = LINUX_SHM_MAX_PAGES };
   int highest = 0;
   acquire(&shm.lock);
+  limits.max = shm.max_bytes;
   for (uint i = 0; i < SHM_SLOTS; i++) {
     if (!shm.slot[i]) continue;
     highest = i;
@@ -320,8 +370,6 @@ shm_information(int command, uint64 address)
   release(&shm.lock);
   // Shared backing pages are allocated eagerly and cannot be swapped out.
   info.resident = info.total;
-  struct shm_limits64 limits = { .max = LINUX_SHM_MAX_BYTES, .min = 1, .ids = SHM_SLOTS,
-    .segments = SHM_SLOTS, .pages = LINUX_SHM_MAX_PAGES };
   int result = command == SHM_INFO ? shm_copyout(address, &info, sizeof(info)) :
                                    shm_copyout(address, &limits, sizeof(limits));
   return result ? result : highest;

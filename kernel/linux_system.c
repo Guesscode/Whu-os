@@ -74,6 +74,7 @@ proc_ino(int kind, int pid)
   if (kind == PROC_CONFIG) return 27;
   if (kind == PROC_CPUINFO) return 28;
   if (kind == PROC_VERSION) return 40;
+  if (kind == PROC_SYSVSHM) return 41;
   if (kind == PROC_SELF) return 4;
   if (kind >= PROC_SYS) return kind - 3;
   return kind == PROC_ROOT ? 1 : kind == PROC_MEMINFO ? 2 : 3;
@@ -90,7 +91,7 @@ static const struct {
   int kind;
   uint64 value;
 } shm_limits[] = {
-  {"shmmax", PROC_SHMMAX, LINUX_SHM_MAX_BYTES},
+  {"shmmax", PROC_SHMMAX, 0},
   {"shmmni", PROC_SHMMNI, LINUX_SHM_SLOTS},
   {"shmall", PROC_SHMALL, LINUX_SHM_MAX_PAGES},
 };
@@ -176,7 +177,7 @@ linux_proc_is_dir(int kind)
 int
 linux_proc_writable(int kind)
 {
-  return kind == PROC_MSGMNI;
+  return kind == PROC_MSGMNI || kind == PROC_SHMMAX;
 }
 
 int
@@ -198,7 +199,8 @@ linux_proc_lookup(const char *path, int *kind, int *pid)
     name = p;
     while (*p && *p != '/') p++;
     int entry = component(name, p - name, "sem") ? PROC_SYSVSEM :
-                component(name, p - name, "msg") ? PROC_SYSVMSG : 0;
+                component(name, p - name, "msg") ? PROC_SYSVMSG :
+                component(name, p - name, "shm") ? PROC_SYSVSHM : 0;
     if (!entry) return -2;
     if (*p) return -20;
     *kind = entry;
@@ -395,6 +397,8 @@ proc_sys_directory(char *data,int kind)
     rc=dirent_add(data,&used,proc_ino(PROC_SYSVSEM,0),8,"sem");
   if (!rc && kind==PROC_SYSVIPC)
     rc=dirent_add(data,&used,proc_ino(PROC_SYSVMSG,0),8,"msg");
+  if (!rc && kind==PROC_SYSVIPC)
+    rc=dirent_add(data,&used,proc_ino(PROC_SYSVSHM,0),8,"shm");
   if (!rc && sys) rc=dirent_add(data,&used,proc_ino(PROC_SYS_KERNEL,0),4,"kernel");
   if (!rc && sys) rc=dirent_add(data,&used,proc_ino(PROC_SYS_FS,0),4,"fs");
   if (!rc && kind==PROC_SYS_KERNEL) rc=dirent_add(data,&used,proc_ino(PROC_PID_MAX,0),8,"pid_max");
@@ -763,7 +767,8 @@ proc_maps_open(struct proc_text_snapshot *maps, char *data, int pid)
 static int
 proc_is_paged_text(int kind)
 {
-  return kind == PROC_MAPS || kind == PROC_SYSVSEM || kind == PROC_SYSVMSG;
+  return kind == PROC_MAPS || kind == PROC_SYSVSEM || kind == PROC_SYSVMSG ||
+         kind == PROC_SYSVSHM;
 }
 
 static void
@@ -774,8 +779,39 @@ proc_ipc_identity(struct text_buffer *line, int key, uint id, uint mode)
   text_char(line, '\t');
   text_number(line, id);
   text_char(line, '\t');
-  mode &= 0777;
-  text_number(line, (mode >> 6) * 100 + ((mode >> 3) & 7) * 10 + (mode & 7));
+  char octal[11];
+  uint digits = 0;
+  do {
+    octal[digits++] = '0' + (mode & 7);
+    mode >>= 3;
+  } while (mode);
+  while (digits && !line->error) text_char(line, octal[--digits]);
+}
+
+static int
+proc_sysvshm_open(struct proc_text_snapshot *snapshot, char *data)
+{
+  struct text_buffer line = {data, 0, 0};
+  text_string(&line, "key\tshmid\tperms\tsize\tcpid\tlpid\tnattch\tuid\tgid\tcuid\tcgid\t"
+                     "atime\tdtime\tctime\trss\tswap\n");
+  int error = proc_text_append(snapshot, &line);
+  for (uint slot = 0; !error && slot < LINUX_SHM_SLOTS; slot++) {
+    struct linux_shm_proc_info segment;
+    if (!linux_shm_proc_info(slot, &segment)) continue;
+    line.used = 0;
+    proc_ipc_identity(&line, segment.key, segment.id, segment.mode);
+    // The guest allocates all shared pages eagerly and does not swap.
+    const uint64 values[] = {segment.size, segment.cpid, segment.lpid, segment.nattch,
+                             segment.uid, segment.gid, segment.cuid, segment.cgid,
+                             segment.atime, segment.dtime, segment.ctime, segment.rss, 0};
+    for (uint i = 0; i < NELEM(values); i++) {
+      text_char(&line, '\t');
+      text_number(&line, values[i]);
+    }
+    text_char(&line, '\n');
+    error = proc_text_append(snapshot, &line);
+  }
+  return error;
 }
 
 static int
@@ -788,7 +824,7 @@ proc_sysvmsg_open(struct proc_text_snapshot *snapshot, char *data)
     struct linux_msg_proc_info q;
     if (!linux_msg_proc_info(slot, &q)) continue;
     line.used = 0;
-    proc_ipc_identity(&line, q.key, q.id, q.mode);
+    proc_ipc_identity(&line, q.key, q.id, q.mode & 0777);
     const uint64 values[] = {q.bytes, q.count, q.sender, q.receiver, q.uid, q.gid,
                              q.cuid, q.cgid, q.sent, q.received, q.changed};
     for (uint i = 0; i < NELEM(values); i++) {
@@ -813,7 +849,7 @@ proc_sysvsem_open(struct proc_text_snapshot *snapshot, char *data)
     struct linux_sem_proc_info set;
     if (!linux_sem_proc_info(slot, &set)) continue;
     line.used = 0;
-    proc_ipc_identity(&line, set.key, set.id, set.mode);
+    proc_ipc_identity(&line, set.key, set.id, set.mode & 0777);
     const uint64 values[] = {set.count, set.uid, set.gid, set.cuid, set.cgid, set.operation, set.changed};
     for (uint i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
       text_char(&line, '\t');
@@ -840,10 +876,10 @@ proc_sem_limits(char *data)
 }
 
 static uint
-proc_msg_limit_text(char *data)
+proc_limit_text(char *data, int kind)
 {
   struct text_buffer b = {data, 0, 0};
-  text_number(&b, linux_msg_queue_limit());
+  text_number(&b, kind == PROC_SHMMAX ? linux_shm_max_bytes() : linux_msg_queue_limit());
   text_char(&b, '\n');
   return b.used;
 }
@@ -883,6 +919,7 @@ linux_proc_open(struct file *f, int kind, int pid)
     int error;
     if (kind == PROC_MAPS) error = proc_maps_open(&maps, data, pid);
     else if (kind == PROC_SYSVSEM) error = proc_sysvsem_open(&maps, data);
+    else if (kind == PROC_SYSVSHM) error = proc_sysvshm_open(&maps, data);
     else error = proc_sysvmsg_open(&maps, data);
     kfree(data);
     if (error) { proc_text_free(maps.first); return error; }
@@ -909,7 +946,7 @@ linux_proc_open(struct file *f, int kind, int pid)
     memmove(data, version, n);
   }
   else if (kind == PROC_SEM_LIMITS) n = proc_sem_limits(data);
-  else if (kind == PROC_MSGMNI) n = proc_msg_limit_text(data);
+  else if (linux_proc_writable(kind)) n = proc_limit_text(data, kind);
   else if (kind == PROC_MOUNTS) n = linux_mounts_text(data, PGSIZE);
   else if (kind == PROC_CONFIG) {
     memmove(data, proc_config, sizeof(proc_config));
@@ -962,10 +999,10 @@ linux_proc_read(struct file *f, uint64 address, int count)
   if (linux_proc_is_dir(f->special_kind)) return -21;
   if (count < 0) return -22;
   if (!count) return 0;
-  if (f->special_kind == PROC_MSGMNI) {
+  if (linux_proc_writable(f->special_kind)) {
     // Numeric sysctl files return EOF at a nonzero read position.
     if (f->off) return 0;
-    f->special_size = proc_msg_limit_text(f->special_data);
+    f->special_size = proc_limit_text(f->special_data, f->special_kind);
   }
   if (f->off >= f->special_size) return 0;
   if (address > ~(uint64)0 - (uint)count) return -14;
@@ -1002,7 +1039,7 @@ proc_space(char c)
 }
 
 static int
-proc_msg_limit_parse(const char *data, int length)
+proc_limit_write(int kind, const char *data, int length)
 {
   const char *p = data, *end = data + length;
   while (p < end && proc_space(*p)) p++;
@@ -1014,18 +1051,20 @@ proc_msg_limit_parse(const char *data, int length)
     if (end - p >= 2 && (p[1] == 'x' || p[1] == 'X')) { base = 16; p += 2; }
   }
   const char *digits = p;
-  uint value = 0;
+  uint64 maximum = kind == PROC_SHMMAX ? LINUX_SHM_MAX_BYTES : LINUX_MSG_SLOTS;
+  uint64 value = 0;
   while (p < end && !proc_space(*p)) {
     uint digit = *p >= 'a' && *p <= 'f' ? *p - 'a' + 10 :
                  *p >= 'A' && *p <= 'F' ? *p - 'A' + 10 :
                  *p >= '0' && *p <= '9' ? (uint)(*p - '0') : ~0U;
-    if (digit >= base || value > (LINUX_MSG_SLOTS - digit) / base) return -22;
+    if (digit >= base || value > (maximum - digit) / base) return -22;
     value = value * base + digit;
     p++;
   }
-  if (p == digits || (negative && value)) return -22;
+  if (p == digits || (negative && (value || kind == PROC_SHMMAX))) return -22;
   while (p < end && proc_space(*p)) p++;
-  int error = linux_msg_set_queue_limit(value);
+  int error = kind == PROC_SHMMAX ? linux_shm_set_max_bytes(value) :
+                                   linux_msg_set_queue_limit(value);
   return error ? error : (int)(p - data);
 }
 
@@ -1053,7 +1092,7 @@ linux_proc_write(struct file *f, struct file_iovec **pages, int count, int total
   uint64 start = position < 0 ? f->off : (uint64)position;
   if (start > 0x7fffffffffffffffUL - total) result = -22;
   else if (start) result = total; // Strict integer sysctl writes ignore nonzero offsets.
-  else result = proc_msg_limit_parse(data, limit);
+  else result = proc_limit_write(f->special_kind, data, limit);
   if (result > 0 && position < 0) f->off += result;
   releasesleep(&f->ext4_lock);
 done:
