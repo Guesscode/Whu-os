@@ -1370,12 +1370,13 @@ linux_access_check(int dirfd, const char *input, int flags, int mode,
   if (rc) return rc;
   struct linux_stat st;
   rc = linux_file_stat(&metadata, &st, 0);
-  int readonly = metadata.type == FD_EXT4 ||
-                 (metadata.type == FD_PROC && !linux_proc_writable(metadata.special_kind));
-  if (!rc && metadata.type == FD_EXT4_RW &&
-      ((st.mode & 0170000) == 0100000 || (st.mode & 0170000) == 0040000 ||
-       (st.mode & 0170000) == 0120000))
-    readonly = ext4_rw_file_readonly(&metadata);
+  uint type = st.mode & 0170000;
+  if (!rc && (mode & LINUX_DAC_WRITE) &&
+      (type == 0100000 || type == 0040000 || type == 0120000) &&
+      (metadata.type == FD_EXT4 ||
+       (metadata.type == FD_EXT4_RW && ext4_rw_file_readonly(&metadata))))
+    rc = -30; // The ext4 superblock is read-only, even before DAC.
+  int readonly = metadata.type == FD_PROC && !linux_proc_writable(metadata.special_kind);
   if(metadata.type==FD_FAT){linux_mount_lock(metadata.mount);readonly=!linux_mount_volume(metadata.mount)->io.write;linux_mount_unlock(metadata.mount);}
   linux_metadata_put(&metadata);
   if (rc) return rc;
@@ -1445,6 +1446,7 @@ linux_setattr(struct file *metadata, int mode, uint uid, uint gid, const struct 
   int native = metadata->type == FD_INODE || metadata->type == FD_DEVICE ||
                (metadata->type == FD_PIPE && metadata->ip);
   int ext4 = metadata->type == FD_EXT4_RW || (metadata->type == FD_PIPE && metadata->rw_handle);
+  if (ext4 && ext4_rw_file_readonly(metadata)) return -30;
   uint bypass = mode < 0 ? LINUX_CAP_CHOWN : LINUX_CAP_FOWNER | LINUX_CAP_FSETID;
   if ((native || ext4) && (cred->caps & bypass) != bypass) {
     struct linux_stat st;
@@ -1603,7 +1605,11 @@ sys_linux_utimensat(void)
     if (nsec != LINUX_UTIME_NOW && nsec != LINUX_UTIME_OMIT &&
         (nsec < 0 || nsec >= 1000000000L)) { rc = -22; goto out; }
   }
-  if (metadata.type == FD_EXT4) { rc = -30; goto out; }
+  if (metadata.type == FD_EXT4 ||
+      (metadata.type == FD_EXT4_RW && ext4_rw_file_readonly(&metadata))) {
+    rc = -30;
+    goto out;
+  }
   if (metadata.type != FD_INODE && metadata.type != FD_DEVICE &&
       metadata.type != FD_EXT4_RW) { rc = -95; goto out; }
   if (!(cred.caps & LINUX_CAP_FOWNER)) {
