@@ -81,7 +81,7 @@ struct ext4_rw_read_page {
   struct whu_lwext4_object_key key;
   uint64 index;
   uint valid_sectors;
-  char data[PGSIZE];
+  _Alignas(uint64) char data[PGSIZE];
 };
 
 // The ext4 mount gate protects the p3 cache and its mutation hooks.
