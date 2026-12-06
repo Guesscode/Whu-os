@@ -16,6 +16,7 @@ struct task_group;
 #define LINUX_SIGCHLD 17
 #define LINUX_SIGCONT 18
 #define LINUX_SIGSTOP 19
+#define LINUX_SIGXFSZ 25
 #define LINUX_SIG_DFL 0UL
 #define LINUX_SIG_IGN 1UL
 #define LINUX_SA_NOCLDSTOP 0x00000001UL

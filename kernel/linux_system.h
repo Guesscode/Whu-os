@@ -6,6 +6,7 @@
 #include "linux_uids.h"
 struct file;
 struct file_iovec;
+struct linux_dac_cred;
 
 #define LINUX_UTS_SYSNAME "Linux"
 #define LINUX_UTS_RELEASE "5.10.0"
@@ -13,6 +14,7 @@ struct file_iovec;
 
 struct linux_process_info {
   int pid, ppid, pgid, sid, tgid;
+  int priority, nice;
   struct linux_gids gids;
   struct linux_uids uids;
   uint num_threads;
@@ -35,10 +37,19 @@ enum { PROC_ROOT=1, PROC_PID, PROC_STAT, PROC_MEMINFO, PROC_MOUNTS,
        PROC_SCHED_RR_MS, PROC_SYS_FS, PROC_PIPE_MAX_SIZE, PROC_SHMMAX, PROC_SHMMNI, PROC_SHMALL,
        PROC_FDS, PROC_MAPS, PROC_CONFIG, PROC_CPUINFO, PROC_SEM_LIMITS,
        PROC_SYSVIPC, PROC_SYSVSEM, PROC_MSGMNI, PROC_SYSVMSG, PROC_VERSION, PROC_SYSVSHM,
+       PROC_FD, PROC_SYS_FS_INOTIFY, PROC_INOTIFY_QUEUE_LIMIT,
        PROC_KIND_END };
 // Proc file contents are bounded per-open snapshots. SELF is a dynamic link;
 // EXE follows the current task's pinned object, never its displayed pathname.
 int linux_proc_lookup(const char*, int*, int*);
+struct linux_proc_fd_ref {
+  struct file *file;
+  int pid, fd;
+};
+int linux_proc_lookup_fdref(const char *, int *, int *, struct linux_proc_fd_ref *);
+struct file *linux_proc_fd_get(int, int);
+int linux_resolve_at_fdref(int, const char *, char *, int, uint,
+                           const struct linux_dac_cred *, struct linux_proc_fd_ref *);
 int linux_proc_is_dir(int kind);
 int linux_proc_writable(int kind);
 int linux_proc_exe_get(int, struct file**);
@@ -59,4 +70,25 @@ int linux_random_read(int user, uint64 address, int count);
 int kernel_log_read(uint64, int);
 int kernel_log_size(void);
 int linux_mounts_text(char *, uint);
+
+// File I/O returns this internal result after a limit check. The syscall
+// publishes SIGXFSZ only once, after dropping the filesystem locks.
+#define LINUX_EFSIZE_LIMIT 515
+uint64 linux_fsize_current(void);
+long linux_fsize_result(long);
+
+static inline int
+linux_fsize_write_count(uint64 limit, uint64 position, uint count)
+{
+  if (!count || limit == ~0UL) return count;
+  if (position >= limit) return -LINUX_EFSIZE_LIMIT;
+  uint64 remaining = limit - position;
+  return count > remaining ? remaining : count;
+}
+
+static inline int
+linux_fsize_grow(uint64 limit, uint64 current, uint64 requested)
+{
+  return requested > current && requested > limit ? -LINUX_EFSIZE_LIMIT : 0;
+}
 #endif

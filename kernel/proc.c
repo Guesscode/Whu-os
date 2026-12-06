@@ -40,6 +40,42 @@ static uint task_slot_limit;
 static uint fifo_tasks;
 static struct proc *fifo_members[NPROC];
 static uint64 fifo_order;
+// A nondefault nice value only selects weighted dispatch while its task
+// can compete for the CPU. Idle tasks retain the nice value for readback.
+static uint runnable_nice_tasks;
+static uint64 sched_min_vruntime;
+
+enum { NICE_MIN = -20, NICE_MAX = 19 };
+
+static int
+sched_active(enum procstate state)
+{
+  return state == RUNNABLE || state == RUNNING;
+}
+
+static void
+sched_set_state_locked(struct proc *p, enum procstate state)
+{
+  if (p->nice_value) {
+    if (!sched_active(p->state) && sched_active(state))
+      __atomic_add_fetch(&runnable_nice_tasks, 1, __ATOMIC_RELEASE);
+    else if (sched_active(p->state) && !sched_active(state))
+      __atomic_sub_fetch(&runnable_nice_tasks, 1, __ATOMIC_RELEASE);
+  }
+  p->state = state;
+}
+
+static void
+set_task_nice_locked(struct proc *p, int value)
+{
+  if (sched_active(p->state)) {
+    if (!p->nice_value && value)
+      __atomic_add_fetch(&runnable_nice_tasks, 1, __ATOMIC_RELEASE);
+    else if (p->nice_value && !value)
+      __atomic_sub_fetch(&runnable_nice_tasks, 1, __ATOMIC_RELEASE);
+  }
+  p->nice_value = value;
+}
 
 static void
 set_fifo_priority_locked(struct proc *p,int priority)
@@ -66,7 +102,7 @@ proc_make_runnable_locked(struct proc *p)
 {
   if (p->fifo_priority)
     p->fifo_order=++fifo_order;
-  p->state=RUNNABLE;
+  sched_set_state_locked(p, RUNNABLE);
 }
 
 static struct proc *
@@ -86,6 +122,31 @@ lock_task_by_tid(int tid)
   return 0;
 }
 
+static int
+sched_same_owner(const struct proc *caller, const struct proc *target)
+{
+  return caller->uids.effective == target->uids.real ||
+         caller->uids.effective == target->uids.effective;
+}
+
+int
+proc_sched_affinity_access(int tid)
+{
+  if (tid < 0) return -3;
+  struct proc *caller = myproc();
+  proc_signal_lock();
+  struct proc *target = lock_task_by_tid(tid);
+  int result = -3;
+  if (target) {
+    int permitted = sched_same_owner(caller, target) ||
+                    (caller->caps.effective & LINUX_CAP_SYS_NICE);
+    result = permitted ? 0 : -1;
+    release(&target->lock);
+  }
+  proc_signal_unlock();
+  return result;
+}
+
 int
 proc_sched_priority(int tid)
 {
@@ -97,15 +158,28 @@ proc_sched_priority(int tid)
   return priority;
 }
 
-int
-proc_sched_policy(int tid)
+static int
+sched_policy_for_tid(int tid, int include_reset)
 {
   if (tid < 0) return -22;
   struct proc *p = lock_task_by_tid(tid);
   if (!p) return -3;
   int policy = p->sched_policy;
+  if (include_reset && p->sched_reset_on_fork) policy |= SCHED_RESET_ON_FORK;
   release(&p->lock);
   return policy;
+}
+
+int
+proc_sched_policy(int tid)
+{
+  return sched_policy_for_tid(tid, 0);
+}
+
+int
+proc_sched_policy_flags(int tid)
+{
+  return sched_policy_for_tid(tid, 1);
 }
 
 uint64
@@ -115,7 +189,7 @@ proc_sched_quantum_ns(void)
 }
 
 int
-proc_sched_set_priority(int tid, int priority, int policy)
+proc_sched_set_priority(int tid, int priority, int policy, int reset_on_fork)
 {
   if (tid<0) return -22;
   int keep_policy = policy == KEEP_SCHED_POLICY;
@@ -126,10 +200,9 @@ proc_sched_set_priority(int tid, int priority, int policy)
   int error = -3;
   if (p) {
     uint64 limit = p->group->limits.rtprio.current;
-    int same_owner = caller->uids.effective == p->uids.real ||
-                     caller->uids.effective == p->uids.effective;
     int change_rt_policy = !keep_policy && priority && policy != p->sched_policy;
     int raise_rt_priority = priority > p->fifo_priority && (uint64)priority > limit;
+    int clear_reset = !keep_policy && p->sched_reset_on_fork && !reset_on_fork;
 
     // Priority zero denotes OTHER. setparam must preserve the policy that
     // is current when the change is applied, including for a remote TID.
@@ -137,17 +210,36 @@ proc_sched_set_priority(int tid, int priority, int policy)
                         priority < 0 || priority > 99)) {
       error = -22;
     } else if (!(caller->caps.effective & LINUX_CAP_SYS_NICE) &&
-               (!same_owner || (change_rt_policy && !limit) || raise_rt_priority)) {
+               (!sched_same_owner(caller, p) ||
+                (change_rt_policy && !limit) || raise_rt_priority || clear_reset)) {
       error = -1;
     } else {
       set_fifo_priority_locked(p, priority);
-      if (!keep_policy) p->sched_policy = policy;
+      if (!keep_policy) {
+        p->sched_policy = policy;
+        p->sched_reset_on_fork = reset_on_fork;
+      }
       error = 0;
     }
     release(&p->lock);
   }
   proc_signal_unlock();
   return error;
+}
+
+// The wait lock serializes the parent's scheduler settings with priority
+// setters. The unpublished child is locked and has no run-queue membership.
+static void
+sched_fork_locked(struct proc *parent, struct proc *child)
+{
+  int reset = parent->sched_reset_on_fork;
+  child->sched_policy = reset ? SCHED_OTHER : parent->sched_policy;
+  child->sched_reset_on_fork = 0;
+  set_fifo_priority_locked(child, reset ? 0 : parent->fifo_priority);
+  child->sched_vruntime = parent->sched_vruntime;
+  int nice = parent->nice_value;
+  if (reset && (parent->fifo_priority || nice < 0)) nice = 0;
+  set_task_nice_locked(child, nice);
 }
 
 static struct proc *
@@ -167,6 +259,46 @@ next_fifo_task(void)
     }
   }
   return best;
+}
+
+// Linux's standard relative weights for nice values -20 through 19.
+static const uint sched_nice_weight[] = {
+  88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916,
+   9548,  7620,  6100,  4904,  3906,  3121,  2501,  1991,  1586,  1277,
+   1024,   820,   655,   526,   423,   335,   272,   215,   172,   137,
+    110,    87,    70,    56,    45,    36,    29,    23,    18,    15,
+};
+
+static struct proc *
+next_weighted_task(uint64 *vruntime)
+{
+  struct proc *best = 0;
+  uint64 floor = __atomic_load_n(&sched_min_vruntime, __ATOMIC_RELAXED);
+  uint limit = __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE);
+  int smp = boot_info.cpu_count != 1;
+  for (struct proc *p = proc; p < proc + limit; p++) {
+    if (smp) acquire(&p->lock);
+    if (p->state == RUNNABLE && !p->fifo_priority) {
+      uint64 time = p->sched_vruntime;
+      // A waking or new task must not spend idle time accumulating credit.
+      if (time < floor) time = floor;
+      if (!best || time < *vruntime) {
+        best = p;
+        *vruntime = time;
+      }
+    }
+    if (smp) release(&p->lock);
+  }
+  return best;
+}
+
+static void
+advance_sched_floor(uint64 time)
+{
+  uint64 old = __atomic_load_n(&sched_min_vruntime, __ATOMIC_RELAXED);
+  while (old < time &&
+         !__atomic_compare_exchange_n(&sched_min_vruntime, &old, time, 1,
+                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
 }
 
 // Return through the existing scheduler after all signal/IRQ locks are gone.
@@ -371,6 +503,7 @@ group_alloc_single(int tgid)
     g->limits.stack = (struct linux_rlimit64){stack, stack};
     g->limits.rss = g->limits.locks = (struct linux_rlimit64){~0UL, ~0UL};
     g->limits.nproc = (struct linux_rlimit64){NPROC, NPROC};
+    g->limits.fsize = (struct linux_rlimit64){~0UL, ~0UL};
     // RLIMIT_RTPRIO starts at zero for both the soft and hard limits.
     uint64 memlock = 8 * 1024 * 1024;
     g->limits.memlock = (struct linux_rlimit64){memlock, memlock};
@@ -498,7 +631,8 @@ task_ioprio_locked(struct proc *caller, struct proc *task, int priority, int eff
   case SCHED_FIFO: case SCHED_RR: case SCHED_DEADLINE: class = IOPRIO_RT; break;
   case SCHED_IDLE: class = IOPRIO_IDLE; break;
   }
-  return (class << IOPRIO_CLASS_SHIFT) | 4; // Current nice value is zero.
+  int level = (task->nice_value - NICE_MIN) / 5;
+  return (class << IOPRIO_CLASS_SHIFT) | level;
 }
 
 static int
@@ -569,6 +703,80 @@ sys_linux_ioprio_get(void)
   argint(0, &which);
   argint(1, &who);
   return linux_ioprio(which, who, IOPRIO_GET);
+}
+
+enum { PRIO_PROCESS, PRIO_PGRP, PRIO_USER, NICE_GET = NICE_MAX + 1 };
+
+static int
+task_nice_locked(struct proc *caller, struct proc *target, int value, int result)
+{
+  if (value == NICE_GET) {
+    // Linux returns 40..1 from the syscall. libc decodes that to -20..19.
+    int encoded = NICE_GET - target->nice_value;
+    return result < encoded ? encoded : result;
+  }
+  if (!(caller->caps.effective & LINUX_CAP_SYS_NICE)) {
+    if (!sched_same_owner(caller, target)) return -1;
+    if (value < target->nice_value &&
+        (uint64)(NICE_GET - value) > target->group->limits.nice.current)
+      return -13;
+  }
+  set_task_nice_locked(target, value);
+  // A successful group member does not erase an earlier permission error.
+  return result == -3 ? 0 : result;
+}
+
+static int
+linux_task_priority(int which, int who, int value)
+{
+  if (which < PRIO_PROCESS || which > PRIO_USER) return -22;
+  if (which == PRIO_USER ? (uint)who == (uint)-1 : who < 0) return -3;
+  struct proc *caller = myproc();
+  int result = -3;
+  proc_signal_lock();
+  if (which == PRIO_PROCESS) {
+    struct proc *target = lock_task_by_tid(who);
+    if (target) {
+      if (target->state != ZOMBIE || target->group->anchor == target)
+        result = task_nice_locked(caller, target, value, result);
+      release(&target->lock);
+    }
+  } else {
+    int pgid = who ? who : caller->group->pgid;
+    uint uid = who ? (uint)who : caller->uids.real;
+    struct proc *end = proc + __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE);
+    for (struct proc *p = proc; p < end; p++) {
+      acquire(&p->lock);
+      if (p->state != UNUSED && p->state != USED &&
+          (p->state != ZOMBIE || p->group->anchor == p) &&
+          (which == PRIO_USER ? p->uids.real == uid : p->group->pgid == pgid))
+        result = task_nice_locked(caller, p, value, result);
+      release(&p->lock);
+    }
+  }
+  proc_signal_unlock();
+  return result;
+}
+
+uint64
+sys_linux_getpriority(void)
+{
+  int which, who;
+  argint(0, &which);
+  argint(1, &who);
+  return linux_task_priority(which, who, NICE_GET);
+}
+
+uint64
+sys_linux_setpriority(void)
+{
+  int which, who, value;
+  argint(0, &which);
+  argint(1, &who);
+  argint(2, &value);
+  if (value < NICE_MIN) value = NICE_MIN;
+  if (value > NICE_MAX) value = NICE_MAX;
+  return linux_task_priority(which, who, value);
 }
 
 struct proc *
@@ -671,7 +879,9 @@ proc_user_checkpoint(void)
       group_stop_current_locked(p,sig);continue;
     }
     if(p->exec_restore_stopped) {
-      p->exec_restore_stopped=0;p->state=STOPPED;p->chan=0;
+      p->exec_restore_stopped=0;
+      sched_set_state_locked(p, STOPPED);
+      p->chan=0;
       release(&wait_lock);sched();release(&p->lock);continue;
     }
     release(&p->lock);release(&wait_lock);return;
@@ -1021,14 +1231,13 @@ static int
 alloc_identity(struct proc *p)
 {
   acquire(&pid_lock);
-  if (nextpid <= 0) {
+  if (nextpid >= LINUX_PID_MAX) {
     release(&pid_lock);
     return -1;
   }
   // Zero denotes no owner. Exhaustion must not reuse a stable identity.
   if (!next_task_cookie) panic("task cookie exhausted");
-  p->pid = nextpid;
-  nextpid = nextpid == LINUX_PID_MAX ? 0 : nextpid + 1;
+  p->pid = nextpid++;
   p->task_cookie = next_task_cookie++;
   release(&pid_lock);
   return 0;
@@ -1077,6 +1286,7 @@ found:
   p->exec_interrupt=p->exec_parked=p->exec_die=p->exec_restore_stopped=p->group_stopped=0;
   memset(&p->wait_restart,0,sizeof(p->wait_restart));
   p->syscall_abi = ABI_XV6;
+  p->personality = 0;
   p->gids = (struct linux_gids){0};
   p->uids = (struct linux_uids){0};
   p->caps = (struct linux_caps){.effective=LINUX_CAP_INITIAL, .permitted=LINUX_CAP_INITIAL,
@@ -1225,7 +1435,10 @@ freeproc(struct proc *p)
   }
   p->group = 0;
   set_fifo_priority_locked(p,0);
+  set_task_nice_locked(p, 0);
+  p->sched_vruntime = 0;
   p->sched_policy = SCHED_OTHER;
+  p->sched_reset_on_fork = 0;
   p->io_priority = 0;
   p->task_cookie = 0;
   p->pid = 0;
@@ -1393,6 +1606,7 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
     np->mm->linux_brk_min=p->mm->linux_brk_min;np->mm->linux_brk=p->mm->linux_brk;
   }
   np->syscall_abi=p->syscall_abi;
+  np->personality=p->personality;
   np->gids=p->gids;
   np->uids=p->uids;
   np->caps=p->caps;
@@ -1462,8 +1676,7 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
     p->vfork_child = vfork_child;
     __atomic_store_n(&vfork_child->vfork_cookie, np->task_cookie, __ATOMIC_RELEASE);
   }
-  set_fifo_priority_locked(np,p->fifo_priority);
-  np->sched_policy = p->sched_policy;
+  sched_fork_locked(p, np);
   // Priority setters also take wait_lock, including writes to the parent.
   np->io_priority = p->io_priority;
   proc_make_runnable_locked(np);
@@ -1893,7 +2106,8 @@ kexit(int status)
   acquire(&wait_lock);acquire(&p->lock);
   if(!g->exit_kind && last_group)g->exit_status=status;
   p->io_priority = 0;
-  p->xstate=status;p->state=ZOMBIE;p->chan=0;
+  p->xstate=status;p->chan=0;
+  sched_set_state_locked(p, ZOMBIE);
   release(&wait_lock);sched();panic("zombie exit");
 }
 // Scheduler alone calls this after swtch and mm CPU reservation release.
@@ -1930,6 +2144,21 @@ proc_group_cpu_ticks_locked(struct task_group *g, struct linux_cpu_usage *usage)
     }
     release(&q->lock);
   }
+}
+
+int
+proc_thread_cpu_ticks(int tid, struct linux_cpu_usage *usage)
+{
+  struct proc *caller = myproc();
+  struct proc *target = lock_task_by_tid(tid);
+  if (!target) return -22;
+  int error = target->group == caller->group ? 0 : -22;
+  if (!error && usage) {
+    usage->user = __atomic_load_n(&target->user_ticks, __ATOMIC_RELAXED);
+    usage->system = __atomic_load_n(&target->system_ticks, __ATOMIC_RELAXED);
+  }
+  release(&target->lock);
+  return error;
 }
 
 void
@@ -2116,7 +2345,9 @@ group_stop_current_locked(struct proc *p,int sig)
     g->stop_signum=sig;g->stop_pending=1;g->stop_notified=1;g->continued_pending=0;
     linux_signal_notify_parent(p,LINUX_CLD_STOPPED,sig);
   }
-  acquire(&p->lock);p->state=STOPPED;p->chan=0;
+  acquire(&p->lock);
+  sched_set_state_locked(p, STOPPED);
+  p->chan=0;
   release(&wait_lock);sched();release(&p->lock);
 }
 void
@@ -2394,7 +2625,13 @@ scheduler(void)
     uint limit = boot_info.cpu_count == 1 ?
       __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE) : NPROC;
     for (uint slot = 0;;) {
-      p=next_fifo_task();
+      p = next_fifo_task();
+      uint64 fair_start = 0;
+      int weighted = !p && __atomic_load_n(&runnable_nice_tasks, __ATOMIC_ACQUIRE);
+      if (weighted) {
+        p = next_weighted_task(&fair_start);
+        if (!p) break;
+      }
       if (!p) {
         if (slot >= limit) {
           if (limit == NPROC) break;
@@ -2431,7 +2668,19 @@ scheduler(void)
         p->state = RUNNING;
         c->proc = p;
         aspace_enter_reserved(mm,p);
+        uint64 started = 0;
+        uint weight = 0;
+        if (weighted) {
+          if (fair_start < p->sched_vruntime) fair_start = p->sched_vruntime;
+          advance_sched_floor(fair_start);
+          weight = sched_nice_weight[p->nice_value - NICE_MIN];
+          started = r_time();
+        }
         swtch(&c->context, &p->context);
+        if (weighted) {
+          uint64 runtime = (r_time() - started) * 1024 / weight;
+          p->sched_vruntime = fair_start + (runtime ? runtime : 1);
+        }
 
         // Don't re-enable interrupts on release.
         mycpu()->intena = 0;
@@ -2587,7 +2836,7 @@ sleep(void)
 
   acquire(&p->lock);
   if (p->chan != 0) {
-    p->state = SLEEPING;
+    sched_set_state_locked(p, SLEEPING);
     sched();
   }
   release(&p->lock);
@@ -2770,12 +3019,16 @@ linux_process_info(int pid,struct linux_process_info *out)
     out->state=g->zombie?'Z':g->live && g->stopped==g->live?'T':p->state==SLEEPING?'S':'R';
     safestrcpy(out->name,p->name,sizeof(out->name));
     out->start_clock=g->start_clock;
+    out->nice = p->nice_value;
+    out->priority = p->fifo_priority ? -p->fifo_priority - 1 : 20 + p->nice_value;
     if(p->mm) {observed_mm=p->mm;mm_get(observed_mm);}
     release(&p->lock);
     if (p != g->anchor) {
       acquire(&g->anchor->lock);
       out->gids = g->anchor->gids;
       out->uids = g->anchor->uids;
+      out->nice = g->anchor->nice_value;
+      out->priority = g->anchor->fifo_priority ? -g->anchor->fifo_priority - 1 : 20 + out->nice;
       release(&g->anchor->lock);
     }
     struct linux_cpu_usage usage;
@@ -2842,6 +3095,8 @@ linux_task_info(int tgid, int tid, struct linux_process_info *out)
              p->state == SLEEPING ? 'S' : 'R';
   safestrcpy(out->name,p->name,sizeof(out->name));
   out->start_clock=p->start_clock;
+  out->nice = p->nice_value;
+  out->priority = p->fifo_priority ? -p->fifo_priority - 1 : 20 + p->nice_value;
   out->user_ticks=__atomic_load_n(&p->user_ticks,__ATOMIC_RELAXED);
   out->system_ticks=__atomic_load_n(&p->system_ticks,__ATOMIC_RELAXED);
   out->child_user_ticks=g->child_user_ticks;out->child_system_ticks=g->child_system_ticks;
@@ -2853,18 +3108,28 @@ linux_task_info(int tgid, int tid, struct linux_process_info *out)
   return 0;
 }
 
+// wait_lock protects group membership. The returned task owns its lock.
+static struct proc *
+lock_proc_fd_owner(int tgid)
+{
+  if (tgid <= 0) return 0;
+  struct proc *p = lock_task_by_tid(tgid);
+  if (p && (p->group->anchor != p || p->group->tgid != tgid)) {
+    release(&p->lock);
+    return 0;
+  }
+  return p;
+}
+
 int
 linux_fd_snapshot(int tgid, uchar *published)
 {
-  if (tgid<=0) return -2;
   acquire(&wait_lock);
-  struct proc *p=lock_task_by_tid(tgid);
-  if (!p || p->group->anchor!=p || p->group->tgid!=tgid) {
-    if (p) release(&p->lock);
+  struct proc *p = lock_proc_fd_owner(tgid);
+  if (!p) {
     release(&wait_lock);
     return -2;
   }
-
   int count=0;
   // Exit marks the task before detaching its table. Exec swaps the table
   // under p->lock, so the leader keeps ownership throughout the scan.
@@ -2882,6 +3147,26 @@ linux_fd_snapshot(int tgid, uchar *published)
   release(&p->lock);
   release(&wait_lock);
   return count;
+}
+
+struct file *
+linux_proc_fd_get(int tgid, int fd)
+{
+  if (tgid != proc_tgid(myproc()) || fd < 0 || fd >= NOFILE) return 0;
+  struct file *file = 0;
+  acquire(&wait_lock);
+  struct proc *p = lock_proc_fd_owner(tgid);
+  if (p) {
+    struct files_context *files = p->exiting ? 0 : p->files;
+    if (files) {
+      acquire(&files->lock);
+      if (files->ofile[fd]) file = filedup(files->ofile[fd]);
+      release(&files->lock);
+    }
+    release(&p->lock);
+  }
+  release(&wait_lock);
+  return file;
 }
 
 int

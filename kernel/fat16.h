@@ -70,6 +70,7 @@ int fat16_create(struct fat16_volume *, struct fat16_node *, const char *, int, 
 int fat16_pread(struct fat16_volume *, struct fat16_node *, uint64, void *, uint, uint *);
 int fat16_pwrite(struct fat16_volume *, struct fat16_node *, uint64, const void *, uint, uint *);
 int fat16_truncate(struct fat16_volume *, struct fat16_node *, uint64);
+int fat16_truncate_limited(struct fat16_volume *, struct fat16_node *, uint64, uint64);
 int fat16_unlink(struct fat16_volume *, struct fat16_node *, const char *, int);
 // Cookie is an aligned byte offset in the directory. 0 entry, 1 EOF, -errno.
 int fat16_readdir(struct fat16_volume *, struct fat16_node *, uint64 *, struct fat16_dirent *);

@@ -17,6 +17,8 @@
 #define LINUX_MAP_FIXED_NOREPLACE 0x100000
 struct file;
 struct linux_shm_attachment;
+struct linux_memfd_mapping;
+struct linux_memfd;
 struct ext4_rw_mapping;
 struct proc;
 struct mm_context;
@@ -26,11 +28,12 @@ struct linux_vma {
   uint64 start, end, offset;
   struct file *file;
   uint prot;
-  uint flags:29, fork_flags:2, discarded:1; // Anonymous demand-zero holes use discarded.
+  uint flags:28, fork_flags:2, discarded:1, detached:1;
   struct linux_shm_attachment *shm; // Backing for shared anonymous mmap or SysV shmat.
   struct ext4_rw_mapping *rw_mapping; // Original PRIVATE source range pin.
+  struct linux_memfd_mapping *memfd;
 };
-_Static_assert(sizeof(struct linux_vma) == 56, "VMA layout stays bounded");
+_Static_assert(sizeof(struct linux_vma) == 64, "VMA layout stays bounded");
 // Tables use independent order-0 pages; no physical contiguity is required.
 struct linux_vma_table {
   struct linux_vma *page[LINUX_VMA_PAGES];
@@ -84,4 +87,6 @@ uint64 linux_mmap_fault_locked(struct proc *, uint64, uint);
 // Fault classification; initial mappings remain eagerly populated.
 int linux_mmap_fault_signal(struct proc *, uint64, uint);
 uint64 linux_mmap_hole_pages(struct mm_context *);
+void linux_mmap_invalidate_memfd(struct mm_context *, struct linux_memfd *,
+                                 uint64 first, uint64 end, const char *page);
 #endif

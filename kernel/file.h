@@ -3,11 +3,12 @@
 #include "fat16.h"
 #include "ext4_rw.h"
 struct linux_mount;
+struct linux_memfd;
 struct task_group;
 
 struct file {
   enum { FD_NONE, FD_PIPE, FD_INODE, FD_DEVICE, FD_EXT4, FD_PROC, FD_FAT, FD_EXT4_RW,
-         FD_SOCKET, FD_EPOLL, FD_TIMERFD, FD_EVENTFD, FD_PIDFD } type;
+         FD_SOCKET, FD_EPOLL, FD_TIMERFD, FD_EVENTFD, FD_PIDFD, FD_MEMFD, FD_INOTIFY } type;
   int ref; // reference count
   uint64 generation; // current lifetime of the file table slot
   struct linux_epoll *epoll;
@@ -18,6 +19,8 @@ struct file {
   uint ofd_record_count; // Linux OFD byte-range and flock records; record lock table.
   struct linux_timerfd *timerfd;
   struct linux_eventfd *eventfd;
+  struct linux_memfd *memfd;
+  struct linux_inotify *inotify;
   struct task_group *pidfd_group;
   struct linux_socket *socket; // FD_SOCKET; owned by the open description
   struct pipe *pipe; // FD_PIPE
@@ -25,6 +28,8 @@ struct file {
   uint64 fifo_hup_generation; // Last writer seen by an unpaired nonblocking FIFO open.
   struct inode *ip;  // Native inode, including native devices and named pipes.
   int special_kind, special_pid; // FD_PROC
+  int proc_link_fd;              // A proc fd link names a live descriptor slot.
+  uint proc_link_mode;
   char *special_data;
   uint special_size;
   struct linux_mount *mount;

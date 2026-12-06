@@ -9,6 +9,8 @@
 #include "boot/boot.h"
 
 #define SHM_SLOTS LINUX_SHM_SLOTS
+#define IPC_INDEX_BITS 15
+#define IPC_INDEX_MASK ((1U << IPC_INDEX_BITS) - 1)
 #define SHM_POINTERS (PGSIZE / sizeof(void *))
 #define SHM_CHUNKS (LINUX_MAP_LIMIT / PGSIZE / SHM_POINTERS)
 #define IPC_PRIVATE 0
@@ -83,15 +85,16 @@ static struct {
   struct spinlock lock;
   struct shm_segment *slot[SHM_SLOTS];
   struct shm_change change[SHM_SLOTS];
+  uint sequence[SHM_SLOTS];
   uint64 max_bytes;
-  uint next_id;
 } shm;
 
 void linux_shm_init(void)
 {
   initlock(&shm.lock, "SysV shared memory");
   shm.max_bytes = LINUX_SHM_MAX_BYTES;
-  shm.next_id = 1;
+  // Anonymous shared mappings keep ID zero outside the SysV table.
+  shm.sequence[0] = 1;
 }
 
 uint64
@@ -166,10 +169,12 @@ static void segment_put(struct shm_segment *s)
   release(&shm.lock);
   if(retired)segment_free(s);
 }
-static struct shm_segment *segment_find(int id)
+static struct shm_segment *segment_find(int id, int by_index)
 {
-  for(uint i=0;i<SHM_SLOTS;i++)if(shm.slot[i] && shm.slot[i]->id==id)return shm.slot[i];
-  return 0;
+  uint index = (uint)id & IPC_INDEX_MASK;
+  if (id < 0 || index >= SHM_SLOTS) return 0;
+  struct shm_segment *s = shm.slot[index];
+  return s && (by_index || s->id == id) ? s : 0;
 }
 
 static struct shm_credentials
@@ -228,15 +233,17 @@ segment_publish_locked(struct shm_segment *s, int key, int flags, int pid,
                        const struct shm_credentials *cred)
 {
   uint slot=0;
-  while(slot<SHM_SLOTS && shm.slot[slot])slot++;
-  if(slot==SHM_SLOTS || shm.next_id>0x7fffffffU)return -28;
-  s->id=shm.next_id++;
+  while (slot < SHM_SLOTS && (shm.slot[slot] || shm.sequence[slot] > 0xffffU)) slot++;
+  if (slot == SHM_SLOTS) return -28;
+  uint generation = shm.sequence[slot]++;
+  s->id = (generation << IPC_INDEX_BITS) | slot;
   s->slot=slot;
   s->refs=1;
   s->status.perm.key = key;
   s->status.perm.uid = s->status.perm.cuid = cred->euid;
   s->status.perm.gid = s->status.perm.cgid = cred->egid;
   s->status.perm.mode = flags & 0777;
+  s->status.perm.sequence = generation;
   s->status.size = s->size;
   s->status.cpid = pid;
   s->status.ctime = wall_seconds();
@@ -366,7 +373,7 @@ shm_attach(struct proc *p, const struct shm_credentials *cred, int id, uint64 ad
 
   uint requested = (flags & SHM_RDONLY) ? 0444U : 0666U;
   acquire(&shm.lock);
-  struct shm_segment *s = segment_find(id);
+  struct shm_segment *s = segment_find(id, 0);
   if (!s || !shm_access(&s->status.perm, cred, requested)) {
     int error = s ? -13 : -22;
     release(&shm.lock);
@@ -460,7 +467,7 @@ shm_control(struct proc *p, const struct shm_credentials *cred, int id, int comm
   }
   int by_slot = command == SHM_STAT || command == SHM_STAT_ANY;
   acquire(&shm.lock);
-  struct shm_segment *s = by_slot ? ((uint)id < SHM_SLOTS ? shm.slot[id] : 0) : segment_find(id);
+  struct shm_segment *s = segment_find(id, by_slot);
   if (!s) { release(&shm.lock); return -22; }
   struct shm_perm64 *perm = &s->status.perm;
   if ((command == IPC_RMID || command == IPC_SET) &&

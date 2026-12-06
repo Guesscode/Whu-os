@@ -351,6 +351,7 @@ unmount:
     return whu_lwext4_to_linux_errno(error);
   }
   volume->state = WHU_LWEXT4_VOLUME_UNMOUNTED_REGISTERED;
+  if (volume->unmounted) volume->unmounted(volume->generation);
   error = finish_unmount(volume);
   mount_unlock();
   return error;

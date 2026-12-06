@@ -24,6 +24,11 @@ enum whu_lwext4_volume_state {
   WHU_LWEXT4_VOLUME_UNREGISTER_FAILED
 };
 
+enum whu_lwext4_inode_event {
+  WHU_LWEXT4_INODE_LINK_COUNT,
+  WHU_LWEXT4_INODE_REMOVED,
+};
+
 struct whu_lwext4_volume {
   struct whu_lwext4_disk_bridge disk_bridge;
   struct whu_lwext4_blockdev blockdev;
@@ -35,6 +40,10 @@ struct whu_lwext4_volume {
   uint32_t live_objects;
   bool readonly_super_pending;
   uint64_t generation;
+  int (*has_inode_listener)(void);
+  void (*inode_event)(uint64_t generation, uint32_t inode, enum whu_lwext4_inode_event);
+  /* Called once after the filesystem has been detached under the volume lock. */
+  void (*unmounted)(uint64_t generation);
   char device_name[CONFIG_EXT4_MAX_BLOCKDEV_NAME + 1];
   char mount_path[CONFIG_EXT4_MAX_MP_NAME + 1];
 };

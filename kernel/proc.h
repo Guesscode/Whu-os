@@ -36,10 +36,11 @@ extern struct cpu cpus[NCPU];
 
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE, STOPPED };
 enum syscall_abi { ABI_XV6, ABI_LINUX };
+#define LINUX_STICKY_TIMEOUTS 0x04000000U
 
 struct linux_rlimit64 { uint64 current, maximum; };
 struct group_limits {
-  struct linux_rlimit64 stack, core, rss, nproc, locks, rtprio, memlock;
+  struct linux_rlimit64 stack, core, rss, nproc, locks, rtprio, memlock, fsize, nice;
 };
 
 enum group_phase { GROUP_RUNNING, GROUP_EXEC_PREPARE, GROUP_EXEC_COMMIT, GROUP_EXITING };
@@ -141,7 +142,10 @@ struct proc {
   enum procstate state; // Process state
   int fifo_priority;    // Zero selects the ordinary scheduler.
   int sched_policy;     // Linux policy. FIFO and RR use the same priority queue.
+  int sched_reset_on_fork;
+  int nice_value;       // Linux per-task CPU priority, including for sibling threads.
   uint64 fifo_order;    // Queue order within a priority; also retained on preemption.
+  uint64 sched_vruntime;
   void *chan;           // If non-zero, sleeping on chan
   int killed;           // If non-zero, have been killed
   int xstate;           // Exit status to be returned to parent's wait
@@ -166,6 +170,7 @@ struct proc {
 
   // these are private to the process, so p->lock need not be held.
   enum syscall_abi syscall_abi; // 当前用户镜像的系统调用 ABI
+  uint personality;     // Linux execution domain and per-task ABI flags.
   uint64 kstack;               // Virtual address of kernel stack
   uint64 set_child_tid, clear_child_tid; // Linux clone TID addresses; clear/wake pending
   uint64 robust_head; // Per-task LP64 user list; p.lock protects registration/query.
@@ -212,6 +217,7 @@ void linux_pidfd_close(struct task_group *);
 int proc_group_timer_locked(struct task_group *, int);
 int proc_group_timer_event_locked(struct task_group *, int, struct linux_signal_info, int *);
 void proc_group_cpu_ticks_locked(struct task_group *, struct linux_cpu_usage *);
+int proc_thread_cpu_ticks(int, struct linux_cpu_usage *);
 void proc_group_kick(void);
 void proc_signal_lock(void);
 void proc_signal_unlock(void);
@@ -233,10 +239,12 @@ int proc_setpgid(int pid, int pgid);
 int proc_get_group_id(int pid, int session);
 enum { SCHED_OTHER = 0, SCHED_FIFO = 1, SCHED_RR = 2, SCHED_BATCH = 3,
        SCHED_IDLE = 5, SCHED_DEADLINE = 6, SCHED_EXT = 7 };
-enum { KEEP_SCHED_POLICY = -1 };
+enum { KEEP_SCHED_POLICY = -1, SCHED_RESET_ON_FORK = 0x40000000 };
 int proc_sched_priority(int tid);
+int proc_sched_affinity_access(int tid);
 int proc_sched_policy(int tid);
-int proc_sched_set_priority(int tid, int priority, int policy);
+int proc_sched_policy_flags(int tid);
+int proc_sched_set_priority(int tid, int priority, int policy, int reset_on_fork);
 uint64 proc_sched_quantum_ns(void);
 void proc_sched_timer_yield(void);
 void proc_sched_rotate(void);

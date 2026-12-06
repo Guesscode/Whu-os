@@ -158,7 +158,8 @@ whu_lwext4_unlink(struct whu_lwext4_volume *volume, const char *path)
     return error;
   }
 
-  if (whu_lwext4_object_has_other_refs(object)) {
+  int deferred = whu_lwext4_object_has_other_refs(object);
+  if (deferred) {
     error = whu_lwext4_object_get_orphan(object, orphan_path,
                                           sizeof(orphan_path));
     if (error == -2) {
@@ -178,6 +179,11 @@ whu_lwext4_unlink(struct whu_lwext4_volume *volume, const char *path)
     }
   } else {
     error = whu_lwext4_to_linux_errno(ext4_fremove(path));
+  }
+  if (!error && volume->inode_event) {
+    volume->inode_event(volume->generation, inode, WHU_LWEXT4_INODE_LINK_COUNT);
+    if (!deferred && ext4_inode_get_links_cnt(&raw_inode) == 1)
+      volume->inode_event(volume->generation, inode, WHU_LWEXT4_INODE_REMOVED);
   }
   result = whu_lwext4_object_put(object);
   leave(volume);
@@ -340,6 +346,9 @@ whu_lwext4_rmdir(struct whu_lwext4_volume *volume, const char *path)
     }
   } else if (!error) {
     error = whu_lwext4_to_linux_errno(ext4_dir_rm(path));
+    if (!error && volume->inode_event)
+      volume->inode_event(volume->generation, whu_lwext4_object_inode(object),
+                          WHU_LWEXT4_INODE_REMOVED);
   }
   {
     int put_error = whu_lwext4_object_put(object);
@@ -558,6 +567,8 @@ whu_lwext4_rename2(struct whu_lwext4_volume *volume, const char *old_path,
   error = 0;
 put_target:
   if (target_object) {
+    if (result && result->moved && !target_is_dir && volume->inode_event)
+      volume->inode_event(volume->generation, target_inode, WHU_LWEXT4_INODE_LINK_COUNT);
     int put_error = whu_lwext4_object_put(target_object);
     if (!error) error = put_error;
   }

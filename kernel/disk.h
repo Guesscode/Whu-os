@@ -24,6 +24,8 @@ int disk_readonly(uint minor);
 // and writes may already have reached earlier sectors; there is no rollback.
 // The owner serializes sector read-modify-write against native buffer I/O.
 int disk_read(uint minor, uint64 offset, void *data, uint length);
+// Mounted ext4 callers may retain aligned page reads for a later demand read.
+int disk_prefetch_read(uint minor, uint64 offset, void *data, uint length);
 int disk_write(uint minor, uint64 offset, const void *data, uint length);
 // Optional buffered writes on a mounted p3. Media errors may arrive during
 // pressure drain or sync. Other write callers retain synchronous submission.

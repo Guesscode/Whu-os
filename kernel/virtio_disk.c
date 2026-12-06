@@ -467,9 +467,39 @@ disk_read_sectors(uint64 sector, uchar *data, uint length)
   return 0;
 }
 
+// The hint cache is only filled by explicit readahead. Keep clean pages
+// separate from writeback, and drop them before an ext4 write or drive release.
+enum { DISK_READ_HINT_PAGES = 16 };
+static struct {
+  uint64 sector;
+  uchar data[PGSIZE];
+} read_hint[DISK_READ_HINT_PAGES];
+static uint read_hint_valid; // Protected by disk.io_lock.
+
+static int
+disk_read_hint(uint minor, uint64 sector, uchar *data, uint length, int prefetch)
+{
+  if ((!prefetch && !read_hint_valid) || (minor != DISK_EXT4 && minor != DISK_TEST) ||
+      length != PGSIZE || sector % (PGSIZE / DISK_SECTOR_SIZE))
+    return disk_read_sectors(sector, data, length);
+  uint slot = (sector / (PGSIZE / DISK_SECTOR_SIZE)) % DISK_READ_HINT_PAGES;
+  uint bit = 1U << slot;
+  if ((read_hint_valid & bit) && read_hint[slot].sector == sector) {
+    memmove(data, read_hint[slot].data, length);
+    return 0;
+  }
+  int rc = disk_read_sectors(sector, data, length);
+  if (!rc && prefetch) {
+    read_hint[slot].sector = sector;
+    memmove(read_hint[slot].data, data, length);
+    read_hint_valid |= bit;
+  }
+  return rc;
+}
+
 // io_lock is held throughout the operation, including read-modify-write.
 static int
-disk_bytes(uint minor, uint64 offset, void *data, uint length, int write)
+disk_bytes(uint minor, uint64 offset, void *data, uint length, int write, int prefetch)
 {
   int rc = slice_valid(minor);
   if (rc) return rc;
@@ -478,6 +508,7 @@ disk_bytes(uint minor, uint64 offset, void *data, uint length, int write)
     return -22;
   if (!length) return 0;
   if (write && disk.transport.readonly) return -30;
+  if (write && (minor == DISK_EXT4 || minor == DISK_TEST)) read_hint_valid = 0;
   if (write && minor == DISK_EXT4) {
     rc = writeback_drain();
     if (rc) return rc;
@@ -499,7 +530,7 @@ disk_bytes(uint minor, uint64 offset, void *data, uint length, int write)
     }
     uint64 sector = offset / DISK_SECTOR_SIZE;
     if (!write || inside || n != transfer) {
-      rc = disk_read_sectors(sector, disk_bounce, transfer);
+      rc = disk_read_hint(minor, sector, disk_bounce, transfer, prefetch);
       if (rc) return rc;
     }
     if (write) {
@@ -518,7 +549,16 @@ int
 disk_read(uint minor, uint64 offset, void *data, uint length)
 {
   acquiresleep(&disk.io_lock);
-  int rc = disk_bytes(minor, offset, data, length, 0);
+  int rc = disk_bytes(minor, offset, data, length, 0, 0);
+  releasesleep(&disk.io_lock);
+  return rc;
+}
+
+int
+disk_prefetch_read(uint minor, uint64 offset, void *data, uint length)
+{
+  acquiresleep(&disk.io_lock);
+  int rc = disk_bytes(minor, offset, data, length, 0, 1);
   releasesleep(&disk.io_lock);
   return rc;
 }
@@ -527,7 +567,7 @@ int
 disk_write(uint minor, uint64 offset, const void *data, uint length)
 {
   acquiresleep(&disk.io_lock);
-  int rc = disk_bytes(minor, offset, (void *)data, length, 1);
+  int rc = disk_bytes(minor, offset, (void *)data, length, 1, 0);
   releasesleep(&disk.io_lock);
   return rc;
 }
@@ -551,10 +591,11 @@ disk_buffered_write(uint minor, uint64 offset, const void *data, uint length)
   if (minor == DISK_EXT4 && writeback.enabled && data &&
       length && length <= PGSIZE && offset >= PGSIZE &&
       !(offset % DISK_SECTOR_SIZE) && !(length % DISK_SECTOR_SIZE) &&
-      offset <= disk.slice[minor].size && length <= disk.slice[minor].size - offset)
+      offset <= disk.slice[minor].size && length <= disk.slice[minor].size - offset) {
+    read_hint_valid = 0;
     rc = writeback_record(offset, data, length);
-  else
-    rc = disk_bytes(minor, offset, (void *)data, length, 1);
+  } else
+    rc = disk_bytes(minor, offset, (void *)data, length, 1, 0);
   releasesleep(&disk.io_lock);
   return rc;
 }
@@ -578,6 +619,7 @@ void disk_release(uint minor)
     writeback.enabled = 0;
   }
   disk.claimed&=~(1U<<minor);
+  read_hint_valid = 0;
   releasesleep(&disk.io_lock);
 }
 int disk_raw_write(uint minor,uint64 offset,const void *data,uint length)
@@ -585,7 +627,7 @@ int disk_raw_write(uint minor,uint64 offset,const void *data,uint length)
   acquiresleep(&disk.io_lock);
   int rc=slice_valid(minor);
   if(!rc && (minor==DISK_WHOLE || minor==DISK_NATIVE || (disk.claimed&(1U<<minor))))rc=-16;
-  if(!rc)rc=disk_bytes(minor,offset,(void *)data,length,1);
+  if(!rc)rc=disk_bytes(minor,offset,(void *)data,length,1,0);
   releasesleep(&disk.io_lock);return rc;
 }
 

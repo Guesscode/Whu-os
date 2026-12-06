@@ -46,6 +46,9 @@
 #define LINUX_SYS_dup         23
 #define LINUX_SYS_dup3        24
 #define LINUX_SYS_fcntl       25
+#define LINUX_SYS_inotify_init1 26
+#define LINUX_SYS_inotify_add_watch 27
+#define LINUX_SYS_inotify_rm_watch 28
 #define LINUX_SYS_flock       32
 #define LINUX_SYS_mkdirat     34
 #define LINUX_SYS_mknodat     33
@@ -98,6 +101,7 @@
 #define LINUX_SYS_timerfd_settime 86
 #define LINUX_SYS_timerfd_gettime 87
 #define LINUX_SYS_utimensat   88
+#define LINUX_SYS_personality 92
 #define LINUX_SYS_capget      90
 #define LINUX_SYS_capset      91
 #define LINUX_SYS_exit        93
@@ -139,6 +143,8 @@
 #define LINUX_SYS_rt_sigtimedwait 137
 #define LINUX_SYS_rt_sigqueueinfo 138
 #define LINUX_SYS_rt_sigreturn 139
+#define LINUX_SYS_setpriority 140
+#define LINUX_SYS_getpriority 141
 #define LINUX_SYS_setregid    143
 #define LINUX_SYS_setgid      144
 #define LINUX_SYS_setreuid    145
@@ -200,10 +206,12 @@
 #define LINUX_SYS_wait4       260
 #define LINUX_SYS_prlimit64   261
 #define LINUX_SYS_getrandom   278
+#define LINUX_SYS_memfd_create 279
 
 #define LINUX_SYS_renameat2 276
 #define LINUX_SYS_execveat 281
 #define LINUX_SYS_mlock2 284
+#define LINUX_SYS_copy_file_range 285
 #define LINUX_SYS_preadv2 286
 #define LINUX_SYS_pwritev2 287
 #define LINUX_SYS_statx 291

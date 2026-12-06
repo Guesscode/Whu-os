@@ -288,7 +288,8 @@ out:
   // Raw Linux ppoll updates nonzero timeouts; libc hides that with a copy.
   // As in Linux poll_select_finish(), this special writeback may fail without
   // replacing the syscall result (for example, a read-only timeout object).
-  if (timeaddr && (requested.sec || requested.nsec)) {
+  if (timeaddr && (requested.sec || requested.nsec) &&
+      !(p->personality & LINUX_STICKY_TIMEOUTS)) {
     poll_time_left(start, &requested, &left);
     copyout(p->mm->root, p->mm->sz, timeaddr, (char *)&left, sizeof(left));
   }

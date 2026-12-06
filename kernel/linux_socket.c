@@ -26,7 +26,7 @@ enum {
   SOL_SOCKET = 1, SO_REUSEADDR = 2, SO_TYPE = 3, SO_ERROR = 4,
   SO_SNDBUF = 7, SO_RCVBUF = 8, SO_OOBINLINE = 10,
   TCP_NODELAY = 1, TCP_MAXSEG = 2, TCP_INFO = 11, TCP_CONGESTION = 13,
-  SO_RCVTIMEO_OLD = 20, SO_SNDTIMEO_OLD = 21,
+  SO_PEERCRED = 17, SO_RCVTIMEO_OLD = 20, SO_SNDTIMEO_OLD = 21,
   SO_PROTOCOL = 38, SO_DOMAIN = 39, SO_RCVTIMEO_NEW = 66, SO_SNDTIMEO_NEW = 67,
   UNIX_DGRAM_QUEUE_LIMIT = 32, UDP_QUEUE_LIMIT = 64, UDP_BYTES_LIMIT = 256 * 1024,
   UDP_DEFAULT_RCVBUF = 2 * 1024 * 1024,
@@ -54,6 +54,24 @@ struct socket_time {
   long seconds, micros;
 };
 
+struct unix_address {
+  ushort family;
+  // A pathname occupying all of sun_path still gains a final NUL on output.
+  char path[UNIX_PATH_MAX + 1];
+};
+
+struct unix_credentials {
+  int pid;
+  uint uid, gid;
+};
+
+static struct unix_credentials
+unix_current_credentials(void)
+{
+  struct proc *p = myproc();
+  return (struct unix_credentials){proc_tgid(p), p->uids.effective, p->gids.effective};
+}
+
 struct udp_chunk {
   struct udp_chunk *next;
   char data[PGSIZE - sizeof(void *)];
@@ -78,6 +96,9 @@ struct linux_socket {
   uint packets, bytes;
   struct linux_socket *peer, *pending_head, *pending_tail, *pending_next;
   struct linux_socket *connect_head, *connect_tail, *connect_next, *connecting_to;
+  struct file *unix_pin;
+  struct unix_address unix_local, unix_remote;
+  struct unix_credentials unix_peer;
   struct linux_socket_poll_watch *poll_watches;
   uint pending_count, backlog;
   char *stream[STREAM_LIMIT / PGSIZE];
@@ -98,6 +119,7 @@ static struct {
 
 _Static_assert(sizeof(struct sockaddr_in) == 16, "Linux sockaddr_in");
 _Static_assert(sizeof(struct socket_time) == 16, "Linux socket timeout");
+_Static_assert(sizeof(struct unix_credentials) == 12, "Linux socket peer credentials");
 _Static_assert(sizeof(struct udp_chunk) == PGSIZE, "UDP chunk layout");
 _Static_assert(IPV4_TCP_DEFAULT_WINDOW >= STREAM_LIMIT, "IPv4 stream capacity");
 _Static_assert(!(IPV4_TCP_DEFAULT_WINDOW & (IPV4_TCP_DEFAULT_WINDOW - 1)) &&
@@ -255,6 +277,28 @@ write_address(uint64 address, uint64 length, struct inet_address value)
   return copy_socket_value(address, length, &output, sizeof(output), 1);
 }
 
+static int
+read_unix_address(uint64 address, int length, struct unix_address *name)
+{
+  if (length < (int)sizeof(name->family) || length > (int)sizeof(name->family) + UNIX_PATH_MAX)
+    return -22;
+  struct proc *p = myproc();
+  memset(name, 0, sizeof(*name));
+  linux_mmap_prepare_user(p, address, length, 1);
+  return copyin(p->mm->root, p->mm->sz, (char *)name, address, length) < 0 ? -14 : 0;
+}
+
+static int
+write_unix_address(uint64 address, uint64 length, const struct unix_address *name)
+{
+  if (!address) return 0;
+  struct unix_address value = *name;
+  value.family = AF_UNIX;
+  int size = sizeof(value.family);
+  if (value.path[0]) size += strlen(value.path) + 1;
+  return copy_socket_value(address, length, &value, size, 1);
+}
+
 static void
 free_packet(struct udp_packet *packet)
 {
@@ -324,6 +368,7 @@ socket_poll_notify(struct linux_socket *s, int events)
 static void
 close_endpoint(struct linux_socket *s)
 {
+  if (s->unix_pin) panic("closing pinned UNIX socket under spinlock");
   struct linux_socket **link = &loopback.sockets;
   while (*link && *link != s) link = &(*link)->next;
   if (!*link) panic("unknown socket");
@@ -368,8 +413,11 @@ void
 linux_socket_close(struct linux_socket *s)
 {
   acquire(&loopback.lock);
+  struct file *pin = s->unix_pin;
+  s->unix_pin = 0;
   close_endpoint(s);
   release(&loopback.lock);
+  if (pin) linux_unix_socket_put(pin);
 }
 
 uint64
@@ -590,6 +638,7 @@ sys_linux_socketpair(void)
     first->peer = second;
     second->peer = first;
     first->connected = second->connected = 1;
+    first->unix_peer = second->unix_peer = unix_current_credentials();
     init_socket_file(a, first, flags);
     init_socket_file(b, second, flags);
   } else {
@@ -610,6 +659,42 @@ release_pair:
   return error;
 }
 
+static int
+bind_unix_stream(struct linux_socket *s, uint64 address, int length)
+{
+  struct unix_address name;
+  int result = read_unix_address(address, length, &name);
+  if (result) return result;
+  if (name.family != AF_UNIX || length == sizeof(name.family)) return -22;
+  if (!name.path[0]) return -95;
+
+  linux_namespace_lock();
+  acquire(&loopback.lock);
+  int bound = s->unix_pin != 0;
+  release(&loopback.lock);
+  if (bound) {
+    linux_namespace_unlock();
+    return -22;
+  }
+
+  struct file *pin = (void *)kalloc();
+  if (!pin) {
+    linux_namespace_unlock();
+    return -12;
+  }
+  memset(pin, 0, sizeof(*pin));
+  result = linux_unix_socket_create(name.path, pin);
+  if (!result) {
+    acquire(&loopback.lock);
+    s->unix_pin = pin;
+    s->unix_local = name;
+    release(&loopback.lock);
+  }
+  linux_namespace_unlock();
+  if (result) linux_unix_socket_put(pin);
+  return result == -17 ? -98 : result;
+}
+
 uint64
 sys_linux_bind(void)
 {
@@ -619,8 +704,9 @@ sys_linux_bind(void)
   struct file *file = get_socket(fd, &result);
   if (!file) return result;
   if (file->socket->domain != AF_INET) {
+    result = file->socket->type == SOCK_STREAM ? bind_unix_stream(file->socket, address, len) : -95;
     fileclose(file);
-    return -95;
+    return result;
   }
   struct inet_address local;
   result = len < 0 ? -22 : read_address(address, len, &local, &family);
@@ -683,13 +769,11 @@ sys_linux_listen(void)
   if (!file) return result;
   acquire(&loopback.lock);
   struct linux_socket *s = file->socket;
-  // Unnamed UNIX streams cannot listen or acquire an IPv4 port.
-  if (s->domain == AF_UNIX)
-    result = s->type == SOCK_STREAM ? -22 : -95;
-  else
-    result = s->type != SOCK_STREAM ? -95 : (s->connected || s->connecting_to) ? -22 : 0;
-  if (!result && !s->owns_port) result = bind_port(s, (struct inet_address){0});
+  result = s->type != SOCK_STREAM ? -95 : (s->connected || s->connecting_to) ? -22 : 0;
+  if (!result && s->domain == AF_UNIX && !s->unix_pin) result = -22;
+  if (!result && s->domain == AF_INET && !s->owns_port) result = bind_port(s, (struct inet_address){0});
   if (!result) {
+    if (s->domain == AF_UNIX) s->unix_peer = unix_current_credentials();
     s->listening = 1;
     s->backlog = (uint)backlog >= BACKLOG_LIMIT ? BACKLOG_LIMIT : (uint)backlog + 1;
     advance_connections(s);
@@ -702,24 +786,35 @@ sys_linux_listen(void)
 
 static int
 establish_stream(struct linux_socket *s, struct linux_socket *listener,
-                 struct inet_address remote)
+                 struct inet_address remote, const struct unix_credentials *connector)
 {
-  char *incoming = kalloc(), *outgoing = kalloc();
-  if (!incoming || !outgoing) {
+  char *incoming = 0, *outgoing = 0;
+  if (s->domain == AF_INET) {
+    incoming = kalloc();
+    outgoing = incoming ? kalloc() : 0;
+    if (!outgoing) {
+      if (incoming) kfree(incoming);
+      return -12;
+    }
+  }
+  struct linux_socket *peer = new_socket(s->domain, SOCK_STREAM);
+  if (!peer) {
     if (incoming) kfree(incoming);
     if (outgoing) kfree(outgoing);
     return -12;
   }
-  struct linux_socket *peer = new_socket(AF_INET, SOCK_STREAM);
-  if (!peer) {
-    kfree(incoming); kfree(outgoing);
-    return -12;
+  if (connector) {
+    s->unix_remote = peer->unix_local = listener->unix_local;
+    peer->unix_remote = s->unix_local;
+    s->unix_peer = listener->unix_peer;
+    peer->unix_peer = *connector;
+  } else {
+    if (!s->local.ip) s->local.ip = LOCAL_ADDRESS;
+    s->stream[0] = incoming;
+    peer->stream[0] = outgoing;
+    s->remote = peer->local = remote;
+    peer->remote = s->local;
   }
-  if (!s->local.ip) s->local.ip = LOCAL_ADDRESS;
-  s->stream[0] = incoming;
-  peer->stream[0] = outgoing;
-  s->remote = peer->local = remote;
-  peer->remote = s->local;
   peer->peer = s;
   s->peer = peer;
   s->connected = peer->connected = 1;
@@ -747,7 +842,7 @@ advance_connections(struct linux_socket *listener)
   while (listener->connect_head && listener->pending_count < listener->backlog) {
     struct linux_socket *client = listener->connect_head;
     unlink_connect_waiter(client);
-    int result = establish_stream(client, listener, client->remote);
+    int result = establish_stream(client, listener, client->remote, 0);
     if (result) {
       client->error = -result;
       socket_poll_notify(client, LINUX_POLLERR | LINUX_POLLHUP | WRITE_EVENTS);
@@ -766,7 +861,7 @@ connect_stream(struct linux_socket *s, struct inet_address remote, int nonblock)
     struct linux_socket *listener = tcp_listener(remote);
     if (!listener) return -111;
     if (listener->pending_count < listener->backlog)
-      return establish_stream(s, listener, remote);
+      return establish_stream(s, listener, remote, 0);
     if (nonblock) {
       s->remote = remote;
       s->error = 0;
@@ -781,37 +876,69 @@ connect_stream(struct linux_socket *s, struct inet_address remote, int nonblock)
   }
 }
 
-static int
-connect_unix(struct linux_socket *s, uint64 address, int length)
+static struct linux_socket *
+unix_bound_socket(const struct file *pin)
 {
-  struct {
-    ushort family;
-    char path[SOCKADDR_STORAGE_SIZE - sizeof(ushort)];
-  } name;
-  if ((uint)length > sizeof(name)) return -22;
-  if (length) {
-    struct proc *p = myproc();
-    linux_mmap_prepare_user(p, address, length, 1);
-    if (copyin(p->mm->root, p->mm->sz, (char *)&name, address, length) < 0)
-      return -14;
+  for (struct linux_socket *s = loopback.sockets; s; s = s->next) {
+    const struct file *bound = s->unix_pin;
+    if (!bound || pin->type != bound->type) continue;
+    if (pin->type == FD_INODE && pin->ip == bound->ip) return s;
+    if (pin->type == FD_EXT4_RW && pin->rw_mount == bound->rw_mount &&
+        pin->rw_stat.ino == bound->rw_stat.ino) return s;
   }
-  if (length < sizeof(name.family)) return -22;
+  return 0;
+}
 
+static int
+connect_unix_stream(struct linux_socket *s, const struct file *pin, int nonblock)
+{
+  struct unix_credentials connector = unix_current_credentials();
+  for (;;) {
+    if (s->connected) return -106;
+    if (s->listening) return -22;
+    struct linux_socket *listener = unix_bound_socket(pin);
+    if (!listener || !listener->listening) return -111;
+    if (listener->pending_count < listener->backlog)
+      return establish_stream(s, listener, (struct inet_address){0}, &connector);
+    int error = socket_wait(listener, nonblock, s->send_time);
+    if (error) return error;
+  }
+}
+
+static int
+connect_unix(struct file *file, uint64 address, int length)
+{
+  struct unix_address name;
+  int result = read_unix_address(address, length, &name);
+  if (result) return result;
+
+  struct linux_socket *s = file->socket;
   acquire(&loopback.lock);
   int connected = s->connected;
   release(&loopback.lock);
   if (name.family == AF_UNSPEC && s->type == SOCK_DGRAM)
     return connected ? -95 : 0;
-  if (name.family != AF_UNIX || length <= sizeof(name.family) ||
-      length > sizeof(name.family) + UNIX_PATH_MAX) return -22;
+  if (name.family != AF_UNIX || length == sizeof(name.family)) return -22;
   if (connected && s->type == SOCK_STREAM) return -106;
 
-  // No bound UNIX endpoints are registered. Pathname lookup still reports
-  // namespace errors before rejecting an existing path without an endpoint.
   if (!name.path[0]) return -111;
-  name.path[length - sizeof(name.family)] = 0;
-  int result = linux_unix_path_write_access(name.path);
-  return result ? result : -111;
+  if (s->type != SOCK_STREAM) {
+    result = linux_unix_path_write_access(name.path);
+    return result ? result : -111;
+  }
+
+  struct file *pin = (void *)kalloc();
+  if (!pin) return -12;
+  memset(pin, 0, sizeof(*pin));
+  result = linux_unix_socket_lookup(name.path, pin);
+  if (!result) {
+    int nonblock = filegetflags(file) & SOCK_NONBLOCK;
+    acquire(&loopback.lock);
+    result = connect_unix_stream(s, pin, nonblock);
+    release(&loopback.lock);
+  }
+  linux_unix_socket_put(pin);
+  return result;
 }
 
 uint64
@@ -823,7 +950,7 @@ sys_linux_connect(void)
   struct file *file = get_socket(fd, &result);
   if (!file) return result;
   if (file->socket->domain == AF_UNIX) {
-    result = connect_unix(file->socket, address, len);
+    result = connect_unix(file, address, len);
     fileclose(file);
     return result;
   }
@@ -881,7 +1008,8 @@ accept_socket(int flags)
     result = socket_wait(s, nonblock, s->receive_time);
   if (!result) {
     struct linux_socket *peer = s->pending_head;
-    result = write_address(address, length, peer->remote);
+    result = s->domain == AF_UNIX ? write_unix_address(address, length, &peer->unix_remote) :
+                                    write_address(address, length, peer->remote);
     if (!result) result = attach_socket(accepted, peer, flags);
     if (result >= 0) {
       s->pending_head = peer->pending_next;
@@ -912,15 +1040,14 @@ socket_name(int peer)
   acquire(&loopback.lock);
   struct linux_socket *s = file->socket;
   struct inet_address value = peer ? s->remote : s->local;
+  struct unix_address unix_name = peer ? s->unix_remote : s->unix_local;
   result = peer && !s->connected ? -107 : 0;
   if (!peer && s->connected && !value.ip) value.ip = LOCAL_ADDRESS;
   release(&loopback.lock);
   if (!result) {
     if (!address) result = -14;
-    else if (s->domain == AF_UNIX) {
-      ushort domain = AF_UNIX;
-      result = copy_socket_value(address, length, &domain, sizeof(domain), 1);
-    } else result = write_address(address, length, value);
+    else if (s->domain == AF_UNIX) result = write_unix_address(address, length, &unix_name);
+    else result = write_address(address, length, value);
   }
   fileclose(file);
   return result;
@@ -1473,6 +1600,11 @@ sys_linux_getsockopt(void)
   if (timeout) result = copy_socket_value(address, length, timeout, sizeof(*timeout), 0);
   else if (level == IPPROTO_TCP && s->domain == AF_INET && s->type == SOCK_STREAM)
     result = get_tcp_option(s, option, address, length);
+  else if (level == SOL_SOCKET && option == SO_PEERCRED && s->domain == AF_UNIX) {
+    struct unix_credentials peer = s->unix_peer;
+    if (!peer.pid) peer.uid = peer.gid = (uint)-1;
+    result = copy_socket_value(address, length, &peer, sizeof(peer), 0);
+  }
   else if (level == SOL_SOCKET) {
     int value;
     switch (option) {

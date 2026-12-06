@@ -55,6 +55,36 @@ struct pipe {
 
 static struct spinlock fifo_lock;
 static struct pipe *fifo_pipes;
+static uint pipe_max_size = LINUX_PIPE_MAX_SIZE;
+
+uint
+pipe_get_max_size(void)
+{
+  return __atomic_load_n(&pipe_max_size, __ATOMIC_ACQUIRE);
+}
+
+static uint
+pipe_round_size(uint requested)
+{
+  uint capacity = PGSIZE;
+  while (capacity < requested) capacity *= 2;
+  return capacity;
+}
+
+int
+pipe_set_max_size(uint requested)
+{
+  // The slot arrays impose a hard limit on the largest supported pipe.
+  if (requested > LINUX_PIPE_MAX_SIZE) return -22;
+  __atomic_store_n(&pipe_max_size, pipe_round_size(requested), __ATOMIC_RELEASE);
+  return 0;
+}
+
+static int
+pipe_can_exceed_max_size(void)
+{
+  return !!(myproc()->caps.effective & LINUX_CAP_SYS_RESOURCE);
+}
 
 static uint
 pipe_capacity_locked(struct pipe *pi)
@@ -173,7 +203,10 @@ pipe_unread_bytes(struct pipe *pi)
 static int
 pipe_resize_check_locked(struct pipe *pi, uint capacity)
 {
-  if (capacity == pipe_capacity_locked(pi)) return capacity;
+  uint current = pipe_capacity_locked(pi);
+  if (capacity == current) return capacity;
+  if (capacity > current && capacity > pipe_get_max_size() && !pipe_can_exceed_max_size())
+    return -1;
   if (pi->nwrite - pi->nread > pipe_queue_capacity(pi, capacity)) return -16;
   return 0;
 }
@@ -256,8 +289,7 @@ pipe_set_capacity(struct pipe *pi, uint requested)
 {
   if (requested > (1U << 31)) return -22;
   if (requested > LINUX_PIPE_MAX_SIZE) return -1;
-  uint capacity = PGSIZE;
-  while (capacity < requested) capacity *= 2;
+  uint capacity = pipe_round_size(requested);
 
   acquire(&pi->lock);
   int result = pipe_resize_check_locked(pi, capacity);
@@ -348,9 +380,15 @@ pipe_new(uint status_flags, int linux_stream)
   memset(pi, 0, __builtin_offsetof(struct pipe, data));
   pi->packet_mode = !!(status_flags & LINUX_O_DIRECT);
   pi->linux_stream = linux_stream;
-  pi->default_capacity = linux_stream ? PIPE_STREAM_DEFAULT : PIPESIZE;
+  uint capacity = linux_stream ? PIPE_STREAM_DEFAULT : PIPESIZE;
+  if (pi->packet_mode) capacity = PIPE_PACKET_DEFAULT;
+  if (linux_stream && !pipe_can_exceed_max_size()) {
+    uint maximum = pipe_get_max_size();
+    if (capacity > maximum) capacity = maximum;
+  }
+  pi->default_capacity = capacity;
   pi->writers_opened = 1;
-  if (pi->packet_mode && !(pi->buffer = pipe_buffer_alloc(PIPE_PACKET_DEFAULT))) {
+  if (pi->packet_mode && !(pi->buffer = pipe_buffer_alloc(capacity))) {
     kfree((char *)pi);
     return 0;
   }

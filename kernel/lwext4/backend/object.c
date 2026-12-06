@@ -1,6 +1,7 @@
 #include "object.h"
 #include "errno.h"
 #include <ext4_errno.h>
+#include <ext4_inode.h>
 #include <ext4_fs.h>
 #include <string.h>
 
@@ -81,7 +82,21 @@ static int reap_orphan(struct whu_lwext4_object *object)
 {
   if (object->orphan_restore_path[0])
     return ext4_frename(object->orphan_path, object->orphan_restore_path);
-  return remove_orphan_path(object->orphan_path);
+  struct whu_lwext4_volume *volume = object->volume;
+  int removed = 0;
+  if (volume->inode_event && volume->has_inode_listener && volume->has_inode_listener()) {
+    struct ext4_inode inode;
+    struct ext4_sblock *sb;
+    uint32_t number;
+    if (!ext4_get_sblock(volume->mount_path, &sb) &&
+        !ext4_raw_inode_fill(object->orphan_path, &number, &inode) && number == object->inode)
+      removed = ext4_inode_is_type(sb, &inode, EXT4_INODE_MODE_DIRECTORY) ||
+                ext4_inode_get_links_cnt(&inode) == 1;
+  }
+  int error = remove_orphan_path(object->orphan_path);
+  if (!error && removed)
+    volume->inode_event(object->generation, object->inode, WHU_LWEXT4_INODE_REMOVED);
+  return error;
 }
 
 int

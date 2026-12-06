@@ -1,4 +1,5 @@
 #include "fat16.h"
+#include "linux_system.h"
 
 // This backend is independent of kernel address spaces and device names.
 // All disk fields are decoded explicitly: BPBs and directory entries are
@@ -675,11 +676,13 @@ int fat16_pwrite(struct fat16_volume *v, struct fat16_node *file,
   return file_write(v, file, offset, buf, n, 0, actual);
 }
 
-int fat16_truncate(struct fat16_volume *v, struct fat16_node *file, uint64 size)
+int
+fat16_truncate_limited(struct fat16_volume *v, struct fat16_node *file, uint64 size, uint64 limit)
 {
   if (!file) return -22;
   uint count, tail;
   int error = file_info(v, file, 1, &count, &tail);
+  if (!error) error = linux_fsize_grow(limit, file->size, size);
   if (error) return error;
   if (size > 0xffffffffUL) return -27;
   if (size == file->size) return 0;
@@ -705,6 +708,12 @@ int fat16_truncate(struct fat16_volume *v, struct fat16_node *file, uint64 size)
     return error;
   }
   return detached ? chain_free(v, detached) : 0;
+}
+
+int
+fat16_truncate(struct fat16_volume *v, struct fat16_node *file, uint64 size)
+{
+  return fat16_truncate_limited(v, file, size, ~0UL);
 }
 
 int fat16_readdir(struct fat16_volume *v, struct fat16_node *dir,

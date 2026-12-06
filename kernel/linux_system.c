@@ -11,6 +11,7 @@
 #include "page.h"
 #include "boot/boot.h"
 #include "linux_system.h"
+#include "linux_inotify.h"
 #include "virtio_ro.h"
 #include "disk.h"
 #include "linux_mount.h"
@@ -75,9 +76,17 @@ proc_ino(int kind, int pid)
   if (kind == PROC_CPUINFO) return 28;
   if (kind == PROC_VERSION) return 40;
   if (kind == PROC_SYSVSHM) return 41;
+  if (kind == PROC_SYS_FS_INOTIFY) return 42;
+  if (kind == PROC_INOTIFY_QUEUE_LIMIT) return 43;
   if (kind == PROC_SELF) return 4;
   if (kind >= PROC_SYS) return kind - 3;
   return kind == PROC_ROOT ? 1 : kind == PROC_MEMINFO ? 2 : 3;
+}
+
+static uint64
+proc_fd_ino(int pid, int fd)
+{
+  return ((uint64)(uint)pid << 16) | ((uint64)(uint)fd << 8) | 24;
 }
 
 static int
@@ -103,10 +112,24 @@ proc_numeric_id(const char *start, int n)
   if (!n || start[0] == '0') return 0;
   for (int i=0;i<n;i++) {
     int digit=start[i]-'0';
-    if (digit<0 || digit>9 || value>((uint)LINUX_PID_MAX-digit)/10) return 0;
+    if (digit<0 || digit>9 || value>((uint)(LINUX_PID_MAX - 1)-digit)/10) return 0;
     value=value*10+digit;
   }
   return value;
+}
+
+static int
+proc_fd_number(const char *name, int len)
+{
+  if (!len || (len > 1 && name[0] == '0')) return -1;
+  int fd = 0;
+  for (int i = 0; i < len; i++) {
+    int digit = name[i] - '0';
+    if (digit < 0 || digit > 9) return -1;
+    fd = fd * 10 + digit;
+    if (fd >= NOFILE) return -1;
+  }
+  return fd;
 }
 
 static int
@@ -149,6 +172,13 @@ proc_sys_lookup(const char *path,int *kind,int *pid)
   if (!*path) { *kind=subtree; return 0; }
   name=path;
   while (*path && *path!='/') path++;
+  if (subtree == PROC_SYS_FS && component(name, path - name, "inotify")) {
+    while (*path == '/') path++;
+    subtree = PROC_SYS_FS_INOTIFY;
+    if (!*path) { *kind = subtree; return 0; }
+    name = path;
+    while (*path && *path != '/') path++;
+  }
   int entry = 0;
   if (subtree == PROC_SYS_KERNEL) {
     entry = component(name, path - name, "pid_max") ? PROC_PID_MAX :
@@ -157,8 +187,10 @@ proc_sys_lookup(const char *path,int *kind,int *pid)
             component(name, path - name, "msgmni") ? PROC_MSGMNI : 0;
     for (uint i = 0; !entry && i < sizeof(shm_limits) / sizeof(shm_limits[0]); i++)
       if (component(name, path - name, shm_limits[i].name)) entry = shm_limits[i].kind;
-  } else {
+  } else if (subtree == PROC_SYS_FS) {
     entry = component(name, path - name, "pipe-max-size") ? PROC_PIPE_MAX_SIZE : 0;
+  } else {
+    entry = component(name, path - name, "max_queued_events") ? PROC_INOTIFY_QUEUE_LIMIT : 0;
   }
   if (!entry) return -2;
   if (*path) return -20;
@@ -170,18 +202,18 @@ int
 linux_proc_is_dir(int kind)
 {
   return kind==PROC_ROOT || kind==PROC_PID || kind==PROC_SYS ||
-         kind==PROC_SYS_KERNEL || kind==PROC_SYS_FS ||
+         kind==PROC_SYS_KERNEL || kind==PROC_SYS_FS || kind==PROC_SYS_FS_INOTIFY ||
          kind==PROC_TASKS || kind==PROC_TASK || kind==PROC_FDS || kind==PROC_SYSVIPC;
 }
 
 int
 linux_proc_writable(int kind)
 {
-  return kind == PROC_MSGMNI || kind == PROC_SHMMAX;
+  return kind == PROC_MSGMNI || kind == PROC_SHMMAX || kind == PROC_PIPE_MAX_SIZE;
 }
 
-int
-linux_proc_lookup(const char *path, int *kind, int *pid)
+static int
+proc_lookup(const char *path, int *kind, int *pid, int *fd)
 {
   if (!path || !kind || !pid) return -22;
   if (strncmp(path, "/proc", 5) || (path[5] && path[5] != '/')) return -2;
@@ -228,8 +260,17 @@ linux_proc_lookup(const char *path, int *kind, int *pid)
   if (component(name,p-name,"task")) return proc_task_lookup(p,number,kind,pid);
   if (component(name,p-name,"fd")) {
     while (*p=='/') p++;
-    if (*p) return -2;
     if (number != proc_tgid(myproc())) return -95;
+    if (*p) {
+      if (!fd) return -2;
+      name = p;
+      while (*p && *p != '/') p++;
+      *fd = proc_fd_number(name, p - name);
+      if (*fd < 0) return -2;
+      if (*p) return -20;
+      *kind = PROC_FD; *pid = number;
+      return 0;
+    }
     *kind=PROC_FDS;*pid=number;return 0;
   }
   int entry = component(name, p - name, "stat") ? PROC_STAT :
@@ -243,6 +284,23 @@ linux_proc_lookup(const char *path, int *kind, int *pid)
   if (entry == PROC_EXE && !myproc()->exe_file) return -2;
   *kind = entry; *pid = number;
   return 0;
+}
+
+int
+linux_proc_lookup(const char *path, int *kind, int *pid)
+{
+  return proc_lookup(path, kind, pid, 0);
+}
+
+int
+linux_proc_lookup_fdref(const char *path, int *kind, int *pid,
+                       struct linux_proc_fd_ref *ref)
+{
+  int rc = proc_lookup(path, kind, pid, &ref->fd);
+  if (rc || *kind != PROC_FD) return rc;
+  ref->pid = *pid;
+  ref->file = linux_proc_fd_get(*pid, ref->fd);
+  return ref->file ? 0 : -2;
 }
 
 // Self-only lookup uses the current task's executable pin. A group peer
@@ -326,7 +384,7 @@ struct proc_dirent {
   long off;
   ushort reclen;
   uchar type;
-  char name[16];
+  char name[24];
 };
 _Static_assert(__builtin_offsetof(struct proc_dirent, name) == 19,
                "Linux dirent64 name offset");
@@ -391,6 +449,7 @@ proc_sys_directory(char *data,int kind)
   uint used=0;
   int sys=kind==PROC_SYS;
   int parent=sys || kind==PROC_SYSVIPC ? PROC_ROOT : PROC_SYS;
+  if (kind == PROC_SYS_FS_INOTIFY) parent = PROC_SYS_FS;
   int rc=dirent_add(data,&used,proc_ino(kind,0),4,".");
   if (!rc) rc=dirent_add(data,&used,proc_ino(parent,0),4,"..");
   if (!rc && kind==PROC_SYSVIPC)
@@ -403,6 +462,10 @@ proc_sys_directory(char *data,int kind)
   if (!rc && sys) rc=dirent_add(data,&used,proc_ino(PROC_SYS_FS,0),4,"fs");
   if (!rc && kind==PROC_SYS_KERNEL) rc=dirent_add(data,&used,proc_ino(PROC_PID_MAX,0),8,"pid_max");
   if (!rc && kind==PROC_SYS_FS) rc=dirent_add(data,&used,proc_ino(PROC_PIPE_MAX_SIZE,0),8,"pipe-max-size");
+  if (!rc && kind == PROC_SYS_FS)
+    rc = dirent_add(data, &used, proc_ino(PROC_SYS_FS_INOTIFY, 0), 4, "inotify");
+  if (!rc && kind == PROC_SYS_FS_INOTIFY)
+    rc = dirent_add(data, &used, proc_ino(PROC_INOTIFY_QUEUE_LIMIT, 0), 8, "max_queued_events");
   if (!rc && kind == PROC_SYS_KERNEL)
     rc = dirent_add(data, &used, proc_ino(PROC_SEM_LIMITS, 0), 8, "sem");
   if (!rc && kind == PROC_SYS_KERNEL)
@@ -521,7 +584,6 @@ proc_stat_text(char *data, const struct linux_process_info *p)
   fields[11] = p->system_ticks * 10;
   fields[12] = p->child_user_ticks * 10;
   fields[13] = p->child_system_ticks * 10;
-  fields[14] = 20; // default normal-task priority
   fields[16] = p->num_threads;
   uint64 hz = clock_frequency();
   if (!hz) return -5;
@@ -536,7 +598,11 @@ proc_stat_text(char *data, const struct linux_process_info *p)
   for (int i = 0; i < 21; i++) {
     text_char(&b, ' ');
     if (i == 4) text_string(&b, "-1"); // tpgid: no controlling terminal
-    else text_number(&b, fields[i]);
+    else if (i == 14 || i == 15) {
+      int value = i == 14 ? p->priority : p->nice;
+      if (value < 0) text_char(&b, '-');
+      text_number(&b, value < 0 ? -value : value);
+    } else text_number(&b, fields[i]);
   }
   text_char(&b, '\n');
   return b.error ? b.error : (int)b.used;
@@ -891,7 +957,9 @@ static uint
 proc_limit_text(char *data, int kind)
 {
   struct text_buffer b = {data, 0, 0};
-  text_number(&b, kind == PROC_SHMMAX ? linux_shm_max_bytes() : linux_msg_queue_limit());
+  uint64 value = kind == PROC_PIPE_MAX_SIZE ? pipe_get_max_size() :
+                 kind == PROC_SHMMAX ? linux_shm_max_bytes() : linux_msg_queue_limit();
+  text_number(&b, value);
   text_char(&b, '\n');
   return b.used;
 }
@@ -968,7 +1036,7 @@ linux_proc_open(struct file *f, int kind, int pid)
   else {
     struct text_buffer b={data,0,0};
     uint64 value = kind == PROC_SCHED_RR_MS ? proc_sched_quantum_ns() / 1000000UL :
-                   kind == PROC_PIPE_MAX_SIZE ? LINUX_PIPE_MAX_SIZE : LINUX_PID_MAX;
+                   kind == PROC_INOTIFY_QUEUE_LIMIT ? LINUX_INOTIFY_MAX_QUEUED_EVENTS : LINUX_PID_MAX;
     for (uint i = 0; i < sizeof(shm_limits) / sizeof(shm_limits[0]); i++)
       if (kind == shm_limits[i].kind) value = shm_limits[i].value;
     text_number(&b, value);
@@ -1064,6 +1132,7 @@ proc_limit_write(int kind, const char *data, int length)
   }
   const char *digits = p;
   uint64 maximum = kind == PROC_SHMMAX ? LINUX_SHM_MAX_BYTES : LINUX_MSG_SLOTS;
+  if (kind == PROC_PIPE_MAX_SIZE) maximum = LINUX_PIPE_MAX_SIZE;
   uint64 value = 0;
   while (p < end && !proc_space(*p)) {
     uint digit = *p >= 'a' && *p <= 'f' ? *p - 'a' + 10 :
@@ -1073,10 +1142,14 @@ proc_limit_write(int kind, const char *data, int length)
     value = value * base + digit;
     p++;
   }
-  if (p == digits || (negative && (value || kind == PROC_SHMMAX))) return -22;
+  if (p == digits || (negative && (value || kind != PROC_MSGMNI))) return -22;
   while (p < end && proc_space(*p)) p++;
-  int error = kind == PROC_SHMMAX ? linux_shm_set_max_bytes(value) :
-                                   linux_msg_set_queue_limit(value);
+  int error;
+  switch (kind) {
+  case PROC_SHMMAX: error = linux_shm_set_max_bytes(value); break;
+  case PROC_PIPE_MAX_SIZE: error = pipe_set_max_size(value); break;
+  default: error = linux_msg_set_queue_limit(value); break;
+  }
   return error ? error : (int)(p - data);
 }
 
@@ -1159,8 +1232,7 @@ proc_fd_getdents(struct file *f, uint64 address, uint64 count)
       if (!published[fd]) { f->off=cookie+1;continue; }
       char name[11];
       proc_decimal_name(name,fd);
-      uint64 ino=((uint64)(uint)f->special_pid<<16)|((uint64)fd<<8)|24;
-      dirent_make(&entry,0,ino,10,name);
+      dirent_make(&entry,0,proc_fd_ino(f->special_pid, fd),10,name);
     }
     entry.off=cookie+1;
     if (entry.reclen>count-done) return done ? done : -22;
@@ -1209,6 +1281,12 @@ linux_proc_stat(struct file *f, uint64 *ino, uint *mode, uint64 *size)
 {
   if (!f || !ino || !mode || !size ||
       f->special_kind < PROC_ROOT || f->special_kind >= PROC_KIND_END) return -22;
+  if (f->special_kind == PROC_FD) {
+    *ino = proc_fd_ino(f->special_pid, f->proc_link_fd);
+    *mode = f->proc_link_mode;
+    *size = 64;
+    return 0;
+  }
   if (f->special_kind == PROC_SELF || f->special_kind == PROC_EXE) {
     char target[MAXPATH + 11];
     int n = linux_proc_readlink(f->special_kind, f->special_pid, target, sizeof(target));
@@ -1226,7 +1304,8 @@ linux_proc_stat(struct file *f, uint64 *ino, uint *mode, uint64 *size)
   }
   int writable = linux_proc_writable(f->special_kind);
   *mode = directory ? 0040555 : writable ? 0100644 : 0100444;
-  *size = directory || writable || proc_is_paged_text(f->special_kind) ? 0 : f->special_size;
+  *size = directory || writable || proc_is_paged_text(f->special_kind) ||
+          f->special_kind == PROC_INOTIFY_QUEUE_LIMIT ? 0 : f->special_size;
   return 0;
 }
 
@@ -1283,6 +1362,27 @@ sys_linux_syslog(void)
   return kernel_log_read(address, length);
 }
 
+uint64
+linux_fsize_current(void)
+{
+  struct proc *p = myproc();
+  if (p->syscall_abi != ABI_LINUX) return ~0UL;
+  return __atomic_load_n(&p->group->limits.fsize.current, __ATOMIC_RELAXED);
+}
+
+long
+linux_fsize_result(long result)
+{
+  if (result != -LINUX_EFSIZE_LIMIT) return result;
+
+  struct proc *p = myproc();
+  acquire(&p->lock);
+  const struct linux_signal_info info = {.sender = proc_tgid(p), .uid = p->uids.real};
+  linux_signal_thread_post_locked(p, LINUX_SIGXFSZ, &info);
+  release(&p->lock);
+  return -27;
+}
+
 enum linux_resource {
   RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_DATA, RLIMIT_STACK, RLIMIT_CORE, RLIMIT_RSS,
   RLIMIT_NPROC, RLIMIT_NOFILE, RLIMIT_MEMLOCK, RLIMIT_AS, RLIMIT_LOCKS,
@@ -1302,19 +1402,21 @@ linux_rlimit(uint resource, uint64 newaddr, uint64 oldaddr)
   // A missing per-process cap is distinct from the machine's RAM, file
   // backend or task-table capacity. Reject setters we cannot enforce.
   switch (resource) {
-  case RLIMIT_CPU: case RLIMIT_FSIZE: case RLIMIT_DATA: case RLIMIT_AS: case RLIMIT_RTTIME:
+  case RLIMIT_CPU: case RLIMIT_DATA: case RLIMIT_AS: case RLIMIT_RTTIME:
     if (newaddr) return -95;
     limit = (struct linux_rlimit64){~0UL, ~0UL};
     break;
-  case RLIMIT_SIGPENDING: case RLIMIT_MSGQUEUE: case RLIMIT_NICE:
-    // No queued-signal allocations, POSIX MQ or nice increases.
+  case RLIMIT_SIGPENDING: case RLIMIT_MSGQUEUE:
+    // No queued-signal allocations or POSIX MQ.
     limit = (struct linux_rlimit64){0, 0};
     break;
+  case RLIMIT_FSIZE: slot = &p->group->limits.fsize; break;
   case RLIMIT_CORE: slot = &p->group->limits.core; break;
   case RLIMIT_STACK: slot = &p->group->limits.stack; break;
   case RLIMIT_RSS: slot = &p->group->limits.rss; break;
   case RLIMIT_NPROC: slot = &p->group->limits.nproc; break;
   case RLIMIT_LOCKS: slot = &p->group->limits.locks; break;
+  case RLIMIT_NICE: slot = &p->group->limits.nice; break;
   case RLIMIT_RTPRIO: slot = &p->group->limits.rtprio; break;
   case RLIMIT_MEMLOCK: slot = &p->group->limits.memlock; break;
   case RLIMIT_NOFILE: break; // Descriptor-table limits use files->lock below.
@@ -1335,16 +1437,26 @@ linux_rlimit(uint resource, uint64 newaddr, uint64 oldaddr)
     // Snapshot, old-value output and publication are atomic against setters
     // in the same thread group. A failed copyout leaves the limit unchanged.
     int error = 0;
-    // Hard limits for memlock and real-time priority use CAP_SYS_RESOURCE.
+    // The core slot retains its existing policy. Raising the hard limit of
+    // a resource with privilege checks requires CAP_SYS_RESOURCE.
     int may_raise_hard = resource == RLIMIT_CORE ||
-        ((resource == RLIMIT_MEMLOCK || resource == RLIMIT_RTPRIO) &&
+        ((resource == RLIMIT_FSIZE || resource == RLIMIT_MEMLOCK || resource == RLIMIT_RTPRIO ||
+          resource == RLIMIT_NICE) &&
          (p->caps.effective & LINUX_CAP_SYS_RESOURCE));
     if (newaddr && next.maximum > limit.maximum && !may_raise_hard)
       error = -1;
     if (!error && oldaddr && copyout(p->mm->root, p->mm->sz, oldaddr,
                                     (char *)&limit, sizeof(limit)) < 0) error = -14;
     if (slot) {
-      if (!error && newaddr) *slot = next;
+      if (!error && newaddr) {
+        if (resource == RLIMIT_FSIZE) {
+          slot->maximum = next.maximum;
+          // File I/O samples the soft limit without acquiring wait_lock.
+          __atomic_store_n(&slot->current, next.current, __ATOMIC_RELAXED);
+        } else {
+          *slot = next;
+        }
+      }
       proc_signal_unlock();
     }
     return error;

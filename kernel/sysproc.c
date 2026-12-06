@@ -250,9 +250,30 @@ sys_linux_gettimeofday(void)
 }
 
 static int
+linux_thread_clock_read(int clock, struct linux_time *ts)
+{
+  enum { CPUCLOCK_KIND_MASK = 3, CPUCLOCK_VIRT = 1, CPUCLOCK_SCHED = 2,
+         CPUCLOCK_PERTHREAD = 4, CPUCLOCK_SHIFT = 3 };
+  int kind = clock & CPUCLOCK_KIND_MASK;
+  if (clock >= 0 || !(clock & CPUCLOCK_PERTHREAD) || kind > CPUCLOCK_SCHED)
+    return -22;
+  int tid = (~(uint)clock) >> CPUCLOCK_SHIFT;
+  struct linux_cpu_usage usage;
+  int error = proc_thread_cpu_ticks(tid, ts ? &usage : 0);
+  if (error || !ts) return error;
+
+  uint64 elapsed = usage.user;
+  if (kind != CPUCLOCK_VIRT) elapsed += usage.system;
+  uint64 hz = clock_frequency() / clock_tick_interval();
+  ts->sec = elapsed / hz;
+  ts->subsec = (elapsed % hz) * (1000000000UL / hz);
+  return 0;
+}
+
+static int
 linux_clock_read(int clock, struct linux_time *ts)
 {
-  if ((uint)clock > LINUX_CLOCK_BOOTTIME) return -22;
+  if ((uint)clock > LINUX_CLOCK_BOOTTIME) return linux_thread_clock_read(clock, ts);
   if (clock == LINUX_CLOCK_PROCESS_CPUTIME || clock == LINUX_CLOCK_THREAD_CPUTIME) {
     struct proc *p = myproc();
     uint64 elapsed;
@@ -308,7 +329,11 @@ sys_linux_clock_getres(void)
   uint64 addr;
   argint(0, &clock);
   argaddr(1, &addr);
-  if ((uint)clock > LINUX_CLOCK_BOOTTIME) return -22;
+  if ((uint)clock > LINUX_CLOCK_BOOTTIME) {
+    int error = linux_thread_clock_read(clock, 0);
+    if (error) return error;
+    clock = LINUX_CLOCK_THREAD_CPUTIME;
+  }
   if (!addr) return 0;
 
   uint64 hz = clock_frequency();
@@ -450,8 +475,20 @@ sys_linux_uname(void)
   return 0;
 }
 
+uint64
+sys_linux_personality(void)
+{
+  int flags;
+  argint(0, &flags);
+  struct proc *p = myproc();
+  uint previous = p->personality;
+  if ((uint)flags != 0xffffffffU)
+    p->personality = flags;
+  return previous;
+}
+
 static uint64
-linux_sched_set(int tid, int policy, uint64 address)
+linux_sched_set(int tid, int policy, int reset_on_fork, uint64 address)
 {
   int priority;
   if (tid < 0 || !address) return -22;
@@ -461,7 +498,7 @@ linux_sched_set(int tid, int policy, uint64 address)
   if ((policy == SCHED_OTHER && priority) ||
       ((policy == SCHED_FIFO || policy == SCHED_RR) && (priority < 1 || priority > 99)))
     return -22;
-  return proc_sched_set_priority(tid, priority, policy);
+  return proc_sched_set_priority(tid, priority, policy, reset_on_fork);
 }
 
 uint64
@@ -471,7 +508,7 @@ sys_linux_sched_setparam(void)
   uint64 address;
   argint(0, &tid);
   argaddr(1, &address);
-  return linux_sched_set(tid, KEEP_SCHED_POLICY, address);
+  return linux_sched_set(tid, KEEP_SCHED_POLICY, 0, address);
 }
 
 uint64
@@ -482,8 +519,10 @@ sys_linux_sched_setscheduler(void)
   argint(0, &tid);
   argint(1, &policy);
   argaddr(2, &address);
+  int reset_on_fork = !!(policy & SCHED_RESET_ON_FORK);
+  policy &= ~SCHED_RESET_ON_FORK;
   if (policy != SCHED_OTHER && policy != SCHED_FIFO && policy != SCHED_RR) return -22;
-  return linux_sched_set(tid, policy, address);
+  return linux_sched_set(tid, policy, reset_on_fork, address);
 }
 
 uint64
@@ -491,7 +530,7 @@ sys_linux_sched_getscheduler(void)
 {
   int tid;
   argint(0,&tid);
-  return proc_sched_policy(tid);
+  return proc_sched_policy_flags(tid);
 }
 
 uint64
@@ -552,8 +591,8 @@ sys_linux_sched_setaffinity(void)
   struct proc *p=myproc();
   if (!address || (len && copyin(p->mm->root,p->mm->sz,(char *)&mask,address,len)<0))
     return -14;
-  int status=proc_sched_priority(tid);
-  if (status<0) return status==-22 ? -3 : status;
+  int status = proc_sched_affinity_access(tid);
+  if (status) return status;
   uint64 online=__atomic_load_n(&boot_online_mask,__ATOMIC_ACQUIRE);
   if (!(mask&online)) return -22;
   // Every online CPU is already eligible. A stricter SMP mask requires

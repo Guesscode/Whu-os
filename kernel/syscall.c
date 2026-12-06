@@ -7,6 +7,7 @@
 #include "linux_poll.h"
 #include "linux_epoll.h"
 #include "linux_eventfd.h"
+#include "linux_inotify.h"
 #include "syscall.h"
 #include "defs.h"
 #include "futex.h"
@@ -168,6 +169,8 @@ extern uint64 sys_linux_getpgid(void);
 extern uint64 sys_linux_getsid(void);
 extern uint64 sys_linux_ioprio_set(void);
 extern uint64 sys_linux_ioprio_get(void);
+extern uint64 sys_linux_setpriority(void);
+extern uint64 sys_linux_getpriority(void);
 extern uint64 sys_linux_sched_yield(void);
 extern uint64 sys_linux_sched_setparam(void);
 extern uint64 sys_linux_sched_setscheduler(void);
@@ -180,6 +183,7 @@ extern uint64 sys_linux_sched_get_priority_max(void);
 extern uint64 sys_linux_sched_get_priority_min(void);
 extern uint64 sys_linux_sched_rr_get_interval(void);
 extern uint64 sys_linux_uname(void);
+extern uint64 sys_linux_personality(void);
 extern uint64 sys_linux_mmap(void);
 extern uint64 sys_linux_munmap(void);
 extern uint64 sys_linux_mprotect(void);
@@ -218,9 +222,11 @@ extern uint64 sys_linux_getcpu(void);
 extern uint64 sys_linux_pread64(void);
 extern uint64 sys_linux_pwrite64(void);
 extern uint64 sys_linux_sendfile(void);
+extern uint64 sys_linux_copy_file_range(void);
 extern uint64 sys_linux_vmsplice(void);
 extern uint64 sys_linux_splice(void);
 extern uint64 sys_linux_tee(void);
+extern uint64 sys_linux_memfd_create(void);
 extern uint64 sys_linux_readahead(void);
 extern uint64 sys_linux_fadvise64(void);
 extern uint64 sys_linux_preadv(void);
@@ -347,6 +353,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_setrlimit] = sys_linux_setrlimit,
 #endif
   [LINUX_SYS_getrandom] = sys_linux_getrandom,
+  [LINUX_SYS_memfd_create] = sys_linux_memfd_create,
   [LINUX_SYS_statfs] = sys_linux_statfs,
   [LINUX_SYS_fstatfs] = sys_linux_fstatfs,
   [LINUX_SYS_getcwd] = sys_linux_getcwd,
@@ -389,6 +396,9 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_ppoll] = sys_linux_ppoll,
   [LINUX_SYS_epoll_create1] = sys_linux_epoll_create1,
   [LINUX_SYS_eventfd2] = sys_linux_eventfd2,
+  [LINUX_SYS_inotify_init1] = sys_linux_inotify_init1,
+  [LINUX_SYS_inotify_add_watch] = sys_linux_inotify_add_watch,
+  [LINUX_SYS_inotify_rm_watch] = sys_linux_inotify_rm_watch,
   [LINUX_SYS_epoll_ctl] = sys_linux_epoll_ctl,
   [LINUX_SYS_epoll_pwait] = sys_linux_epoll_pwait,
   [LINUX_SYS_epoll_pwait2] = sys_linux_epoll_pwait2,
@@ -446,15 +456,19 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_sigaltstack] = sys_linux_sigaltstack,
   [LINUX_SYS_rt_sigqueueinfo] = sys_linux_rt_sigqueueinfo,
   [LINUX_SYS_rt_sigreturn] = sys_linux_rt_sigreturn,
+  [LINUX_SYS_setpriority] = sys_linux_setpriority,
+  [LINUX_SYS_getpriority] = sys_linux_getpriority,
   [LINUX_SYS_gettimeofday] = sys_linux_gettimeofday,
   [LINUX_SYS_getcpu] = sys_linux_getcpu,
   [LINUX_SYS_times] = sys_linux_times,
   [LINUX_SYS_getrusage] = sys_linux_getrusage,
   [LINUX_SYS_uname] = sys_linux_uname,
+  [LINUX_SYS_personality] = sys_linux_personality,
   [LINUX_SYS_getuid] = sys_linux_getuid,
   [LINUX_SYS_pread64] = sys_linux_pread64,
   [LINUX_SYS_pwrite64] = sys_linux_pwrite64,
   [LINUX_SYS_sendfile] = sys_linux_sendfile,
+  [LINUX_SYS_copy_file_range] = sys_linux_copy_file_range,
   [LINUX_SYS_vmsplice] = sys_linux_vmsplice,
   [LINUX_SYS_splice] = sys_linux_splice,
   [LINUX_SYS_tee] = sys_linux_tee,

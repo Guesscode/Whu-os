@@ -31,6 +31,8 @@ static int bridge_read(void *context, uint64 sector, void *buffer, uint count)
   if (!buffer) return -22;
   error = bridge_range(bridge, sector, count, &offset, &bytes);
   if (error) return error;
+  if (bridge->prefetch_read)
+    return bridge->prefetch_read(bridge->minor, offset, buffer, bytes);
   return disk_read(bridge->minor, offset, buffer, bytes);
 }
 
@@ -71,6 +73,7 @@ int whu_lwext4_disk_bridge_init(struct whu_lwext4_disk_bridge *bridge,
     return -22;
   bridge->minor = minor;
   bridge->buffered_write = 0;
+  bridge->prefetch_read = 0;
   bridge->capacity_bytes = capacity;
   bridge->sector_ops.read = bridge_read;
   bridge->sector_ops.write = bridge_write;

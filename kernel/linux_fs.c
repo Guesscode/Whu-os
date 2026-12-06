@@ -42,7 +42,7 @@ ext4_errno(int rc)
 // No caller transaction is held: each native lookup owns its short operation.
 // Components already followed by the caller contain no unresolved symlinks.
 static int
-lookup_raw(const char *path, int *type, char *target)
+lookup_raw(const char *path, int *type, char *target, struct linux_proc_fd_ref *fdref)
 {
   int rw=ext4_rw_lookup(path,type,target);if(rw!=1)return rw;
   struct linux_mount *mount;struct fat16_node node;
@@ -53,10 +53,10 @@ lookup_raw(const char *path, int *type, char *target)
     linux_mount_put(mount);return 0;
   }
   if (!strncmp(path,"/proc",5) && (!path[5] || path[5]=='/')) {
-    int kind,pid,rc=linux_proc_lookup(path,&kind,&pid);
+    int kind,pid,rc=linux_proc_lookup_fdref(path,&kind,&pid,fdref);
     if(rc)return rc;
     *type=linux_proc_is_dir(kind)?T_DIR:
-          (kind==PROC_SELF || kind==PROC_EXE)?T_SYMLINK:T_FILE;
+          (kind==PROC_SELF || kind==PROC_EXE || kind==PROC_FD)?T_SYMLINK:T_FILE;
     if (target && kind == PROC_SELF) {
       rc = linux_proc_readlink(kind, pid, target, MAXPATH - 1);
       if (rc < 0) return rc;
@@ -110,7 +110,10 @@ int
 linux_lookup_existing_path(const char *path)
 {
   int type;
-  return lookup_raw(path, &type, 0);
+  struct linux_proc_fd_ref fdref = {0};
+  int rc = lookup_raw(path, &type, 0, &fdref);
+  if (fdref.file) fileclose(fdref.file);
+  return rc;
 }
 
 static int
@@ -165,7 +168,8 @@ check_fat_directory(const char *path, struct linux_mount *mount, uint64 entry)
 
 static int
 resolve_path(const char *cwd, const char *input, char *out, int follow_final,
-             uint resolve, const struct linux_dac_cred *search, char **pathname_page)
+             uint resolve, const struct linux_dac_cred *search, char **pathname_page,
+             struct linux_proc_fd_ref *fdref_out)
 {
   if (!input || !*input) return -2;
   uint length = strlen(input);
@@ -230,13 +234,23 @@ resolve_path(const char *cwd, const char *input, char *out, int follow_final,
     // is ENOTDIR, rather than an instruction to mutate its target directory.
     int follow = more || follow_final > 0 ||
                  (follow_final == 0 && (slash || force_directory));
-    int error = lookup_raw(out, &type, follow && !no_symlinks ? target : 0);
-    if (error == 1) {
-      if (resolve & LINUX_RESOLVE_NO_MAGICLINKS) return -40;
-      // Proc's executable link jumps to an object outside the proc mount.
-      if (no_xdev || beneath || in_root) return -18;
-      if (more || slash || force_directory) return -20;
-      return 0; // Final /proc/PID/exe is followed by the object consumer.
+    struct linux_proc_fd_ref fdref = {0};
+    int error = lookup_raw(out, &type, follow && !no_symlinks ? target : 0, &fdref);
+    if (error == 1 || fdref.file) {
+      int rc = 0;
+      if (follow) {
+        if (no_symlinks || (resolve & LINUX_RESOLVE_NO_MAGICLINKS)) rc = -40;
+        // The supported proc targets are outside the proc mount.
+        else if (no_xdev || beneath || in_root) rc = -18;
+        else if (fdref.file && (!fdref_out || fdref.file->type != FD_MEMFD)) rc = -95;
+      }
+      if (!rc && (more || slash || force_directory)) rc = -20;
+      if (fdref.file) {
+        if (!rc && fdref_out) *fdref_out = fdref;
+        else fileclose(fdref.file);
+      }
+      // The final magic link is followed by the object consumer.
+      return rc;
     }
     if (error == -2 && !more) {
       // Creation callers may materialise the final component. Keep a trailing
@@ -287,12 +301,13 @@ resolve_path(const char *cwd, const char *input, char *out, int follow_final,
 
 static int
 resolve_from(const char *cwd, const char *input, char *out, int follow_final,
-             uint resolve, const struct linux_dac_cred *search)
+             uint resolve, const struct linux_dac_cred *search,
+             struct linux_proc_fd_ref *fdref)
 {
   // Keep the backend's fixed-size canonical path. The raw operand and
   // unconsumed symlink suffixes can use a full page independently of it.
   char *pathname_page = 0;
-  int rc = resolve_path(cwd, input, out, follow_final, resolve, search, &pathname_page);
+  int rc = resolve_path(cwd, input, out, follow_final, resolve, search, &pathname_page, fdref);
   if (pathname_page) kfree(pathname_page);
   return rc;
 }
@@ -300,7 +315,7 @@ resolve_from(const char *cwd, const char *input, char *out, int follow_final,
 int
 linux_abspath_from(const char *cwd, const char *path, char *out)
 {
-  return resolve_from(cwd, path, out, 1, 0, 0);
+  return resolve_from(cwd, path, out, 1, 0, 0, 0);
 }
 
 int
@@ -317,11 +332,13 @@ linux_resolve_at_flags(int dirfd, const char *input, char *out, int follow_final
 
 static int
 resolve_from_fd(struct file *f, const char *input, char *out, int follow_final,
-                uint resolve, const struct linux_dac_cred *search);
+                uint resolve, const struct linux_dac_cred *search,
+                struct linux_proc_fd_ref *fdref);
 
 static int
 resolve_at(int dirfd, const char *input, char *out, int follow_final,
-           uint resolve, const struct linux_dac_cred *search)
+           uint resolve, const struct linux_dac_cred *search,
+           struct linux_proc_fd_ref *fdref)
 {
   char cwd[MAXPATH];
   struct proc *p = myproc();
@@ -357,44 +374,56 @@ resolve_at(int dirfd, const char *input, char *out, int follow_final,
   } else {
     struct file *f = proc_fdget_any(p, dirfd);
     if (!f) return -9;
-    int rc = resolve_from_fd(f, input, out, follow_final, resolve, search);
+    int rc = resolve_from_fd(f, input, out, follow_final, resolve, search, fdref);
     fileclose(f);
     return rc;
   }
-  return resolve_from(cwd, input, out, follow_final, resolve, search);
+  return resolve_from(cwd, input, out, follow_final, resolve, search, fdref);
 }
 
 int
 linux_resolve_at_open(int dirfd, const char *input, char *out, int follow_final,
                       uint resolve)
 {
-  return resolve_at(dirfd, input, out, follow_final, resolve, 0);
+  return resolve_at(dirfd, input, out, follow_final, resolve, 0, 0);
 }
 
 int
 linux_resolve_at_dac(int dirfd, const char *input, char *out, int follow_final,
                      uint resolve, const struct linux_dac_cred *cred)
 {
-  return resolve_at(dirfd, input, out, follow_final, resolve, linux_dac_search_cred(cred));
+  return resolve_at(dirfd, input, out, follow_final, resolve, linux_dac_search_cred(cred), 0);
+}
+
+// A successful proc fd result gives the caller the slot's held file reference.
+int
+linux_resolve_at_fdref(int dirfd, const char *input, char *out, int follow_final,
+                       uint resolve, const struct linux_dac_cred *cred,
+                       struct linux_proc_fd_ref *fdref)
+{
+  *fdref = (struct linux_proc_fd_ref){0};
+  return resolve_at(dirfd, input, out, follow_final, resolve,
+                    cred ? linux_dac_search_cred(cred) : 0, fdref);
 }
 
 // The caller holds the directory reference while resolving its operand.
 int
 linux_resolve_from_fd(struct file *f, const char *input, char *out, int follow_final)
 {
-  return resolve_from_fd(f, input, out, follow_final, 0, 0);
+  return resolve_from_fd(f, input, out, follow_final, 0, 0, 0);
 }
 
 int
 linux_resolve_from_fd_dac(struct file *f, const char *input, char *out, int follow_final,
                           const struct linux_dac_cred *cred)
 {
-  return resolve_from_fd(f, input, out, follow_final, 0, linux_dac_search_cred(cred));
+  return resolve_from_fd(f, input, out, follow_final, 0, linux_dac_search_cred(cred), 0);
 }
 
 static int
 resolve_from_fd(struct file *f, const char *input, char *out, int follow_final,
-                uint resolve, const struct linux_dac_cred *search)
+                uint resolve, const struct linux_dac_cred *search,
+                struct linux_proc_fd_ref *fdref)
 {
   char cwd[MAXPATH];
   if (filegetpath(f, cwd) < 0) return -20;
@@ -432,7 +461,7 @@ resolve_from_fd(struct file *f, const char *input, char *out, int follow_final,
     else if (f->type == FD_EXT4 && path_mount(cwd)) rc = -2;
     if (rc) return rc;
   }
-  return resolve_from(cwd, input, out, follow_final, resolve, search);
+  return resolve_from(cwd, input, out, follow_final, resolve, search, fdref);
 }
 
 // Native lookup also rejects long components. Keep this explicit check so
