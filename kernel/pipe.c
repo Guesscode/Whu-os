@@ -371,11 +371,13 @@ pipealloc(struct file **f0, struct file **f1, uint status_flags, int linux_strea
   pi->readopen = 1;
   pi->writeopen = 1;
   (*f0)->type = FD_PIPE;
+  (*f0)->synthetic_gid = myproc()->gids.filesystem;
   (*f0)->readable = 1;
   (*f0)->writable = 0;
   (*f0)->status_flags = O_RDONLY | (status_flags & LINUX_O_NONBLOCK);
   (*f0)->pipe = pi;
   (*f1)->type = FD_PIPE;
+  (*f1)->synthetic_gid = (*f0)->synthetic_gid;
   (*f1)->readable = 0;
   (*f1)->writable = 1;
   (*f1)->status_flags = O_WRONLY | status_flags;

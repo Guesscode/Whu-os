@@ -16,6 +16,7 @@ void linux_mount_put(struct linux_mount*);
 void linux_mount_lock(struct linux_mount*);
 void linux_mount_unlock(struct linux_mount*);
 struct fat16_volume *linux_mount_volume(struct linux_mount*);
+uint linux_mount_gid(struct linux_mount*);
 int linux_fat_covered(const char*);
 int linux_mount_protected(const char*);
 int linux_fat_create(const char*, int, int, struct linux_mount**, struct fat16_node*);

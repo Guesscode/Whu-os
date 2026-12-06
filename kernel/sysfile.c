@@ -832,6 +832,7 @@ linux_metadata_at(int dirfd, const char *input, int flags, struct file *metadata
       struct file *f = proc_fdget_any(myproc(), dirfd);
       if (!f) return -9;
       metadata->type = f->type;
+      metadata->synthetic_gid = f->synthetic_gid;
       if (f->type == FD_INODE || f->type == FD_DEVICE || (f->type == FD_PIPE && f->ip)) {
         if (f->type == FD_PIPE) metadata->type = FD_INODE;
         metadata->ip = idup(f->ip);
@@ -956,6 +957,7 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
     int e=fat16_refresh(linux_mount_volume(f->mount),&f->fat_node);
     if(!e) {
       st->dev=4;st->ino=f->fat_node.entry_offset==FAT16_ROOT_ENTRY?1:f->fat_node.entry_offset/32+2;
+      st->gid = linux_mount_gid(f->mount);
       st->mode=(f->fat_node.attr&FAT16_ATTR_DIRECTORY)?0040755:0100644;
       if(f->fat_node.attr&FAT16_ATTR_READONLY)st->mode&=~0222;
       st->nlink=1;st->size=f->fat_node.size;st->blksize=linux_mount_volume(f->mount)->cluster_bytes;
@@ -1001,11 +1003,13 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
     iunlock(f->ip);
   } else if (f->type == FD_PIPE) {
     st->mode = 0010000 | 0600; st->nlink = 1; st->blksize = PGSIZE;
+    st->gid = f->synthetic_gid;
   } else if (f->type == FD_EPOLL || f->type == FD_TIMERFD || f->type == FD_EVENTFD) {
     st->dev = 6; st->ino = 1; st->mode = 0600; st->nlink = 1; st->blksize = PGSIZE;
   } else if (f->type == FD_SOCKET) {
     st->ino = f->socket ? linux_socket_inode(f->socket) : f->off;
     st->mode = 0140000 | 0777; st->nlink = 1; st->blksize = PGSIZE;
+    st->gid = f->synthetic_gid;
   } else return -9;
   return 0;
 }
@@ -1544,7 +1548,7 @@ linux_unlinkat_impl(void)
 
 static struct inode *
 create_mode(char *path, short type, short major, short minor,
-            uint mode, int exclusive, int *error)
+            uint mode, uint gid, int inherit_group, int exclusive, int *error)
 {
   struct inode *ip, *dp;
   char name[DIRSIZ];
@@ -1588,6 +1592,11 @@ create_mode(char *path, short type, short major, short minor,
   ip->minor = minor;
   ip->nlink = 1;
   ip->mode = mode & 07777;
+  ip->gid = gid;
+  if (inherit_group && (dp->mode & 02000)) {
+    ip->gid = dp->gid;
+    if (type == T_DIR) ip->mode |= 02000;
+  }
   iupdate(ip);
 
   if (type == T_DIR) { // Create . and .. entries.
@@ -1622,7 +1631,7 @@ static struct inode *
 create(char *path, short type, short major, short minor)
 {
   int error;
-  return create_mode(path, type, major, minor, 0777, 0, &error);
+  return create_mode(path, type, major, minor, 0777, myproc()->gids.filesystem, 1, 0, &error);
 }
 
 static struct inode *
@@ -1632,7 +1641,7 @@ create_linux(char *path, short type, uint mode, int exclusive, int *error)
     *error = -2;
     return 0;
   }
-  return create_mode(path, type, 0, 0, mode, exclusive, error);
+  return create_mode(path, type, 0, 0, mode, myproc()->gids.filesystem, 1, exclusive, error);
 }
 
 uint64
@@ -1672,7 +1681,8 @@ linux_overlay_dirs(char *path)
     begin_op();
     struct inode *ip = namei(work);
     if (!ip) {
-      ip = create(work, T_DIR, 0, 0);
+      int error;
+      ip = create_mode(work, T_DIR, 0, 0, 0777, 0, 0, 0, &error);
       if (!ip) { end_op(); return -1; }
     } else {
       ilock(ip);
@@ -1804,7 +1814,7 @@ linux_mkdirat_impl(void)
   if (rc) return rc;
   rc = linux_resolve_at_flags(dirfd, input, path, 0);
   if (rc) return rc;
-  mode = linux_creation_mode(mode & 0777);
+  mode = linux_creation_mode(mode & 01777);
   int rw=ext4_rw_mkdir(path,mode);if(rw!=1)return rw;
   struct linux_mount *mount;struct fat16_node node;
   int fat=linux_fat_create(path,1,1,&mount,&node);

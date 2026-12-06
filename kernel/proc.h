@@ -7,6 +7,7 @@
 #include "mm.h"
 #include "linux_mmap.h"
 #include "linux_signal.h"
+#include "linux_gids.h"
 
 #define LINUX_CLONE_CHILD_SETTID  0x01000000UL
 #define LINUX_CLONE_CHILD_CLEARTID 0x00200000UL
@@ -143,6 +144,7 @@ struct proc {
   uint64 task_cookie;   // Allocation identity; never changes across exec/yield.
   struct task_group *group;
   uint64 start_clock;
+  struct linux_gids gids; // Current task writes under p->lock for procfs readers.
 
   // Constructor/retirement and exec ownership use wait_lock, then p->lock.
   struct task_group *clone_source;

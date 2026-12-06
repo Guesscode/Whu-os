@@ -963,6 +963,7 @@ found:
   p->exec_interrupt=p->exec_parked=p->exec_die=p->exec_restore_stopped=p->group_stopped=0;
   memset(&p->wait_restart,0,sizeof(p->wait_restart));
   p->syscall_abi = ABI_XV6;
+  p->gids = (struct linux_gids){0};
   p->set_child_tid = p->clear_child_tid = 0;
   p->robust_head = 0;
   if (linux_signal_proc_init(p) < 0) {
@@ -1271,6 +1272,7 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
     np->mm->linux_brk_min=p->mm->linux_brk_min;np->mm->linux_brk=p->mm->linux_brk;
   }
   np->syscall_abi=p->syscall_abi;
+  np->gids=p->gids;
   if(!(flags&LINUX_CLONE_VM) && np->syscall_abi==ABI_LINUX &&
      mappages(np->mm->root,SIGTRAMP,PGSIZE,linux_signal_page(),PTE_R|PTE_X|PTE_U))goto vm_fail;
   mm_user_resume(p->mm);mm_vm_unlock(p->mm);
@@ -2436,12 +2438,18 @@ linux_process_info(int pid,struct linux_process_info *out)
     acquire(&p->lock);memset(out,0,sizeof(*out));
     out->pid=out->tgid=g->tgid;out->ppid=parent_tgid_locked(p);
     out->pgid=g->pgid;out->sid=g->sid;
+    out->gids=p->gids;
     out->num_threads=g->zombie?1:g->live;
     out->state=g->zombie?'Z':g->live && g->stopped==g->live?'T':p->state==SLEEPING?'S':'R';
     safestrcpy(out->name,p->name,sizeof(out->name));
     out->start_clock=g->start_clock;
     if(p->mm) {observed_mm=p->mm;mm_get(observed_mm);}
     release(&p->lock);
+    if (p != g->anchor) {
+      acquire(&g->anchor->lock);
+      out->gids = g->anchor->gids;
+      release(&g->anchor->lock);
+    }
     struct linux_cpu_usage usage;
     group_cpu_ticks_locked(g, &usage);
     out->user_ticks=usage.user;out->system_ticks=usage.system;
@@ -2500,6 +2508,7 @@ linux_task_info(int tgid, int tid, struct linux_process_info *out)
   memset(out,0,sizeof(*out));
   out->pid=p->pid;out->tgid=g->tgid;out->ppid=parent_tgid_locked(p);
   out->pgid=g->pgid;out->sid=g->sid;out->num_threads=g->zombie?1:g->live;
+  out->gids=p->gids;
   out->state=p->state == ZOMBIE ? 'Z' : p->state == STOPPED ? 'T' :
              p->state == SLEEPING ? 'S' : 'R';
   safestrcpy(out->name,p->name,sizeof(out->name));

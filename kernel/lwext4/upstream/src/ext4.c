@@ -1001,6 +1001,8 @@ static int ext4_generic_open2(ext4_file *f, const char *path, int flags,
 			if (r != EOK)
 				break;
 
+			if (fs->init_created_inode)
+				fs->init_created_inode(&ref, &child_ref);
 			ext4_fs_inode_blocks_init(fs, &child_ref);
 
 			/*Link with root dir.*/

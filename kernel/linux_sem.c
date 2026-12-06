@@ -233,7 +233,7 @@ linux_sem_exit(struct proc *p)
   release(&table.lock);
 }
 
-// The kernel currently exposes a single root credential for Linux tasks.
+// Linux tasks retain the initial root UID and its IPC access privilege.
 static int
 key_lookup_locked(int key, int count, int flags)
 {
@@ -274,6 +274,7 @@ sys_linux_semget(void)
       uint generation = table.sequence[i]++;
       result = new->id = (generation << IPC_ID_BITS) | i;
       new->status.perm.key = key;
+      new->status.perm.gid = new->status.perm.cgid = myproc()->gids.effective;
       new->status.perm.mode = flags & 0777;
       new->status.perm.sequence = generation;
       new->status.changed = wall_seconds();

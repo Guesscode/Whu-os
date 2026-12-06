@@ -233,8 +233,8 @@ sys_linux_msgget(void)
   int key, flags;
   argint(0, &key);
   argint(1, &flags);
-  // This guest's Linux tasks all have the fixed root credentials reflected
-  // by get*id. Metadata is retained across IPC_SET for ABI observability.
+  // Linux tasks retain the initial root UID and its IPC access privilege.
+  uint gid = myproc()->gids.effective;
   acquire(&queues.lock);
   if (key != IPC_PRIVATE) {
     for (int i = 0; i <= queues.highest; i++) {
@@ -263,6 +263,7 @@ sys_linux_msgget(void)
     q->active = 1;
     q->id = (generation << IPC_INDEX_BITS) | i;
     q->status.perm.key = key;
+    q->status.perm.gid = q->status.perm.cgid = gid;
     q->status.perm.mode = flags & 0777;
     q->status.perm.sequence = generation;
     q->status.changed = wall_seconds();

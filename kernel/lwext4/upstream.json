@@ -8,7 +8,7 @@
     },
     {
       "path": "src/ext4.c",
-      "reason": "WHU full-precision timestamps and raw inode access through an open file identity; balance writeback depth after failed symlink data allocation or write; Use bounded inode writeback on successful writes from the opt-in entry; Allow ordinary extending writes to zero the final sector suffix; Preallocate regular-file extents and release reservations beyond EOF on truncate; Write sparse extents and clear the prior EOF tail before extending; Return complete attribute list lengths and release the volume after failed lookup; Use C11-compatible control flow for inode release; Add persistent FIFO inode creation"
+      "reason": "WHU full-precision timestamps and raw inode access through an open file identity; balance writeback depth after failed symlink data allocation or write; Use bounded inode writeback on successful writes from the opt-in entry; Allow ordinary extending writes to zero the final sector suffix; Preallocate regular-file extents and release reservations beyond EOF on truncate; Write sparse extents and clear the prior EOF tail before extending; Return complete attribute list lengths and release the volume after failed lookup; Use C11-compatible control flow for inode release; Add persistent FIFO inode creation; Initialize group ownership and inherited directory mode before linking new inodes"
     },
     {
       "path": "include/ext4_inode.h",
@@ -36,11 +36,11 @@
     },
     {
       "path": "include/ext4_fs.h",
-      "reason": "Optional cache retention for successful inode updates"
+      "reason": "Optional cache retention for successful inode updates; Declare an optional filesystem-specific new inode initialization callback"
     },
     {
       "path": "src/ext4_fs.c",
-      "reason": "Select a bounded dirty inode-table buffer on ordinary writes; Traverse extents beyond EOF when truncating"
+      "reason": "Select a bounded dirty inode-table buffer on ordinary writes; Traverse extents beyond EOF when truncating; Reset the optional new inode callback with each filesystem initialization"
     },
     {
       "path": "include/ext4_extent.h",
@@ -71,7 +71,7 @@
     "include/ext4_dir_idx.h": "63a0c5db20ca49cf8a42661a149c318e0aa62310050077e1fc78bff21d7ff7c8",
     "include/ext4_errno.h": "fc21822172744af4771838a597bd062c2dfda2ea632938c87c189a9781e05a32",
     "include/ext4_extent.h": "d7134cbc006c13f23553afc6d7533f267be1ac140ef76874e164412eeac09287",
-    "include/ext4_fs.h": "25299d70e141d0345ffb7a9377b36a4e64fdea0e1b6e77ddd591aba362e96707",
+    "include/ext4_fs.h": "85922e438dc5f9cb39a136d0a0aec849b0e35a6c1b0f5073ae86ec2312385256",
     "include/ext4_hash.h": "3a93d61d67a0096a317c9185fa5cf25e379be55666d76d1b976220614257cd35",
     "include/ext4_ialloc.h": "337c8409edbd350314017f9408cb08aebc716989980ede488d4ea7b06b48205f",
     "include/ext4_inode.h": "dadac4c7f3ab1ddbcca8890ba34e27dc803d25c2775fc64d2dcdd18b60efd5de",
@@ -87,7 +87,7 @@
     "include/misc/queue.h": "cc8e16d9224059f90a21d099f583846e46ec8064768dfe0d6bf1816046bd6f89",
     "include/misc/tree.h": "624a1078f719dacbc82f0271a2b3d0b571a947e3b75f9ad0eac15dd262fd36d4",
     "src/CMakeLists.txt": "0193db18370fa5f98fe68c754a229ffd1b84540c94ac33cfda7419d443b55e44",
-    "src/ext4.c": "5cdc14937642fc495ebab3097275b00650396347c8e18bdcddabf44e4ce443a1",
+    "src/ext4.c": "4e5ae73529e4158764898d07c555bfa878233bbadf87615ca3104e29aa4efa2a",
     "src/ext4_balloc.c": "d588d8222b3ef94203ad5654023a88fca12c94576ad08082195d27c02248d425",
     "src/ext4_bcache.c": "7a0e64cb5867a7be42d08503ccd92843bdabbe8c4b956d2e3b0196d0eecbbeed",
     "src/ext4_bitmap.c": "917c51fb9144a3a9af10922687ea47b771c362d00b19b150def0753e1d250c6a",
@@ -98,7 +98,7 @@
     "src/ext4_dir.c": "c364e75c8ccea195267ad6e4dbb24bb328ec42af8303144e967c399bad989e8d",
     "src/ext4_dir_idx.c": "26d2a2bda6a713fbeea348819947f5a8f7303a9334d737849ceb76430a66020a",
     "src/ext4_extent.c": "7a1b718a192cb8f3bfbdbb1b46a39fae3b3b548fee79b3e7f1688b12cf8092ac",
-    "src/ext4_fs.c": "0e3b2cd69609eb6558b6ad5af4c60ffb26e04c5481403e3fc243d5e69f24e97e",
+    "src/ext4_fs.c": "7ac2de5a9582d95bf2bb24ce57ea4b998408dea67bbcf01a00a15803ee601da8",
     "src/ext4_hash.c": "c4997d3b979b200a1f06e7400618dd5067b7f67f10549ce0356be51ab0248304",
     "src/ext4_ialloc.c": "4a7873fd55f21ae1454effc2daa6ee8477e1b2754a6cd11106c39988827f612a",
     "src/ext4_inode.c": "17ae2c34fc350e2a961b7706d71a6bbb7589266d50094c60e9dbc87728d6a7c4",

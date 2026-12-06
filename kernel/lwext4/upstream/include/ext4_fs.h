@@ -53,11 +53,16 @@ extern "C" {
 #include <stdint.h>
 #include <stdbool.h>
 
+struct ext4_inode_ref;
+
 struct ext4_fs {
 	bool read_only;
 
 	struct ext4_blockdev *bdev;
 	struct ext4_sblock sb;
+	/* Optional filesystem owner and mode initialization before link. */
+	void (*init_created_inode)(const struct ext4_inode_ref *parent,
+				   struct ext4_inode_ref *child);
 
 	uint64_t inode_block_limits[4];
 	uint64_t inode_blocks_per_level[4];

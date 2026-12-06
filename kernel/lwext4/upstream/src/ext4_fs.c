@@ -68,6 +68,7 @@ int ext4_fs_init(struct ext4_fs *fs, struct ext4_blockdev *bdev,
 	ext4_assert(fs && bdev);
 
 	fs->bdev = bdev;
+	fs->init_created_inode = NULL;
 
 	fs->read_only = read_only;
 

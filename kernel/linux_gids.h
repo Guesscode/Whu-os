@@ -1,0 +1,10 @@
+#ifndef WHU_LINUX_GIDS_H
+#define WHU_LINUX_GIDS_H
+
+#include "types.h"
+
+struct linux_gids {
+  uint real, effective, saved, filesystem;
+};
+
+#endif

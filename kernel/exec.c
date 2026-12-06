@@ -670,13 +670,13 @@ exec_image(char *path, char **argv, char **envp, char *execfn, struct exec_at *a
     words[n++] = 6; words[n++] = PGSIZE;           // AT_PAGESZ
     words[n++] = 7; words[n++] = interp_base;      // AT_BASE
     words[n++] = 9; words[n++] = program_entry;     // AT_ENTRY
-    // Linux identity queries return root. Exec has no set-id or capability
-    // transition, so the real and effective IDs match across exec.
+    // Execute with the existing real and effective IDs; the saved IDs change
+    // when the new image commits.
     words[n++] = 11; words[n++] = 0;               // AT_UID
     words[n++] = 12; words[n++] = 0;               // AT_EUID
-    words[n++] = 13; words[n++] = 0;               // AT_GID
-    words[n++] = 14; words[n++] = 0;               // AT_EGID
-    words[n++] = 23; words[n++] = 0;               // AT_SECURE
+    words[n++] = 13; words[n++] = p->gids.real;     // AT_GID
+    words[n++] = 14; words[n++] = p->gids.effective; // AT_EGID
+    words[n++] = 23; words[n++] = p->gids.real != p->gids.effective; // AT_SECURE
     words[n++] = 25; words[n++] = random_addr;      // AT_RANDOM (16 bytes)
     words[n++] = 31; words[n++] = execfn;          // AT_EXECFN
     words[n++] = 0; words[n++] = 0;                // AT_NULL
@@ -776,6 +776,7 @@ exec_image(char *path, char **argv, char **envp, char *execfn, struct exec_at *a
   p->mm=newmm;
   // The ABI and root become one observable attachment at the commit point.
   p->syscall_abi=new_abi;
+  p->gids.saved = p->gids.filesystem = p->gids.effective;
   release(&p->lock);
   aspace_enter(p->mm,p);
   newmm=0;

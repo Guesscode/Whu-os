@@ -166,8 +166,8 @@ static struct shm_segment *segment_find(int id)
   return 0;
 }
 
-// A zero result leaves creation to the caller. All tasks have the fixed root
-// identity, so the mode bits in shmget do not deny an existing lookup.
+// A zero result leaves creation to the caller. Linux tasks retain the initial
+// root UID and its IPC access privilege.
 static int key_lookup_locked(int key,uint64 size,uint flags)
 {
   if(key==IPC_PRIVATE)return 0;
@@ -181,7 +181,7 @@ static int key_lookup_locked(int key,uint64 size,uint flags)
   return flags&IPC_CREAT ? 0 : -2;
 }
 
-static int segment_publish_locked(struct shm_segment *s,int key,int flags,int pid)
+static int segment_publish_locked(struct shm_segment *s,int key,int flags,int pid,uint gid)
 {
   uint slot=0;
   while(slot<SHM_SLOTS && shm.slot[slot])slot++;
@@ -190,6 +190,7 @@ static int segment_publish_locked(struct shm_segment *s,int key,int flags,int pi
   s->slot=slot;
   s->refs=1;
   s->status.perm.key = key;
+  s->status.perm.gid = s->status.perm.cgid = gid;
   s->status.perm.mode = flags & 0777;
   s->status.size = s->size;
   s->status.cpid = pid;
@@ -282,12 +283,13 @@ uint64 sys_linux_shmget(void)
 
   // Check the key and current limit again after allocating without the lock.
   struct shm_segment *s=segment_alloc(size);
-  int pid = proc_tgid(myproc());
+  struct proc *p = myproc();
+  int pid = proc_tgid(p);
   acquire(&shm.lock);
   result=key_lookup_locked(key,size,flags);
   if(!result) {
     if (size > shm.max_bytes) result = -22;
-    else result=s ? segment_publish_locked(s,key,flags,pid) : -12;
+    else result=s ? segment_publish_locked(s,key,flags,pid,p->gids.effective) : -12;
     if(result>0)s=0;
   }
   release(&shm.lock);

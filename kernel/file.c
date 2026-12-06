@@ -157,6 +157,7 @@ filealloc(void)
       f->rw_handle = 0;
       f->ip = 0;
       f->fifo_hup_generation = 0;
+      f->synthetic_gid = 0;
       f->socket = 0;
       f->timerfd = 0;
       f->eventfd = 0;

@@ -189,6 +189,13 @@ extern uint64 sys_linux_set_tid_address(void);
 extern uint64 sys_linux_futex(void);
 extern uint64 sys_linux_prctl(void);
 extern uint64 sys_linux_root_id(void);
+extern uint64 sys_linux_setregid(void);
+extern uint64 sys_linux_setgid(void);
+extern uint64 sys_linux_setresgid(void);
+extern uint64 sys_linux_getresgid(void);
+extern uint64 sys_linux_setfsgid(void);
+extern uint64 sys_linux_getgid(void);
+extern uint64 sys_linux_getegid(void);
 extern uint64 sys_linux_getcpu(void);
 extern uint64 sys_linux_pread64(void);
 extern uint64 sys_linux_pwrite64(void);
@@ -423,8 +430,13 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_timerfd_settime] = sys_linux_timerfd_settime,
   [LINUX_SYS_timerfd_gettime] = sys_linux_timerfd_gettime,
   [LINUX_SYS_geteuid] = sys_linux_root_id,
-  [LINUX_SYS_getgid] = sys_linux_root_id,
-  [LINUX_SYS_getegid] = sys_linux_root_id,
+  [LINUX_SYS_setregid] = sys_linux_setregid,
+  [LINUX_SYS_setgid] = sys_linux_setgid,
+  [LINUX_SYS_setresgid] = sys_linux_setresgid,
+  [LINUX_SYS_getresgid] = sys_linux_getresgid,
+  [LINUX_SYS_setfsgid] = sys_linux_setfsgid,
+  [LINUX_SYS_getgid] = sys_linux_getgid,
+  [LINUX_SYS_getegid] = sys_linux_getegid,
   [LINUX_SYS_msgget] = sys_linux_msgget,
   [LINUX_SYS_msgctl] = sys_linux_msgctl,
   [LINUX_SYS_msgrcv] = sys_linux_msgrcv,

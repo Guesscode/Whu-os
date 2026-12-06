@@ -574,8 +574,13 @@ proc_status_text(char *data, const struct linux_process_info *p)
   proc_status_number(&b, "Tgid:\t", p->pid);
   proc_status_number(&b, "Pid:\t", p->pid);
   proc_status_number(&b, "PPid:\t", p->ppid);
-  // Match the Linux credential syscalls in the single-root ABI.
-  text_string(&b, "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n");
+  text_string(&b, "Uid:\t0\t0\t0\t0\nGid:");
+  const uint gid[] = {p->gids.real, p->gids.effective, p->gids.saved, p->gids.filesystem};
+  for (uint i = 0; i < NELEM(gid); i++) {
+    text_char(&b, '\t');
+    text_number(&b, gid[i]);
+  }
+  text_char(&b, '\n');
   proc_status_number(&b, "Threads:\t", p->num_threads);
   return b.error ? b.error : (int)b.used;
 }

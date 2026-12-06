@@ -18,6 +18,8 @@
 #include "lwext4/backend/fileops.h"
 #include "lwext4/backend/object.h"
 #include "lwext4/backend/namespace.h"
+#include <ext4_fs.h>
+#include <ext4_inode.h>
 
 struct ext4_rw_handle {
   struct whu_lwext4_open *file;
@@ -48,6 +50,7 @@ static struct {
   struct sleeplock lock;
   uint depth,refs;
   int active,leased;
+  uint mkdir_mode; // Nonzero only while the locked mkdir call creates its inode.
   struct inode *covered;
   char path[MAXPATH],source[MAXPATH];
   struct whu_lwext4_volume volume;
@@ -64,6 +67,23 @@ static void lock(void *unused)
 static void unlock(void *unused)
 { (void)unused;if(!holdingsleep(&rw.lock)||!rw.depth)panic("ext4 lock owner");if(!--rw.depth)releasesleep(&rw.lock); }
 static const struct whu_lwext4_sleep_lock_ops locks={lock,unlock};
+
+static void
+init_created_inode(const struct ext4_inode_ref *parent, struct ext4_inode_ref *child)
+{
+  struct ext4_sblock *sb = &child->fs->sb;
+  uint parent_mode = ext4_inode_get_mode(sb, parent->inode);
+  uint gid = (parent_mode & 02000) ? ext4_inode_get_gid(parent->inode) : myproc()->gids.filesystem;
+  ext4_inode_set_gid(child->inode, gid);
+  uint mode = ext4_inode_get_mode(sb, child->inode);
+  if ((mode & 0170000) == 0040000) {
+    if (rw.mkdir_mode) mode = rw.mkdir_mode;
+    if (parent_mode & 02000) mode |= 02000;
+    ext4_inode_set_mode(sb, child->inode, mode);
+  }
+  child->dirty = true;
+}
+
 void ext4_rw_init(void)
 {
   initsleeplock(&rw.lock,"ext4 mount");
@@ -694,10 +714,22 @@ int ext4_rw_readdir(struct file *f,uint64 cookie,struct ext4_rw_dirent *out)
 }
 int ext4_rw_mkdir(const char *path,uint mode)
 {
-  char internal[MAXPATH+5];lock(0);int rc=path_locked(path,internal);
-  if(!rc)rc=whu_lwext4_mkdir(&rw.volume,internal);
-  if(!rc)rc=whu_lwext4_chmod(&rw.volume,internal,mode);
-  unlock(0);return rc;
+  char internal[MAXPATH+5];
+  struct whu_lwext4_stat stat;
+  lock(0);
+  int rc = path_locked(path, internal);
+  if (!rc) {
+    rc = whu_lwext4_stat_path(&rw.volume, internal, &stat);
+    if (rc == -2) {
+      rw.mkdir_mode = 0040000 | mode;
+      rc = whu_lwext4_mkdir(&rw.volume, internal);
+      rw.mkdir_mode = 0;
+    } else if (!rc) {
+      rc = -17;
+    }
+  }
+  unlock(0);
+  return rc;
 }
 int
 ext4_rw_create_node(const char *path, uint mode, int fifo)
@@ -799,6 +831,7 @@ int ext4_rw_mount(const char *source,const char *path,uint64 flags)
     safestrcpy(rw.path,path,MAXPATH);safestrcpy(rw.source,device,MAXPATH);
     rc=whu_lwext4_volume_mount_disk(&rw.volume,minor,"aux-ext4","/rw/",&locks,0);
     if (!rc) {
+      rw.volume.blockdev.device.fs->init_created_inode = init_created_inode;
       if (rw.volume.block_size == PGSIZE)
         disk_enable_writeback(minor);
       rw.active = 1;

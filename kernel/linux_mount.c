@@ -19,6 +19,7 @@ struct linux_mount {
   struct sleeplock io_lock;
   struct spinlock ref_lock;
   uint refs;
+  uint gid;
   int active;
   char path[MAXPATH], source[MAXPATH];
   struct inode *covered;
@@ -33,6 +34,7 @@ void linux_mount_init(void) {
 void linux_mount_lock(struct linux_mount *m) { acquiresleep(&m->io_lock); }
 void linux_mount_unlock(struct linux_mount *m) { releasesleep(&m->io_lock); }
 struct fat16_volume *linux_mount_volume(struct linux_mount *m) { return &m->volume; }
+uint linux_mount_gid(struct linux_mount *m) { return m->gid; }
 void linux_mount_get(struct linux_mount *m) { acquire(&m->ref_lock);m->refs++;release(&m->ref_lock); }
 void linux_mount_put(struct linux_mount *m) {
   if(!m)return;
@@ -176,6 +178,7 @@ static long mount_impl(void) {
   if(rc){linux_mount_unlock(m);begin_op();iput(covered);end_op();return rc;}
   acquire(&m->ref_lock);
   safestrcpy(m->path,path,MAXPATH);safestrcpy(m->source,device,MAXPATH);
+  m->gid = myproc()->gids.real;
   m->covered=covered;m->active=1;
   release(&m->ref_lock);linux_mount_unlock(m);
   return 0;

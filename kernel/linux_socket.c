@@ -480,6 +480,7 @@ init_socket_file(struct file *file, struct linux_socket *s, int flags)
 {
   file->type = FD_SOCKET;
   file->socket = s;
+  file->synthetic_gid = myproc()->gids.filesystem;
   file->readable = file->writable = 1;
   file->status_flags = 2 | (flags & SOCK_NONBLOCK);
 }

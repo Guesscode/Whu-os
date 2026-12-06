@@ -632,14 +632,110 @@ sys_linux_set_tid_address(void)
   return proc_tid(myproc());
 }
 
-// The existing filesystem/DAC model has exactly one root identity: all
-// processes and newly created native objects have uid=gid=0, with no setters,
-// set-id exec or capability transition. These queries expose that real fixed
-// identity; they do not claim a multi-user credential implementation.
+// Linux tasks retain the initial root UID and its privileges.
 uint64
 sys_linux_root_id(void)
 {
   return 0;
+}
+
+uint64
+sys_linux_getgid(void)
+{
+  return myproc()->gids.real;
+}
+
+uint64
+sys_linux_getegid(void)
+{
+  return myproc()->gids.effective;
+}
+
+uint64
+sys_linux_getresgid(void)
+{
+  struct proc *p = myproc();
+  uint gids[] = {p->gids.real, p->gids.effective, p->gids.saved};
+  for (uint i = 0; i < NELEM(gids); i++) {
+    uint64 address;
+    argaddr(i, &address);
+    linux_mmap_prepare_user(p, address, sizeof(gids[i]), 2);
+    if (copyout(p->mm->root, p->mm->sz, address, (char *)&gids[i], sizeof(gids[i])) < 0)
+      return -14;
+  }
+  return 0;
+}
+
+static void
+commit_gids(struct proc *p, struct linux_gids ids)
+{
+  acquire(&p->lock);
+  p->gids = ids;
+  release(&p->lock);
+}
+
+uint64
+sys_linux_setgid(void)
+{
+  int gid;
+  argint(0, &gid);
+  if (gid == -1) return -22;
+  uint value = (uint)gid;
+  commit_gids(myproc(), (struct linux_gids){value, value, value, value});
+  return 0;
+}
+
+uint64
+sys_linux_setregid(void)
+{
+  int real, effective;
+  argint(0, &real);
+  argint(1, &effective);
+  struct proc *p = myproc();
+  struct linux_gids ids = p->gids;
+  if (real != -1) ids.real = (uint)real;
+  if (effective != -1) ids.effective = (uint)effective;
+  if (real != -1 || (effective != -1 && (uint)effective != p->gids.real))
+    ids.saved = ids.effective;
+  ids.filesystem = ids.effective;
+  commit_gids(p, ids);
+  return 0;
+}
+
+uint64
+sys_linux_setresgid(void)
+{
+  int real, effective, saved;
+  argint(0, &real);
+  argint(1, &effective);
+  argint(2, &saved);
+  struct proc *p = myproc();
+  struct linux_gids ids = p->gids;
+  if ((real == -1 || (uint)real == ids.real) &&
+      (effective == -1 || ((uint)effective == ids.effective && (uint)effective == ids.filesystem)) &&
+      (saved == -1 || (uint)saved == ids.saved))
+    return 0;
+  if (real != -1) ids.real = (uint)real;
+  if (effective != -1) ids.effective = (uint)effective;
+  if (saved != -1) ids.saved = (uint)saved;
+  ids.filesystem = ids.effective;
+  commit_gids(p, ids);
+  return 0;
+}
+
+uint64
+sys_linux_setfsgid(void)
+{
+  int gid;
+  argint(0, &gid);
+  struct proc *p = myproc();
+  struct linux_gids ids = p->gids;
+  uint previous = ids.filesystem;
+  if (gid != -1) {
+    ids.filesystem = (uint)gid;
+    commit_gids(p, ids);
+  }
+  return previous;
 }
 
 struct linux_rusage {

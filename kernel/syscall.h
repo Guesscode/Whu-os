@@ -128,6 +128,11 @@
 #define LINUX_SYS_rt_sigtimedwait 137
 #define LINUX_SYS_rt_sigqueueinfo 138
 #define LINUX_SYS_rt_sigreturn 139
+#define LINUX_SYS_setregid    143
+#define LINUX_SYS_setgid      144
+#define LINUX_SYS_setresgid   149
+#define LINUX_SYS_getresgid   150
+#define LINUX_SYS_setfsgid    152
 #define LINUX_SYS_times       153
 #define LINUX_SYS_setpgid     154
 #define LINUX_SYS_getpgid     155
