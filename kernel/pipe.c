@@ -14,8 +14,12 @@
 #define PIPE_STREAM_DEFAULT (16 * PGSIZE)
 #define PIPE_PACKET_DEFAULT (2 * PGSIZE)
 #define PIPE_PACKET_SIZE 4096
+#define PIPE_SLOT_LENGTH_MASK (2 * PGSIZE - 1)
+#define PIPE_SLOT_OFFSET_SHIFT 13
+#define PIPE_SLOT_NOMERGE (1U << 31)
 
 _Static_assert(PIPE_PACKET_SIZE <= PGSIZE, "packet fits one page");
+_Static_assert((1U << PIPE_SLOT_OFFSET_SHIFT) == 2 * PGSIZE, "pipe slot length bits");
 
 struct pipe_buffer {
   uint capacity;
@@ -39,6 +43,7 @@ struct pipe {
   uint default_capacity;
   uint head_offset;
   uint stream_end;
+  int splice_reading;
   char *stream_page;
   struct pipe_buffer *buffer;
   struct pipe *fifo_next;
@@ -92,6 +97,12 @@ static uint *
 pipe_slot_end(struct pipe *pi, uint cursor)
 {
   return pi->buffer ? &pi->buffer->end[pipe_slot_index(pi->buffer, cursor)] : &pi->stream_end;
+}
+
+static uint
+pipe_slot_length(struct pipe *pi, uint cursor)
+{
+  return *pipe_slot_end(pi, cursor) & PIPE_SLOT_LENGTH_MASK;
 }
 
 static char *
@@ -151,7 +162,7 @@ pipe_unread_bytes(struct pipe *pi)
   if (pi->packet_mode || pi->linux_stream) {
     count = 0;
     for (uint slot = pi->nread; slot != pi->nwrite; slot++)
-      count += *pipe_slot_end(pi, slot);
+      count += pipe_slot_length(pi, slot);
     count -= pi->head_offset;
   }
   release(&pi->lock);
@@ -187,7 +198,7 @@ pipe_migrate_slots_locked(struct pipe *pi, struct pipe_buffer *next, uint occupi
     if (occupied) {
       next->end[0] = pi->stream_end;
       memmove(next->pages[0] + pi->head_offset, pipe_slot_data(pi, pi->nread) + pi->head_offset,
-              pi->stream_end - pi->head_offset);
+              pipe_slot_length(pi, pi->nread) - pi->head_offset);
     }
     return;
   }
@@ -203,16 +214,16 @@ pipe_migrate_slots_locked(struct pipe *pi, struct pipe_buffer *next, uint occupi
 // Keep short streams inline or in one page. The full ring is required
 // only when a writer needs a second occupied slot.
 static int
-pipe_promote_stream_locked(struct pipe *pi, int second_slot)
+pipe_promote_stream_locked(struct pipe *pi, int ring)
 {
   release(&pi->lock);
-  struct pipe_buffer *buffer = second_slot ? pipe_buffer_alloc(pi->default_capacity) : 0;
-  char *page = second_slot ? 0 : kalloc();
+  struct pipe_buffer *buffer = ring ? pipe_buffer_alloc(pi->default_capacity) : 0;
+  char *page = ring ? 0 : kalloc();
   acquire(&pi->lock);
   uint occupied = pi->nwrite - pi->nread;
   char *old_page = 0;
   if (pi->readopen && !pi->buffer) {
-    if (second_slot && occupied) {
+    if (ring) {
       if (!buffer) return -12;
       pipe_migrate_slots_locked(pi, buffer, occupied);
       old_page = pi->stream_page;
@@ -221,10 +232,11 @@ pipe_promote_stream_locked(struct pipe *pi, int second_slot)
       pi->nread = 0;
       pi->nwrite = occupied;
       buffer = 0;
-    } else if (!second_slot && !pi->stream_page) {
+    } else if (!pi->stream_page) {
       if (!page) return -12;
       if (occupied)
-        memmove(page + pi->head_offset, pi->data + pi->head_offset, pi->stream_end - pi->head_offset);
+        memmove(page + pi->head_offset, pi->data + pi->head_offset,
+                pipe_slot_length(pi, pi->nread) - pi->head_offset);
       pi->stream_page = page;
       page = 0;
     }
@@ -306,7 +318,7 @@ pipepoll_sequence(struct file *file, uint64 *sequence)
   int ready = 0;
   acquire(&pi->lock);
   if (file->readable) {
-    if (pi->nread != pi->nwrite) ready |= LINUX_POLLIN | LINUX_POLLRDNORM;
+    if (pi->nread != pi->nwrite && !pi->splice_reading) ready |= LINUX_POLLIN | LINUX_POLLRDNORM;
     if (!pi->writeopen && file->fifo_hup_generation != pi->writers_opened)
       ready |= LINUX_POLLHUP;
   }
@@ -530,6 +542,179 @@ pipe_complete(struct pipe *pi, struct proc *pr, int writing, int done, int error
   return error < 0 && pr->syscall_abi != ABI_LINUX ? -1 : error;
 }
 
+static int
+pipe_splice_room(struct pipe *pi)
+{
+  return pi->nwrite - pi->nread < pipe_queue_capacity(pi, pipe_capacity_locked(pi));
+}
+
+static void
+pipe_splice_put(struct pipe *pi, const char *data, uint size, uint flags)
+{
+  memmove(pipe_slot_data(pi, pi->nwrite), data, size);
+  *pipe_slot_end(pi, pi->nwrite++) = size | flags;
+  pi->read_events++;
+}
+
+static void
+pipe_splice_consume(struct pipe *pi, uint size)
+{
+  while (size) {
+    uint unread = pipe_slot_length(pi, pi->nread) - pi->head_offset;
+    if (size < unread) {
+      pi->head_offset += size;
+      break;
+    }
+    size -= unread;
+    if (!pipe_splice_room(pi)) pi->write_events++;
+    pi->nread++;
+    pi->head_offset = 0;
+  }
+}
+
+int
+pipe_splice_supported(struct pipe *pi)
+{
+  return pi->linux_stream && !pi->packet_mode;
+}
+
+// Returns one for a ready endpoint, zero for EOF, or an error. Callers wait
+// before acquiring an OFD lock or another pipe lock and recheck on entry.
+int
+pipe_splice_wait(struct pipe *pi, int writing, int nonblock)
+{
+  struct proc *pr = myproc();
+  int result;
+  acquire(&pi->lock);
+  for (;;) {
+    result = writing ? pipe_write_error(pi, pr) : 0;
+    if (result) break;
+    if (writing ? pipe_splice_room(pi) : pi->nread != pi->nwrite && !pi->splice_reading) {
+      result = 1;
+      break;
+    }
+    if (!writing && pi->nread == pi->nwrite && !pi->writeopen) break;
+    if (nonblock) { result = -11; break; }
+    result = writing ? pipe_wait(pi, &pi->writers_waiting, &pi->nwrite)
+                     : pipe_wait(pi, &pi->readers_waiting, &pi->nread);
+    if (result) {
+      if (result == -4) result = -LINUX_ERESTARTSYS;
+      break;
+    }
+  }
+  return pipe_complete(pi, pr, writing, 0, result);
+}
+
+int
+pipe_splice_write(struct pipe *pi, const char *data, uint size)
+{
+  struct proc *pr = myproc();
+  int error, done = 0;
+  acquire(&pi->lock);
+  for (;;) {
+    error = pipe_write_error(pi, pr);
+    if (error) break;
+    if (!pipe_splice_room(pi)) { error = -11; break; }
+    int next_slot = pi->nread != pi->nwrite;
+    if (!pi->buffer && (next_slot || (!pi->stream_page && size > PIPESIZE))) {
+      error = pipe_promote_stream_locked(pi, next_slot);
+      if (error) break;
+      continue;
+    }
+    pipe_splice_put(pi, data, size, PIPE_SLOT_NOMERGE);
+    done = size;
+    break;
+  }
+  return pipe_complete(pi, pr, 1, done, error);
+}
+
+// Copy a prefix before calling a filesystem that may sleep. Readers wait for
+// the reservation, but writers and resize can continue. Commit only bytes
+// accepted by the destination, including after a short write or error.
+int
+pipe_splice_peek(struct pipe *pi, char *data, uint size)
+{
+  uint done = 0;
+  acquire(&pi->lock);
+  if (pi->splice_reading || pi->nread == pi->nwrite) {
+    int error = pi->splice_reading || pi->writeopen ? -11 : 0;
+    release(&pi->lock);
+    return error;
+  }
+  pi->splice_reading = 1;
+  uint offset = pi->head_offset;
+  for (uint slot = pi->nread; slot != pi->nwrite && done < size; slot++) {
+    uint chunk = pipe_slot_length(pi, slot) - offset;
+    if (chunk > size - done) chunk = size - done;
+    memmove(data + done, pipe_slot_data(pi, slot) + offset, chunk);
+    done += chunk;
+    offset = 0;
+  }
+  release(&pi->lock);
+  return done;
+}
+
+void
+pipe_splice_finish(struct pipe *pi, uint size)
+{
+  acquire(&pi->lock);
+  pipe_splice_consume(pi, size);
+  pi->splice_reading = 0;
+  if (pi->nread != pi->nwrite) pi->read_events++;
+  pipe_wake(pi->readers_waiting, &pi->nread);
+  if (size) pipe_wake(pi->writers_waiting, &pi->nwrite);
+  release(&pi->lock);
+}
+
+int
+pipe_splice_pair(struct pipe *in, struct pipe *out, uint size, int nonblock, int duplicate)
+{
+  struct proc *pr = myproc();
+  struct pipe *first = (uint64)in < (uint64)out ? in : out;
+  struct pipe *second = first == in ? out : in;
+  for (;;) {
+    int ready = pipe_splice_wait(in, 0, nonblock);
+    if (ready <= 0) return ready;
+    ready = pipe_splice_wait(out, 1, nonblock);
+    if (ready < 0) return ready;
+
+    acquire(&out->lock);
+    int error = !out->buffer ? pipe_promote_stream_locked(out, 1) : 0;
+    release(&out->lock);
+    if (error) return error;
+    acquire(&first->lock);
+    acquire(&second->lock);
+    error = pipe_write_error(out, pr);
+    uint done = 0;
+    if (!error && out->buffer && !in->splice_reading) {
+      uint offset = in->head_offset;
+      for (uint slot = in->nread; slot != in->nwrite && done < size; slot++) {
+        if (!pipe_splice_room(out)) break;
+        uint chunk = pipe_slot_length(in, slot) - offset;
+        uint flags = PIPE_SLOT_NOMERGE;
+        uint source_word = *pipe_slot_end(in, slot);
+        if (chunk > size - done) {
+          chunk = size - done;
+        } else if (!duplicate && !(source_word & PIPE_SLOT_NOMERGE)) {
+          // Keep the original page's merge space even though its unread
+          // payload is copied to the start of the new slot.
+          flags = (source_word & ~PIPE_SLOT_LENGTH_MASK) + (offset << PIPE_SLOT_OFFSET_SHIFT);
+        }
+        pipe_splice_put(out, pipe_slot_data(in, slot) + offset, chunk, flags);
+        done += chunk;
+        offset = 0;
+      }
+      if (done && !duplicate) {
+        pipe_splice_consume(in, done);
+        pipe_wake(in->writers_waiting, &in->nwrite);
+      }
+    }
+    release(&in->lock);
+    int result = pipe_complete(out, pr, 1, done, error);
+    if (result) return result;
+  }
+}
+
 struct pipe_iov_cursor {
   int index;
   uint64 offset;
@@ -579,8 +764,10 @@ pipe_slot_vector(struct pipe *pi, struct file_iovec **pages, int count, int tota
       if (error) break;
       // Linux can merge the non-page-aligned prefix into the last slot.
       // Reading part of that slot never makes its consumed prefix writable.
-      uint end = queued && merge ? *pipe_slot_end(pi, pi->nwrite - 1) : 0;
-      int append = end && merge <= PGSIZE - end;
+      uint last = queued && merge ? *pipe_slot_end(pi, pi->nwrite - 1) : 0;
+      uint end = last & PIPE_SLOT_LENGTH_MASK;
+      int append = end && !(last & PIPE_SLOT_NOMERGE) &&
+                   merge <= PGSIZE - end - (last >> PIPE_SLOT_OFFSET_SHIFT);
       if (append || queued < slots) {
         uint slot = pi->nwrite - append;
         uint max = pi->packet_mode ? PIPE_PACKET_SIZE : PGSIZE;
@@ -597,7 +784,8 @@ pipe_slot_vector(struct pipe *pi, struct file_iovec **pages, int count, int tota
         uint offset = append ? end : 0;
         error = pipe_copy_slot(pr, pages, count, &cursor, pipe_slot_data(pi, slot) + offset, size, 1);
         if (error) break;
-        *pipe_slot_end(pi, slot) = offset + size;
+        uint flags = append ? last & ~PIPE_SLOT_LENGTH_MASK : 0;
+        *pipe_slot_end(pi, slot) = flags | (offset + size);
         if (!append) pi->nwrite++;
         pi->read_events++;
         done += size;
@@ -609,9 +797,9 @@ pipe_slot_vector(struct pipe *pi, struct file_iovec **pages, int count, int tota
       pipe_wake(pi->readers_waiting, &pi->nread);
       error = pipe_wait(pi, &pi->writers_waiting, &pi->nwrite);
     } else {
-      if (queued) {
+      if (queued && !pi->splice_reading) {
         uint slot = pi->nread;
-        uint unread = *pipe_slot_end(pi, slot) - pi->head_offset;
+        uint unread = pipe_slot_length(pi, slot) - pi->head_offset;
         uint size = total - done;
         if (size > unread) size = unread;
         error = pipe_copy_slot(pr, pages, count, &cursor, pipe_slot_data(pi, slot) + pi->head_offset, size, 0);
@@ -627,7 +815,7 @@ pipe_slot_vector(struct pipe *pi, struct file_iovec **pages, int count, int tota
         if (pi->packet_mode) break;
         continue;
       }
-      if (done || !pi->writeopen) break;
+      if (done || (!queued && !pi->writeopen)) break;
       if (nonblock) { error = -11; break; }
       if (killed(pr)) { error = -1; break; }
       error = pipe_wait(pi, &pi->readers_waiting, &pi->nread);

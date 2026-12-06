@@ -845,6 +845,61 @@ finish:
   return done ? done : error;
 }
 
+// One endpoint is a pipe. Preserve the pipe contents and the OFD position
+// when the destination rejects a chunk, and return any committed prefix.
+long
+filesplice(struct pipe *pi, struct file *f, long *offset, int count, int to_pipe, int nonblock)
+{
+  if (!file_regular(f)) return -22;
+  if (!to_pipe && (filegetflags(f) & LINUX_O_APPEND)) return -22;
+  if (!to_pipe && f->type == FD_EXT4) return -30;
+  if (offset && (*offset < 0 || count > 0x7fffffffffffffffUL - (uint64)*offset)) return -22;
+  char *data = kalloc();
+  char *scratch = f->type == FD_EXT4 ? kalloc() : 0;
+  long result = -12;
+  int done = 0;
+  if (!data || (f->type == FD_EXT4 && !scratch)) goto finish;
+
+  int limit = !to_pipe && f->type == FD_INODE ? NATIVE_WRITE_CHUNK : PGSIZE;
+  while (done < count) {
+    result = pipe_splice_wait(pi, to_pipe, nonblock || done);
+    if (result <= 0) break;
+    if (acquiresleep_interruptible(&f->ext4_lock) < 0) {
+      result = -LINUX_ERESTARTSYS;
+      break;
+    }
+    uint64 pos = offset ? (uint64)*offset : f->off;
+    uint size = count - done;
+    if (size > limit) size = limit;
+    if (pos > 0x7fffffffffffffffUL - size ||
+        (!to_pipe && (filegetflags(f) & LINUX_O_APPEND))) {
+      result = -22;
+    } else if (to_pipe) {
+      result = file_transfer_read(f, pos, data, size, scratch);
+      if (result > 0) result = pipe_splice_write(pi, data, result);
+    } else {
+      result = pipe_splice_peek(pi, data, size);
+      if (result > 0) {
+        result = file_transfer_write(f, pos, data, result);
+        pipe_splice_finish(pi, result > 0 ? result : 0);
+      }
+    }
+    if (result > 0) {
+      if (offset) *offset = pos + result;
+      else f->off = pos + result;
+      done += result;
+    }
+    releasesleep(&f->ext4_lock);
+    if (result == -11 && !done && !nonblock) continue;
+    if (result <= 0) break;
+  }
+
+finish:
+  if (scratch) kfree(scratch);
+  if (data) kfree(data);
+  return done ? done : result;
+}
+
 int
 filetruncate(struct file *f, uint64 size)
 {

@@ -398,6 +398,91 @@ sys_linux_sendfile(void)
   return result;
 }
 
+enum { SPLICE_NONBLOCK = 2, SPLICE_FLAGS = 15 };
+
+static int
+linux_splice_get_offset(struct proc *p, uint64 address, long *position)
+{
+  if (!address) return 0;
+  if (address > MAXVA - sizeof(*position)) return -14;
+  linux_mmap_prepare_user(p, address, sizeof(*position), 1);
+  return copyin(p->mm->root, p->mm->sz, (char *)position, address, sizeof(*position)) < 0 ? -14 : 0;
+}
+
+static long
+linux_pipe_transfer(int in_fd, uint64 in_address, int out_fd, uint64 out_address,
+                    uint64 count, int flags, int duplicate)
+{
+  struct proc *p = myproc();
+  struct file *in = proc_fdget(p, in_fd);
+  struct file *out = proc_fdget(p, out_fd);
+  long result = -9;
+  if (!in || !out) goto finish;
+  int in_pipe = in->type == FD_PIPE;
+  int out_pipe = out->type == FD_PIPE;
+  if ((in_pipe && in_address) || (out_pipe && out_address)) {
+    result = -29;
+    goto finish;
+  }
+  uint64 address = in_address ? in_address : out_address;
+  long position = 0;
+  if (linux_splice_get_offset(p, out_address, &position) ||
+      linux_splice_get_offset(p, in_address, &position)) {
+    result = -14;
+    goto finish;
+  }
+  if (!in->readable || !out->writable) { result = -9; goto finish; }
+  if ((!in_pipe && !out_pipe) || (duplicate && (!in_pipe || !out_pipe)) ||
+      (in_pipe && out_pipe && in->pipe == out->pipe) ||
+      (in_pipe && !pipe_splice_supported(in->pipe)) || (out_pipe && !pipe_splice_supported(out->pipe))) {
+    result = -22;
+    goto finish;
+  }
+  if (count > 0x7ffff000UL) count = 0x7ffff000UL;
+  int nonblock = (flags & SPLICE_NONBLOCK) ||
+                 (in_pipe && (filegetflags(in) & LINUX_O_NONBLOCK)) ||
+                 (out_pipe && (filegetflags(out) & LINUX_O_NONBLOCK));
+  if (in_pipe && out_pipe)
+    result = pipe_splice_pair(in->pipe, out->pipe, count, nonblock, duplicate);
+  else
+    result = filesplice(in_pipe ? in->pipe : out->pipe, in_pipe ? out : in, address ? &position : 0,
+                        count, out_pipe, nonblock);
+  if (address && result >= 0) {
+    linux_mmap_prepare_user(p, address, sizeof(position), 2);
+    if (copyout(p->mm->root, p->mm->sz, address, (char *)&position, sizeof(position)) < 0)
+      result = -14;
+  }
+
+finish:
+  if (out) fileclose(out);
+  if (in) fileclose(in);
+  return result;
+}
+
+uint64
+sys_linux_splice(void)
+{
+  int in, out, flags;
+  uint64 in_offset, out_offset, count;
+  argint(0, &in); argaddr(1, &in_offset);
+  argint(2, &out); argaddr(3, &out_offset);
+  argaddr(4, &count); argint(5, &flags);
+  if (!count) return 0;
+  if (flags & ~SPLICE_FLAGS) return -22;
+  return linux_pipe_transfer(in, in_offset, out, out_offset, count, flags, 0);
+}
+
+uint64
+sys_linux_tee(void)
+{
+  int in, out, flags;
+  uint64 count;
+  argint(0, &in); argint(1, &out); argaddr(2, &count); argint(3, &flags);
+  if (flags & ~SPLICE_FLAGS) return -22;
+  if (!count) return 0;
+  return linux_pipe_transfer(in, 0, out, 0, count, flags, 1);
+}
+
 uint64
 sys_linux_readahead(void)
 {
@@ -643,10 +728,47 @@ sys_linux_write(void)
   return n == -1 ? -5 : n;
 }
 
+// Store a snapshot of user pages in nonmergeable pipe slots. A full pipe
+// waits only before progress, and an inaccessible later page leaves a prefix.
+static int
+linux_vmsplice_write(struct pipe *pi, struct file_iovec **pages, int count, int total,
+                     int nonblock)
+{
+  struct proc *p = myproc();
+  char *data = kalloc();
+  if (!data) return -12;
+  int result = 0, done = 0;
+  for (int i = 0; i < count && done < total; i++) {
+    struct file_iovec *v = file_iov_at(pages, i);
+    uint remaining = total - done;
+    uint64 length = v->len < remaining ? v->len : remaining;
+    if (v->base > ~0UL - length) { result = -14; break; }
+    for (uint64 used = 0; used < length;) {
+      uint64 address = v->base + used;
+      uint chunk = PGSIZE - address % PGSIZE;
+      if (chunk > length - used) chunk = length - used;
+      result = pipe_splice_wait(pi, 1, nonblock || done);
+      if (result <= 0) goto finish;
+      if (copyin(p->mm->root, p->mm->sz, data, address, chunk) < 0) {
+        result = -14;
+        goto finish;
+      }
+      result = pipe_splice_write(pi, data, chunk);
+      if (result == -11 && !nonblock && !done) continue;
+      if (result <= 0) goto finish;
+      used += result;
+      done += result;
+    }
+  }
+finish:
+  kfree(data);
+  return done ? done : result;
+}
+
 // Copy every iovec descriptor before any I/O. Data pages are checked as they
 // are consumed, so a later data fault returns the actual transferred prefix.
 static long
-linux_vector_io(int writing, long position, int flags)
+linux_vector_io(int writing, long position, int flags, int vmsplice)
 {
   struct proc *p = myproc();
   struct file_iovec *pages[FILE_IOV_MAX / FILE_IOV_PER_PAGE] = {0};
@@ -660,7 +782,10 @@ linux_vector_io(int writing, long position, int flags)
   int positioned = position >= 0;
   struct file *f = proc_fdget(p, fd);
   if (!f) return -9;
-  if (!positioned && (f->type == FD_EPOLL || f->type == FD_PIDFD)) { result = -22; goto out; }
+  if (vmsplice) writing = f->writable;
+  if (!vmsplice && !positioned && (f->type == FD_EPOLL || f->type == FD_PIDFD)) {
+    result = -22; goto out;
+  }
   if (positioned && !fileseekable(f)) {
     result = -29; goto out;
   }
@@ -708,8 +833,13 @@ linux_vector_io(int writing, long position, int flags)
     result = -22; goto out;
   }
   // RWF_* semantics require backend support. Reject them before any I/O.
-  if (sum && flags) {
+  if (!vmsplice && sum && flags) {
     result = -95; goto out;
+  }
+  if (vmsplice) {
+    if (!sum) goto out;
+    if (f->type != FD_PIPE) { result = -9; goto out; }
+    if (!pipe_splice_supported(f->pipe)) { result = -22; goto out; }
   }
   uint64 remaining = sum;
   for (int i = 0; i < count && remaining; i++) {
@@ -718,8 +848,14 @@ linux_vector_io(int writing, long position, int flags)
     linux_mmap_prepare_user(p, v->base, bytes, writing ? 1 : 2);
     remaining -= bytes;
   }
-  result = filevector(f, pages, count, (int)sum, writing, position);
-  if (result == -1) result = -5;
+  if (vmsplice) {
+    int nonblock = (flags & SPLICE_NONBLOCK) != 0;
+    result = writing ? linux_vmsplice_write(f->pipe, pages, count, (int)sum, nonblock)
+                     : pipevector(f->pipe, pages, count, (int)sum, 0, nonblock);
+  } else {
+    result = filevector(f, pages, count, (int)sum, writing, position);
+    if (result == -1) result = -5;
+  }
 out:
   for (int i = 0; i < allocated; i++)
     kfree(pages[i]);
@@ -730,13 +866,22 @@ out:
 uint64
 sys_linux_readv(void)
 {
-  return linux_vector_io(0, -1, 0);
+  return linux_vector_io(0, -1, 0, 0);
 }
 
 uint64
 sys_linux_writev(void)
 {
-  return linux_vector_io(1, -1, 0);
+  return linux_vector_io(1, -1, 0, 0);
+}
+
+uint64
+sys_linux_vmsplice(void)
+{
+  int flags;
+  argint(3, &flags);
+  if (flags & ~SPLICE_FLAGS) return -22;
+  return linux_vector_io(0, -1, flags, 1);
 }
 
 static long
@@ -750,7 +895,7 @@ linux_positioned_vector_io(int writing, int version2)
   if (version2) argint(5, &flags);
   long position = (long)raw;
   if (position < 0 && !(version2 && position == -1)) return -22;
-  return linux_vector_io(writing, position, flags);
+  return linux_vector_io(writing, position, flags, 0);
 }
 
 uint64
