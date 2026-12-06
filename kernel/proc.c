@@ -125,16 +125,19 @@ proc_sched_set_priority(int tid, int priority, int policy)
   struct proc *p = lock_task_by_tid(tid);
   int error = -3;
   if (p) {
+    uint64 limit = p->group->limits.rtprio.current;
+    int same_owner = caller->uids.effective == p->uids.real ||
+                     caller->uids.effective == p->uids.effective;
+    int change_rt_policy = !keep_policy && priority && policy != p->sched_policy;
+    int raise_rt_priority = priority > p->fifo_priority && (uint64)priority > limit;
+
     // Priority zero denotes OTHER. setparam must preserve the policy that
     // is current when the change is applied, including for a remote TID.
     if (keep_policy && ((priority != 0) != (p->fifo_priority != 0) ||
                         priority < 0 || priority > 99)) {
       error = -22;
     } else if (!(caller->caps.effective & LINUX_CAP_SYS_NICE) &&
-               caller->uids.effective != p->uids.real &&
-               caller->uids.effective != p->uids.effective) {
-      error = -1;
-    } else if (priority > p->fifo_priority && (uint64)priority > p->group->limits.rtprio.current) {
+               (!same_owner || (change_rt_policy && !limit) || raise_rt_priority)) {
       error = -1;
     } else {
       set_fifo_priority_locked(p, priority);
@@ -368,7 +371,7 @@ group_alloc_single(int tgid)
     g->limits.stack = (struct linux_rlimit64){stack, stack};
     g->limits.rss = g->limits.locks = (struct linux_rlimit64){~0UL, ~0UL};
     g->limits.nproc = (struct linux_rlimit64){NPROC, NPROC};
-    g->limits.rtprio = (struct linux_rlimit64){99, 99};
+    // RLIMIT_RTPRIO starts at zero for both the soft and hard limits.
     uint64 memlock = 8 * 1024 * 1024;
     g->limits.memlock = (struct linux_rlimit64){memlock, memlock};
     initlock(&g->sig_lock,"group signals");

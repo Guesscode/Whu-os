@@ -1335,10 +1335,11 @@ linux_rlimit(uint resource, uint64 newaddr, uint64 oldaddr)
     // Snapshot, old-value output and publication are atomic against setters
     // in the same thread group. A failed copyout leaves the limit unchanged.
     int error = 0;
-    // The core slot retains its existing policy. A raised memlock hard
-    // limit requires CAP_SYS_RESOURCE, independently of CAP_IPC_LOCK.
-    if (newaddr && next.maximum > limit.maximum && resource != RLIMIT_CORE &&
-        !(resource == RLIMIT_MEMLOCK && (p->caps.effective & LINUX_CAP_SYS_RESOURCE)))
+    // Hard limits for memlock and real-time priority use CAP_SYS_RESOURCE.
+    int may_raise_hard = resource == RLIMIT_CORE ||
+        ((resource == RLIMIT_MEMLOCK || resource == RLIMIT_RTPRIO) &&
+         (p->caps.effective & LINUX_CAP_SYS_RESOURCE));
+    if (newaddr && next.maximum > limit.maximum && !may_raise_hard)
       error = -1;
     if (!error && oldaddr && copyout(p->mm->root, p->mm->sz, oldaddr,
                                     (char *)&limit, sizeof(limit)) < 0) error = -14;
