@@ -463,6 +463,88 @@ proc_new_session(void)
   return result;
 }
 
+enum { IOPRIO_PROCESS = 1, IOPRIO_PGRP, IOPRIO_USER };
+enum { IOPRIO_NONE, IOPRIO_RT, IOPRIO_BE, IOPRIO_IDLE };
+enum { IOPRIO_CLASS_SHIFT = 13, IOPRIO_LEVELS = 8, IOPRIO_GET = -1 };
+
+// wait_lock and task->lock are held. Process queries return the saved value.
+// Group/user queries use the scheduling class when no explicit class is set.
+static int
+task_ioprio_locked(struct proc *task, int priority, int effective)
+{
+  if (priority != IOPRIO_GET) {
+    if (!task->exiting) task->io_priority = priority;
+    return 0;
+  }
+  if (!effective || task->io_priority) return task->io_priority;
+  int class = IOPRIO_BE;
+  switch (task->sched_policy) {
+  case SCHED_FIFO: case SCHED_RR: case SCHED_DEADLINE: class = IOPRIO_RT; break;
+  case SCHED_IDLE: class = IOPRIO_IDLE; break;
+  }
+  return (class << IOPRIO_CLASS_SHIFT) | 4; // Current nice value is zero.
+}
+
+static int
+linux_ioprio(int which, int who, int priority)
+{
+  if (which < IOPRIO_PROCESS || which > IOPRIO_USER) return -22;
+  // Every published task has real and effective UID 0.
+  if (who < 0 || (which == IOPRIO_USER && who)) return -3;
+
+  int result = -3;
+  acquire(&wait_lock);
+  if (which == IOPRIO_PROCESS) {
+    struct proc *task = lock_task_by_tid(who);
+    if (task) {
+      if (task->state != ZOMBIE || task->group->anchor == task)
+        result = task_ioprio_locked(task, priority, 0);
+      release(&task->lock);
+    }
+  } else {
+    int pgid = who ? who : myproc()->group->pgid;
+    struct proc *end = proc + __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE);
+    for (struct proc *task = proc; task < end; task++) {
+      acquire(&task->lock);
+      if (task->state != UNUSED && task->state != USED &&
+          (task->state != ZOMBIE || task->group->anchor == task) &&
+          (which == IOPRIO_USER || task->group->pgid == pgid)) {
+        int value = task_ioprio_locked(task, priority, 1);
+        if (result < 0 || value < result) result = value;
+      }
+      release(&task->lock);
+    }
+  }
+  release(&wait_lock);
+  return result;
+}
+
+uint64
+sys_linux_ioprio_set(void)
+{
+  int which, who, encoded;
+  argint(0, &which);
+  argint(1, &who);
+  argint(2, &encoded);
+  // The priority is 16 bits. The fixed root identity can select RT.
+  ushort priority = encoded;
+  int class = priority >> IOPRIO_CLASS_SHIFT;
+  int level = priority & ((1 << IOPRIO_CLASS_SHIFT) - 1);
+  if (class > IOPRIO_IDLE || (class == IOPRIO_NONE && level) ||
+      ((class == IOPRIO_RT || class == IOPRIO_BE) && level >= IOPRIO_LEVELS))
+    return -22;
+  return linux_ioprio(which, who, priority);
+}
+
+uint64
+sys_linux_ioprio_get(void)
+{
+  int which, who;
+  argint(0, &which);
+  argint(1, &who);
+  return linux_ioprio(which, who, IOPRIO_GET);
+}
+
 struct proc *
 proc_parent_anchor_locked(struct proc *p)
 {
@@ -1110,6 +1192,7 @@ freeproc(struct proc *p)
   p->group = 0;
   set_fifo_priority_locked(p,0);
   p->sched_policy = SCHED_OTHER;
+  p->io_priority = 0;
   p->task_cookie = 0;
   p->pid = 0;
   p->name[0] = 0;
@@ -1344,6 +1427,8 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
   }
   set_fifo_priority_locked(np,p->fifo_priority);
   np->sched_policy = p->sched_policy;
+  // Priority setters also take wait_lock, including writes to the parent.
+  np->io_priority = p->io_priority;
   proc_make_runnable_locked(np);
   release(&np->lock);
   if (parent != src) wakeup(parent);
@@ -1609,6 +1694,7 @@ kexit(int status)
 
   acquire(&wait_lock);acquire(&p->lock);
   if(!g->exit_kind && last_group)g->exit_status=status;
+  p->io_priority = 0;
   p->xstate=status;p->state=ZOMBIE;p->chan=0;
   release(&wait_lock);sched();panic("zombie exit");
 }

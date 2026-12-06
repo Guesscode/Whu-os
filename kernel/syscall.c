@@ -164,6 +164,8 @@ extern uint64 sys_linux_setsid(void);
 extern uint64 sys_linux_setpgid(void);
 extern uint64 sys_linux_getpgid(void);
 extern uint64 sys_linux_getsid(void);
+extern uint64 sys_linux_ioprio_set(void);
+extern uint64 sys_linux_ioprio_get(void);
 extern uint64 sys_linux_sched_yield(void);
 extern uint64 sys_linux_sched_setparam(void);
 extern uint64 sys_linux_sched_setscheduler(void);
@@ -393,6 +395,8 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_setpgid] = sys_linux_setpgid,
   [LINUX_SYS_getpgid] = sys_linux_getpgid,
   [LINUX_SYS_getsid] = sys_linux_getsid,
+  [LINUX_SYS_ioprio_set] = sys_linux_ioprio_set,
+  [LINUX_SYS_ioprio_get] = sys_linux_ioprio_get,
   [LINUX_SYS_gettid] = sys_linux_gettid,
   [LINUX_SYS_nanosleep] = sys_linux_nanosleep,
   [LINUX_SYS_getitimer] = sys_linux_getitimer,

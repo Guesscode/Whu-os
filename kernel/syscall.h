@@ -192,6 +192,8 @@
 #define LINUX_SYS_statx 291
 
 #define LINUX_SYS_ioctl 29
+#define LINUX_SYS_ioprio_set 30
+#define LINUX_SYS_ioprio_get 31
 #define LINUX_SYS_umount2 39
 #define LINUX_SYS_mount 40
 #define LINUX_SYS_syslog 116

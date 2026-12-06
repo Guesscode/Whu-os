@@ -142,6 +142,7 @@ struct proc {
   int killed;           // If non-zero, have been killed
   int xstate;           // Exit status to be returned to parent's wait
   int pid;              // User-visible task ID, independent of task_cookie.
+  ushort io_priority;   // Per-task Linux ioprio, in userspace's encoding.
   uint64 task_cookie;   // Allocation identity; never changes across exec/yield.
   struct task_group *group;
   uint64 start_clock;
