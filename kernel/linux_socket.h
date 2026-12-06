@@ -1,6 +1,8 @@
 #ifndef WHU_LINUX_SOCKET_H
 #define WHU_LINUX_SOCKET_H
 
+#define LINUX_IPV4_DGRAM_PAYLOAD_MAX 65507U
+
 struct file;
 struct file_iovec;
 struct linux_socket;
@@ -22,6 +24,7 @@ int linux_socket_poll_watchable(struct file *);
 void linux_socket_poll_wait(struct linux_socket_poll_watch *, uint, int);
 uint64 linux_socket_inode(struct linux_socket *);
 long linux_socket_vector(struct file *, struct file_iovec **, int, int, int);
+long linux_socket_file_vector(struct file *, struct file_iovec **, int, int);
 
 uint64 sys_linux_socket(void);
 uint64 sys_linux_socketpair(void);

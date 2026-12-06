@@ -730,6 +730,38 @@ filereadahead(struct file *f, long offset, uint64 count)
   return filefadvise(f, offset, (long)count, LINUX_FADV_WILLNEED);
 }
 
+// Stage a bounded prefix before one socket send. A datagram stays one message
+// when its file data spans several pages.
+static long
+sendfile_to_socket(struct file *out, struct file *in, uint64 source, uint64 count,
+                   char *scratch)
+{
+  enum { MAX_PAGES = (LINUX_IPV4_DGRAM_PAYLOAD_MAX + PGSIZE - 1) / PGSIZE };
+  struct file_iovec vector[MAX_PAGES], *pages[] = {vector};
+  uint total = 0, entries = 0;
+  long result = 0;
+  if (count > LINUX_IPV4_DGRAM_PAYLOAD_MAX) count = LINUX_IPV4_DGRAM_PAYLOAD_MAX;
+  while (total < count) {
+    result = linux_signal_wait_interrupt(myproc());
+    if (result) break;
+    char *data = kalloc();
+    if (!data) { result = -12; break; }
+    uint length = count - total < PGSIZE ? count - total : PGSIZE;
+    result = file_transfer_read(in, source + total, data, length, scratch);
+    if (result <= 0) { kfree(data); break; }
+    if (result > length) panic("sendfile socket read length");
+    vector[entries++] = (struct file_iovec){(uint64)data, result};
+    total += result;
+    if ((uint)result < length) break;
+  }
+  if (total) {
+    result = linux_signal_wait_interrupt(myproc());
+    if (!result) result = linux_socket_file_vector(out, pages, entries, total);
+  }
+  for (uint i = 0; i < entries; i++) kfree((void *)vector[i].base);
+  return result;
+}
+
 long
 filesendfile(struct file *out, struct file *in, long *position, uint64 count)
 {
@@ -739,12 +771,14 @@ filesendfile(struct file *out, struct file *in, long *position, uint64 count)
   if (count > max_offset ||
       (position && (*position < 0 || count > max_offset - (uint64)*position))) return -22;
   if (!out || !out->writable) return -9;
-  if (!file_regular(in) || !file_regular(out)) return -22;
+  int socket_output = out->type == FD_SOCKET;
+  if (!file_regular(in) || (!socket_output && !file_regular(out))) return -22;
   if (out->type == FD_EXT4) return -30;
 
-  // Acquire both OFDs in file table order. Dup aliases need only one lock.
-  struct file *first = in < out ? in : out;
-  struct file *second = in < out ? out : in;
+  // Regular-file OFDs are locked in table order and dup aliases share a
+  // lock. Socket output has no file position and locks its own queue.
+  struct file *first = socket_output || in < out ? in : out;
+  struct file *second = socket_output || first == out ? in : out;
   if (acquiresleep_interruptible(&first->ext4_lock) < 0)
     return -LINUX_ERESTARTSYS;
   if (first != second && acquiresleep_interruptible(&second->ext4_lock) < 0) {
@@ -753,22 +787,27 @@ filesendfile(struct file *out, struct file *in, long *position, uint64 count)
   }
 
   uint64 source = position ? (uint64)*position : in->off;
-  uint64 destination = out->off;
+  uint64 destination = socket_output ? 0 : out->off;
   long error = -22, done = 0;
   char *data = 0, *scratch = 0;
   if (source > max_offset || count > max_offset - source) goto finish;
   if (count > 0x7ffff000UL) count = 0x7ffff000UL;
-  if (destination > max_offset || count > max_offset - destination ||
-      (filegetflags(out) & LINUX_O_APPEND)) goto finish;
+  if (!socket_output && (destination > max_offset || count > max_offset - destination ||
+                         (filegetflags(out) & LINUX_O_APPEND))) goto finish;
   error = 0;
   if (!count) goto finish;
-  data = kalloc();
+  if (!socket_output) data = kalloc();
   if (in->type == FD_EXT4) scratch = kalloc();
-  if (!data || (in->type == FD_EXT4 && !scratch)) {
+  if ((!socket_output && !data) || (in->type == FD_EXT4 && !scratch)) {
     error = -12;
     goto finish;
   }
 
+  if (socket_output) {
+    error = sendfile_to_socket(out, in, source, count, scratch);
+    if (error > 0) { done = error; source += done; }
+    goto commit;
+  }
   uint capacity = out->type == FD_INODE ? NATIVE_WRITE_CHUNK : PGSIZE;
   while ((uint64)done < count) {
     error = linux_signal_wait_interrupt(myproc());
@@ -791,8 +830,9 @@ filesendfile(struct file *out, struct file *in, long *position, uint64 count)
     done += transferred;
     if (transferred < length) break;
   }
+commit:
   if (done) {
-    out->off = destination;
+    if (!socket_output) out->off = destination;
     if (position) *position = source;
     else in->off = source;
   }
