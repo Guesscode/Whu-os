@@ -80,9 +80,8 @@ filesetflags(struct file *f, uint64 flags, int may_set_noatime)
 {
   // Access/creation/fd flags and immutable open flags do not change via SETFL.
   // Packet pipes retain their creation mode. ASYNC remains unsupported.
-  const uint64 ignored = 3 | 0x40 | 0x80 | 0x100 | 0x200 | 0x1000 |
-                         0x8000 | 0x10000 | 0x20000 | 0x80000 |
-                         0x100000 | 0x400000;
+  const uint64 ignored = 3 | 0x40 | 0x80 | 0x100 | 0x200 | LINUX_O_SYNC |
+                         0x8000 | 0x10000 | 0x20000 | 0x80000 | 0x400000;
   const uint changeable = LINUX_O_APPEND | LINUX_O_NONBLOCK | LINUX_O_NOATIME;
   const uint direct = f->type == FD_PIPE && f->writable ? LINUX_O_DIRECT : 0;
   if (flags & ~(ignored | changeable | direct)) return -22;
@@ -487,6 +486,30 @@ fileseekable(struct file *f)
          (f->type == FD_DEVICE && f->major == LINUX_BLOCK_MAJOR);
 }
 
+// Serialize the write and flush under the OFD lock, after dropping backend
+// I/O locks. filesync does not acquire the OFD lock. Commit progress only
+// after success, because a failed flush cannot undo already-written bytes.
+static long
+file_write_sync(struct file *f, long written, uint flags)
+{
+  if (written <= 0 || !(flags & LINUX_O_DSYNC)) return written;
+  switch (f->type) {
+  case FD_INODE:
+  case FD_FAT:
+  case FD_EXT4_RW:
+    break;
+  case FD_DEVICE:
+    if (f->major == LINUX_BLOCK_MAJOR) break;
+    return written;
+  default:
+    return written;
+  }
+
+  // This backend flushes all file metadata even for data-integrity writes.
+  int rc = filesync(f);
+  return rc ? rc : written;
+}
+
 // A nonnegative position is private to this call. -1 uses the shared offset.
 long
 filevector(struct file *f, struct file_iovec **pages, int count, int total,
@@ -516,10 +539,8 @@ filevector(struct file *f, struct file_iovec **pages, int count, int total,
       if (acquiresleep_interruptible(&f->ext4_lock) < 0)
         return -LINUX_ERESTARTSYS;
     } else acquiresleep(&f->ext4_lock);
-    if (position >= 0) {
-      saved = f->off;
-      f->off = position;
-    }
+    saved = f->off;
+    if (position >= 0) f->off = position;
   }
   int done = 0, error = 0;
   for (int i = 0; i < count && done < total; i++) {
@@ -538,11 +559,13 @@ filevector(struct file *f, struct file_iovec **pages, int count, int total,
     done += n;
     if (n != len) break;
   }
+  long result = done ? done : error;
   if (offset) {
-    if (position >= 0) f->off = saved;
+    if (writing && done) result = file_write_sync(f, done, filegetflags(f));
+    if (position >= 0 || (done && result < 0)) f->off = saved;
     releasesleep(&f->ext4_lock);
   }
-  return done ? done : error;
+  return result;
 }
 
 int
@@ -593,6 +616,7 @@ filepwrite(struct file *f, uint64 addr, int n, uint64 position)
   f->off = position;
   int result = file_write_locked(f, addr, n);
   f->off = saved;
+  if (result > 0) result = file_write_sync(f, result, filegetflags(f));
   releasesleep(&f->ext4_lock);
   return result;
 }
@@ -795,8 +819,9 @@ filesendfile(struct file *out, struct file *in, long *position, uint64 count)
   char *data = 0, *scratch = 0;
   if (source > max_offset || count > max_offset - source) goto finish;
   if (count > 0x7ffff000UL) count = 0x7ffff000UL;
+  uint flags = socket_output ? 0 : filegetflags(out);
   if (!socket_output && (destination > max_offset || count > max_offset - destination ||
-                         (filegetflags(out) & LINUX_O_APPEND))) goto finish;
+                         (flags & LINUX_O_APPEND))) goto finish;
   error = 0;
   if (!count) goto finish;
   if (!socket_output) data = kalloc();
@@ -823,11 +848,12 @@ filesendfile(struct file *out, struct file *in, long *position, uint64 count)
     }
     if (available > length) panic("sendfile read length");
     long transferred = file_transfer_write(out, destination, data, available);
+    if (transferred > available) panic("sendfile write length");
+    transferred = file_write_sync(out, transferred, flags);
     if (transferred < 0) {
       error = transferred;
       break;
     }
-    if (transferred > available) panic("sendfile write length");
     source += transferred;
     destination += transferred;
     done += transferred;
@@ -874,8 +900,9 @@ filesplice(struct pipe *pi, struct file *f, long *offset, int count, int to_pipe
     uint64 pos = offset ? (uint64)*offset : f->off;
     uint size = count - done;
     if (size > limit) size = limit;
-    if (pos > 0x7fffffffffffffffUL - size ||
-        (!to_pipe && (filegetflags(f) & LINUX_O_APPEND))) {
+    uint flags = to_pipe ? 0 : filegetflags(f);
+    int reserved = 0;
+    if (pos > 0x7fffffffffffffffUL - size || (flags & LINUX_O_APPEND)) {
       result = -22;
     } else if (to_pipe) {
       result = file_transfer_read(f, pos, data, size, scratch);
@@ -884,6 +911,8 @@ filesplice(struct pipe *pi, struct file *f, long *offset, int count, int to_pipe
       result = pipe_splice_peek(pi, data, size);
       if (result > 0) {
         result = file_transfer_write(f, pos, data, result);
+        reserved = 1;
+        result = file_write_sync(f, result, flags);
         pipe_splice_finish(pi, result > 0 ? result : 0);
       }
     }
@@ -893,7 +922,7 @@ filesplice(struct pipe *pi, struct file *f, long *offset, int count, int to_pipe
       done += result;
     }
     releasesleep(&f->ext4_lock);
-    if (result == -11 && !done && !nonblock) continue;
+    if (result == -11 && !reserved && !done && !nonblock) continue;
     if (result <= 0) break;
   }
 

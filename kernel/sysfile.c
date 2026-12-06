@@ -2447,6 +2447,9 @@ sys_linux_getcwd(void)
   return len;
 }
 
+#define LINUX_OPEN_STATUS_FLAGS (LINUX_O_APPEND | LINUX_O_NONBLOCK | LINUX_O_LARGEFILE | \
+                                 LINUX_O_NOATIME | LINUX_O_SYNC)
+
 // Returns NOFILE only when outside the mounted FAT namespace.
 static long
 linux_fat_open_path(char *path, int flags, const struct linux_dac_cred *cred)
@@ -2476,15 +2479,14 @@ linux_fat_open_path(char *path, int flags, const struct linux_dac_cred *cred)
   struct file *f=filealloc();if(!f){linux_mount_put(mount);return -23;}
   f->mount=mount;f->fat_node=node;f->type=FD_FAT;
   f->readable=mode!=1;f->writable=mode!=0;
-  f->status_flags=mode|(flags&(LINUX_O_APPEND|LINUX_O_NONBLOCK|LINUX_O_LARGEFILE|LINUX_O_NOATIME|0x10000));
+  f->status_flags = mode | (flags & (LINUX_OPEN_STATUS_FLAGS | 0x10000));
   safestrcpy(f->linux_path,path,MAXPATH);
   int fd=fdalloc_from(f,0,!!(flags&LINUX_O_CLOEXEC));
   if(fd<0){fileclose(f);return -24;}
   return fd;
 }
 
-#define LINUX_OPENAT_FLAGS (0x302c3 | LINUX_O_LARGEFILE | LINUX_O_CLOEXEC | \
-                            LINUX_O_APPEND | LINUX_O_NONBLOCK | LINUX_O_NOATIME)
+#define LINUX_OPENAT_FLAGS (0x302c3 | LINUX_O_CLOEXEC | LINUX_OPEN_STATUS_FLAGS)
 
 static uint64
 linux_open_pathfd(int dirfd, const char *input, int flags, uint resolve,
@@ -2559,6 +2561,8 @@ linux_openat_impl(int dirfd, int flags, int permissions, uint resolve,
   if (flags & LINUX_O_PATH) return linux_open_pathfd(dirfd, input, flags, resolve, &cred);
   if ((flags & ~LINUX_OPENAT_FLAGS) ||
       (flags & 3) == 3) return -22;
+  // The full-sync bit also implies data integrity, even for raw open flags.
+  if (flags & LINUX_O_SYNC) flags |= LINUX_O_DSYNC;
   int mode = flags & 3, create_flag = flags & 0x40;
   int exclusive = create_flag && (flags & 0x80), trunc = flags & 0x200;
   if (create_flag)
@@ -2581,7 +2585,7 @@ linux_openat_impl(int dirfd, int flags, int permissions, uint resolve,
       rc=linux_proc_exe_copy(f,pid);
       if (!rc) rc = linux_open_file_permission(f, &cred, flags);
       if(rc){fileclose(f);return rc;}
-      f->status_flags=flags&(LINUX_O_NONBLOCK|LINUX_O_LARGEFILE|LINUX_O_NOATIME);
+      f->status_flags = flags & (LINUX_OPEN_STATUS_FLAGS & ~LINUX_O_APPEND);
       int fd=fdalloc_from(f,0,!!(flags&LINUX_O_CLOEXEC));
       if(fd<0){fileclose(f);return -24;}
       return fd;
@@ -2593,8 +2597,9 @@ linux_openat_impl(int dirfd, int flags, int permissions, uint resolve,
     if (!rc) rc = linux_open_file_permission(f, &cred, flags);
     if(rc){fileclose(f);return rc;}
     f->readable=mode!=1;f->writable=mode!=0;
-    f->status_flags=mode|(flags&(LINUX_O_NONBLOCK|LINUX_O_LARGEFILE|LINUX_O_NOATIME|0x10000));
-    if (linux_proc_writable(kind)) f->status_flags |= flags & LINUX_O_APPEND;
+    uint status = LINUX_OPEN_STATUS_FLAGS | 0x10000;
+    if (!linux_proc_writable(kind)) status &= ~LINUX_O_APPEND;
+    f->status_flags = mode | (flags & status);
     safestrcpy(f->linux_path,path,MAXPATH);
     int fd=fdalloc_from(f,0,!!(flags&LINUX_O_CLOEXEC));
     if(fd<0){fileclose(f);return -24;}
@@ -2621,8 +2626,7 @@ linux_openat_impl(int dirfd, int flags, int permissions, uint resolve,
     f = filealloc();
     rc = f ? ext4_rw_open_access(path, flags, permissions, f, &cred) : -23;
     if (!rc) {
-      f->status_flags = mode | (flags & (LINUX_O_APPEND | LINUX_O_NONBLOCK |
-                                        LINUX_O_LARGEFILE | LINUX_O_NOATIME | 0x10000));
+      f->status_flags = mode | (flags & (LINUX_OPEN_STATUS_FLAGS | 0x10000));
       if ((f->rw_stat.mode & 0170000) == 0010000) {
         *fifo = f;
         *fifo_fd = fd;
@@ -2723,8 +2727,7 @@ linux_openat_impl(int dirfd, int flags, int permissions, uint resolve,
   safestrcpy(f->linux_path, path, sizeof(f->linux_path));
   f->readable = mode != 1;
   f->writable = mode != 0;
-  f->status_flags = mode | (flags & (LINUX_O_APPEND | LINUX_O_NONBLOCK |
-                                    LINUX_O_LARGEFILE | LINUX_O_NOATIME | 0x10000));
+  f->status_flags = mode | (flags & (LINUX_OPEN_STATUS_FLAGS | 0x10000));
   if (ip && ip->type == T_DIR && !ext_rc && (inode.mode & 0170000) == 0040000) {
     f->ext4_dir_valid = 1;
     f->ext4_volume = volume;
