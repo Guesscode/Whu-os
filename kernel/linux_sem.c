@@ -24,6 +24,7 @@
 
 enum { IPC_RMID, IPC_SET, IPC_STAT, IPC_INFO, GETPID = 11, GETVAL, GETALL,
        GETNCNT, GETZCNT, SETVAL, SETALL, SEM_STAT, SEM_INFO, SEM_STAT_ANY };
+enum { SEM_READ = 4, SEM_ALTER = 2 };
 
 struct sem_perm64 {
   int key;
@@ -31,6 +32,11 @@ struct sem_perm64 {
   ushort sequence, padding;
   uint reserved;
   uint64 unused[2];
+};
+struct sem_credentials {
+  uint euid, egid, fsgid;
+  const struct linux_groups *groups;
+  uint64 caps;
 };
 struct sem_set64 {
   struct sem_perm64 perm;
@@ -81,6 +87,7 @@ _Static_assert(sizeof(struct sem_work) <= PGSIZE && sizeof(struct sem_set) <= PG
 _Static_assert(sizeof(struct sem_undo_entry) <= PGSIZE, "semaphore undo entry fits one page");
 
 static struct {
+  // The table lock serializes permission checks with object and mode updates.
   struct spinlock lock;
   struct sem_set *slots[SEM_SLOTS];
   uint sequence[SEM_SLOTS];
@@ -233,9 +240,40 @@ linux_sem_exit(struct proc *p)
   release(&table.lock);
 }
 
-// Linux tasks retain the initial root UID and its IPC access privilege.
+static struct sem_credentials
+sem_task_credentials(const struct proc *p)
+{
+  return (struct sem_credentials){
+    .euid = p->uids.effective, .egid = p->gids.effective, .fsgid = p->gids.filesystem,
+    .groups = p->supplementary_groups, .caps = p->caps.effective,
+  };
+}
+
 static int
-key_lookup_locked(int key, int count, int flags)
+sem_owned_by(const struct sem_perm64 *perm, const struct sem_credentials *cred)
+{
+  return cred->euid == perm->uid || cred->euid == perm->cuid;
+}
+
+static int
+sem_access(const struct sem_perm64 *perm, const struct sem_credentials *cred, uint requested)
+{
+  if (cred->caps & LINUX_CAP_IPC_OWNER) return 0;
+  uint mode = perm->mode;
+  if (sem_owned_by(perm, cred)) {
+    mode >>= 6;
+  } else if (cred->fsgid == perm->gid || cred->fsgid == perm->cgid ||
+             linux_groups_contains(cred->groups, perm->gid) ||
+             linux_groups_contains(cred->groups, perm->cgid)) {
+    mode >>= 3;
+  }
+  // A requested bit in any semget mode class expresses the same access.
+  requested |= (requested >> 3) | (requested >> 6);
+  return requested & ~mode & 07U ? -13 : 0;
+}
+
+static int
+key_lookup_locked(int key, int count, int flags, const struct sem_credentials *cred)
 {
   if (!key) return -1;
   for (int i = 0; i <= table.highest; i++) {
@@ -243,7 +281,8 @@ key_lookup_locked(int key, int count, int flags)
     if (!set || set->status.perm.key != key) continue;
     if ((flags & (IPC_CREAT | IPC_EXCL)) == (IPC_CREAT | IPC_EXCL)) return -17;
     if ((uint)count > set->status.count) return -22;
-    return set->id;
+    int error = sem_access(&set->status.perm, cred, flags & 0777U);
+    return error ? error : set->id;
   }
   return flags & IPC_CREAT ? -1 : -2;
 }
@@ -256,8 +295,9 @@ sys_linux_semget(void)
   argint(1, &count);
   argint(2, &flags);
   if (count < 0 || count > SEM_MAX_PER_SET) return -22;
+  struct sem_credentials cred = sem_task_credentials(myproc());
   acquire(&table.lock);
-  int result = key_lookup_locked(key, count, flags);
+  int result = key_lookup_locked(key, count, flags, &cred);
   release(&table.lock);
   if (result != -1) return result;
   if (!count) return -22;
@@ -265,7 +305,7 @@ sys_linux_semget(void)
   if (new) memset(new, 0, sizeof(*new));
 
   acquire(&table.lock);
-  result = key_lookup_locked(key, count, flags);
+  result = key_lookup_locked(key, count, flags, &cred);
   if (result == -1 && !new) result = -12;
   if (result == -1) {
     result = -28;
@@ -274,7 +314,8 @@ sys_linux_semget(void)
       uint generation = table.sequence[i]++;
       result = new->id = (generation << IPC_ID_BITS) | i;
       new->status.perm.key = key;
-      new->status.perm.gid = new->status.perm.cgid = myproc()->gids.effective;
+      new->status.perm.uid = new->status.perm.cuid = cred.euid;
+      new->status.perm.gid = new->status.perm.cgid = cred.egid;
       new->status.perm.mode = flags & 0777;
       new->status.perm.sequence = generation;
       new->status.changed = wall_seconds();
@@ -331,6 +372,8 @@ sem_set_all(int id, uint64 address, uint count)
   for (uint i = 0; i < count; i++)
     if (values[i] > SEM_VALUE_MAX) return -34;
 
+  // SETALL already passed admission. After copyin, match the full ID so
+  // neither a removed set nor a later occupant of its slot can be updated.
   acquire(&table.lock);
   struct sem_set *set = lookup_locked(id, 0);
   if (!set) {
@@ -350,6 +393,31 @@ sem_set_all(int id, uint64 address, uint count)
   return 0;
 }
 
+static int
+sem_control_permission(const struct sem_perm64 *perm, const struct sem_credentials *cred, int cmd)
+{
+  switch (cmd) {
+  case IPC_RMID:
+  case IPC_SET:
+    return sem_owned_by(perm, cred) || (cred->caps & LINUX_CAP_SYS_ADMIN) ? 0 : -1;
+  case SEM_STAT_ANY:
+    return 0;
+  case IPC_STAT:
+  case SEM_STAT:
+  case GETPID:
+  case GETVAL:
+  case GETALL:
+  case GETNCNT:
+  case GETZCNT:
+    return sem_access(perm, cred, SEM_READ);
+  case SETALL:
+  case SETVAL:
+    return sem_access(perm, cred, SEM_ALTER);
+  default:
+    return -22;
+  }
+}
+
 uint64
 sys_linux_semctl(void)
 {
@@ -362,18 +430,22 @@ sys_linux_semctl(void)
   cmd &= ~IPC_64;
   if (id < 0 || cmd < 0) return -22;
   if (cmd == IPC_INFO || cmd == SEM_INFO) return sem_info_copy(argument, cmd);
+  if (cmd == SETVAL && (uint)argument > SEM_VALUE_MAX) return -34;
   struct sem_set64 status;
   if (cmd == IPC_SET) {
     int error = user_copy(argument, &status, sizeof(status), 0);
     if (error) return error;
-    if (status.perm.uid == ~0U || status.perm.gid == ~0U) return -22;
   }
 
+  struct sem_credentials cred = sem_task_credentials(myproc());
   acquire(&table.lock);
   int by_index = cmd == SEM_STAT || cmd == SEM_STAT_ANY;
   struct sem_set *set = lookup_locked(id, by_index);
   if (!set) { release(&table.lock); return -22; }
   uint count = set->status.count;
+  if (cmd == SETVAL && (uint)num >= count) { release(&table.lock); return -22; }
+  int permission = sem_control_permission(&set->status.perm, &cred, cmd);
+  if (permission) { release(&table.lock); return permission; }
   if (cmd == IPC_STAT || by_index) {
     status = set->status;
     int result = by_index ? set->id : 0;
@@ -393,7 +465,11 @@ sys_linux_semctl(void)
     return 0;
   }
   if (cmd == IPC_SET) {
-    set->status.perm.mode = status.perm.mode & 0777;
+    if (status.perm.uid == ~0U || status.perm.gid == ~0U) {
+      release(&table.lock);
+      return -22;
+    }
+    set->status.perm.mode = (set->status.perm.mode & ~0777U) | (status.perm.mode & 0777U);
     set->status.perm.uid = status.perm.uid;
     set->status.perm.gid = status.perm.gid;
     set->status.changed = wall_seconds();
@@ -419,17 +495,13 @@ sys_linux_semctl(void)
   case GETNCNT: result = cell->waits_negative; break;
   case GETZCNT: result = cell->waits_zero; break;
   case SETVAL:
-    if ((uint)argument > SEM_VALUE_MAX) {
-      result = -34;
-    } else {
-      cell->value = (uint)argument;
-      cell->pid = proc_tgid(myproc());
-      for (struct sem_undo_entry *entry = set->undo; entry; entry = entry->set_next)
-        entry->adjustment[num] = 0;
-      set->status.changed = wall_seconds();
-      wakeup(channel_for(id));
-      result = 0;
-    }
+    cell->value = (uint)argument;
+    cell->pid = proc_tgid(myproc());
+    for (struct sem_undo_entry *entry = set->undo; entry; entry = entry->set_next)
+      entry->adjustment[num] = 0;
+    set->status.changed = wall_seconds();
+    wakeup(channel_for(id));
+    result = 0;
     break;
   default: result = -22; break;
   }
@@ -494,14 +566,18 @@ sem_operations(int id, uint64 address, uint count, uint64 timeout)
   if (error) { kfree(work); return error; }
 
   struct proc *p = myproc();
+  struct sem_credentials cred = sem_task_credentials(p);
   acquire(&table.lock);
   struct sem_set *set = lookup_locked(id, 0);
   if (!set) { error = -22; goto out; }
-  int undo = 0;
+  int undo = 0, alter = 0;
   for (uint i = 0; i < count; i++) {
     if (work->ops[i].index >= set->status.count) { error = -27; goto out; }
     undo |= work->ops[i].flags & SEM_UNDO;
+    alter |= work->ops[i].change != 0;
   }
+  error = sem_access(&set->status.perm, &cred, alter ? SEM_ALTER : SEM_READ);
+  if (error) goto out;
   struct linux_sem_undo *owner = undo ? undo_context_locked(p) : 0;
   if (undo && !owner) { error = -12; goto out; }
   struct sem_undo_entry *entry = 0;
@@ -531,6 +607,8 @@ sem_operations(int id, uint64 address, uint count, uint64 timeout)
     sleep();
     if (timeout) boot_clock_wait_cancel(&clock);
     acquire(&table.lock);
+    // Match Linux's admitted pending operations: IPC_SET affects fresh
+    // calls, while a retry retains its grant only for this same full ID.
     set = lookup_locked(id, 0);
     if (!set) { error = -43; break; }
     if (negative) set->cells[index].waits_negative--;

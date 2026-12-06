@@ -666,11 +666,115 @@ sys_linux_set_tid_address(void)
   return proc_tid(myproc());
 }
 
-// Linux tasks retain the initial root UID and its privileges.
 uint64
-sys_linux_root_id(void)
+sys_linux_getuid(void)
 {
+  return myproc()->uids.real;
+}
+
+uint64
+sys_linux_geteuid(void)
+{
+  return myproc()->uids.effective;
+}
+
+static int
+copy_id_triplet(uint real, uint effective, uint saved)
+{
+  struct proc *p = myproc();
+  uint ids[] = {real, effective, saved};
+  for (uint i = 0; i < NELEM(ids); i++) {
+    uint64 address;
+    argaddr(i, &address);
+    linux_mmap_prepare_user(p, address, sizeof(ids[i]), 2);
+    if (copyout(p->mm->root, p->mm->sz, address, (char *)&ids[i], sizeof(ids[i])) < 0)
+      return -14;
+  }
   return 0;
+}
+
+uint64
+sys_linux_getresuid(void)
+{
+  struct proc *p = myproc();
+  acquire(&p->lock);
+  struct linux_uids ids = p->uids;
+  release(&p->lock);
+  return copy_id_triplet(ids.real, ids.effective, ids.saved);
+}
+
+// Hold the task lock across the authorization and credential publication.
+static void
+commit_uids_locked(struct proc *p, struct linux_uids ids, int fsuid_only)
+{
+  struct linux_caps caps = p->caps;
+  linux_caps_fix_uid(&caps, &p->uids, &ids, fsuid_only);
+  if (p->uids.effective != ids.effective || p->uids.filesystem != ids.filesystem ||
+      (p->caps.permitted & ~caps.permitted))
+    mm_set_dumpable(p->mm, 0);
+  p->uids = ids;
+  p->caps = caps;
+}
+
+uint64
+sys_linux_setuid(void)
+{
+  int uid;
+  argint(0, &uid);
+  struct proc *p = myproc();
+  acquire(&p->lock);
+  struct linux_uids ids = p->uids;
+  int rc = linux_uids_setuid(&ids, (uint)uid, !!(p->caps.effective & LINUX_CAP_SETUID));
+  if (!rc) commit_uids_locked(p, ids, 0);
+  release(&p->lock);
+  return rc;
+}
+
+uint64
+sys_linux_setreuid(void)
+{
+  int real, effective;
+  argint(0, &real);
+  argint(1, &effective);
+  struct proc *p = myproc();
+  acquire(&p->lock);
+  struct linux_uids ids = p->uids;
+  int rc = linux_uids_setreuid(&ids, (uint)real, (uint)effective,
+                              !!(p->caps.effective & LINUX_CAP_SETUID));
+  if (!rc) commit_uids_locked(p, ids, 0);
+  release(&p->lock);
+  return rc;
+}
+
+uint64
+sys_linux_setresuid(void)
+{
+  int real, effective, saved;
+  argint(0, &real);
+  argint(1, &effective);
+  argint(2, &saved);
+  struct proc *p = myproc();
+  acquire(&p->lock);
+  struct linux_uids ids = p->uids;
+  int rc = linux_uids_setresuid(&ids, (uint)real, (uint)effective, (uint)saved,
+                               !!(p->caps.effective & LINUX_CAP_SETUID));
+  if (!rc) commit_uids_locked(p, ids, 0);
+  release(&p->lock);
+  return rc;
+}
+
+uint64
+sys_linux_setfsuid(void)
+{
+  int uid;
+  argint(0, &uid);
+  struct proc *p = myproc();
+  acquire(&p->lock);
+  struct linux_uids ids = p->uids;
+  uint previous = linux_uids_setfsuid(&ids, (uint)uid, !!(p->caps.effective & LINUX_CAP_SETUID));
+  if (ids.filesystem != previous) commit_uids_locked(p, ids, 1);
+  release(&p->lock);
+  return previous;
 }
 
 uint64
@@ -688,24 +792,24 @@ sys_linux_getegid(void)
 uint64
 sys_linux_getresgid(void)
 {
-  struct proc *p = myproc();
-  uint gids[] = {p->gids.real, p->gids.effective, p->gids.saved};
-  for (uint i = 0; i < NELEM(gids); i++) {
-    uint64 address;
-    argaddr(i, &address);
-    linux_mmap_prepare_user(p, address, sizeof(gids[i]), 2);
-    if (copyout(p->mm->root, p->mm->sz, address, (char *)&gids[i], sizeof(gids[i])) < 0)
-      return -14;
-  }
-  return 0;
+  struct linux_gids ids = myproc()->gids;
+  return copy_id_triplet(ids.real, ids.effective, ids.saved);
 }
 
 static void
 commit_gids(struct proc *p, struct linux_gids ids)
 {
   acquire(&p->lock);
+  if (p->gids.effective != ids.effective || p->gids.filesystem != ids.filesystem)
+    mm_set_dumpable(p->mm, 0);
   p->gids = ids;
   release(&p->lock);
+}
+
+static int
+gid_in_ids(const struct linux_gids *ids, uint gid)
+{
+  return gid == ids->real || gid == ids->effective || gid == ids->saved;
 }
 
 uint64
@@ -714,8 +818,15 @@ sys_linux_setgid(void)
   int gid;
   argint(0, &gid);
   if (gid == -1) return -22;
+  struct proc *p = myproc();
   uint value = (uint)gid;
-  commit_gids(myproc(), (struct linux_gids){value, value, value, value});
+  struct linux_gids ids = p->gids;
+  if (p->caps.effective & LINUX_CAP_SETGID)
+    ids.real = ids.saved = value;
+  else if (value != ids.real && value != ids.saved)
+    return -1;
+  ids.effective = ids.filesystem = value;
+  commit_gids(p, ids);
   return 0;
 }
 
@@ -727,6 +838,9 @@ sys_linux_setregid(void)
   argint(1, &effective);
   struct proc *p = myproc();
   struct linux_gids ids = p->gids;
+  if (!(p->caps.effective & LINUX_CAP_SETGID) &&
+      ((real != -1 && (uint)real != ids.real && (uint)real != ids.effective) ||
+       (effective != -1 && !gid_in_ids(&ids, effective)))) return -1;
   if (real != -1) ids.real = (uint)real;
   if (effective != -1) ids.effective = (uint)effective;
   if (real != -1 || (effective != -1 && (uint)effective != p->gids.real))
@@ -749,6 +863,10 @@ sys_linux_setresgid(void)
       (effective == -1 || ((uint)effective == ids.effective && (uint)effective == ids.filesystem)) &&
       (saved == -1 || (uint)saved == ids.saved))
     return 0;
+  if (!(p->caps.effective & LINUX_CAP_SETGID) &&
+      ((real != -1 && !gid_in_ids(&ids, real)) ||
+       (effective != -1 && !gid_in_ids(&ids, effective)) ||
+       (saved != -1 && !gid_in_ids(&ids, saved)))) return -1;
   if (real != -1) ids.real = (uint)real;
   if (effective != -1) ids.effective = (uint)effective;
   if (saved != -1) ids.saved = (uint)saved;
@@ -765,7 +883,8 @@ sys_linux_setfsgid(void)
   struct proc *p = myproc();
   struct linux_gids ids = p->gids;
   uint previous = ids.filesystem;
-  if (gid != -1) {
+  if (gid != -1 && ((p->caps.effective & LINUX_CAP_SETGID) ||
+                    (uint)gid == previous || gid_in_ids(&ids, gid))) {
     ids.filesystem = (uint)gid;
     commit_gids(p, ids);
   }
@@ -844,7 +963,7 @@ sys_linux_waitid(void)
   if (address) {
     // Linux writes six fields in the LP64 siginfo header and child union.
     int header[] = {result > 0 ? LINUX_SIGCHLD : 0, 0, info.code};
-    int child[] = {info.pid, (int)sys_linux_root_id(), info.status};
+    int child[] = {info.pid, (int)info.uid, info.status};
     struct proc *p = myproc();
     if (address > MAXVA || 128 > MAXVA - address) return -14;
     linux_mmap_prepare_user(p, address, 16 + sizeof(child), 2);

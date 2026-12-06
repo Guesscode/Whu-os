@@ -24,6 +24,7 @@ struct mm_context {
   uint64 sz, linux_brk_min, linux_brk;
   uint64 linux_stack_min; // First Linux stack page above the guard, or zero.
   uint used_p3_shared; // Sticky for this mm. Ordinary user I/O skips file preparation.
+  uint dumpable; // Shared policy observed by task inspection.
   int sysv_vmas; // The published table owns SysV attachment accounting.
   struct linux_mlock_chunk *mlock; // VM transaction owns locked virtual pages.
   uint64 locked_pages; // Process snapshots read the VM transaction's count atomically.
@@ -55,6 +56,10 @@ void mm_get(struct mm_context *);
 void mm_put(struct mm_context *);
 void mm_live_get(struct mm_context *);
 int mm_live_put(struct mm_context *);
+static inline uint mm_dumpable(const struct mm_context *mm)
+{ return __atomic_load_n(&mm->dumpable, __ATOMIC_ACQUIRE); }
+static inline void mm_set_dumpable(struct mm_context *mm, uint value)
+{ __atomic_store_n(&mm->dumpable, value, __ATOMIC_RELEASE); }
 static inline uint64 mm_cow_start(struct mm_context *mm)
 {
   // Only the standard Linux ELF path installs linux_stack_min. Its LOAD

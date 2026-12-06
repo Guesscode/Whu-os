@@ -444,7 +444,7 @@ linux_signal_can_queue_locked(struct proc *p, int sig)
 }
 
 int
-linux_signal_queue_locked(struct proc *p, int sig, int sender, int code, int status)
+linux_signal_thread_post_locked(struct proc *p, int sig, const struct linux_signal_info *info)
 {
   int error=linux_signal_can_queue_locked(p,sig);
   if(error || p->state==ZOMBIE)return error;
@@ -466,11 +466,17 @@ linux_signal_queue_locked(struct proc *p, int sig, int sender, int code, int sta
   // 被屏蔽的信号仍可成为 pending；解除屏蔽时再按当前处置丢弃。
   if (!(s->blocked & bit) && ignored(s, sig))
     return 0;
-  struct linux_signal_info info = {.sender = sender, .code = code, .status = status};
-  error = post_signal(&s->pending, s->info, &s->rt_pending, sig, info);
+  error = post_signal(&s->pending, s->info, &s->rt_pending, sig, *info);
   if (error) return error;
   wake_signal_locked(p);
   return 0;
+}
+
+int
+linux_signal_queue_locked(struct proc *p, int sig, int sender, int code, int status)
+{
+  const struct linux_signal_info info = {.sender = sender, .code = code, .status = status};
+  return linux_signal_thread_post_locked(p, sig, &info);
 }
 
 int
@@ -503,6 +509,9 @@ linux_signal_notify_parent(struct proc *child, int code, int status)
   struct proc *parent = proc_parent_anchor_locked(child);
   if (!parent)
     return 0;
+  acquire(&child->lock);
+  uint uid = child->uids.real;
+  release(&child->lock);
   acquire(&parent->lock);
   struct linux_sigaction action = linux_signal_disposition(parent, LINUX_SIGCHLD);
   int exiting = code == LINUX_CLD_EXITED || code == LINUX_CLD_KILLED || code == LINUX_CLD_DUMPED;
@@ -514,7 +523,9 @@ linux_signal_notify_parent(struct proc *child, int code, int status)
     acquire(&parent->group->sig_lock);
     int pending = (parent->group->pending & SIGNAL_BIT(LINUX_SIGCHLD)) != 0;
     release(&parent->group->sig_lock);
-    linux_signal_group_queue_locked(parent, LINUX_SIGCHLD, proc_tgid(child), code, status);
+    const struct linux_signal_info info = {.sender = proc_tgid(child), .code = code,
+                                           .status = status, .uid = uid};
+    linux_signal_group_post_locked(parent, LINUX_SIGCHLD, &info);
     acquire(&parent->group->sig_lock);
     if (!pending && (parent->group->pending & SIGNAL_BIT(LINUX_SIGCHLD))) {
       parent->group->info[LINUX_SIGCHLD - 1].utime = child->user_ticks * 10;
@@ -1386,7 +1397,7 @@ sys_linux_pidfd_send_signal(void)
   if (!file) return -9;
   struct task_group *target = file->pidfd_group;
   int result = target ? 0 : -9;
-  struct linux_signal_info info = { .sender = proc_tgid(p) };
+  struct linux_signal_info info = {.sender = proc_tgid(p), .uid = p->uids.real};
   if (target && address) {
     struct signal_info wire;
     if (read_user(p, &wire, address, SIGNAL_INFO_PREFIX) < 0) result = -14;

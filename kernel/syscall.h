@@ -130,8 +130,13 @@
 #define LINUX_SYS_rt_sigreturn 139
 #define LINUX_SYS_setregid    143
 #define LINUX_SYS_setgid      144
+#define LINUX_SYS_setreuid    145
+#define LINUX_SYS_setuid      146
+#define LINUX_SYS_setresuid   147
+#define LINUX_SYS_getresuid   148
 #define LINUX_SYS_setresgid   149
 #define LINUX_SYS_getresgid   150
+#define LINUX_SYS_setfsuid    151
 #define LINUX_SYS_setfsgid    152
 #define LINUX_SYS_times       153
 #define LINUX_SYS_setpgid     154
@@ -179,6 +184,7 @@
 #define LINUX_SYS_msync       227
 #define LINUX_SYS_mlock       228
 #define LINUX_SYS_munlock     229
+#define LINUX_SYS_mincore      232
 #define LINUX_SYS_madvise     233
 #define LINUX_SYS_wait4       260
 #define LINUX_SYS_prlimit64   261

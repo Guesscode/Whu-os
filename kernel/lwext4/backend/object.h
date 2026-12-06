@@ -2,9 +2,11 @@
 #define WHU_LWEXT4_OBJECT_H
 
 #include <stdint.h>
+#include "../../param.h"
 #include "volume.h"
 
-#define WHU_LWEXT4_OBJECT_LIMIT 128U
+/* File descriptions plus detached inode pins and namespace lookups. */
+#define WHU_LWEXT4_OBJECT_LIMIT (NFILE + NOFILE)
 #define WHU_LWEXT4_MAPPING_LIMIT 16U
 #define WHU_LWEXT4_ORPHAN_PATH_MAX 160U
 #define WHU_LWEXT4_ORPHAN_RESTORE_PATH_MAX 1024U

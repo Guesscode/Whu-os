@@ -185,6 +185,7 @@ extern uint64 sys_linux_madvise(void);
 extern uint64 sys_linux_mlock(void);
 extern uint64 sys_linux_mlock2(void);
 extern uint64 sys_linux_munlock(void);
+extern uint64 sys_linux_mincore(void);
 extern uint64 sys_linux_msync(void);
 extern uint64 sys_linux_clone(void);
 extern uint64 sys_linux_wait4(void);
@@ -193,7 +194,13 @@ extern uint64 sys_linux_getrusage(void);
 extern uint64 sys_linux_set_tid_address(void);
 extern uint64 sys_linux_futex(void);
 extern uint64 sys_linux_prctl(void);
-extern uint64 sys_linux_root_id(void);
+extern uint64 sys_linux_getuid(void);
+extern uint64 sys_linux_geteuid(void);
+extern uint64 sys_linux_getresuid(void);
+extern uint64 sys_linux_setreuid(void);
+extern uint64 sys_linux_setuid(void);
+extern uint64 sys_linux_setresuid(void);
+extern uint64 sys_linux_setfsuid(void);
 extern uint64 sys_linux_setregid(void);
 extern uint64 sys_linux_setgid(void);
 extern uint64 sys_linux_setresgid(void);
@@ -429,7 +436,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_times] = sys_linux_times,
   [LINUX_SYS_getrusage] = sys_linux_getrusage,
   [LINUX_SYS_uname] = sys_linux_uname,
-  [LINUX_SYS_getuid] = sys_linux_root_id,
+  [LINUX_SYS_getuid] = sys_linux_getuid,
   [LINUX_SYS_pread64] = sys_linux_pread64,
   [LINUX_SYS_pwrite64] = sys_linux_pwrite64,
   [LINUX_SYS_sendfile] = sys_linux_sendfile,
@@ -448,7 +455,12 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_timerfd_create] = sys_linux_timerfd_create,
   [LINUX_SYS_timerfd_settime] = sys_linux_timerfd_settime,
   [LINUX_SYS_timerfd_gettime] = sys_linux_timerfd_gettime,
-  [LINUX_SYS_geteuid] = sys_linux_root_id,
+  [LINUX_SYS_geteuid] = sys_linux_geteuid,
+  [LINUX_SYS_getresuid] = sys_linux_getresuid,
+  [LINUX_SYS_setreuid] = sys_linux_setreuid,
+  [LINUX_SYS_setuid] = sys_linux_setuid,
+  [LINUX_SYS_setresuid] = sys_linux_setresuid,
+  [LINUX_SYS_setfsuid] = sys_linux_setfsuid,
   [LINUX_SYS_setregid] = sys_linux_setregid,
   [LINUX_SYS_setgid] = sys_linux_setgid,
   [LINUX_SYS_setresgid] = sys_linux_setresgid,
@@ -477,6 +489,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_mlock] = sys_linux_mlock,
   [LINUX_SYS_mlock2] = sys_linux_mlock2,
   [LINUX_SYS_munlock] = sys_linux_munlock,
+  [LINUX_SYS_mincore] = sys_linux_mincore,
   [LINUX_SYS_madvise] = sys_linux_madvise,
   [LINUX_SYS_msync] = sys_linux_msync,
   [LINUX_SYS_clone] = sys_linux_clone,

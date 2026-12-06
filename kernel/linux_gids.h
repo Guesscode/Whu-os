@@ -10,5 +10,6 @@ struct linux_gids {
 struct linux_groups;
 struct linux_groups *linux_groups_get(struct linux_groups *);
 void linux_groups_put(struct linux_groups *);
+int linux_groups_contains(const struct linux_groups *, uint gid);
 
 #endif

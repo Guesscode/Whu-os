@@ -13,12 +13,22 @@
 #include "virtio_ro.h"
 #include "linux_system.h"
 #include "linux_mount.h"
+#include "linux_dac.h"
 
 static struct sleeplock namespace_lock;
 
 void linux_fs_init(void) { initsleeplock(&namespace_lock, "Linux namespace"); }
 void linux_namespace_lock(void) { acquiresleep(&namespace_lock); }
 void linux_namespace_unlock(void) { releasesleep(&namespace_lock); }
+
+struct linux_dac_cred
+linux_fs_dac_cred(const struct proc *p)
+{
+  return (struct linux_dac_cred){
+    .uid = p->uids.filesystem, .gid = p->gids.filesystem,
+    .groups = p->supplementary_groups, .caps = p->caps.effective,
+  };
+}
 
 static int
 ext4_errno(int rc)
@@ -114,9 +124,48 @@ path_mount(const char *path)
   return ROOT_MOUNT;
 }
 
+// The namespace lock keeps the cached path and its real directory stable.
+static int
+check_native_directory(const char *path, struct inode *anchor)
+{
+  if (path_mount(path)) return -2;
+  begin_op();
+  struct inode *ip = namei((char *)path);
+  int match = ip == anchor;
+  if (ip) iput(ip);
+  end_op();
+  return match ? 0 : -2;
+}
+
+static int
+check_ext4_directory(const char *path, struct ext4_rw_mount *mount, uint64 ino)
+{
+  struct file metadata = {0};
+  int rc = ext4_rw_metadata(path, &metadata);
+  if (rc) return rc == 1 ? -2 : rc;
+  int match = metadata.rw_mount == mount && metadata.rw_stat.ino == ino &&
+              (metadata.rw_stat.mode & 0170000) == 0040000;
+  ext4_rw_put(&metadata);
+  return match ? 0 : -2;
+}
+
+static int
+check_fat_directory(const char *path, struct linux_mount *mount, uint64 entry)
+{
+  struct linux_mount *actual;
+  struct fat16_node node;
+  int rc = linux_fat_lookup(path, &actual, &node);
+  if (rc) return rc == 1 ? -2 : rc;
+  // FAT already prohibits removing/reusing an open or cwd directory entry.
+  int match = actual == mount && node.entry_offset == entry &&
+              (node.attr & FAT16_ATTR_DIRECTORY);
+  linux_mount_put(actual);
+  return match ? 0 : -2;
+}
+
 static int
 resolve_path(const char *cwd, const char *input, char *out, int follow_final,
-             uint resolve, char **pathname_page)
+             uint resolve, const struct linux_dac_cred *search, char **pathname_page)
 {
   if (!input || !*input) return -2;
   uint length = strlen(input);
@@ -142,6 +191,12 @@ resolve_path(const char *cwd, const char *input, char *out, int follow_final,
   while (*path) {
     while (*path == '/') path++;
     if (!*path) break;
+    // Search the directory reached by the previous step, even for "." or
+    // "..". A relative lookup starts with its cwd or directory descriptor.
+    if (search) {
+      int error = linux_search_directory(out, search);
+      if (error) return error;
+    }
     const char *part = path;
     int len = 0;
     while (*path && *path != '/') { path++; len++; }
@@ -232,12 +287,12 @@ resolve_path(const char *cwd, const char *input, char *out, int follow_final,
 
 static int
 resolve_from(const char *cwd, const char *input, char *out, int follow_final,
-             uint resolve)
+             uint resolve, const struct linux_dac_cred *search)
 {
   // Keep the backend's fixed-size canonical path. The raw operand and
   // unconsumed symlink suffixes can use a full page independently of it.
   char *pathname_page = 0;
-  int rc = resolve_path(cwd, input, out, follow_final, resolve, &pathname_page);
+  int rc = resolve_path(cwd, input, out, follow_final, resolve, search, &pathname_page);
   if (pathname_page) kfree(pathname_page);
   return rc;
 }
@@ -245,7 +300,7 @@ resolve_from(const char *cwd, const char *input, char *out, int follow_final,
 int
 linux_abspath_from(const char *cwd, const char *path, char *out)
 {
-  return resolve_from(cwd, path, out, 1, 0);
+  return resolve_from(cwd, path, out, 1, 0, 0);
 }
 
 int
@@ -262,11 +317,11 @@ linux_resolve_at_flags(int dirfd, const char *input, char *out, int follow_final
 
 static int
 resolve_from_fd(struct file *f, const char *input, char *out, int follow_final,
-                uint resolve);
+                uint resolve, const struct linux_dac_cred *search);
 
-int
-linux_resolve_at_open(int dirfd, const char *input, char *out, int follow_final,
-                      uint resolve)
+static int
+resolve_at(int dirfd, const char *input, char *out, int follow_final,
+           uint resolve, const struct linux_dac_cred *search)
 {
   char cwd[MAXPATH];
   struct proc *p = myproc();
@@ -280,38 +335,72 @@ linux_resolve_at_open(int dirfd, const char *input, char *out, int follow_final,
     cwd_ip=idup(p->fs->cwd);
     backend=p->fs->linux_cwd_backend;
     valid=p->fs->linux_cwd_valid;
-    int removed=backend==3 && !p->fs->cwd_ext4_ino;
+    struct ext4_rw_mount *rw_mount = p->fs->cwd_rw_mount;
+    uint rw_ino = p->fs->cwd_ext4_ino;
+    struct linux_mount *fat_mount = p->fs->cwd_mount;
+    uint64 fat_entry = p->fs->cwd_fat_entry;
+    int removed=backend==CWD_EXT4_RW && !rw_ino;
     safestrcpy(cwd, p->fs->linux_cwd, sizeof(cwd));
     release(&p->fs->lock);
-    if(!backend){ilock(cwd_ip);removed=!cwd_ip->nlink;iunlock(cwd_ip);}
+    if(backend == CWD_NATIVE){ilock(cwd_ip);removed=!cwd_ip->nlink;iunlock(cwd_ip);}
+    int rc = 0;
+    if (search && valid && !removed) {
+      if (backend == CWD_NATIVE) rc = check_native_directory(cwd, cwd_ip);
+      else if (backend == CWD_EXT4_RW) rc = check_ext4_directory(cwd, rw_mount, rw_ino);
+      else if (backend == CWD_FAT) rc = check_fat_directory(cwd, fat_mount, fat_entry);
+      else if (backend == CWD_EXT4_RO && path_mount(cwd)) rc = -2;
+    }
     begin_op(); iput(cwd_ip); end_op();
     if (removed) return -2;
     if (!valid) return -36;
+    if (rc) return rc;
   } else {
     struct file *f = proc_fdget_any(p, dirfd);
     if (!f) return -9;
-    int rc = resolve_from_fd(f, input, out, follow_final, resolve);
+    int rc = resolve_from_fd(f, input, out, follow_final, resolve, search);
     fileclose(f);
     return rc;
   }
-  return resolve_from(cwd, input, out, follow_final, resolve);
+  return resolve_from(cwd, input, out, follow_final, resolve, search);
+}
+
+int
+linux_resolve_at_open(int dirfd, const char *input, char *out, int follow_final,
+                      uint resolve)
+{
+  return resolve_at(dirfd, input, out, follow_final, resolve, 0);
+}
+
+int
+linux_resolve_at_dac(int dirfd, const char *input, char *out, int follow_final,
+                     uint resolve, const struct linux_dac_cred *cred)
+{
+  return resolve_at(dirfd, input, out, follow_final, resolve, linux_dac_search_cred(cred));
 }
 
 // The caller holds the directory reference while resolving its operand.
 int
 linux_resolve_from_fd(struct file *f, const char *input, char *out, int follow_final)
 {
-  return resolve_from_fd(f, input, out, follow_final, 0);
+  return resolve_from_fd(f, input, out, follow_final, 0, 0);
+}
+
+int
+linux_resolve_from_fd_dac(struct file *f, const char *input, char *out, int follow_final,
+                          const struct linux_dac_cred *cred)
+{
+  return resolve_from_fd(f, input, out, follow_final, 0, linux_dac_search_cred(cred));
 }
 
 static int
 resolve_from_fd(struct file *f, const char *input, char *out, int follow_final,
-                uint resolve)
+                uint resolve, const struct linux_dac_cred *search)
 {
   char cwd[MAXPATH];
   if (filegetpath(f, cwd) < 0) return -20;
   int directory = 0;
   int removed = 0;
+  uint64 rw_ino = 0;
   if (f->type == FD_INODE) {
     ilock(f->ip);
     directory = f->ip->type == T_DIR;
@@ -326,7 +415,7 @@ resolve_from_fd(struct file *f, const char *input, char *out, int follow_final,
       int error = ext4_rw_stat(f, &s);
       if (error) return error == -116 ? -2 : error;
       removed = !s.nlink;
-      removed = !s.nlink;
+      rw_ino = s.ino;
     }
   } else if (f->type == FD_PROC) {
     directory = linux_proc_is_dir(f->special_kind);
@@ -335,7 +424,15 @@ resolve_from_fd(struct file *f, const char *input, char *out, int follow_final,
   }
   if (removed) return -2;
   if (!directory) return -20;
-  return resolve_from(cwd, input, out, follow_final, resolve);
+  if (search) {
+    int rc = 0;
+    if (f->type == FD_INODE) rc = check_native_directory(cwd, f->ip);
+    else if (f->type == FD_EXT4_RW) rc = check_ext4_directory(cwd, f->rw_mount, rw_ino);
+    else if (f->type == FD_FAT) rc = check_fat_directory(cwd, f->mount, f->fat_node.entry_offset);
+    else if (f->type == FD_EXT4 && path_mount(cwd)) rc = -2;
+    if (rc) return rc;
+  }
+  return resolve_from(cwd, input, out, follow_final, resolve, search);
 }
 
 // Native lookup also rejects long components. Keep this explicit check so

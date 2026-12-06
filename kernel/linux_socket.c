@@ -8,6 +8,7 @@
 #include "proc.h"
 #include "fs.h"
 #include "file.h"
+#include "linux_mmap.h"
 #include "linux_poll.h"
 #include "linux_signal.h"
 #include "linux_socket.h"
@@ -31,6 +32,7 @@ enum {
   STREAM_LIMIT = 64 * 1024, IPV4_TCP_DEFAULT_WINDOW = 256 * 1024,
   LOOPBACK_MSS = 32768,
   BACKLOG_LIMIT = 32, EPHEMERAL_FIRST = 32768, EPHEMERAL_LAST = 60999,
+  UNIX_PATH_MAX = 108, SOCKADDR_STORAGE_SIZE = 128,
 };
 #define LOCAL_ADDRESS 0x7f000001U
 #define READ_EVENTS (LINUX_POLLIN | LINUX_POLLRDNORM)
@@ -499,16 +501,18 @@ sys_linux_socket(void)
 {
   int family, flags, protocol;
   argint(0, &family); argint(1, &flags); argint(2, &protocol);
-  int type = flags & 15;
-  if (family != AF_INET) return -97;
-  if (flags & ~(15 | SOCK_NONBLOCK | SOCK_CLOEXEC)) return -22;
+  int type = flags & SOCK_TYPE_MASK;
+  if (family != AF_INET && family != AF_UNIX) return -97;
+  if (flags & ~(SOCK_TYPE_MASK | SOCK_NONBLOCK | SOCK_CLOEXEC)) return -22;
+  if (family == AF_INET && type == SOCK_RAW && !protocol) return -93;
   if (type != SOCK_DGRAM && type != SOCK_STREAM) return -94;
-  if (protocol && protocol != (type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP))
-    return -93;
+  int transport = type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP;
+  if (family == AF_UNIX) transport = AF_UNIX;
+  if (protocol && protocol != transport) return -93;
   struct file *file = filealloc();
   if (!file) return -23;
   acquire(&loopback.lock);
-  struct linux_socket *s = new_socket(AF_INET, type);
+  struct linux_socket *s = new_socket(family, type);
   int fd = s ? attach_socket(file, s, flags) : -12;
   if (s && fd < 0) close_endpoint(s);
   release(&loopback.lock);
@@ -601,6 +605,8 @@ sys_linux_bind(void)
   struct inet_address local;
   result = len < 0 ? -22 : read_address(address, len, &local, &family);
   if (!result && family != AF_INET) result = -97;
+  if (!result && local.port && local.port < 1024 &&
+      !(myproc()->caps.effective & LINUX_CAP_NET_BIND_SERVICE)) result = -13;
   if (!result) {
     acquire(&loopback.lock);
     result = bind_port(file->socket, local);
@@ -657,7 +663,11 @@ sys_linux_listen(void)
   if (!file) return result;
   acquire(&loopback.lock);
   struct linux_socket *s = file->socket;
-  result = s->type != SOCK_STREAM ? -95 : (s->connected || s->connecting_to) ? -22 : 0;
+  // Unnamed UNIX streams cannot listen or acquire an IPv4 port.
+  if (s->domain == AF_UNIX)
+    result = s->type == SOCK_STREAM ? -22 : -95;
+  else
+    result = s->type != SOCK_STREAM ? -95 : (s->connected || s->connecting_to) ? -22 : 0;
   if (!result && !s->owns_port) result = bind_port(s, (struct inet_address){0});
   if (!result) {
     s->listening = 1;
@@ -751,6 +761,39 @@ connect_stream(struct linux_socket *s, struct inet_address remote, int nonblock)
   }
 }
 
+static int
+connect_unix(struct linux_socket *s, uint64 address, int length)
+{
+  struct {
+    ushort family;
+    char path[SOCKADDR_STORAGE_SIZE - sizeof(ushort)];
+  } name;
+  if ((uint)length > sizeof(name)) return -22;
+  if (length) {
+    struct proc *p = myproc();
+    linux_mmap_prepare_user(p, address, length, 1);
+    if (copyin(p->mm->root, p->mm->sz, (char *)&name, address, length) < 0)
+      return -14;
+  }
+  if (length < sizeof(name.family)) return -22;
+
+  acquire(&loopback.lock);
+  int connected = s->connected;
+  release(&loopback.lock);
+  if (name.family == AF_UNSPEC && s->type == SOCK_DGRAM)
+    return connected ? -95 : 0;
+  if (name.family != AF_UNIX || length <= sizeof(name.family) ||
+      length > sizeof(name.family) + UNIX_PATH_MAX) return -22;
+  if (connected && s->type == SOCK_STREAM) return -106;
+
+  // No bound UNIX endpoints are registered. Pathname lookup still reports
+  // namespace errors before rejecting an existing path without an endpoint.
+  if (!name.path[0]) return -111;
+  name.path[length - sizeof(name.family)] = 0;
+  int result = linux_unix_path_write_access(name.path);
+  return result ? result : -111;
+}
+
 uint64
 sys_linux_connect(void)
 {
@@ -760,8 +803,9 @@ sys_linux_connect(void)
   struct file *file = get_socket(fd, &result);
   if (!file) return result;
   if (file->socket->domain == AF_UNIX) {
+    result = connect_unix(file->socket, address, len);
     fileclose(file);
-    return -106;
+    return result;
   }
   struct inet_address remote = {0};
   result = len < 0 ? -22 : read_address(address, len, &remote, &family);
@@ -1038,7 +1082,7 @@ static long
 receive_stream(struct linux_socket *s, struct socket_iov *iov, uint len,
                int flags, int nonblock, uint64 address, uint64 length)
 {
-  if (!s->connected) return -107;
+  if (!s->connected) return s->domain == AF_UNIX ? -22 : -107;
   if (!len) return 0;
   uint done = 0;
   for (;;) {
@@ -1099,6 +1143,10 @@ socket_io(struct file *file, struct socket_iov *iov, uint len, int writing,
   int nonblock = (filegetflags(file) & SOCK_NONBLOCK) || (flags & MSG_DONTWAIT);
   acquire(&loopback.lock);
   long result;
+  if (s->domain == AF_UNIX && writing && !s->connected) {
+    result = -107;
+    goto out;
+  }
   while (s->connecting_to) {
     result = socket_wait(s, nonblock, writing ? s->send_time : s->receive_time);
     if (result) goto out;

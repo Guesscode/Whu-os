@@ -5,12 +5,14 @@
 #include <fcntl.h>
 #include <assert.h>
 #include <signal.h>
+#include <sys/stat.h>
 
 #define stat xv6_stat // avoid clash with host struct stat
 #include "kernel/types.h"
 #include "kernel/fs.h"
 #include "kernel/stat.h"
 #include "kernel/param.h"
+#undef stat
 
 #ifndef static_assert
 #define static_assert(a, b)                                                    \
@@ -112,16 +114,24 @@ append_account_file(uint directory, const char *name, const char *contents)
   append_dirent(directory, name, inum);
 }
 
+static uint
+append_system_dir(uint root, const char *name)
+{
+  struct dinode inode;
+  uint directory = ialloc(T_DIR);
+  append_dirent(directory, ".", directory);
+  append_dirent(directory, "..", root);
+  append_dirent(root, name, directory);
+  rinode(root, &inode);
+  inode.nlink = xshort(xshort(inode.nlink) + 1);
+  winode(root, &inode);
+  return directory;
+}
+
 static void
 append_account_database(uint root)
 {
-  struct dinode inode;
-  uint etc = ialloc(T_DIR);
-  rinode(etc, &inode);
-  inode.mode = xshort(0755);
-  winode(etc, &inode);
-  append_dirent(etc, ".", etc);
-  append_dirent(etc, "..", root);
+  uint etc = append_system_dir(root, "etc");
 
   // Native image system accounts. Password authentication is disabled.
   append_account_file(etc, "passwd",
@@ -132,10 +142,6 @@ append_account_database(uint root)
                       "daemon:*:1:\n"
                       "users:*:100:\n"
                       "nogroup:*:65534:\n");
-  append_dirent(root, "etc", etc);
-  rinode(root, &inode);
-  inode.nlink = xshort(xshort(inode.nlink) + 1);
-  winode(root, &inode);
 }
 
 int
@@ -224,14 +230,20 @@ main(int argc, char *argv[])
     if (shortname[0] == '_')
       shortname += 1;
 
-    if (accounts && strcmp(shortname, "etc") == 0) {
-      fprintf(stderr, "mkfs: --accounts reserves the root name etc\n");
+    if (accounts && (!strcmp(shortname, "etc") || !strcmp(shortname, "dev"))) {
+      fprintf(stderr, "mkfs: --accounts reserves the root names etc and dev\n");
       exit(1);
     }
     if ((fd = open(argv[i], 0)) < 0)
       die(argv[i]);
 
     inum = ialloc(T_FILE);
+    struct stat host_stat;
+    if (fstat(fd, &host_stat) < 0)
+      die("stat input");
+    rinode(inum, &din);
+    din.mode = xshort(0644 | (host_stat.st_mode & 0111));
+    winode(inum, &din);
     append_dirent(rootino, shortname, inum);
 
     while ((cc = read(fd, buf, sizeof(buf))) > 0)
@@ -242,8 +254,10 @@ main(int argc, char *argv[])
       die("close input");
   }
 
-  if (accounts)
+  if (accounts) {
     append_account_database(rootino);
+    append_system_dir(rootino, "dev");
+  }
 
   // fix size of root inode dir
   rinode(rootino, &din);
@@ -320,7 +334,7 @@ ialloc(ushort type)
   din.type = xshort(type);
   din.nlink = xshort(1);
   // Reproducible source images use Epoch 0, independent of host file mtimes.
-  din.mode = xshort(0777);
+  din.mode = xshort(type == T_DIR ? 0755 : 0644);
   din.time_valid = xshort(INODE_TIME_ATIME | INODE_TIME_MTIME | INODE_TIME_CTIME);
   din.size = xint(0);
   winode(inum, &din);

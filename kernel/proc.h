@@ -8,6 +8,7 @@
 #include "linux_mmap.h"
 #include "linux_signal.h"
 #include "linux_gids.h"
+#include "linux_cred.h"
 
 #define LINUX_CLONE_CHILD_SETTID  0x01000000UL
 #define LINUX_CLONE_CHILD_CLEARTID 0x00200000UL
@@ -38,7 +39,7 @@ enum syscall_abi { ABI_XV6, ABI_LINUX };
 
 struct linux_rlimit64 { uint64 current, maximum; };
 struct group_limits {
-  struct linux_rlimit64 stack, core, rss, nproc, locks, rtprio;
+  struct linux_rlimit64 stack, core, rss, nproc, locks, rtprio, memlock;
 };
 
 enum group_phase { GROUP_RUNNING, GROUP_EXEC_PREPARE, GROUP_EXEC_COMMIT, GROUP_EXITING };
@@ -147,6 +148,8 @@ struct proc {
   struct task_group *group;
   uint64 start_clock;
   struct linux_gids gids; // Current task writes under p->lock for procfs readers.
+  struct linux_uids uids;
+  struct linux_caps caps;
 
   // Constructor/retirement and exec ownership use wait_lock, then p->lock.
   struct task_group *clone_source;
@@ -182,6 +185,7 @@ struct linux_cpu_usage {
 
 struct linux_wait_info {
   int pid;
+  uint uid;
   int code;
   int status;
 };

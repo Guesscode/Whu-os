@@ -1,5 +1,4 @@
 #include "object.h"
-#include "alloc.h"
 #include "errno.h"
 #include <ext4_errno.h>
 #include <ext4_fs.h>
@@ -9,6 +8,7 @@ struct whu_lwext4_object {
   struct whu_lwext4_volume *volume;
   uint64_t generation;
   uint32_t inode;
+  unsigned slot;
   uint32_t references;
   uint32_t open_handles;
   uint32_t writable_handles;
@@ -25,6 +25,8 @@ struct whu_lwext4_object {
   int removed_directory;
 };
 
+/* Keep inode identities out of the shared arena used by handles and I/O. */
+static struct whu_lwext4_object object_storage[WHU_LWEXT4_OBJECT_LIMIT];
 static struct whu_lwext4_object *object_table[WHU_LWEXT4_OBJECT_LIMIT];
 
 static int lock_volume(struct whu_lwext4_volume *volume)
@@ -48,8 +50,8 @@ static void unlock_volume(struct whu_lwext4_volume *volume)
 
 static unsigned object_slot(const struct whu_lwext4_object *object)
 {
-  for (unsigned i = 0; i < WHU_LWEXT4_OBJECT_LIMIT; i++)
-    if (object_table[i] == object) return i;
+  unsigned i = object->slot;
+  if (i < WHU_LWEXT4_OBJECT_LIMIT && object_table[i] == object) return i;
   return WHU_LWEXT4_OBJECT_LIMIT;
 }
 
@@ -96,7 +98,8 @@ whu_lwext4_orphan_recover(struct whu_lwext4_volume *volume)
   /* A crash drops the in-memory object table, so every hidden keep-alive
    * name on disk is stale. Delete in batches; directory iteration cannot
    * continue across a removal. */
-  for (pass = 0; pass < 64; pass++) {
+  /* One hidden name per live object, plus a final scan to confirm empty. */
+  for (pass = 0; pass <= WHU_LWEXT4_OBJECT_LIMIT / 4; pass++) {
     ext4_dir directory;
     const ext4_direntry *entry;
     char paths[4][WHU_LWEXT4_ORPHAN_PATH_MAX];
@@ -184,15 +187,12 @@ whu_lwext4_object_get(struct whu_lwext4_volume *volume, uint32_t inode,
     unlock_volume(volume);
     return -24;
   }
-  object = ext4_user_malloc(sizeof(*object));
-  if (!object) {
-    unlock_volume(volume);
-    return -12;
-  }
+  object = &object_storage[free_slot];
   memset(object, 0, sizeof(*object));
   object->volume = volume;
   object->generation = volume->generation;
   object->inode = inode;
+  object->slot = free_slot;
   object->references = 1;
   object_table[free_slot] = object;
   volume->live_objects++;
@@ -239,7 +239,6 @@ whu_lwext4_object_put(struct whu_lwext4_object *object)
   object_table[slot] = 0;
   if (volume->live_objects) volume->live_objects--;
   unlock_volume(volume);
-  ext4_user_free(object);
   return 0;
 }
 
@@ -673,7 +672,7 @@ int
 whu_lwext4_object_reap(struct whu_lwext4_volume *volume)
 {
   for (;;) {
-    struct whu_lwext4_object *reaped = 0;
+    int reaped = 0;
     int error = lock_volume(volume);
     if (error) return error;
     for (unsigned i = 0; i < WHU_LWEXT4_OBJECT_LIMIT; i++) {
@@ -691,13 +690,12 @@ whu_lwext4_object_reap(struct whu_lwext4_volume *volume)
       if (object->references == 1) {
         object_table[i] = 0;
         if (volume->live_objects) volume->live_objects--;
-        reaped = object;
+        reaped = 1;
         break;
       }
     }
     unlock_volume(volume);
     if (!reaped) return 0;
-    ext4_user_free(reaped);
   }
 }
 

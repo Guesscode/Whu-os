@@ -31,6 +31,32 @@ end_locked_index(const struct linux_mlock_chunk *chunk, uint64 end)
   return offset < LOCK_PAGES ? offset : LOCK_PAGES;
 }
 
+// A lower rlimit does not revoke existing locks. New requests must still
+// fit the current total, with already locked pages in their range charged once.
+int
+linux_mlock_fits(struct mm_context *mm, uint64 start, uint64 end, uint64 bytes)
+{
+  if (!mm_vm_holding(mm)) panic("mlock bitmap without VM transaction");
+  uint64 locked = __atomic_load_n(&mm->locked_pages, __ATOMIC_RELAXED);
+  uint64 limit = bytes / PGSIZE;
+  if (locked > limit) return 0;
+  uint64 available = limit - locked;
+  uint64 first = start / PGSIZE, last = end / PGSIZE;
+  uint64 requested = last - first;
+  if (requested <= available) return 1;
+  uint64 overlap = requested - available;
+
+  for (struct linux_mlock_chunk *chunk = mm->mlock;
+       chunk && chunk->first < last; chunk = chunk->next) {
+    uint64 hi = end_locked_index(chunk, last);
+    for (uint64 n = first_locked_index(chunk, first); n < hi; n++)
+      if ((chunk->pages[n / LOCK_BITS_PER_WORD] & (1UL << (n % LOCK_BITS_PER_WORD))) &&
+          --overlap == 0)
+        return 1;
+  }
+  return 0;
+}
+
 static void
 discard_empty_chunks(struct mm_context *mm)
 {

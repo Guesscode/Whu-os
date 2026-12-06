@@ -759,7 +759,9 @@ ltp_entry(word *stack)
   long pid = call(LINUX_SYS_getpid, 0, 0, 0, 0, 0);
   number(copy(tmpdir, "/tmp/whu-ltp-"), (unsigned)pid);
   struct dir_identity owned;
-  if (pid <= 0 || volume_empty() || mkdir_path(tmpdir, 0700) != 1 ||
+  // Original LTP programs control access to their own subdirectories. This
+  // parent must remain searchable after a program switches away from root.
+  if (pid <= 0 || volume_empty() || mkdir_path(tmpdir, 0711) != 1 ||
       directory_identity(tmpdir, &owned)) {
     release_tmp(owned_mountpoint);
     release_resources(resources, resource_count);

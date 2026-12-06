@@ -11,6 +11,7 @@ void aspace_init(struct mm_context *mm,pagetable_t root)
 {
   struct linux_vma_table table=mm->vma;
   memset(mm,0,sizeof(*mm));mm->vma=table;
+  mm->dumpable=1;
   mm->ref=mm->live=1;mm->root=root;mm->generation=1;
   initlock(&mm->pt_lock,"user page table");
   initlock(&mm->vm_guard,"VM transaction");

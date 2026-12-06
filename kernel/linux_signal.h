@@ -90,6 +90,7 @@ struct linux_sigaction linux_signal_disposition(struct proc *, int);
 // queue 持目标 proc.lock；CONT 的恢复/父通知调用者还须持 wait_lock。
 // 返回 0 或负 errno；CONT 实际恢复时设置 continued_pending。
 int linux_signal_queue_locked(struct proc *, int, int, int, int);
+int linux_signal_thread_post_locked(struct proc *, int, const struct linux_signal_info *);
 // Same existing permission/state checks, without publishing a pending signal.
 // Caller holds target proc.lock; STOP callers use this before discarding CONT.
 int linux_signal_can_queue_locked(struct proc *, int);

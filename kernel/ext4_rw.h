@@ -2,6 +2,7 @@
 #define WHU_EXT4_RW_H
 #include "types.h"
 struct file;
+struct linux_dac_cred;
 struct ext4_rw_handle;
 struct ext4_rw_mapping;
 struct ext4_rw_mount;
@@ -20,6 +21,7 @@ int ext4_rw_setattr(struct file *, int mode, uint uid, uint gid, uint64 now_ns);
 int ext4_rw_set_times(struct file *, const struct ext4_rw_stat *, uint fields);
 int ext4_rw_lookup(const char *,int *,char *);
 int ext4_rw_open_path(const char *,int,uint,struct file *);
+int ext4_rw_open_access(const char *, int, uint, struct file *, const struct linux_dac_cred *);
 int ext4_rw_mkdir(const char *,uint);
 int ext4_rw_create_node(const char *,uint,int);
 int ext4_rw_unlink(const char *,int);
@@ -54,8 +56,8 @@ int ext4_rw_sync_range(struct file *, uint64, uint64, int, int);
 int ext4_rw_sync_all(void);
 // Exec pins live with this open identity until its final file/handle put.
 int ext4_rw_change_user_xattr(struct file *, const char *, const void *, uint, int, int, uint64);
-int ext4_rw_exec_pin(struct file *);
-int ext4_rw_exec_from_fd(struct file *, struct file *);
+int ext4_rw_exec_pin(struct file *, const struct linux_dac_cred *);
+int ext4_rw_exec_from_fd(struct file *, struct file *, const struct linux_dac_cred *);
 int ext4_rw_mapping_pin(struct file *,uint64,uint64,int,struct ext4_rw_mapping **);
 void ext4_rw_mapping_get(struct ext4_rw_mapping *);
 void ext4_rw_mapping_put(struct ext4_rw_mapping *);

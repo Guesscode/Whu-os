@@ -37,9 +37,23 @@ linux_groups_put(struct linux_groups *groups)
 }
 
 static uint *
-group_at(struct linux_groups *groups, uint index)
+group_at(const struct linux_groups *groups, uint index)
 {
   return &groups->pages[index / GIDS_PER_PAGE][index % GIDS_PER_PAGE];
+}
+
+int
+linux_groups_contains(const struct linux_groups *groups, uint gid)
+{
+  uint low = 0, high = groups ? groups->count : 0;
+  while (low < high) {
+    uint middle = low + (high - low) / 2;
+    uint entry = *group_at(groups, middle);
+    if (entry < gid) low = middle + 1;
+    else if (entry > gid) high = middle;
+    else return 1;
+  }
+  return 0;
 }
 
 static void
@@ -145,9 +159,9 @@ sys_linux_setgroups(void)
   uint64 address;
   argint(0, &size);
   argaddr(1, &address);
-  // Linux tasks currently retain the initial root UID and CAP_SETGID.
-  if ((uint)size > LINUX_GROUPS_MAX) return -22;
   struct proc *p = myproc();
+  if (!(p->caps.effective & LINUX_CAP_SETGID)) return -1;
+  if ((uint)size > LINUX_GROUPS_MAX) return -22;
   struct linux_groups *replacement = 0;
   if (size) {
     int error = groups_from_user(p, address, size, &replacement);

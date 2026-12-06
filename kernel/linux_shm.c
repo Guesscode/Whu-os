@@ -55,6 +55,12 @@ struct shm_change {
   uint opened, closed;
 };
 
+struct shm_credentials {
+  uint euid, egid, fsgid;
+  const struct linux_groups *groups;
+  int cap_ipc_owner, cap_sys_admin, cap_ipc_lock;
+};
+
 _Static_assert(sizeof(struct shm_perm64) == 48 && sizeof(struct shm_status64) == 112,
                "Linux LP64 shmid64_ds ABI");
 _Static_assert(sizeof(struct shm_info64) == 48 && sizeof(struct shm_limits64) == 72,
@@ -166,9 +172,44 @@ static struct shm_segment *segment_find(int id)
   return 0;
 }
 
-// A zero result leaves creation to the caller. Linux tasks retain the initial
-// root UID and its IPC access privilege.
-static int key_lookup_locked(int key,uint64 size,uint flags)
+static struct shm_credentials
+shm_task_credentials(const struct proc *p)
+{
+  return (struct shm_credentials){
+    .euid = p->uids.effective, .egid = p->gids.effective, .fsgid = p->gids.filesystem,
+    .groups = p->supplementary_groups,
+    .cap_ipc_owner = !!(p->caps.effective & LINUX_CAP_IPC_OWNER),
+    .cap_sys_admin = !!(p->caps.effective & LINUX_CAP_SYS_ADMIN),
+    .cap_ipc_lock = !!(p->caps.effective & LINUX_CAP_IPC_LOCK),
+  };
+}
+
+static int
+shm_owned_by(const struct shm_perm64 *perm, const struct shm_credentials *cred)
+{
+  return cred->euid == perm->uid || cred->euid == perm->cuid;
+}
+
+static int
+shm_access(const struct shm_perm64 *perm, const struct shm_credentials *cred, uint requested)
+{
+  if (cred->cap_ipc_owner) return 1;
+  uint mode = perm->mode;
+  if (shm_owned_by(perm, cred)) {
+    mode >>= 6;
+  } else if (cred->fsgid == perm->gid || cred->fsgid == perm->cgid ||
+             linux_groups_contains(cred->groups, perm->gid) ||
+             linux_groups_contains(cred->groups, perm->cgid)) {
+    mode >>= 3;
+  }
+  // An access bit requested in any of the three classes has the same meaning.
+  requested = requested | (requested >> 3) | (requested >> 6);
+  return !(requested & ~mode & 07U);
+}
+
+// A zero result leaves creation to the caller.
+static int
+key_lookup_locked(int key, uint64 size, uint flags, const struct shm_credentials *cred)
 {
   if(key==IPC_PRIVATE)return 0;
   for(uint i=0;i<SHM_SLOTS;i++) {
@@ -176,12 +217,15 @@ static int key_lookup_locked(int key,uint64 size,uint flags)
     if(!s || s->status.perm.key!=key)continue;
     if((flags&(IPC_CREAT|IPC_EXCL))==(IPC_CREAT|IPC_EXCL))return -17;
     if(size>s->size)return -22;
+    if (!shm_access(&s->status.perm, cred, flags & 0777U)) return -13;
     return s->id;
   }
   return flags&IPC_CREAT ? 0 : -2;
 }
 
-static int segment_publish_locked(struct shm_segment *s,int key,int flags,int pid,uint gid)
+static int
+segment_publish_locked(struct shm_segment *s, int key, int flags, int pid,
+                       const struct shm_credentials *cred)
 {
   uint slot=0;
   while(slot<SHM_SLOTS && shm.slot[slot])slot++;
@@ -190,7 +234,8 @@ static int segment_publish_locked(struct shm_segment *s,int key,int flags,int pi
   s->slot=slot;
   s->refs=1;
   s->status.perm.key = key;
-  s->status.perm.gid = s->status.perm.cgid = gid;
+  s->status.perm.uid = s->status.perm.cuid = cred->euid;
+  s->status.perm.gid = s->status.perm.cgid = cred->egid;
   s->status.perm.mode = flags & 0777;
   s->status.size = s->size;
   s->status.cpid = pid;
@@ -269,33 +314,73 @@ linux_shm_vmas(const struct linux_vma_table *before, const struct linux_vma_tabl
   return present;
 }
 
-uint64 sys_linux_shmget(void)
+static int
+shm_get(struct proc *p, const struct shm_credentials *cred, int key, uint64 size, uint flags)
 {
-  int key,flags;uint64 size;
-  argint(0,&key);argaddr(1,&size);argint(2,&flags);
-  if((uint)flags&~(0777U|IPC_CREAT|IPC_EXCL))return -22;
+  if (flags & ~(0777U | IPC_CREAT | IPC_EXCL)) return -22;
 
   acquire(&shm.lock);
-  int result=key_lookup_locked(key,size,flags);
+  int result = key_lookup_locked(key, size, flags, cred);
   if (!result && (!size || size > shm.max_bytes)) result = -22;
   release(&shm.lock);
   if(result)return result;
 
   // Check the key and current limit again after allocating without the lock.
   struct shm_segment *s=segment_alloc(size);
-  struct proc *p = myproc();
   int pid = proc_tgid(p);
   acquire(&shm.lock);
-  result=key_lookup_locked(key,size,flags);
+  result = key_lookup_locked(key, size, flags, cred);
   if(!result) {
     if (size > shm.max_bytes) result = -22;
-    else result=s ? segment_publish_locked(s,key,flags,pid,p->gids.effective) : -12;
+    else result = s ? segment_publish_locked(s, key, flags, pid, cred) : -12;
     if(result>0)s=0;
   }
   release(&shm.lock);
   if(s)segment_free(s);
   return result;
 }
+
+uint64
+sys_linux_shmget(void)
+{
+  int key, flags;
+  uint64 size;
+  argint(0, &key);
+  argaddr(1, &size);
+  argint(2, &flags);
+  struct proc *p = myproc();
+  struct shm_credentials cred = shm_task_credentials(p);
+  return shm_get(p, &cred, key, size, flags);
+}
+
+static uint64
+shm_attach(struct proc *p, const struct shm_credentials *cred, int id, uint64 address, uint flags)
+{
+  if (flags & ~(SHM_RDONLY | SHM_RND | SHM_REMAP)) return -95;
+  // The guest arena excludes the first page. Preserve the distinction
+  // between an explicit address rounding into that page and an automatic map.
+  if (address && address < PGSIZE) return -22;
+  // RV and LA use the page size as SHMLBA.
+  if (flags & SHM_RND) address = PGROUNDDOWN(address);
+  if (address % PGSIZE || (!address && (flags & SHM_REMAP))) return -22;
+
+  uint requested = (flags & SHM_RDONLY) ? 0444U : 0666U;
+  acquire(&shm.lock);
+  struct shm_segment *s = segment_find(id);
+  if (!s || !shm_access(&s->status.perm, cred, requested)) {
+    int error = s ? -13 : -22;
+    release(&shm.lock);
+    return error;
+  }
+  s->refs++;
+  release(&shm.lock);
+  struct linux_shm_attachment *a = attachment_alloc(s, (flags & SHM_RDONLY) ? 1 : 3);
+  if (!a) return -12;
+  uint64 result = linux_shm_map(p, a, address, s->size, a->prot, flags & SHM_REMAP);
+  linux_shm_put(a);
+  return result;
+}
+
 uint64
 sys_linux_shmat(void)
 {
@@ -304,29 +389,14 @@ sys_linux_shmat(void)
   argint(0, &id);
   argaddr(1, &address);
   argint(2, &flags);
-  if ((uint)flags & ~(SHM_RDONLY | SHM_RND | SHM_REMAP)) return -95;
-  // The guest arena excludes the first page. Preserve the distinction
-  // between an explicit address rounding into that page and an automatic map.
-  if (address && address < PGSIZE) return -22;
-  // RV and LA use the page size as SHMLBA.
-  if (flags & SHM_RND) address = PGROUNDDOWN(address);
-  if (address % PGSIZE || (!address && (flags & SHM_REMAP))) return -22;
-
-  acquire(&shm.lock);
-  struct shm_segment *s = segment_find(id);
-  if (s) s->refs++;
-  release(&shm.lock);
-  if (!s) return -22;
-  struct linux_shm_attachment *a = attachment_alloc(s, (flags & SHM_RDONLY) ? 1 : 3);
-  if (!a) return -12;
-  uint64 result = linux_shm_map(myproc(), a, address, s->size, a->prot, flags & SHM_REMAP);
-  linux_shm_put(a);
-  return result;
-}
-static int
-shm_copyout(uint64 address, void *data, uint size)
-{
   struct proc *p = myproc();
+  struct shm_credentials cred = shm_task_credentials(p);
+  return shm_attach(p, &cred, id, address, flags);
+}
+
+static int
+shm_copyout(struct proc *p, uint64 address, void *data, uint size)
+{
   linux_mmap_prepare_user(p, address, size, 2);
   return copyout(p->mm->root, p->mm->sz, address, data, size) < 0 ? -14 : 0;
 }
@@ -355,7 +425,7 @@ linux_shm_proc_info(uint slot, struct linux_shm_proc_info *out)
 }
 
 static int
-shm_information(int command, uint64 address)
+shm_information(struct proc *p, int command, uint64 address)
 {
   struct shm_info64 info = {0};
   struct shm_limits64 limits = { .min = 1, .ids = SHM_SLOTS, .segments = SHM_SLOTS,
@@ -372,9 +442,78 @@ shm_information(int command, uint64 address)
   release(&shm.lock);
   // Shared backing pages are allocated eagerly and cannot be swapped out.
   info.resident = info.total;
-  int result = command == SHM_INFO ? shm_copyout(address, &info, sizeof(info)) :
-                                   shm_copyout(address, &limits, sizeof(limits));
+  int result = command == SHM_INFO ? shm_copyout(p, address, &info, sizeof(info)) :
+                                   shm_copyout(p, address, &limits, sizeof(limits));
   return result ? result : highest;
+}
+
+static int
+shm_control(struct proc *p, const struct shm_credentials *cred, int id, int command, uint64 address)
+{
+  command &= ~IPC_64;
+  if (id < 0) return -22;
+  if (command == SHM_INFO || command == IPC_INFO) return shm_information(p, command, address);
+  struct shm_status64 status = {0};
+  if (command == IPC_SET) {
+    linux_mmap_prepare_user(p, address, sizeof(status), 1);
+    if (copyin(p->mm->root, p->mm->sz, (char *)&status, address, sizeof(status)) < 0) return -14;
+  }
+  int by_slot = command == SHM_STAT || command == SHM_STAT_ANY;
+  acquire(&shm.lock);
+  struct shm_segment *s = by_slot ? ((uint)id < SHM_SLOTS ? shm.slot[id] : 0) : segment_find(id);
+  if (!s) { release(&shm.lock); return -22; }
+  struct shm_perm64 *perm = &s->status.perm;
+  if ((command == IPC_RMID || command == IPC_SET) &&
+      !cred->cap_sys_admin && !shm_owned_by(perm, cred)) {
+    release(&shm.lock);
+    return -1;
+  }
+  int retired = 0, output = 0, result = 0;
+  switch (command) {
+  case IPC_RMID:
+    perm->key = IPC_PRIVATE;
+    perm->mode |= SHM_DEST;
+    s->removed = 1;
+    retired = retire_locked(s);
+    break;
+  case IPC_SET:
+    if (status.perm.uid == (uint)-1 || status.perm.gid == (uint)-1) {
+      result = -22;
+      break;
+    }
+    perm->uid = status.perm.uid;
+    perm->gid = status.perm.gid;
+    perm->mode = (perm->mode & ~0777U) | (status.perm.mode & 0777U);
+    s->status.ctime = wall_seconds();
+    break;
+  case IPC_STAT:
+  case SHM_STAT:
+  case SHM_STAT_ANY:
+    if (command != SHM_STAT_ANY && !shm_access(perm, cred, 0444U)) {
+      result = -13;
+      break;
+    }
+    status = s->status;
+    output = 1;
+    if (by_slot) result = s->id;
+    break;
+  case SHM_LOCK:
+  case SHM_UNLOCK:
+    // Unprivileged locking requires per-UID RLIMIT_MEMLOCK accounting.
+    if (!cred->cap_ipc_lock && (command == SHM_LOCK || !shm_owned_by(perm, cred))) {
+      result = -1;
+      break;
+    }
+    if (command == SHM_LOCK) perm->mode |= SHM_LOCKED;
+    else perm->mode &= ~SHM_LOCKED;
+    break;
+  default:
+    result = -22;
+  }
+  release(&shm.lock);
+  if (retired) segment_free(s);
+  if (output && shm_copyout(p, address, &status, sizeof(status))) return -14;
+  return result;
 }
 
 uint64
@@ -385,53 +524,10 @@ sys_linux_shmctl(void)
   argint(0, &id);
   argint(1, &command);
   argaddr(2, &address);
-  command &= ~IPC_64;
-  if (id < 0) return -22;
-  if (command == SHM_INFO || command == IPC_INFO) return shm_information(command, address);
-  struct shm_status64 status;
-  if (command == IPC_SET) {
-    struct proc *p = myproc();
-    linux_mmap_prepare_user(p, address, sizeof(status.perm), 1);
-    if (copyin(p->mm->root, p->mm->sz, (char *)&status.perm, address, sizeof(status.perm)) < 0) return -14;
-  }
-  int by_slot = command == SHM_STAT || command == SHM_STAT_ANY;
-  acquire(&shm.lock);
-  struct shm_segment *s = by_slot ? ((uint)id < SHM_SLOTS ? shm.slot[id] : 0) : segment_find(id);
-  if (!s) { release(&shm.lock); return -22; }
-  int retired = 0, output = 0, result = 0;
-  switch (command) {
-  case IPC_RMID:
-    s->status.perm.key = IPC_PRIVATE;
-    s->status.perm.mode |= SHM_DEST;
-    s->removed = 1;
-    retired = retire_locked(s);
-    break;
-  case IPC_SET:
-    s->status.perm.uid = status.perm.uid;
-    s->status.perm.gid = status.perm.gid;
-    s->status.perm.mode = (s->status.perm.mode & ~0777U) | (status.perm.mode & 0777);
-    s->status.ctime = wall_seconds();
-    break;
-  case IPC_STAT:
-  case SHM_STAT:
-  case SHM_STAT_ANY:
-    status = s->status;
-    output = 1;
-    if (by_slot) result = s->id;
-    break;
-  case SHM_LOCK:
-    s->status.perm.mode |= SHM_LOCKED;
-    break;
-  case SHM_UNLOCK:
-    s->status.perm.mode &= ~SHM_LOCKED;
-    break;
-  default:
-    result = -22;
-  }
-  release(&shm.lock);
-  if (retired) segment_free(s);
-  if (output && shm_copyout(address, &status, sizeof(status))) return -14;
-  return result;
+  struct proc *p = myproc();
+  struct shm_credentials cred = shm_task_credentials(p);
+  return shm_control(p, &cred, id, command, address);
 }
+
 uint64 sys_linux_shmdt(void)
 { uint64 address;argaddr(0,&address);return linux_shm_detach(myproc(),address); }

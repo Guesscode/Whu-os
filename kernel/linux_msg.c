@@ -21,6 +21,8 @@
 #define MSG_NOERROR 010000
 #define MSG_EXCEPT 020000
 #define MSG_COPY 040000
+#define MSG_READ 0400
+#define MSG_WRITE 0200
 #define MSG_SIZE_MAX 8192
 #define MSG_QUEUE_DEFAULT 16384
 #define MSG_INLINE (PGSIZE - 64)
@@ -143,6 +145,26 @@ find_queue(int id, int by_index)
   return q->active && (by_index || q->id == id) ? q : 0;
 }
 
+static int
+msg_owner(const struct ipc_perm64 *perm, const struct proc *p)
+{
+  return p->uids.effective == perm->uid || p->uids.effective == perm->cuid;
+}
+
+static int
+msg_permitted(const struct ipc_perm64 *perm, const struct proc *p, uint flags)
+{
+  uint requested = ((flags >> 6) | (flags >> 3) | flags) & 7;
+  uint granted = perm->mode;
+  if (msg_owner(perm, p))
+    granted >>= 6;
+  else if (p->gids.filesystem == perm->gid || p->gids.filesystem == perm->cgid ||
+           linux_groups_contains(p->supplementary_groups, perm->gid) ||
+           linux_groups_contains(p->supplementary_groups, perm->cgid))
+    granted >>= 3;
+  return !(requested & ~granted) || (p->caps.effective & LINUX_CAP_IPC_OWNER);
+}
+
 static void
 message_put(struct message *msg)
 {
@@ -233,14 +255,17 @@ sys_linux_msgget(void)
   int key, flags;
   argint(0, &key);
   argint(1, &flags);
-  // Linux tasks retain the initial root UID and its IPC access privilege.
-  uint gid = myproc()->gids.effective;
+  struct proc *p = myproc();
   acquire(&queues.lock);
   if (key != IPC_PRIVATE) {
     for (int i = 0; i <= queues.highest; i++) {
       struct msg_queue *q = &queues.slots[i];
       if (q->active && q->status.perm.key == key) {
-        int id = (flags & (IPC_CREAT | IPC_EXCL)) == (IPC_CREAT | IPC_EXCL) ? -17 : q->id;
+        int id = q->id;
+        if ((flags & (IPC_CREAT | IPC_EXCL)) == (IPC_CREAT | IPC_EXCL))
+          id = -17;
+        else if (!msg_permitted(&q->status.perm, p, flags))
+          id = -13;
         release(&queues.lock);
         return id;
       }
@@ -263,7 +288,8 @@ sys_linux_msgget(void)
     q->active = 1;
     q->id = (generation << IPC_INDEX_BITS) | i;
     q->status.perm.key = key;
-    q->status.perm.gid = q->status.perm.cgid = gid;
+    q->status.perm.uid = q->status.perm.cuid = p->uids.effective;
+    q->status.perm.gid = q->status.perm.cgid = p->gids.effective;
     q->status.perm.mode = flags & 0777;
     q->status.perm.sequence = generation;
     q->status.changed = wall_seconds();
@@ -343,7 +369,6 @@ sys_linux_msgctl(void)
     linux_mmap_prepare_user(p, addr, sizeof(status), 1);
     if (copyin(p->mm->root, p->mm->sz, (char *)&status, addr, sizeof(status)) < 0)
       return -14;
-    if (status.perm.uid == ~0U || status.perm.gid == ~0U) return -22;
   }
 
   acquire(&queues.lock);
@@ -351,6 +376,11 @@ sys_linux_msgctl(void)
   if (!q) {
     release(&queues.lock);
     return -22;
+  }
+  if ((command == IPC_SET || command == IPC_RMID) &&
+      !msg_owner(&q->status.perm, p) && !(p->caps.effective & LINUX_CAP_SYS_ADMIN)) {
+    release(&queues.lock);
+    return -1;
   }
   if (command == IPC_RMID) {
     struct message *msg = remove_queue(q);
@@ -363,6 +393,14 @@ sys_linux_msgctl(void)
     return 0;
   }
   if (command == IPC_SET) {
+    if (status.limit > MSG_QUEUE_DEFAULT && !(p->caps.effective & LINUX_CAP_SYS_RESOURCE)) {
+      release(&queues.lock);
+      return -1;
+    }
+    if (status.perm.uid == ~0U || status.perm.gid == ~0U) {
+      release(&queues.lock);
+      return -22;
+    }
     q->status.perm.uid = status.perm.uid;
     q->status.perm.gid = status.perm.gid;
     q->status.perm.mode = status.perm.mode & 0777;
@@ -371,6 +409,10 @@ sys_linux_msgctl(void)
     wakeup(q);
     release(&queues.lock);
     return 0;
+  }
+  if (command != MSG_STAT_ANY && !msg_permitted(&q->status.perm, p, MSG_READ)) {
+    release(&queues.lock);
+    return -13;
   }
   status = q->status;
   int result = by_index ? q->id : 0;
@@ -415,6 +457,7 @@ sys_linux_msgsnd(void)
     struct msg_queue *q = find_queue(id, 0);
     if (!q) { error = waited ? -43 : -22; break; }
     if (waited && (error = linux_signal_wait_interrupt(p))) break;
+    if (!msg_permitted(&q->status.perm, p, MSG_WRITE)) { error = -13; break; }
     if (message_fits(q, msg->size)) {
       if (q->last) q->last->next = msg;
       else q->first = msg;
@@ -511,6 +554,7 @@ sys_linux_msgrcv(void)
     struct msg_queue *q = find_queue(id, 0);
     if (!q) { error = waited ? -43 : -22; break; }
     if (waited && (error = linux_signal_wait_interrupt(p))) break;
+    if (!msg_permitted(&q->status.perm, p, MSG_READ)) { error = -13; break; }
     struct message *prev = 0;
     struct message *m = message_select(q, (long)requested, flags, &prev);
     if (m) {

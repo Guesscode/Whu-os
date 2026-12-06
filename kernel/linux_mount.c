@@ -193,7 +193,15 @@ static long mount_impl(void) {
   release(&m->ref_lock);linux_mount_unlock(m);
   return 0;
 }
-uint64 sys_linux_mount(void) { linux_namespace_lock();long rc=mount_impl();linux_namespace_unlock();return rc; }
+uint64
+sys_linux_mount(void)
+{
+  if (!(myproc()->caps.effective & LINUX_CAP_SYS_ADMIN)) return -1;
+  linux_namespace_lock();
+  long rc = mount_impl();
+  linux_namespace_unlock();
+  return rc;
+}
 static long umount_impl(void) {
   char input[MAXPATH],path[MAXPATH];int flags;argint(1,&flags);
   if(flags)return -22;
@@ -227,7 +235,15 @@ static long umount_impl(void) {
   }
   linux_mount_unlock(m);return rc;
 }
-uint64 sys_linux_umount2(void) { linux_namespace_lock();long rc=umount_impl();linux_namespace_unlock();return rc; }
+uint64
+sys_linux_umount2(void)
+{
+  if (!(myproc()->caps.effective & LINUX_CAP_SYS_ADMIN)) return -1;
+  linux_namespace_lock();
+  long rc = umount_impl();
+  linux_namespace_unlock();
+  return rc;
+}
 
 int linux_mounts_text(char *buf,uint capacity) {
   const char *root="/dev/vda1 / xv6 rw 0 0\nproc /proc proc ro 0 0\n";

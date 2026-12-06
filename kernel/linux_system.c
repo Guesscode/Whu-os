@@ -574,7 +574,13 @@ proc_status_text(char *data, const struct linux_process_info *p)
   proc_status_number(&b, "Tgid:\t", p->pid);
   proc_status_number(&b, "Pid:\t", p->pid);
   proc_status_number(&b, "PPid:\t", p->ppid);
-  text_string(&b, "Uid:\t0\t0\t0\t0\nGid:");
+  text_string(&b, "Uid:");
+  const uint uid[] = {p->uids.real, p->uids.effective, p->uids.saved, p->uids.filesystem};
+  for (uint i = 0; i < NELEM(uid); i++) {
+    text_char(&b, '\t');
+    text_number(&b, uid[i]);
+  }
+  text_string(&b, "\nGid:");
   const uint gid[] = {p->gids.real, p->gids.effective, p->gids.saved, p->gids.filesystem};
   for (uint i = 0; i < NELEM(gid); i++) {
     text_char(&b, '\t');
@@ -1078,6 +1084,9 @@ int
 linux_proc_write(struct file *f, struct file_iovec **pages, int count, int total, long position)
 {
   if (!linux_proc_writable(f->special_kind)) return -30;
+  // These global sysctls have owner-write mode. A previously opened FD
+  // does not carry permission to change them after lowering the euid.
+  if (myproc()->uids.effective) return -1;
   if (!total) return 0;
   char *data = kalloc();
   if (!data) return -12;
@@ -1297,8 +1306,8 @@ linux_rlimit(uint resource, uint64 newaddr, uint64 oldaddr)
     if (newaddr) return -95;
     limit = (struct linux_rlimit64){~0UL, ~0UL};
     break;
-  case RLIMIT_MEMLOCK: case RLIMIT_SIGPENDING: case RLIMIT_MSGQUEUE: case RLIMIT_NICE:
-    // No memory locking, queued-signal allocations, POSIX MQ or nice increases.
+  case RLIMIT_SIGPENDING: case RLIMIT_MSGQUEUE: case RLIMIT_NICE:
+    // No queued-signal allocations, POSIX MQ or nice increases.
     limit = (struct linux_rlimit64){0, 0};
     break;
   case RLIMIT_CORE: slot = &p->group->limits.core; break;
@@ -1307,6 +1316,7 @@ linux_rlimit(uint resource, uint64 newaddr, uint64 oldaddr)
   case RLIMIT_NPROC: slot = &p->group->limits.nproc; break;
   case RLIMIT_LOCKS: slot = &p->group->limits.locks; break;
   case RLIMIT_RTPRIO: slot = &p->group->limits.rtprio; break;
+  case RLIMIT_MEMLOCK: slot = &p->group->limits.memlock; break;
   case RLIMIT_NOFILE: break; // Descriptor-table limits use files->lock below.
   default: return -22;
   }
@@ -1325,9 +1335,11 @@ linux_rlimit(uint resource, uint64 newaddr, uint64 oldaddr)
     // Snapshot, old-value output and publication are atomic against setters
     // in the same thread group. A failed copyout leaves the limit unchanged.
     int error = 0;
-    // The guest has a single root identity. It may raise the core limit;
-    // the limit does not enable a core dump backend.
-    if (newaddr && next.maximum > limit.maximum && resource != RLIMIT_CORE) error = -1;
+    // The core slot retains its existing policy. A raised memlock hard
+    // limit requires CAP_SYS_RESOURCE, independently of CAP_IPC_LOCK.
+    if (newaddr && next.maximum > limit.maximum && resource != RLIMIT_CORE &&
+        !(resource == RLIMIT_MEMLOCK && (p->caps.effective & LINUX_CAP_SYS_RESOURCE)))
+      error = -1;
     if (!error && oldaddr && copyout(p->mm->root, p->mm->sz, oldaddr,
                                     (char *)&limit, sizeof(limit)) < 0) error = -14;
     if (slot) {

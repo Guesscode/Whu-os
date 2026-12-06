@@ -119,6 +119,7 @@ proc_sched_set_priority(int tid, int priority, int policy)
   if (tid<0) return -22;
   int keep_policy = policy == KEEP_SCHED_POLICY;
   if (!keep_policy && priority && boot_info.cpu_count!=1) return -95;
+  struct proc *caller = myproc();
   proc_signal_lock();
   struct proc *p = lock_task_by_tid(tid);
   int error = -3;
@@ -128,6 +129,10 @@ proc_sched_set_priority(int tid, int priority, int policy)
     if (keep_policy && ((priority != 0) != (p->fifo_priority != 0) ||
                         priority < 0 || priority > 99)) {
       error = -22;
+    } else if (!(caller->caps.effective & LINUX_CAP_SYS_NICE) &&
+               caller->uids.effective != p->uids.real &&
+               caller->uids.effective != p->uids.effective) {
+      error = -1;
     } else if (priority > p->fifo_priority && (uint64)priority > p->group->limits.rtprio.current) {
       error = -1;
     } else {
@@ -363,6 +368,8 @@ group_alloc_single(int tgid)
     g->limits.rss = g->limits.locks = (struct linux_rlimit64){~0UL, ~0UL};
     g->limits.nproc = (struct linux_rlimit64){NPROC, NPROC};
     g->limits.rtprio = (struct linux_rlimit64){99, 99};
+    uint64 memlock = 8 * 1024 * 1024;
+    g->limits.memlock = (struct linux_rlimit64){memlock, memlock};
     initlock(&g->sig_lock,"group signals");
   }
   return g;
@@ -467,12 +474,17 @@ enum { IOPRIO_PROCESS = 1, IOPRIO_PGRP, IOPRIO_USER };
 enum { IOPRIO_NONE, IOPRIO_RT, IOPRIO_BE, IOPRIO_IDLE };
 enum { IOPRIO_CLASS_SHIFT = 13, IOPRIO_LEVELS = 8, IOPRIO_GET = -1 };
 
-// wait_lock and task->lock are held. Process queries return the saved value.
-// Group/user queries use the scheduling class when no explicit class is set.
+// wait_lock and task->lock are held. The caller owns its current credentials.
+// Process queries return the saved value; group/user queries use the
+// scheduling class when no explicit class is set.
 static int
-task_ioprio_locked(struct proc *task, int priority, int effective)
+task_ioprio_locked(struct proc *caller, struct proc *task, int priority, int effective)
 {
   if (priority != IOPRIO_GET) {
+    if (task->uids.real != caller->uids.real &&
+        task->uids.real != caller->uids.effective &&
+        !(caller->caps.effective & LINUX_CAP_SYS_NICE))
+      return -1;
     if (!task->exiting) task->io_priority = priority;
     return 0;
   }
@@ -489,8 +501,8 @@ static int
 linux_ioprio(int which, int who, int priority)
 {
   if (which < IOPRIO_PROCESS || which > IOPRIO_USER) return -22;
-  // Every published task has real and effective UID 0.
-  if (who < 0 || (which == IOPRIO_USER && who)) return -3;
+  if (which == IOPRIO_USER ? (uint)who == (uint)-1 : who < 0) return -3;
+  struct proc *caller = myproc();
 
   int result = -3;
   acquire(&wait_lock);
@@ -498,21 +510,28 @@ linux_ioprio(int which, int who, int priority)
     struct proc *task = lock_task_by_tid(who);
     if (task) {
       if (task->state != ZOMBIE || task->group->anchor == task)
-        result = task_ioprio_locked(task, priority, 0);
+        result = task_ioprio_locked(caller, task, priority, 0);
       release(&task->lock);
     }
   } else {
-    int pgid = who ? who : myproc()->group->pgid;
+    int pgid = who ? who : caller->group->pgid;
+    // Linux v6.1 queries the caller's real UID for USER/0. The setter
+    // selects the numeric UID 0 in that case.
+    uint uid = !who && priority == IOPRIO_GET ? caller->uids.real : (uint)who;
     struct proc *end = proc + __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE);
     for (struct proc *task = proc; task < end; task++) {
       acquire(&task->lock);
-      if (task->state != UNUSED && task->state != USED &&
-          (task->state != ZOMBIE || task->group->anchor == task) &&
-          (which == IOPRIO_USER || task->group->pgid == pgid)) {
-        int value = task_ioprio_locked(task, priority, 1);
-        if (result < 0 || value < result) result = value;
+      if (task->state == UNUSED || task->state == USED ||
+          (task->state == ZOMBIE && task->group->anchor != task) ||
+          (which == IOPRIO_USER ? task->uids.real != uid : task->group->pgid != pgid)) {
+        release(&task->lock);
+        continue;
       }
+      int value = task_ioprio_locked(caller, task, priority, 1);
       release(&task->lock);
+      // Linux group setters stop on the first denied member.
+      if (value < 0) { result = value; break; }
+      if (result < 0 || value < result) result = value;
     }
   }
   release(&wait_lock);
@@ -526,10 +545,13 @@ sys_linux_ioprio_set(void)
   argint(0, &which);
   argint(1, &who);
   argint(2, &encoded);
-  // The priority is 16 bits. The fixed root identity can select RT.
+  // The priority is 16 bits. RT authorization precedes range validation.
   ushort priority = encoded;
   int class = priority >> IOPRIO_CLASS_SHIFT;
   int level = priority & ((1 << IOPRIO_CLASS_SHIFT) - 1);
+  if (class == IOPRIO_RT &&
+      !(myproc()->caps.effective & (LINUX_CAP_SYS_ADMIN | LINUX_CAP_SYS_NICE)))
+    return -1;
   if (class > IOPRIO_IDLE || (class == IOPRIO_NONE && level) ||
       ((class == IOPRIO_RT || class == IOPRIO_BE) && level >= IOPRIO_LEVELS))
     return -22;
@@ -1047,6 +1069,9 @@ found:
   memset(&p->wait_restart,0,sizeof(p->wait_restart));
   p->syscall_abi = ABI_XV6;
   p->gids = (struct linux_gids){0};
+  p->uids = (struct linux_uids){0};
+  // User tasks still use their initial root credential.
+  p->caps = (struct linux_caps){LINUX_CAP_INITIAL, LINUX_CAP_INITIAL};
   p->set_child_tid = p->clear_child_tid = 0;
   p->robust_head = 0;
   if (linux_signal_proc_init(p) < 0) {
@@ -1355,10 +1380,13 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
     if(uvmcopy(p->mm,np->mm->root,ordinary,share_private) || linux_mmap_fork(p,np))goto vm_fail;
     np->mm->sz=p->mm->sz;
     np->mm->linux_stack_min=p->mm->linux_stack_min;
+    mm_set_dumpable(np->mm, mm_dumpable(p->mm));
     np->mm->linux_brk_min=p->mm->linux_brk_min;np->mm->linux_brk=p->mm->linux_brk;
   }
   np->syscall_abi=p->syscall_abi;
   np->gids=p->gids;
+  np->uids=p->uids;
+  np->caps=p->caps;
   np->supplementary_groups=linux_groups_get(p->supplementary_groups);
   if(!(flags&LINUX_CLONE_VM) && np->syscall_abi==ABI_LINUX &&
      mappages(np->mm->root,SIGTRAMP,PGSIZE,linux_signal_page(),PTE_R|PTE_X|PTE_U))goto vm_fail;
@@ -1517,7 +1545,11 @@ reparent(struct proc *p)
   proc_group_wake_locked(reaper);
 }
 
-enum { PR_SET_NAME = 15, PR_GET_NAME, PR_SET_CHILD_SUBREAPER = 36, PR_GET_CHILD_SUBREAPER };
+enum {
+  PR_GET_DUMPABLE = 3, PR_SET_DUMPABLE,
+  PR_SET_NAME = 15, PR_GET_NAME,
+  PR_SET_CHILD_SUBREAPER = 36, PR_GET_CHILD_SUBREAPER,
+};
 
 static int
 read_task_name(struct proc *p, uint64 address, char *name, uint capacity)
@@ -1549,6 +1581,12 @@ sys_linux_prctl(void)
   argint(0, &option);
   argaddr(1, &argument);
   struct proc *p = myproc();
+  if (option == PR_GET_DUMPABLE) return mm_dumpable(p->mm);
+  if (option == PR_SET_DUMPABLE) {
+    if (argument > 1) return -22;
+    mm_set_dumpable(p->mm, argument);
+    return 0;
+  }
   char name[sizeof(p->name)] = {0};
   int subreaper;
   if (option == PR_SET_NAME) {
@@ -1630,6 +1668,20 @@ sys_linux_set_robust_list(void)
   return 0;
 }
 
+// PTRACE_MODE_READ_REALCREDS in the initial user namespace. The target task
+// lock protects credential fields and the lifetime of its observed mm.
+static int
+robust_list_readable(const struct proc *caller, const struct proc *target)
+{
+  if (caller->group == target->group || (caller->caps.effective & LINUX_CAP_SYS_PTRACE))
+    return 1;
+  uint uid = caller->uids.real, gid = caller->gids.real;
+  return uid == target->uids.real && uid == target->uids.effective && uid == target->uids.saved &&
+         gid == target->gids.real && gid == target->gids.effective && gid == target->gids.saved &&
+         (!target->mm || mm_dumpable(target->mm)) &&
+         !(target->caps.permitted & ~caller->caps.permitted);
+}
+
 uint64
 sys_linux_get_robust_list(void)
 {
@@ -1637,21 +1689,18 @@ sys_linux_get_robust_list(void)
   uint64 headaddr, lenaddr, head = 0, length = 24;
   argint(0, &tid); argaddr(1, &headaddr); argaddr(2, &lenaddr);
   struct proc *p = myproc();
-  int found = 0;
-  // All tasks currently run with the same real/effective uid 0. There is no
-  // credential transition; the ptrace uid/root access check therefore permits
-  // every existing task, including a different group. Only copy scalar state.
+  int error = -3;
   for (struct proc *q = proc; q < proc + NPROC; q++) {
     acquire(&q->lock);
     if (q->state != UNUSED && q->state != USED &&
         (tid ? q->pid == tid : q == p)) {
-      head = q->robust_head;
-      found = 1;
+      error = robust_list_readable(p, q) ? 0 : -1;
+      if (!error) head = q->robust_head;
     }
     release(&q->lock);
-    if (found) break;
+    if (error != -3) break;
   }
-  if (!found) return -3;
+  if (error) return error;
   // Match Linux's output order; an EFAULT can leave the length copied out.
   if (copyout(p->mm->root, p->mm->sz, lenaddr, (char *)&length, sizeof(length)) ||
       copyout(p->mm->root, p->mm->sz, headaddr, (char *)&head, sizeof(head)))
@@ -1794,6 +1843,7 @@ wait_common(uint64 addr,int target,int pgid,int options,int linux_status,struct 
       }
       if (info) {
         info->pid = id;
+        info->uid = q->uids.real;
         if (exited) {
           info->code = g->fatal_signum ? LINUX_CLD_KILLED : LINUX_CLD_EXITED;
           info->status = g->fatal_signum ? g->fatal_signum : g->exit_status & 255;
@@ -1995,6 +2045,22 @@ group_continue_locked(struct task_group *g)
   if(resumed)g->continued_pending=1;
   return resumed;
 }
+
+// The sender is current. wait_lock pins both sessions and target->lock
+// makes the target IDs one credential snapshot.
+static int
+signal_permission_locked(const struct proc *sender, const struct proc *target, int sig)
+{
+  const struct linux_uids *from = &sender->uids;
+  const struct linux_uids *to = &target->uids;
+  if (sender->group == target->group || (sender->caps.effective & LINUX_CAP_KILL) ||
+      from->real == to->real || from->real == to->saved ||
+      from->effective == to->real || from->effective == to->saved ||
+      (sig == LINUX_SIGCONT && sender->group->sid == target->group->sid))
+    return 0;
+  return -1;
+}
+
 // wait_lock pins the task group and serializes stop, continue, and exit.
 static int
 post_task_group_locked(struct task_group *g,int sig,const struct linux_signal_info *info,int *kick)
@@ -2029,6 +2095,7 @@ proc_signal_pidfd(struct task_group *g, int sig, const struct linux_signal_info 
   if (sig < 0 || sig > LINUX_NSIG) return -22;
   if (sig >= 32 && sig < LINUX_RT_SIGNAL_MIN) return -95;
   int kick = 0, result = -3;
+  struct proc *caller = myproc();
   acquire(&wait_lock);
   // The OFD pins the group, but after reap its anchor slot can be empty or
   // have another task. A visible zombie still accepts a signal-number probe.
@@ -2037,19 +2104,13 @@ proc_signal_pidfd(struct task_group *g, int sig, const struct linux_signal_info 
     acquire(&anchor->lock);
     int present = anchor->state != UNUSED && anchor->state != USED &&
                   anchor->group == g && anchor->task_cookie == g->anchor_cookie;
+    if (present) result = signal_permission_locked(caller, anchor, sig);
     release(&anchor->lock);
-    if (present) result = post_task_group_locked(g, sig, info, &kick);
+    if (!result) result = post_task_group_locked(g, sig, info, &kick);
   }
   release(&wait_lock);
   if (kick) proc_group_kick();
   return result;
-}
-
-static int
-kill_task_group_locked(struct task_group *g,int sig,int sender,int *kick)
-{
-  const struct linux_signal_info info = {.sender = sender};
-  return post_task_group_locked(g, sig, &info, kick);
 }
 
 int
@@ -2058,18 +2119,19 @@ proc_signal_queue_info(int tid, int sig, const struct linux_signal_info *info)
   if (tid <= 0)
     return -3;
   struct task_group *target = 0;
+  struct proc *caller = myproc();
+  int kick = 0, result = -3;
   acquire(&wait_lock);
   for (struct proc *p = proc; p < proc + NPROC; p++) {
     acquire(&p->lock);
-    if (p->pid == tid && p->state != UNUSED && p->state != USED)
+    if (p->pid == tid && p->state != UNUSED && p->state != USED) {
       target = p->group;
+      result = sig < 0 || sig > LINUX_NSIG ? -22 : signal_permission_locked(caller, p, sig);
+    }
     release(&p->lock);
     if (target) break;
   }
-  int kick = 0;
-  int result = -3;
-  if (target)
-    result = sig < 0 || sig > LINUX_NSIG ? -22 : post_task_group_locked(target, sig, info, &kick);
+  if (!result) result = post_task_group_locked(target, sig, info, &kick);
   release(&wait_lock);
   if (kick) proc_group_kick();
   return result;
@@ -2082,18 +2144,20 @@ linux_kill(int pid,int sig)
   if(sig>=32 && sig<LINUX_RT_SIGNAL_MIN)return -95;
   if(pid==-1)return -38;
 
-  struct task_group *caller=myproc()->group;
+  struct proc *caller = myproc();
+  const struct linux_signal_info info = {.sender = proc_tgid(caller), .uid = caller->uids.real};
   int result=-3,kick=0;
   acquire(&wait_lock);
-  long pgid=pid==0?caller->pgid:-(long)pid;
+  long pgid=pid==0?caller->group->pgid:-(long)pid;
   for(struct proc *p=proc;p<proc+NPROC;p++) {
     acquire(&p->lock);
     struct task_group *g=p->group;
-    int match=p->state!=UNUSED && p->state!=USED &&
-              (pid>0?g->tgid==pid:g->anchor==p && g->pgid==pgid);
+    int match=p->state!=UNUSED && p->state!=USED && g->anchor==p &&
+              (pid>0?g->tgid==pid:g->pgid==pgid);
+    int error = match ? signal_permission_locked(caller, p, sig) : -3;
     release(&p->lock);
     if(!match)continue;
-    int error=kill_task_group_locked(g,sig,caller->tgid,&kick);
+    if (!error) error = post_task_group_locked(g, sig, &info, &kick);
     // A process group send succeeds when at least one member accepts it.
     if(result)result=error;
     if(pid>0)break;
@@ -2106,15 +2170,20 @@ int
 linux_tkill(int tgid,int tid,int sig)
 {
   if(tgid<0 || tid<=0 || sig<0 || sig>LINUX_NSIG)return -22;
+  struct proc *caller = myproc();
   acquire(&wait_lock);
   struct proc *target=0;
+  int result = -3;
   for(struct proc *p=proc;p<proc+NPROC;p++) {
     acquire(&p->lock);
     if(p->state!=UNUSED && p->state!=USED && p->state!=ZOMBIE && !p->exiting &&
-       p->pid==tid && (!tgid || p->group->tgid==tgid))target=p;
+       p->pid==tid && (!tgid || p->group->tgid==tgid)) {
+      target=p;
+      result=signal_permission_locked(caller,p,sig);
+    }
     release(&p->lock);if(target)break;
   }
-  if(!target) {release(&wait_lock);return -3;}
+  if (result || !sig) {release(&wait_lock);return result;}
   struct task_group *g=target->group;
   if(sig==LINUX_SIGKILL) {
     if(g==initproc->group) {release(&wait_lock);return -1;}
@@ -2126,8 +2195,11 @@ linux_tkill(int tgid,int tid,int sig)
     proc_signal_discard_locked(g,1UL<<(LINUX_SIGCONT-1));
   }
   int resumed=sig==LINUX_SIGCONT?group_continue_locked(g):0;
+  const struct linux_signal_info info = {
+    .sender = proc_tgid(caller), .uid = caller->uids.real, .code = LINUX_SI_TKILL,
+  };
   acquire(&target->lock);
-  int result=sig?linux_signal_queue_locked(target,sig,proc_tgid(myproc()),-6,0):0;
+  result=linux_signal_thread_post_locked(target,sig,&info);
   release(&target->lock);
   if(resumed)linux_signal_notify_parent(target,LINUX_CLD_CONTINUED,LINUX_SIGCONT);
   release(&wait_lock);proc_group_kick();return result;
@@ -2531,6 +2603,7 @@ linux_process_info(int pid,struct linux_process_info *out)
     out->pid=out->tgid=g->tgid;out->ppid=parent_tgid_locked(p);
     out->pgid=g->pgid;out->sid=g->sid;
     out->gids=p->gids;
+    out->uids=p->uids;
     out->num_threads=g->zombie?1:g->live;
     out->state=g->zombie?'Z':g->live && g->stopped==g->live?'T':p->state==SLEEPING?'S':'R';
     safestrcpy(out->name,p->name,sizeof(out->name));
@@ -2540,6 +2613,7 @@ linux_process_info(int pid,struct linux_process_info *out)
     if (p != g->anchor) {
       acquire(&g->anchor->lock);
       out->gids = g->anchor->gids;
+      out->uids = g->anchor->uids;
       release(&g->anchor->lock);
     }
     struct linux_cpu_usage usage;
@@ -2601,6 +2675,7 @@ linux_task_info(int tgid, int tid, struct linux_process_info *out)
   out->pid=p->pid;out->tgid=g->tgid;out->ppid=parent_tgid_locked(p);
   out->pgid=g->pgid;out->sid=g->sid;out->num_threads=g->zombie?1:g->live;
   out->gids=p->gids;
+  out->uids=p->uids;
   out->state=p->state == ZOMBIE ? 'Z' : p->state == STOPPED ? 'T' :
              p->state == SLEEPING ? 'S' : 'R';
   safestrcpy(out->name,p->name,sizeof(out->name));

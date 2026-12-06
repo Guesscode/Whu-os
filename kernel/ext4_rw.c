@@ -5,12 +5,14 @@
 #include "spinlock.h"
 #include "sleeplock.h"
 #include "proc.h"
+#include "linux_dac.h"
 #include "defs.h"
 #include "fs.h"
 #include "file.h"
 #include "stat.h"
 #include "disk.h"
 #include "fcntl.h"
+#include "linux_dac.h"
 #include "linux_mount.h"
 #include "ext4_rw.h"
 #include "lwext4/backend/alloc.h"
@@ -81,7 +83,9 @@ init_created_inode(const struct ext4_inode_ref *parent, struct ext4_inode_ref *c
 {
   struct ext4_sblock *sb = &child->fs->sb;
   uint parent_mode = ext4_inode_get_mode(sb, parent->inode);
-  uint gid = (parent_mode & 02000) ? ext4_inode_get_gid(parent->inode) : myproc()->gids.filesystem;
+  struct linux_dac_cred owner = linux_fs_dac_cred(myproc());
+  uint gid = (parent_mode & 02000) ? ext4_inode_get_gid(parent->inode) : owner.gid;
+  ext4_inode_set_uid(child->inode, owner.uid);
   ext4_inode_set_gid(child->inode, gid);
   uint mode = ext4_inode_get_mode(sb, child->inode);
   if ((mode & 0170000) == 0040000) {
@@ -257,7 +261,9 @@ ext4_rw_set_times(struct file *metadata, const struct ext4_rw_stat *times, uint 
   return rc;
 }
 
-int ext4_rw_open_path(const char *path,int flags,uint permissions,struct file *f)
+int
+ext4_rw_open_access(const char *path, int flags, uint permissions, struct file *f,
+                     const struct linux_dac_cred *cred)
 {
   const int create = 0x40, truncate = 0x200;
   char internal[MAXPATH+5];struct whu_lwext4_stat s;
@@ -298,8 +304,11 @@ int ext4_rw_open_path(const char *path,int flags,uint permissions,struct file *f
   if(!missing && !directory && !fifo && (s.mode&0170000)!=0100000){rc=-95;goto done;}
   if (!directory && !fifo && owner->volume.blockdev.device.fs->read_only) {
     if (missing || (flags & (3 | truncate))) { rc = -30; goto done; }
-    // Linux can open an existing inode read-only with O_CREAT.
-    flags &= ~create;
+    flags &= ~create; // An existing inode can be opened read-only with O_CREAT.
+  }
+  if (!missing && cred) {
+    rc = linux_dac_permission(cred, s.uid, s.gid, s.mode, linux_dac_open_mask(flags));
+    if (rc) goto done;
   }
   struct ext4_rw_handle *h=(void *)kalloc();
   if(!h){rc=-12;goto done;}
@@ -322,6 +331,13 @@ int ext4_rw_open_path(const char *path,int flags,uint permissions,struct file *f
 done:
   unlock(0);return rc;
 }
+
+int
+ext4_rw_open_path(const char *path, int flags, uint permissions, struct file *f)
+{
+  return ext4_rw_open_access(path, flags, permissions, f, 0);
+}
+
 void ext4_rw_get(struct file *f)
 { lock(0);if(f->rw_handle)f->rw_handle->refs++;f->rw_mount->refs++;unlock(0); }
 int ext4_rw_put(struct file *f)
@@ -390,12 +406,13 @@ ext4_rw_change_user_xattr(struct file *f, const char *name, const void *value,
   return rc;
 }
 
-int ext4_rw_exec_pin(struct file *f)
+int
+ext4_rw_exec_pin(struct file *f, const struct linux_dac_cred *cred)
 {
   lock(0);struct ext4_rw_handle *h=f->rw_handle;
   struct whu_lwext4_stat st;
   int rc=!h || !h->file?-13:whu_lwext4_stat_open(h->file,&st);
-  if(!rc && ((st.mode&0170000)!=0100000 || !(st.mode&0111)))rc=-13;
+  if (!rc) rc = linux_dac_exec_permission(cred, st.uid, st.gid, st.mode);
   if(!rc && !h->exec_pin) {
     rc=whu_lwext4_object_exec_pin(whu_lwext4_open_object(h->file));
     if(!rc)h->exec_pin=1;
@@ -405,7 +422,7 @@ int ext4_rw_exec_pin(struct file *f)
 // Give this exec attempt its own pin and lifetime while retaining the
 // descriptor's inode identity. Neither its pathname nor its offset is reopened.
 int
-ext4_rw_exec_from_fd(struct file *source, struct file *f)
+ext4_rw_exec_from_fd(struct file *source, struct file *f, const struct linux_dac_cred *cred)
 {
   struct ext4_rw_mount *owner = source->rw_mount;
   struct ext4_rw_handle *held = source->rw_handle;
@@ -432,7 +449,7 @@ ext4_rw_exec_from_fd(struct file *source, struct file *f)
   f->readable = 1;
   owner->refs++;
   unlock(0);
-  return ext4_rw_exec_pin(f);
+  return ext4_rw_exec_pin(f, cred);
 }
 
 int ext4_rw_mapping_pin(struct file *f,uint64 offset,uint64 length,int writable,

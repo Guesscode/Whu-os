@@ -3,6 +3,7 @@
 
 #include "types.h"
 #include "linux_gids.h"
+#include "linux_uids.h"
 struct file;
 struct file_iovec;
 
@@ -13,6 +14,7 @@ struct file_iovec;
 struct linux_process_info {
   int pid, ppid, pgid, sid, tgid;
   struct linux_gids gids;
+  struct linux_uids uids;
   uint num_threads;
   char state, name[16];
   uint64 user_ticks, system_ticks, child_user_ticks, child_system_ticks;

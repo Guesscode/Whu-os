@@ -29,6 +29,7 @@ uint64 sys_linux_bind(void);
 uint64 sys_linux_listen(void);
 uint64 sys_linux_accept(void);
 uint64 sys_linux_accept4(void);
+int linux_unix_path_write_access(const char *);
 uint64 sys_linux_connect(void);
 uint64 sys_linux_getsockname(void);
 uint64 sys_linux_getpeername(void);

@@ -822,6 +822,55 @@ mlock_mapped(struct proc *p, uint64 start, uint64 end)
   return start >= end;
 }
 
+uint64
+sys_linux_mincore(void)
+{
+  uint64 start, len, vector;
+  argaddr(0, &start);
+  argaddr(1, &len);
+  argaddr(2, &vector);
+  if (start % PGSIZE) return -22;
+  if (start > SIGTRAMP || len > SIGTRAMP - start) return -12;
+  uint64 pages = PGROUNDUP(len) / PGSIZE;
+  if (vector > SIGTRAMP || pages > SIGTRAMP - vector) return -14;
+  if (!pages) return 0;
+
+  char *status = kalloc();
+  if (!status) return -11;
+  struct proc *p = myproc();
+  struct mm_context *mm = p->mm;
+  int result = 0;
+  while (pages) {
+    uint count = pages < PGSIZE ? pages : PGSIZE;
+    uint done = 0;
+    // Check actual leaves of this mm. A VMA or reserved stack page can
+    // cover a nonresident address without turning a gap into a mapping.
+    mm_pt_lock(mm);
+    for (; done < count; done++) {
+      uint64 va = start + (uint64)done * PGSIZE;
+      pte_t *slot = walk(mm->root, va, 0);
+      pte_t entry = slot ? *slot : 0;
+      int resident = (entry & PTE_V) && pte_is_leaf(entry) &&
+                     (pte_is_user(entry) || (entry & PTE_NONE));
+      if (!resident && !find_vma(p, va) &&
+          !(mm_has_stack_page(mm, va) && pte_is_stack_reservation(entry)))
+        break;
+      status[done] = resident;
+    }
+    mm_pt_unlock(mm);
+    if (!done) { result = -12; break; }
+    // Copy after sampling so a destination that aliases this range does
+    // not populate pages before their status has been collected.
+    linux_mmap_prepare_user(p, vector, done, 2);
+    if (copyout(mm->root, mm->sz, vector, status, done) < 0) { result = -14; break; }
+    pages -= done;
+    start += (uint64)done * PGSIZE;
+    vector += done;
+  }
+  kfree(status);
+  return result;
+}
+
 static int
 mlock_populate_page(struct proc *p, uint64 va)
 {
@@ -859,14 +908,22 @@ mlock_populate_page(struct proc *p, uint64 va)
 int
 linux_mlock(struct proc *p, uint64 address, uint64 len, enum linux_mlock_mode mode)
 {
+  uint64 limit = ~0UL;
+  if (mode != LINUX_MUNLOCK && !(p->caps.effective & LINUX_CAP_IPC_LOCK)) {
+    proc_signal_lock();
+    limit = p->group->limits.memlock.current;
+    proc_signal_unlock();
+    if (!limit) return -1;
+  }
   if (len > ~0UL - address || address + len > ~0UL - (PGSIZE - 1))
     return -22;
   uint64 start = PGROUNDDOWN(address), end = PGROUNDUP(address + len);
-  if (start == end) return 0;
-  if (end > SIGTRAMP) return -12;
+  if (start != end && end > SIGTRAMP) return -12;
   struct mm_context *mm = p->mm;
   int own = vm_begin(p), result = 0;
-  if (!mlock_mapped(p, start, end))
+  if (limit != ~0UL && !linux_mlock_fits(mm, start, end, limit))
+    result = -12;
+  else if (!mlock_mapped(p, start, end))
     result = -12;
   else if (mode == LINUX_MUNLOCK) {
     linux_mlock_remove(mm, start, end);
