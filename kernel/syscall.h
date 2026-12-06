@@ -137,6 +137,8 @@
 #define LINUX_SYS_setpgid     154
 #define LINUX_SYS_getpgid     155
 #define LINUX_SYS_getsid      156
+#define LINUX_SYS_getgroups   158
+#define LINUX_SYS_setgroups   159
 #define LINUX_SYS_uname       160
 #if defined(__riscv)
 #define LINUX_SYS_getrlimit   163

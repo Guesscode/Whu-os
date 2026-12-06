@@ -948,6 +948,7 @@ found:
   }
   __atomic_add_fetch(&occupied_slots,1,__ATOMIC_RELEASE);
   *error = -12; // All remaining failures allocate task-owned resources.
+  p->supplementary_groups = 0;
   p->group = group_alloc_single(proc_tid(p));
   if (!p->group) {
     freeproc(p);
@@ -1097,6 +1098,8 @@ freeproc(struct proc *p)
   if (p->vfork_child)
     panic("freeproc with vfork wait");
   task_release_context(p);
+  linux_groups_put(p->supplementary_groups);
+  p->supplementary_groups = 0;
   if (p->group) {
     if (p->group->anchor == p && p->group->zombie)
       __atomic_store_n(&p->group->pidfd_events,
@@ -1273,6 +1276,7 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
   }
   np->syscall_abi=p->syscall_abi;
   np->gids=p->gids;
+  np->supplementary_groups=linux_groups_get(p->supplementary_groups);
   if(!(flags&LINUX_CLONE_VM) && np->syscall_abi==ABI_LINUX &&
      mappages(np->mm->root,SIGTRAMP,PGSIZE,linux_signal_page(),PTE_R|PTE_X|PTE_U))goto vm_fail;
   mm_user_resume(p->mm);mm_vm_unlock(p->mm);

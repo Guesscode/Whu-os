@@ -7,4 +7,8 @@ struct linux_gids {
   uint real, effective, saved, filesystem;
 };
 
+struct linux_groups;
+struct linux_groups *linux_groups_get(struct linux_groups *);
+void linux_groups_put(struct linux_groups *);
+
 #endif

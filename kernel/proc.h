@@ -161,6 +161,7 @@ struct proc {
   uint64 kstack;               // Virtual address of kernel stack
   uint64 set_child_tid, clear_child_tid; // Linux clone TID addresses; clear/wake pending
   uint64 robust_head; // Per-task LP64 user list; p.lock protects registration/query.
+  struct linux_groups *supplementary_groups; // Immutable list, private reference.
   struct files_context *files;
   struct fs_context *fs;
   struct file *exe_file;      // Pinned executed object; independent of its pathname.

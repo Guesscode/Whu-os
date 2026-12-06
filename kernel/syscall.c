@@ -196,6 +196,8 @@ extern uint64 sys_linux_getresgid(void);
 extern uint64 sys_linux_setfsgid(void);
 extern uint64 sys_linux_getgid(void);
 extern uint64 sys_linux_getegid(void);
+extern uint64 sys_linux_getgroups(void);
+extern uint64 sys_linux_setgroups(void);
 extern uint64 sys_linux_getcpu(void);
 extern uint64 sys_linux_pread64(void);
 extern uint64 sys_linux_pwrite64(void);
@@ -445,6 +447,8 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_setfsgid] = sys_linux_setfsgid,
   [LINUX_SYS_getgid] = sys_linux_getgid,
   [LINUX_SYS_getegid] = sys_linux_getegid,
+  [LINUX_SYS_getgroups] = sys_linux_getgroups,
+  [LINUX_SYS_setgroups] = sys_linux_setgroups,
   [LINUX_SYS_msgget] = sys_linux_msgget,
   [LINUX_SYS_msgctl] = sys_linux_msgctl,
   [LINUX_SYS_msgrcv] = sys_linux_msgrcv,
