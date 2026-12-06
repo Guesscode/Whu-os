@@ -1101,6 +1101,7 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
     struct ext4_rw_stat s;int rc=ext4_rw_stat(f,&s);if(rc)return rc;
     st->dev=ext4_rw_file_dev(f);st->ino=s.ino;st->mode=s.mode;st->nlink=s.nlink;st->uid=s.uid;st->gid=s.gid;
     st->size=s.size;st->blocks=s.blocks;st->blksize=ext4_rw_file_block_size(f);
+    st->rdev=s.rdev;
     st->atime=s.atime;st->mtime=s.mtime;st->ctime=s.ctime;
     st->atime_ns=s.atime_ns;st->mtime_ns=s.mtime_ns;st->ctime_ns=s.ctime_ns;
     if(time_valid)*time_valid=INODE_TIME_ATIME|INODE_TIME_MTIME|INODE_TIME_CTIME;
@@ -2212,17 +2213,16 @@ static int
 linux_mknodat_impl(void)
 {
   char input[MAXPATH], path[MAXPATH];
-  int dirfd, mode;
+  int dirfd, mode, dev;
   argint(0, &dirfd);
   argint(2, &mode);
+  argint(3, &dev);
   int type = mode & 0170000;
   switch (type) {
-  case 0: case 0100000: case 0010000:
+  case 0: case 0100000: case 0010000: case 0020000: case 0060000: case 0140000:
     break;
   case 0040000:
     return -1;
-  case 0020000: case 0060000: case 0140000:
-    return -95;
   default:
     return -22;
   }
@@ -2236,11 +2236,21 @@ linux_mknodat_impl(void)
   if (!strncmp(path, "/proc", 5) && (!path[5] || path[5] == '/')) return -30;
   rc = linux_check_new_entry(path, &cred);
   if (rc) return rc;
+  // Linux reserves CAP_MKNOD for block and character devices except whiteout.
+  if ((type == 0060000 || (type == 0020000 && dev)) && !(cred.caps & LINUX_CAP_MKNOD)) {
+    if (cred.caps & LINUX_CAP_DAC_OVERRIDE) {
+      struct linux_stat existing;
+      rc = linux_mutation_stat(path, &existing, 0);
+      if (rc != -2) return rc ? rc : -17;
+    }
+    return -1;
+  }
 
   int fifo = type == 0010000;
   mode = linux_creation_mode(mode);
-  rc = ext4_rw_create_node(path, mode, fifo);
+  rc = ext4_rw_create_node(path, mode | type, dev);
   if (rc != 1) return rc;
+  if (type == 0020000 || type == 0060000 || type == 0140000) return -95;
 
   struct linux_mount *mount;
   struct fat16_node node;

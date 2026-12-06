@@ -391,6 +391,9 @@ whu_lwext4_stat_open(struct whu_lwext4_open *open_file,
     stat->size = size;
     stat->mode = ext4_inode_get_mode(&open_file->volume->blockdev.device.fs->sb,
                                      &inode);
+    uint32_t type = stat->mode & EXT4_INODE_MODE_TYPE_MASK;
+    if (type == EXT4_INODE_MODE_CHARDEV || type == EXT4_INODE_MODE_BLOCKDEV)
+      stat->rdev = ext4_inode_get_dev(&inode);
     stat->uid = ext4_inode_get_uid(&inode);
     stat->gid = ext4_inode_get_gid(&inode);
     stat->nlink = ext4_inode_get_links_cnt(&inode);

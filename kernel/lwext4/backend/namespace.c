@@ -186,7 +186,7 @@ whu_lwext4_unlink(struct whu_lwext4_volume *volume, const char *path)
 
 static int
 create_node(struct whu_lwext4_volume *volume, const char *path, uint32_t mode,
-            bool fifo)
+            int type, uint32_t dev)
 {
   ext4_file file;
   struct ext4_inode raw_inode;
@@ -206,14 +206,16 @@ create_node(struct whu_lwext4_volume *volume, const char *path, uint32_t mode,
     leave(volume);
     return whu_lwext4_to_linux_errno(error);
   }
-  if (fifo) {
+  if (type == EXT4_DE_FIFO) {
     error = ext4_fmkfifo(path);
-  } else {
+  } else if (type == EXT4_DE_REG_FILE) {
     error = ext4_fopen2(&file, path, O_CREAT | O_EXCL | O_RDWR);
     if (error == EOK) {
       error = ext4_fclose(&file);
       if (error != EOK) (void)ext4_fremove(path);
     }
+  } else {
+    error = ext4_mknod(path, type, dev);
   }
   if (error == EOK) {
     error = ext4_mode_set(path, mode);
@@ -227,14 +229,28 @@ int
 whu_lwext4_create_file(struct whu_lwext4_volume *volume, const char *path,
                        uint32_t mode)
 {
-  return create_node(volume, path, mode, false);
+  return create_node(volume, path, mode, EXT4_DE_REG_FILE, 0);
 }
 
 int
 whu_lwext4_create_fifo(struct whu_lwext4_volume *volume, const char *path,
                        uint32_t mode)
 {
-  return create_node(volume, path, mode, true);
+  return create_node(volume, path, mode, EXT4_DE_FIFO, 0);
+}
+
+int
+whu_lwext4_create_special(struct whu_lwext4_volume *volume, const char *path,
+                          uint32_t mode, uint32_t dev)
+{
+  int type;
+  switch (mode & EXT4_INODE_MODE_TYPE_MASK) {
+  case EXT4_INODE_MODE_CHARDEV: type = EXT4_DE_CHRDEV; break;
+  case EXT4_INODE_MODE_BLOCKDEV: type = EXT4_DE_BLKDEV; break;
+  case EXT4_INODE_MODE_SOCKET: type = EXT4_DE_SOCK; break;
+  default: return -22;
+  }
+  return create_node(volume, path, mode & 07777, type, dev);
 }
 
 int
@@ -1041,6 +1057,9 @@ stat_inode(struct ext4_sblock *superblock, struct ext4_inode *inode,
           &stat->atime, &stat->atime_nsec);
   }
   stat->mode = ext4_inode_get_mode(superblock, inode);
+  uint32_t type = stat->mode & EXT4_INODE_MODE_TYPE_MASK;
+  if (type == EXT4_INODE_MODE_CHARDEV || type == EXT4_INODE_MODE_BLOCKDEV)
+    stat->rdev = ext4_inode_get_dev(inode);
   stat->uid = ext4_inode_get_uid(inode);
   stat->gid = ext4_inode_get_gid(inode);
   stat->valid |= WHU_LWEXT4_STAT_MODE | WHU_LWEXT4_STAT_UID |

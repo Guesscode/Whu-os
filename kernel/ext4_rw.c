@@ -178,7 +178,7 @@ int ext4_rw_protected(const char *p)
 static void convert(struct ext4_rw_stat *out,const struct whu_lwext4_stat *s)
 {
   *out=(struct ext4_rw_stat){s->inode,s->size,s->blocks,s->atime,s->mtime,s->ctime,
-    s->mode,s->nlink,s->uid,s->gid,s->atime_nsec,s->mtime_nsec,s->ctime_nsec};
+    s->mode,s->nlink,s->uid,s->gid,s->atime_nsec,s->mtime_nsec,s->ctime_nsec,s->rdev};
 }
 // B lookup addresses a named directory entry; the mounted root has no final
 // component. Its actual inode metadata comes from the directory stat API.
@@ -863,16 +863,22 @@ int ext4_rw_mkdir(const char *path,uint mode)
   return rc;
 }
 int
-ext4_rw_create_node(const char *path, uint mode, int fifo)
+ext4_rw_create_node(const char *path, uint mode, uint dev)
 {
   char internal[MAXPATH+5];
   lock(0);
   struct ext4_rw_mount *owner = find_mount_locked(path);
 
   int rc = path_locked(owner,path, internal);
-  if (!rc)
-    rc = fifo ? whu_lwext4_create_fifo(&owner->volume, internal, mode)
-              : whu_lwext4_create_file(&owner->volume, internal, mode);
+  if (!rc) {
+    uint type = mode & 0170000;
+    if (type == 0010000)
+      rc = whu_lwext4_create_fifo(&owner->volume, internal, mode & 07777);
+    else if (!type || type == 0100000)
+      rc = whu_lwext4_create_file(&owner->volume, internal, mode & 07777);
+    else
+      rc = whu_lwext4_create_special(&owner->volume, internal, mode, dev);
+  }
   unlock(0);
   return rc;
 }

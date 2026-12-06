@@ -9,7 +9,7 @@ struct ext4_rw_mount;
 struct ext4_rw_stat {
   uint64 ino,size,blocks;
   long atime,mtime,ctime;
-  uint mode,nlink,uid,gid,atime_ns,mtime_ns,ctime_ns;
+  uint mode,nlink,uid,gid,atime_ns,mtime_ns,ctime_ns,rdev;
 };
 struct ext4_rw_space { uint64 blocks,free,files,ffree;uint block_size; };
 struct ext4_rw_dirent { uint64 ino,next;uint type;char name[256]; };
@@ -23,7 +23,7 @@ int ext4_rw_lookup(const char *,int *,char *);
 int ext4_rw_open_path(const char *,int,uint,struct file *);
 int ext4_rw_open_access(const char *, int, uint, struct file *, const struct linux_dac_cred *);
 int ext4_rw_mkdir(const char *,uint);
-int ext4_rw_create_node(const char *,uint,int);
+int ext4_rw_create_node(const char *,uint,uint);
 int ext4_rw_unlink(const char *,int);
 int ext4_rw_link(const char *,const char *);
 int ext4_rw_rename(const char *,const char *,uint);

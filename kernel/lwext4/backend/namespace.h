@@ -47,6 +47,7 @@ struct whu_lwext4_stat {
   int64_t atime, mtime, ctime;
   uint32_t atime_nsec, mtime_nsec, ctime_nsec;
   uint32_t valid;
+  uint32_t rdev; /* Linux on-disk device number, zero for other inode types. */
 };
 
 struct whu_lwext4_statfs {
@@ -63,6 +64,8 @@ int whu_lwext4_create_file(struct whu_lwext4_volume *volume, const char *path,
                            uint32_t mode);
 int whu_lwext4_create_fifo(struct whu_lwext4_volume *volume, const char *path,
                            uint32_t mode);
+int whu_lwext4_create_special(struct whu_lwext4_volume *volume, const char *path,
+                              uint32_t mode, uint32_t dev);
 int whu_lwext4_lookup(struct whu_lwext4_volume *volume, const char *path,
                       uint32_t *inode, uint32_t *mode);
 int whu_lwext4_mkdir(struct whu_lwext4_volume *volume, const char *path);
