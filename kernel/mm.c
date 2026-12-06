@@ -125,6 +125,7 @@ void mm_put(struct mm_context *mm)
     if(linux_vma_at(&mm->vma,i)->end || linux_vma_at(&mm->vma,i)->file ||
        linux_vma_at(&mm->vma,i)->shm || linux_vma_at(&mm->vma,i)->rw_mapping)panic("free mapped mm");
   if(mm->root)uvmfree_final(mm->root,mm->sz);
+  linux_mlock_clear(mm);
   linux_vma_table_free(&mm->vma);
   kfree(mm);
 }

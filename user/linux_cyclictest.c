@@ -247,8 +247,11 @@ cleanup(int *recovered)
   int failed = 0;
   if (mounted) {
     long after[15];
+    // Sync releases deferred writeback references and can reap hidden
+    // orphans. Read the free counts again after that cleanup.
     if (leased && (volume_state(after, 1, recovered) ||
         call(LINUX_SYS_sync, 0, 0, 0, 0, 0) < 0 ||
+        volume_state(after, 0, recovered) ||
         after[3] != volume[3] || after[6] != volume[6])) failed = 1;
     if (call(LINUX_SYS_umount2, (word)SHM, 0, 0, 0, 0) < 0) return -1;
   }

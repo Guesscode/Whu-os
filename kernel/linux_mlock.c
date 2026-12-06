@@ -1,0 +1,131 @@
+#include "types.h"
+#include "arch.h"
+#include "spinlock.h"
+#include "mm.h"
+#include "defs.h"
+
+#define LOCK_BITS_PER_WORD 64
+#define LOCK_WORDS ((PGSIZE - 3 * sizeof(uint64)) / sizeof(uint64))
+#define LOCK_PAGES (LOCK_WORDS * LOCK_BITS_PER_WORD)
+
+// Sorted by virtual page number. One bitmap page covers a contiguous
+// window; removing mappings can split locked ranges without allocating.
+struct linux_mlock_chunk {
+  struct linux_mlock_chunk *next;
+  uint64 first;
+  uint64 count;
+  uint64 pages[LOCK_WORDS];
+};
+_Static_assert(sizeof(struct linux_mlock_chunk) == PGSIZE, "mlock bitmap page");
+
+static uint64
+first_locked_index(const struct linux_mlock_chunk *chunk, uint64 first)
+{
+  return first > chunk->first ? first - chunk->first : 0;
+}
+
+static uint64
+end_locked_index(const struct linux_mlock_chunk *chunk, uint64 end)
+{
+  uint64 offset = end - chunk->first;
+  return offset < LOCK_PAGES ? offset : LOCK_PAGES;
+}
+
+static void
+discard_empty_chunks(struct mm_context *mm)
+{
+  struct linux_mlock_chunk **slot = &mm->mlock;
+  while (*slot) {
+    struct linux_mlock_chunk *chunk = *slot;
+    if (chunk->count)
+      slot = &chunk->next;
+    else {
+      *slot = chunk->next;
+      kfree(chunk);
+    }
+  }
+}
+
+int
+linux_mlock_add(struct mm_context *mm, uint64 start, uint64 end)
+{
+  if (!mm_vm_holding(mm)) panic("mlock bitmap without VM transaction");
+  uint64 first = start / PGSIZE, limit = end / PGSIZE;
+  if (first == limit) return 0;
+  uint64 base = first - first % LOCK_PAGES;
+  struct linux_mlock_chunk **slot = &mm->mlock;
+  for (; base < limit; base += LOCK_PAGES) {
+    while (*slot && (*slot)->first < base)
+      slot = &(*slot)->next;
+    if (*slot && (*slot)->first == base) continue;
+    struct linux_mlock_chunk *chunk = (void *)kalloc();
+    if (!chunk) {
+      discard_empty_chunks(mm);
+      return -11;
+    }
+    memset(chunk, 0, sizeof(*chunk));
+    chunk->first = base;
+    chunk->next = *slot;
+    *slot = chunk;
+  }
+  for (struct linux_mlock_chunk *chunk = mm->mlock;
+       chunk && chunk->first < limit; chunk = chunk->next) {
+    uint64 hi = end_locked_index(chunk, limit);
+    for (uint64 n = first_locked_index(chunk, first); n < hi; n++) {
+      uint64 *word = &chunk->pages[n / LOCK_BITS_PER_WORD];
+      uint64 bit = 1UL << (n % LOCK_BITS_PER_WORD);
+      if (!(*word & bit)) {
+        *word |= bit;
+        chunk->count++;
+      }
+    }
+  }
+  return 0;
+}
+
+int
+linux_mlock_overlap(struct mm_context *mm, uint64 start, uint64 end)
+{
+  if (!mm->mlock || start == end) return 0;
+  if (!mm_vm_holding(mm)) panic("mlock bitmap without VM transaction");
+  uint64 first = start / PGSIZE, limit = end / PGSIZE;
+  for (struct linux_mlock_chunk *chunk = mm->mlock;
+       chunk && chunk->first < limit; chunk = chunk->next) {
+    uint64 hi = end_locked_index(chunk, limit);
+    for (uint64 n = first_locked_index(chunk, first); n < hi; n++)
+      if (chunk->pages[n / LOCK_BITS_PER_WORD] & (1UL << (n % LOCK_BITS_PER_WORD)))
+        return 1;
+  }
+  return 0;
+}
+
+void
+linux_mlock_remove(struct mm_context *mm, uint64 start, uint64 end)
+{
+  if (!mm->mlock || start == end) return;
+  if (!mm_vm_holding(mm)) panic("mlock bitmap without VM transaction");
+  uint64 first = start / PGSIZE, limit = end / PGSIZE;
+  for (struct linux_mlock_chunk *chunk = mm->mlock;
+       chunk && chunk->first < limit; chunk = chunk->next) {
+    uint64 hi = end_locked_index(chunk, limit);
+    for (uint64 n = first_locked_index(chunk, first); n < hi; n++) {
+      uint64 *word = &chunk->pages[n / LOCK_BITS_PER_WORD];
+      uint64 bit = 1UL << (n % LOCK_BITS_PER_WORD);
+      if (*word & bit) {
+        *word &= ~bit;
+        chunk->count--;
+      }
+    }
+  }
+  discard_empty_chunks(mm);
+}
+
+void
+linux_mlock_clear(struct mm_context *mm)
+{
+  while (mm->mlock) {
+    struct linux_mlock_chunk *chunk = mm->mlock;
+    mm->mlock = chunk->next;
+    kfree(chunk);
+  }
+}

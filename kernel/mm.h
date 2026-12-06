@@ -3,6 +3,7 @@
 #include "linux_mmap.h"
 struct proc;
 struct trapframe;
+struct linux_mlock_chunk;
 // ASID=0; root, accounting, brk and VMA ownership move together with the mm.
 struct mm_context {
   int ref;
@@ -24,6 +25,7 @@ struct mm_context {
   uint64 linux_stack_min; // First Linux stack page above the guard, or zero.
   uint used_p3_shared; // Sticky for this mm. Ordinary user I/O skips file preparation.
   int sysv_vmas; // The published table owns SysV attachment accounting.
+  struct linux_mlock_chunk *mlock; // VM transaction owns locked virtual pages.
   struct linux_vma_table vma;
 };
 _Static_assert(sizeof(struct mm_context) <= PGSIZE, "mm context fits one page");

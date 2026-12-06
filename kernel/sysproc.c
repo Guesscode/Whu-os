@@ -70,7 +70,10 @@ sys_linux_brk(void)
      requested-p->mm->linux_brk_min>LINUX_BRK_LIMIT)goto done;
   if(requested>old) {
     if(!uvmalloc(p->mm->root,old,requested,PTE_W))goto done;
-  } else if(requested<old)uvmdealloc(p->mm->root,old,requested);
+  } else if(requested<old) {
+    uvmdealloc(p->mm->root,old,requested);
+    linux_mlock_remove(p->mm, PGROUNDUP(requested), PGROUNDUP(old));
+  }
   mm_pt_lock(p->mm);p->mm->linux_brk=requested;
   if(p->mm->sz<requested)p->mm->sz=requested;
   mm_pt_unlock(p->mm);result=requested;
@@ -86,6 +89,24 @@ sys_linux_msync(void)
   argaddr(1, &length);
   argaddr(2, &flags);
   return linux_msync(myproc(), address, length, flags);
+}
+
+uint64
+sys_linux_mlock(void)
+{
+  uint64 address, length;
+  argaddr(0, &address);
+  argaddr(1, &length);
+  return linux_mlock(myproc(), address, length, 1);
+}
+
+uint64
+sys_linux_munlock(void)
+{
+  uint64 address, length;
+  argaddr(0, &address);
+  argaddr(1, &length);
+  return linux_mlock(myproc(), address, length, 0);
 }
 
 uint64
