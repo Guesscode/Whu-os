@@ -138,11 +138,7 @@ int mm_live_put(struct mm_context *mm)
   if(previous<=0)panic("mm live underflow");
   return previous==1;
 }
-// Scheduler reservations retain their reference/cookie validation, but no
-// longer serialize execution of a shared address space.
-void aspace_wait_turn(struct mm_context *mm) { (void)mm; }
-void aspace_cancel_turn(struct mm_context *mm) { (void)mm; }
-void aspace_enter_reserved(struct mm_context *mm,struct proc *p)
+void aspace_enter(struct mm_context *mm,struct proc *p)
 {
   (void)p;
   uint64 bit=1UL<<cpuid();
@@ -150,8 +146,6 @@ void aspace_enter_reserved(struct mm_context *mm,struct proc *p)
     panic("duplicate mm CPU entry");
   arch_tlb_flush_local_all();
 }
-void aspace_enter(struct mm_context *mm,struct proc *p)
-{ aspace_enter_reserved(mm,p); }
 void aspace_leave(struct mm_context *mm)
 {
   uint64 bit=1UL<<cpuid();

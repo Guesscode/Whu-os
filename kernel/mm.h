@@ -74,9 +74,6 @@ static inline int mm_has_stack_page(struct mm_context *mm, uint64 va)
 // reservation with PROT_NONE from an absent leaf and from the valid guard.
 static inline int pte_is_stack_reservation(pte_t pte)
 { return (pte & (PTE_V | PTE_NONE)) == PTE_NONE; }
-void aspace_wait_turn(struct mm_context *);
-void aspace_cancel_turn(struct mm_context *);
-void aspace_enter_reserved(struct mm_context *,struct proc *);
 void aspace_enter(struct mm_context *,struct proc *);
 void aspace_leave(struct mm_context *);
 void tlb_flush_mm_range(struct mm_context *,uint64,uint64);

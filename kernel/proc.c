@@ -2643,31 +2643,14 @@ scheduler(void)
       }
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
-        struct mm_context *mm = p->mm;
-        uint64 cookie = proc_task_cookie(p);
-        // Reaping or exec can replace this task/mm while the lock is dropped.
-        // A ticket reservation owns a reference until validation/cancellation.
-        mm_get(mm);
-        // Do not hold p->lock while waiting for a shared-mm turn. An active
-        // task may need this lock to inspect or reap the queued task.
-        release(&p->lock);
-        aspace_wait_turn(mm);
-        acquire(&p->lock);
-        if (p->state != RUNNABLE || p->mm != mm || proc_task_cookie(p) != cookie) {
-          aspace_cancel_turn(mm);
-          release(&p->lock);
-          mm_put(mm);
-          continue;
-        }
-        // The still-locked task owns its own reference. Do not retain this
-        // temporary pin across swtch: a successful exec may change p->mm.
-        mm_put(mm);
+        // The task lock protects its state and mm through dispatch. Other CPUs
+        // can run tasks sharing the same mm using separate active-mask bits.
         // Switch to chosen process.  It is the process's job
         // to release its lock and then reacquire it
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
-        aspace_enter_reserved(mm,p);
+        aspace_enter(p->mm,p);
         uint64 started = 0;
         uint weight = 0;
         if (weighted) {
