@@ -675,6 +675,7 @@ user_pc(struct proc *p, uint64 pc)
   return valid;
 }
 
+#if !defined(__riscv)
 static int
 user_sp(struct proc *p, uint64 sp)
 {
@@ -686,6 +687,7 @@ user_sp(struct proc *p, uint64 sp)
   mm_pt_unlock(p->mm);
   return valid;
 }
+#endif
 
 static void __attribute__((noreturn))
 signal_die(struct proc *p, int sig)
@@ -727,7 +729,9 @@ valid_machine(struct proc *p, struct signal_frame *frame)
 {
   struct signal_mcontext *m = &frame->context.machine;
 #if defined(__riscv)
-  if (!user_pc(p, m->regs[0]) || !user_sp(p, m->regs[2]))
+  // Linux restores the interrupted SP as a general-purpose register.
+  // Signal-frame placement is aligned even when the saved SP is not.
+  if (!user_pc(p, m->regs[0]))
     return 0;
   // 当前只提供 D 状态；扩展 reserved 和 END header 不接受未知记录。
   if ((m->fp.fcsr & ~0xffU) || m->fp.unused[64] ||
