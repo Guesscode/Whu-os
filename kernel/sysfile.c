@@ -1195,14 +1195,15 @@ sys_linux_newfstatat(void)
 {
   int dirfd, flags;
   uint64 address;
-  char input[MAXPATH];
+  struct linux_path_input input;
   argint(0, &dirfd); argaddr(2, &address); argint(3, &flags);
   // AT_NO_AUTOMOUNT is accepted: this namespace has no automount triggers.
   if (flags & ~(LINUX_AT_SYMLINK_NOFOLLOW | LINUX_AT_EMPTY_PATH | 0x800)) return -22;
-  int rc = linux_argpath(1, input);
+  int rc = linux_copy_path(1, &input, flags & LINUX_AT_EMPTY_PATH);
   if (rc) return rc;
   struct file metadata;
-  rc = linux_metadata_at_user(dirfd, input, flags, &metadata);
+  rc = linux_metadata_at_user(dirfd, input.name, flags, &metadata);
+  linux_free_path(&input);
   if (rc) return rc;
   struct linux_stat st;
   rc = linux_file_stat(&metadata, &st, 0);
@@ -1246,13 +1247,14 @@ linux_statx_mount_root(const struct file *file, const struct linux_stat *stat)
 
 uint64 sys_linux_statx(void)
 {
-  int dirfd,flags,mask;uint64 address;char input[MAXPATH];
+  int dirfd,flags,mask;uint64 address;struct linux_path_input input;
   argint(0,&dirfd);argint(2,&flags);argint(3,&mask);argaddr(4,&address);
   if(flags&~(0x100|0x800|0x1000|0x6000) || (flags&0x6000)==0x6000 || (uint)mask&0x80000000U)return -22;
-  int path_error = linux_argpath(1, input);
+  int path_error = linux_copy_path(1, &input, flags & LINUX_AT_EMPTY_PATH);
   if (path_error) return path_error;
   struct file metadata;
-  int rc=linux_metadata_at_user(dirfd,input,flags,&metadata);
+  int rc=linux_metadata_at_user(dirfd,input.name,flags,&metadata);
+  linux_free_path(&input);
   if(rc)return rc;
   struct linux_stat st;uint valid;
   rc=linux_file_stat(&metadata,&st,&valid);
