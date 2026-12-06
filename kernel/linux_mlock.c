@@ -68,6 +68,7 @@ linux_mlock_add(struct mm_context *mm, uint64 start, uint64 end)
     chunk->next = *slot;
     *slot = chunk;
   }
+  uint64 added = 0;
   for (struct linux_mlock_chunk *chunk = mm->mlock;
        chunk && chunk->first < limit; chunk = chunk->next) {
     uint64 hi = end_locked_index(chunk, limit);
@@ -77,9 +78,12 @@ linux_mlock_add(struct mm_context *mm, uint64 start, uint64 end)
       if (!(*word & bit)) {
         *word |= bit;
         chunk->count++;
+        added++;
       }
     }
   }
+  if (added)
+    __atomic_add_fetch(&mm->locked_pages, added, __ATOMIC_RELAXED);
   return 0;
 }
 
@@ -105,6 +109,7 @@ linux_mlock_remove(struct mm_context *mm, uint64 start, uint64 end)
   if (!mm->mlock || start == end) return;
   if (!mm_vm_holding(mm)) panic("mlock bitmap without VM transaction");
   uint64 first = start / PGSIZE, limit = end / PGSIZE;
+  uint64 removed = 0;
   for (struct linux_mlock_chunk *chunk = mm->mlock;
        chunk && chunk->first < limit; chunk = chunk->next) {
     uint64 hi = end_locked_index(chunk, limit);
@@ -114,18 +119,23 @@ linux_mlock_remove(struct mm_context *mm, uint64 start, uint64 end)
       if (*word & bit) {
         *word &= ~bit;
         chunk->count--;
+        removed++;
       }
     }
   }
   discard_empty_chunks(mm);
+  if (removed)
+    __atomic_sub_fetch(&mm->locked_pages, removed, __ATOMIC_RELAXED);
 }
 
 void
 linux_mlock_clear(struct mm_context *mm)
 {
+  if (!mm->mlock) return;
   while (mm->mlock) {
     struct linux_mlock_chunk *chunk = mm->mlock;
     mm->mlock = chunk->next;
     kfree(chunk);
   }
+  __atomic_store_n(&mm->locked_pages, 0, __ATOMIC_RELAXED);
 }

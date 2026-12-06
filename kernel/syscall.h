@@ -186,6 +186,7 @@
 
 #define LINUX_SYS_renameat2 276
 #define LINUX_SYS_execveat 281
+#define LINUX_SYS_mlock2 284
 #define LINUX_SYS_preadv2 286
 #define LINUX_SYS_pwritev2 287
 #define LINUX_SYS_statx 291

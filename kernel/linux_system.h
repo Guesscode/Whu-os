@@ -16,7 +16,7 @@ struct linux_process_info {
   uint num_threads;
   char state, name[16];
   uint64 user_ticks, system_ticks, child_user_ticks, child_system_ticks;
-  uint64 start_clock, vm_bytes, resident_pages;
+  uint64 start_clock, vm_bytes, resident_pages, locked_pages;
 };
 int linux_process_info(int, struct linux_process_info *);
 int linux_process_next(int);

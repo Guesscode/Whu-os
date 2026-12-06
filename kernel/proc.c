@@ -2402,6 +2402,7 @@ process_memory(struct linux_process_info *out, struct mm_context *mm)
   mm_pt_lock(mm);
   out->vm_bytes=mm->published_vm_bytes;
   out->resident_pages=mm->published_resident_pages;
+  out->locked_pages=__atomic_load_n(&mm->locked_pages,__ATOMIC_RELAXED);
   mm_pt_unlock(mm);
   mm_put(mm);
 }

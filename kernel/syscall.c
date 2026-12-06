@@ -181,6 +181,7 @@ extern uint64 sys_linux_munmap(void);
 extern uint64 sys_linux_mprotect(void);
 extern uint64 sys_linux_madvise(void);
 extern uint64 sys_linux_mlock(void);
+extern uint64 sys_linux_mlock2(void);
 extern uint64 sys_linux_munlock(void);
 extern uint64 sys_linux_msync(void);
 extern uint64 sys_linux_clone(void);
@@ -470,6 +471,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_munmap] = sys_linux_munmap,
   [LINUX_SYS_mprotect] = sys_linux_mprotect,
   [LINUX_SYS_mlock] = sys_linux_mlock,
+  [LINUX_SYS_mlock2] = sys_linux_mlock2,
   [LINUX_SYS_munlock] = sys_linux_munlock,
   [LINUX_SYS_madvise] = sys_linux_madvise,
   [LINUX_SYS_msync] = sys_linux_msync,

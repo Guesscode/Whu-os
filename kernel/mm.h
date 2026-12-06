@@ -26,6 +26,7 @@ struct mm_context {
   uint used_p3_shared; // Sticky for this mm. Ordinary user I/O skips file preparation.
   int sysv_vmas; // The published table owns SysV attachment accounting.
   struct linux_mlock_chunk *mlock; // VM transaction owns locked virtual pages.
+  uint64 locked_pages; // Process snapshots read the VM transaction's count atomically.
   struct linux_vma_table vma;
 };
 _Static_assert(sizeof(struct mm_context) <= PGSIZE, "mm context fits one page");

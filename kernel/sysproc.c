@@ -97,7 +97,20 @@ sys_linux_mlock(void)
   uint64 address, length;
   argaddr(0, &address);
   argaddr(1, &length);
-  return linux_mlock(myproc(), address, length, 1);
+  return linux_mlock(myproc(), address, length, LINUX_MLOCK_IMMEDIATE);
+}
+
+uint64
+sys_linux_mlock2(void)
+{
+  uint64 address, length;
+  int flags;
+  argaddr(0, &address);
+  argaddr(1, &length);
+  argint(2, &flags);
+  if (flags & ~LINUX_MLOCK_ONFAULT) return -22;
+  return linux_mlock(myproc(), address, length,
+                     flags ? LINUX_MLOCK_ONFAULT : LINUX_MLOCK_IMMEDIATE);
 }
 
 uint64
@@ -106,7 +119,7 @@ sys_linux_munlock(void)
   uint64 address, length;
   argaddr(0, &address);
   argaddr(1, &length);
-  return linux_mlock(myproc(), address, length, 0);
+  return linux_mlock(myproc(), address, length, LINUX_MUNLOCK);
 }
 
 uint64

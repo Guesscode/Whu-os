@@ -582,6 +582,7 @@ proc_status_text(char *data, const struct linux_process_info *p)
   }
   text_char(&b, '\n');
   proc_status_number(&b, "Threads:\t", p->num_threads);
+  meminfo_line(&b, "VmLck", p->locked_pages);
   return b.error ? b.error : (int)b.used;
 }
 

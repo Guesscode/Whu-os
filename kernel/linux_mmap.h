@@ -49,7 +49,12 @@ int linux_munmap(struct proc *, uint64, uint64);
 int linux_mprotect(struct proc *, uint64, uint64, uint64);
 int linux_madvise(struct proc *, uint64, uint64, int);
 int linux_msync(struct proc *, uint64, uint64, uint64);
-int linux_mlock(struct proc *, uint64, uint64, int);
+enum linux_mlock_mode {
+  LINUX_MLOCK_IMMEDIATE,
+  LINUX_MLOCK_ONFAULT = 1, // The Linux mlock2 flag.
+  LINUX_MUNLOCK,
+};
+int linux_mlock(struct proc *, uint64, uint64, enum linux_mlock_mode);
 int linux_mlock_add(struct mm_context *, uint64, uint64);
 int linux_mlock_overlap(struct mm_context *, uint64, uint64);
 void linux_mlock_remove(struct mm_context *, uint64, uint64);

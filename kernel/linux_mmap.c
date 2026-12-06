@@ -857,7 +857,7 @@ mlock_populate_page(struct proc *p, uint64 va)
 }
 
 int
-linux_mlock(struct proc *p, uint64 address, uint64 len, int locking)
+linux_mlock(struct proc *p, uint64 address, uint64 len, enum linux_mlock_mode mode)
 {
   if (len > ~0UL - address || address + len > ~0UL - (PGSIZE - 1))
     return -22;
@@ -868,12 +868,16 @@ linux_mlock(struct proc *p, uint64 address, uint64 len, int locking)
   int own = vm_begin(p), result = 0;
   if (!mlock_mapped(p, start, end))
     result = -12;
-  else if (locking) {
-    for (uint64 va = start; va < end && !result; va += PGSIZE)
-      result = mlock_populate_page(p, va);
-    if (!result) result = linux_mlock_add(mm, start, end);
-  } else {
+  else if (mode == LINUX_MUNLOCK) {
     linux_mlock_remove(mm, start, end);
+  } else {
+    // ONFAULT records the virtual pages without changing their residency.
+    // The ordinary fault paths retain installed pages in this no-swap mm.
+    if (mode == LINUX_MLOCK_IMMEDIATE) {
+      for (uint64 va = start; va < end && !result; va += PGSIZE)
+        result = mlock_populate_page(p, va);
+    }
+    if (!result) result = linux_mlock_add(mm, start, end);
   }
   vm_end(p, own);
   return result;
