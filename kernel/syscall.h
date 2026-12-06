@@ -95,6 +95,8 @@
 #define LINUX_SYS_timerfd_settime 86
 #define LINUX_SYS_timerfd_gettime 87
 #define LINUX_SYS_utimensat   88
+#define LINUX_SYS_capget      90
+#define LINUX_SYS_capset      91
 #define LINUX_SYS_exit        93
 #define LINUX_SYS_exit_group  94
 #define LINUX_SYS_waitid      95

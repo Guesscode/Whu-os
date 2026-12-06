@@ -11,23 +11,28 @@
 #define LINUX_CAP_KILL            (1UL << 5)
 #define LINUX_CAP_SETGID          (1UL << 6)
 #define LINUX_CAP_SETUID          (1UL << 7)
+#define LINUX_CAP_SETPCAP         (1UL << 8)
 #define LINUX_CAP_NET_BIND_SERVICE (1UL << 10)
+#define LINUX_CAP_NET_RAW         (1UL << 13)
 #define LINUX_CAP_IPC_LOCK        (1UL << 14)
 #define LINUX_CAP_IPC_OWNER       (1UL << 15)
 #define LINUX_CAP_SYS_PTRACE      (1UL << 19)
 #define LINUX_CAP_SYS_ADMIN       (1UL << 21)
 #define LINUX_CAP_SYS_NICE        (1UL << 23)
 #define LINUX_CAP_SYS_RESOURCE    (1UL << 24)
+#define LINUX_CAP_LAST            40
+#define LINUX_CAP_VALID_MASK      ((1UL << (LINUX_CAP_LAST + 1)) - 1)
 
 #define LINUX_CAP_FILE_MASK (LINUX_CAP_CHOWN | LINUX_CAP_DAC_OVERRIDE | \
   LINUX_CAP_DAC_READ_SEARCH | LINUX_CAP_FOWNER | LINUX_CAP_FSETID)
 #define LINUX_CAP_INITIAL (LINUX_CAP_FILE_MASK | LINUX_CAP_KILL | LINUX_CAP_SETGID | \
-  LINUX_CAP_SETUID | LINUX_CAP_NET_BIND_SERVICE | LINUX_CAP_IPC_LOCK | LINUX_CAP_IPC_OWNER | \
+  LINUX_CAP_SETUID | LINUX_CAP_SETPCAP | LINUX_CAP_NET_BIND_SERVICE | LINUX_CAP_NET_RAW | \
+  LINUX_CAP_IPC_LOCK | LINUX_CAP_IPC_OWNER | \
   LINUX_CAP_SYS_PTRACE | \
   LINUX_CAP_SYS_ADMIN | LINUX_CAP_SYS_NICE | LINUX_CAP_SYS_RESOURCE)
 
 struct linux_caps {
-  uint64 effective, permitted;
+  uint64 effective, permitted, inheritable, bounding;
 };
 
 // Normal Linux UID fixups in the initial user namespace. This guest has no

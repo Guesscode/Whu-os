@@ -92,8 +92,9 @@ void
 linux_uids_exec(struct linux_uids *ids, struct linux_caps *caps)
 {
   ids->saved = ids->filesystem = ids->effective;
-  // Ordinary images grant no file capabilities. Root retains only its
-  // already-permitted capabilities in the supported credential model.
+  // Ordinary images grant no file capabilities. Filter the supported root
+  // exec transition through its bounding and inheritable masks.
   if (ids->real && ids->effective) caps->permitted = 0;
+  else caps->permitted &= caps->bounding | caps->inheritable;
   caps->effective = ids->effective ? 0 : caps->permitted;
 }

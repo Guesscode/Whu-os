@@ -195,6 +195,8 @@ extern uint64 sys_linux_getrusage(void);
 extern uint64 sys_linux_set_tid_address(void);
 extern uint64 sys_linux_futex(void);
 extern uint64 sys_linux_prctl(void);
+extern uint64 sys_linux_capget(void);
+extern uint64 sys_linux_capset(void);
 extern uint64 sys_linux_getuid(void);
 extern uint64 sys_linux_geteuid(void);
 extern uint64 sys_linux_getresuid(void);
@@ -395,6 +397,8 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_exit_group] = sys_linux_exit_group,
   [LINUX_SYS_set_tid_address] = sys_linux_set_tid_address,
   [LINUX_SYS_prctl] = sys_linux_prctl,
+  [LINUX_SYS_capget] = sys_linux_capget,
+  [LINUX_SYS_capset] = sys_linux_capset,
   [LINUX_SYS_futex] = sys_linux_futex,
   [LINUX_SYS_set_robust_list] = sys_linux_set_robust_list,
   [LINUX_SYS_get_robust_list] = sys_linux_get_robust_list,

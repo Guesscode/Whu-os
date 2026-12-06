@@ -1070,8 +1070,8 @@ found:
   p->syscall_abi = ABI_XV6;
   p->gids = (struct linux_gids){0};
   p->uids = (struct linux_uids){0};
-  // User tasks still use their initial root credential.
-  p->caps = (struct linux_caps){LINUX_CAP_INITIAL, LINUX_CAP_INITIAL};
+  p->caps = (struct linux_caps){.effective=LINUX_CAP_INITIAL, .permitted=LINUX_CAP_INITIAL,
+                                .bounding=LINUX_CAP_INITIAL};
   p->set_child_tid = p->clear_child_tid = 0;
   p->robust_head = 0;
   if (linux_signal_proc_init(p) < 0) {
@@ -1548,8 +1548,131 @@ reparent(struct proc *p)
 enum {
   PR_GET_DUMPABLE = 3, PR_SET_DUMPABLE,
   PR_SET_NAME = 15, PR_GET_NAME,
+  PR_CAPBSET_READ = 23, PR_CAPBSET_DROP,
   PR_SET_CHILD_SUBREAPER = 36, PR_GET_CHILD_SUBREAPER,
 };
+
+enum {
+  CAP_VERSION_1 = 0x19980330,
+  CAP_VERSION_2 = 0x20071026,
+  CAP_VERSION_3 = 0x20080522,
+};
+
+struct cap_word {
+  uint effective, permitted, inheritable;
+};
+_Static_assert(sizeof(struct cap_word) == 12, "Linux capability ABI");
+
+static int
+copy_cap_user(struct proc *p, uint64 address, void *value, uint size, int write)
+{
+  if (!address || address > MAXVA - size)
+    return -14;
+  linux_mmap_prepare_user(p, address, size, write ? 2 : 1);
+  int result = write ? copyout(p->mm->root, p->mm->sz, address, value, size)
+                     : copyin(p->mm->root, p->mm->sz, value, address, size);
+  return result < 0 ? -14 : 0;
+}
+
+// Return the number of 32-bit data words per set, or the Linux ABI error.
+static int
+cap_words(struct proc *p, uint64 header)
+{
+  uint version;
+  if (copy_cap_user(p, header, &version, sizeof(version), 0)) return -14;
+  switch (version) {
+  case CAP_VERSION_1: return 1;
+  case CAP_VERSION_2:
+  case CAP_VERSION_3: return 2;
+  }
+  version = CAP_VERSION_3;
+  return copy_cap_user(p, header, &version, sizeof(version), 1) ? -14 : -22;
+}
+
+uint64
+sys_linux_capget(void)
+{
+  uint64 header, data;
+  argaddr(0, &header);
+  argaddr(1, &data);
+  struct proc *p = myproc();
+  int words = cap_words(p, header);
+  if (!data) return words == -14 ? -14 : 0;
+  if (words < 0) return words;
+  int tid;
+  if (copy_cap_user(p, header + sizeof(uint), &tid, sizeof(tid), 0)) return -14;
+  if (tid < 0) return -22;
+
+  struct linux_caps caps;
+  if (tid == 0 || tid == proc_tid(p)) {
+    caps = p->caps;
+  } else {
+    struct proc *target;
+    for (target = proc; target < proc + NPROC; target++) {
+      acquire(&target->lock);
+      if (target->state != UNUSED && target->state != USED && proc_tid(target) == tid) {
+        caps = target->caps;
+        release(&target->lock);
+        break;
+      }
+      release(&target->lock);
+    }
+    if (target == proc + NPROC) return -3;
+  }
+  struct cap_word result[2] = {
+    {caps.effective, caps.permitted, caps.inheritable},
+    {caps.effective >> 32, caps.permitted >> 32, caps.inheritable >> 32},
+  };
+  return copy_cap_user(p, data, result, words * sizeof(result[0]), 1);
+}
+
+static uint64
+cap_mask(uint low, uint high)
+{
+  return (low | ((uint64)high << 32)) & LINUX_CAP_VALID_MASK;
+}
+
+// Publish a validated change atomically with other task credential readers.
+static int
+cap_set_current(struct proc *p, struct linux_caps request)
+{
+  acquire(&p->lock);
+  struct linux_caps old = p->caps;
+  uint64 inheritable = request.inheritable & ~old.inheritable;
+  if (((inheritable & ~old.permitted) && !(old.effective & LINUX_CAP_SETPCAP)) ||
+      (inheritable & ~old.bounding) || (request.permitted & ~old.permitted) ||
+      (request.effective & ~request.permitted)) {
+    release(&p->lock);
+    return -1;
+  }
+  request.bounding = old.bounding;
+  p->caps = request;
+  release(&p->lock);
+  return 0;
+}
+
+uint64
+sys_linux_capset(void)
+{
+  uint64 header, data;
+  argaddr(0, &header);
+  argaddr(1, &data);
+  struct proc *p = myproc();
+  int words = cap_words(p, header);
+  if (words < 0) return words;
+  int tid;
+  if (copy_cap_user(p, header + sizeof(uint), &tid, sizeof(tid), 0)) return -14;
+  if (tid != 0 && tid != proc_tid(p)) return -1;
+
+  struct cap_word input[2] = {0};
+  if (copy_cap_user(p, data, input, words * sizeof(input[0]), 0)) return -14;
+  struct linux_caps request = {
+    .effective = cap_mask(input[0].effective, input[1].effective),
+    .permitted = cap_mask(input[0].permitted, input[1].permitted),
+    .inheritable = cap_mask(input[0].inheritable, input[1].inheritable),
+  };
+  return cap_set_current(p, request);
+}
 
 static int
 read_task_name(struct proc *p, uint64 address, char *name, uint capacity)
@@ -1581,6 +1704,18 @@ sys_linux_prctl(void)
   argint(0, &option);
   argaddr(1, &argument);
   struct proc *p = myproc();
+  if (option == PR_CAPBSET_READ) {
+    if (argument > LINUX_CAP_LAST) return -22;
+    return !!(p->caps.bounding & (1UL << argument));
+  }
+  if (option == PR_CAPBSET_DROP) {
+    if (!(p->caps.effective & LINUX_CAP_SETPCAP)) return -1;
+    if (argument > LINUX_CAP_LAST) return -22;
+    acquire(&p->lock);
+    p->caps.bounding &= ~(1UL << argument);
+    release(&p->lock);
+    return 0;
+  }
   if (option == PR_GET_DUMPABLE) return mm_dumpable(p->mm);
   if (option == PR_SET_DUMPABLE) {
     if (argument > 1) return -22;
