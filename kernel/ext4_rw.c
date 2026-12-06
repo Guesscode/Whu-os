@@ -76,6 +76,154 @@ static struct ext4_rw_mount mounts[] = {
 static struct sleeplock mount_gate;
 static uint lock_depth;
 
+#define EXT4_RW_READ_SLOTS 1024U
+struct ext4_rw_read_page {
+  struct whu_lwext4_object_key key;
+  uint64 index;
+  uint valid_sectors;
+  char data[PGSIZE];
+};
+
+// The ext4 mount gate protects the p3 cache and its mutation hooks.
+static struct ext4_rw_read_page read_cache[EXT4_RW_READ_SLOTS];
+
+static struct ext4_rw_read_page *
+read_cache_slot(uint32_t inode, uint64 index)
+{
+  return &read_cache[((uint)index + inode * 0x9e3779b1U) % EXT4_RW_READ_SLOTS];
+}
+
+static int
+read_cache_matches(const struct ext4_rw_read_page *slot,
+                   const struct whu_lwext4_object_key *key, uint64 index)
+{
+  return slot->valid_sectors && slot->key.inode == key->inode &&
+         slot->key.mount_generation == key->mount_generation && slot->index == index;
+}
+
+static void
+read_cache_invalidate_inode(const struct ext4_rw_mount *owner, uint32_t inode)
+{
+  if (owner->minor != DISK_EXT4) return;
+  for (uint i = 0; i < EXT4_RW_READ_SLOTS; i++) {
+    struct ext4_rw_read_page *slot = &read_cache[i];
+    if (!inode || (slot->key.mount_generation == owner->volume.generation &&
+                   slot->key.inode == inode))
+      slot->valid_sectors = 0;
+  }
+}
+
+static void
+read_cache_invalidate_object(const struct ext4_rw_mount *owner, struct whu_lwext4_open *open)
+{
+  if (owner->minor == DISK_EXT4 && open)
+    read_cache_invalidate_inode(owner, whu_lwext4_object_inode(whu_lwext4_open_object(open)));
+}
+
+static void
+read_cache_invalidate_write(const struct ext4_rw_mount *owner, struct whu_lwext4_object *object,
+                            uint64 offset, uint n, int append)
+{
+  struct whu_lwext4_object_key key;
+  if (owner->minor != DISK_EXT4 || !n || whu_lwext4_object_key(object, &key)) return;
+  uint64 pages = 1 + ((uint64)(offset % PGSIZE) + n - 1) / PGSIZE;
+  if (append || pages > EXT4_RW_READ_SLOTS || offset > ~0UL - n) {
+    read_cache_invalidate_inode(owner, key.inode);
+    return;
+  }
+  uint64 first = offset / PGSIZE;
+  for (uint64 i = 0; i < pages; i++) {
+    struct ext4_rw_read_page *slot = read_cache_slot(key.inode, first + i);
+    if (!read_cache_matches(slot, &key, first + i)) continue;
+    uint begin = i == 0 ? (offset % PGSIZE) / DISK_SECTOR_SIZE : 0;
+    uint end = i == pages - 1 ? ((offset % PGSIZE + n - 1U) % PGSIZE) / DISK_SECTOR_SIZE + 1
+                             : PGSIZE / DISK_SECTOR_SIZE;
+    slot->valid_sectors &= ~((1U << end) - (1U << begin));
+  }
+}
+
+static int
+read_cache_allowed(const struct ext4_rw_mount *owner, const struct whu_lwext4_object *object)
+{
+  if (owner->minor != DISK_EXT4 || !owner->active || owner->volume.block_size != PGSIZE ||
+      owner->volume.blockdev.write_error_sticky)
+    return 0;
+  for (const struct ext4_rw_mapping *m = owner->mappings; m; m = m->next)
+    if (m->object == object && m->shared_writable)
+      return 0;
+  return 1;
+}
+
+static void
+read_cache_fill(struct ext4_rw_read_page *slot, const struct whu_lwext4_object_key *key,
+                uint64 index, uint inside, const char *data, uint n)
+{
+  uint first = (inside + DISK_SECTOR_SIZE - 1) / DISK_SECTOR_SIZE;
+  uint end = (inside + n) / DISK_SECTOR_SIZE;
+  if (first >= end) return;
+  if (!read_cache_matches(slot, key, index)) {
+    slot->key = *key;
+    slot->index = index;
+    slot->valid_sectors = 0;
+  }
+  uint start = first * DISK_SECTOR_SIZE;
+  memmove(slot->data + start, data + (start - inside), (end - first) * DISK_SECTOR_SIZE);
+  slot->valid_sectors |= (1U << end) - (1U << first);
+}
+
+static void
+read_cache_after_write(const struct ext4_rw_mount *owner, struct whu_lwext4_object *object,
+                       uint64 pos, const char *buffer, uint count, int append, long result)
+{
+  if (owner->minor != DISK_EXT4) return;
+  if (owner->volume.blockdev.write_error_sticky) {
+    read_cache_invalidate_inode(owner, 0);
+    return;
+  }
+
+  struct whu_lwext4_object_key key;
+  if (append || count < DISK_SECTOR_SIZE || count > PGSIZE || result != count ||
+      !buffer || pos > ~0UL - count || !read_cache_allowed(owner, object) ||
+      whu_lwext4_object_key(object, &key))
+    return;
+  uint64 index = pos / PGSIZE;
+  uint inside = pos % PGSIZE;
+  uint head = count < PGSIZE - inside ? count : PGSIZE - inside;
+  read_cache_fill(read_cache_slot(key.inode, index), &key, index, inside, buffer, head);
+  if (head != count)
+    read_cache_fill(read_cache_slot(key.inode, index + 1), &key, index + 1, 0,
+                    buffer + head, count - head);
+}
+
+static long
+read_cache_read(struct file *f, struct whu_lwext4_open *open, uint64 pos, void *buffer, uint n)
+{
+  const struct ext4_rw_mount *owner = f->rw_mount;
+  struct whu_lwext4_object *object = whu_lwext4_open_object(open);
+  struct whu_lwext4_object_key key;
+  uint inside = pos % PGSIZE;
+  if (!f->readable || (f->rw_stat.mode & 0170000) != 0100000 ||
+      !buffer || !n || n > PGSIZE - inside || pos > ~0UL - n ||
+      !read_cache_allowed(owner, object) || whu_lwext4_object_key(object, &key))
+    return whu_lwext4_read_at(open, pos, buffer, n);
+
+  uint64 index = pos / PGSIZE;
+  struct ext4_rw_read_page *slot = read_cache_slot(key.inode, index);
+  uint first = inside / DISK_SECTOR_SIZE;
+  uint end = (inside + n + DISK_SECTOR_SIZE - 1) / DISK_SECTOR_SIZE;
+  uint mask = (1U << end) - (1U << first);
+  int matches = read_cache_matches(slot, &key, index);
+  if (matches && (slot->valid_sectors & mask) == mask) {
+    memmove(buffer, slot->data + inside, n);
+    return n;
+  }
+
+  long result = whu_lwext4_read_at(open, pos, buffer, n);
+  if (result > 0 && (uint64)result <= n && !owner->volume.blockdev.write_error_sticky)
+    read_cache_fill(slot, &key, index, inside, buffer, result);
+  return result;
+}
+
 // lwext4 reenters the same global gate from operations on either mount.
 static void lock(void *unused)
 { (void)unused;if(holdingsleep(&mount_gate)){lock_depth++;return;}acquiresleep(&mount_gate);lock_depth=1; }
@@ -424,7 +572,11 @@ ext4_rw_open_access(const char *path, int flags, uint permissions, struct file *
   // B refreshes size via an internal read even for WriteAt/truncate/append.
   // Keep that capability on the private handle; the public OFD still rejects
   // reads on O_WRONLY before reaching the backend.
-  else rc=whu_lwext4_open(&owner->volume,internal,((flags&3)==1?(flags&~3)|2:flags)&0x6c3,&h->file);
+  else {
+    if (missing) read_cache_invalidate_inode(owner, 0);
+    else if (flags & truncate) read_cache_invalidate_inode(owner, s.inode);
+    rc=whu_lwext4_open(&owner->volume,internal,((flags&3)==1?(flags&~3)|2:flags)&0x6c3,&h->file);
+  }
   if(rc){kfree(h);goto done;}
   if(missing) {
     rc=whu_lwext4_chmod(&owner->volume,internal,permissions);
@@ -464,6 +616,12 @@ int ext4_rw_put(struct file *f)
   if(h && !--h->refs){
     if (f->type == FD_EXT4_RW && (f->readable || f->writable))
       inotify_file(f, f->writable ? LINUX_IN_CLOSE_WRITE : LINUX_IN_CLOSE_NOWRITE);
+    if (owner->minor == DISK_EXT4 && h->file) {
+      struct whu_lwext4_object *object = whu_lwext4_open_object(h->file);
+      char name;
+      if (whu_lwext4_object_get_orphan(object, &name, sizeof(name)) != -2)
+        read_cache_invalidate_inode(owner, whu_lwext4_object_inode(object));
+    }
     if(h->exec_pin)rc=whu_lwext4_object_exec_unpin(whu_lwext4_open_object(h->file));
     int e=h->file?whu_lwext4_open_put(h->file):whu_lwext4_dir_close(h->dir);
     if(!rc)rc=e;
@@ -583,6 +741,7 @@ int ext4_rw_mapping_pin(struct file *f,uint64 offset,uint64 length,int writable,
   if(!rc){
     *m=(struct ext4_rw_mapping){.owner=owner,.object=whu_lwext4_open_object(h->file),.offset=offset,
       .length=length,.size=st.size,.next=owner->mappings,.refs=1,.shared_writable=writable};
+    if (writable) read_cache_invalidate_object(owner, h->file);
     owner->mappings=m;*out=m;
   }
   unlock(0);if(rc)kfree(m);return rc;
@@ -807,6 +966,7 @@ sync_shared(struct ext4_rw_mount *owner,struct whu_lwext4_object *object,uint64 
 {
   int rc=write_shared(owner,object,start,end,orphans,1);
   if(!rc)rc=whu_lwext4_volume_sync(&owner->volume);
+  if (rc) read_cache_invalidate_inode(owner, 0);
   for(uint i=0;i<EXT4_RW_SHARED_PAGES;i++) {
     struct ext4_rw_shared_page *page=&owner->shared[i];
     struct ext4_rw_mapping *writer=0;
@@ -859,7 +1019,7 @@ long ext4_rw_read_at(struct file *f,uint64 pos,void *buffer,uint n)
   if(!f->rw_handle||!f->rw_handle->file)return -21;
   struct whu_lwext4_open *open=f->rw_handle->file;
   lock(0);
-  long rc=whu_lwext4_read_at(open,pos,buffer,n);
+  long rc = read_cache_read(f, open, pos, buffer, n);
   if (rc > 0) {
     shared_bytes(owner, whu_lwext4_open_object(open), pos, 0, buffer, (uint)rc);
     inotify_file(f, LINUX_IN_ACCESS);
@@ -912,11 +1072,14 @@ ext4_rw_write_at(struct file *f, uint64 pos, const void *buffer, uint n, int app
     unlock(0);
     return allowed < 0 ? allowed : -16;
   }
+  struct whu_lwext4_object *object = whu_lwext4_open_object(open);
+  read_cache_invalidate_write(owner, object, pos, allowed, append);
   if (owner->minor == DISK_EXT4 && !append && !frozen_size)
     owner->volume.disk_bridge.buffered_write = disk_buffered_write;
   long rc = append ? whu_lwext4_append(open, buffer, allowed, start) :
                      whu_lwext4_write_at(open, pos, buffer, allowed);
   owner->volume.disk_bridge.buffered_write = 0;
+  read_cache_after_write(owner, object, pos, buffer, allowed, append, rc);
   if (rc > 0) {
     shared_bytes(owner, whu_lwext4_open_object(open), append ? *start : pos, buffer, 0, (uint)rc);
     inotify_file(f, LINUX_IN_MODIFY);
@@ -963,6 +1126,7 @@ ext4_rw_truncate_locked(struct ext4_rw_mount *owner, struct whu_lwext4_open *ope
   if (rc) return rc;
   uint64 frozen;
   if (size_frozen(owner, open, &frozen) && size != frozen) return -16;
+  read_cache_invalidate_object(owner, open);
   return whu_lwext4_truncate(open, size);
 }
 
@@ -1020,6 +1184,7 @@ ext4_rw_fallocate(struct file *f, uint64 offset, uint64 length, int keep_size, u
       else if (!keep_size && size_frozen(owner, open, &frozen) && offset + length > frozen)
         rc = -16;
       else {
+        read_cache_invalidate_object(owner, open);
         rc = whu_lwext4_fallocate(open, offset, length, keep_size);
         if (rc < 0 && whu_lwext4_blockdev_check_write_error(&owner->volume.blockdev)) rc = -5;
       }
@@ -1050,6 +1215,7 @@ ext4_rw_sync_range(struct file *f, uint64 start, uint64 end, int write,
   // The buffered block queue has volume identity only. Waiting drains it
   // and reports deferred I/O errors without submitting dirty mmap pages.
   int rc = (wait_before || !write || !object) ? whu_lwext4_volume_sync(&owner->volume) : 0;
+  if (rc) read_cache_invalidate_inode(owner, 0);
   if (!rc && write && object)
     rc = sync_shared(owner,object, start, end, 0);
   unlock(0);
@@ -1094,6 +1260,7 @@ int ext4_rw_mkdir(const char *path,uint mode)
   if (!rc) {
     rc = whu_lwext4_stat_path(&owner->volume, internal, &stat);
     if (rc == -2) {
+      read_cache_invalidate_inode(owner, 0);
       owner->mkdir_mode = 0040000 | mode;
       rc = whu_lwext4_mkdir(&owner->volume, internal);
       owner->mkdir_mode = 0;
@@ -1117,6 +1284,7 @@ ext4_rw_create_node(const char *path, uint mode, uint dev)
 
   int rc = path_locked(owner,path, internal);
   if (!rc) {
+    read_cache_invalidate_inode(owner, 0);
     uint type = mode & 0170000;
     if (type == 0010000)
       rc = whu_lwext4_create_fifo(&owner->volume, internal, mode & 07777);
@@ -1141,6 +1309,7 @@ int ext4_rw_unlink(const char *path,int directory)
   uint32_t inode,mode;
   if(!rc)rc=lookup_locked(owner,internal,&inode,&mode);
   if(!rc && directory && (mode&0170000)!=0040000)rc=-20;
+  if (!rc) read_cache_invalidate_inode(owner, inode);
   if(!rc)rc=directory?whu_lwext4_rmdir(&owner->volume,internal):whu_lwext4_unlink(&owner->volume,internal);
   if (!rc) {
     if (directory) linux_cwd_ext4_removed(owner, inode, owner->path);
@@ -1187,6 +1356,7 @@ int ext4_rw_rename(const char *old,const char *new,uint flags)
     if(!rc)rc=linux_cwd_rebase(old,new,0);
     if(!rc)rc=filerebasepaths(old,new,0);
     struct whu_lwext4_rename_result result={0};
+    if (!rc) read_cache_invalidate_inode(owner, 0);
     if(!rc)rc=whu_lwext4_rename2(&owner->volume,a,b,flags,&result);
     if(result.removed_dir)linux_cwd_ext4_removed(owner,result.removed_dir,owner->path);
     if (result.moved) {
@@ -1215,6 +1385,7 @@ int ext4_rw_symlink(const char *target, const char *path)
 
   int rc = path_locked(owner,path, internal);
   if (!rc && path[strlen(path)-1] == '/') rc = -2;
+  if (!rc) read_cache_invalidate_inode(owner, 0);
   if (!rc) rc = whu_lwext4_symlink(&owner->volume, target, internal);
   if (!rc) {
     struct inotify_name entry = inotify_parent(owner, path);
@@ -1315,6 +1486,7 @@ int ext4_rw_mount(const char *source,const char *path,int ext2,uint64 flags)
     if (rc) { disk_release(minor); goto unpin; }
   }
 
+  read_cache_invalidate_inode(owner, 0);
   owner->leased = 1;
   owner->ext2 = ext2;
   owner->nodev = !!(flags & LINUX_MS_NODEV);
@@ -1353,6 +1525,7 @@ ext4_rw_remount_readonly(const char *path)
     rc = 0;
     if (__atomic_load_n(&owner->shared_pages, __ATOMIC_ACQUIRE))
       rc = sync_shared(owner, 0, 0, ~0UL, 1);
+    read_cache_invalidate_inode(owner, 0);
     if (!rc) rc = whu_lwext4_volume_remount_readonly(&owner->volume);
   }
   unlock(0);
@@ -1368,6 +1541,7 @@ int ext4_rw_umount(const char *path)
     rc = owner->refs || linux_cwd_under(path) ? -16 : 0;
     if (!rc && owner->active && __atomic_load_n(&owner->shared_pages, __ATOMIC_ACQUIRE))
       rc = sync_shared(owner,0,0,~0UL,1);
+    if (!rc) read_cache_invalidate_inode(owner, 0);
     if (!rc) rc = whu_lwext4_volume_unmount(&owner->volume);
     owner->active = owner->volume.state == WHU_LWEXT4_VOLUME_MOUNTED;
     if (!rc) {
