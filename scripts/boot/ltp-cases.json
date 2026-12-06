@@ -500,9 +500,13 @@
     "tgkill01", "setgroups01", "setgroups02", "pipe13",
     "rename01", "rename03", "utimensat01", "rename04", "rename05", "rename06", "rename07", "rename08", "rename10", "rename13", "fremovexattr01", "fremovexattr02", "fsetxattr01", "getxattr03", "setxattr01", "ioctl05", "fsync01", "statfs01", "mount01", "umount01", "umount02", "utime01", "utime04", "fgetxattr01", "statx12", "readahead01", "mlock01", "mlock04", "munlock01", "munlock02"
 ,
-    "fstatfs01", "mlock203"
+    "fstatfs01", "mlock203",
+    "fstatfs01_64", "statfs01_64", "mkdir09", "sbrk02", "setrlimit03",
+    "link08", "mkdir03", "mkdirat02", "rmdir02",
+    "ioprio_get01", "ioprio_set01", "ioprio_set02", "ioprio_set03"
   ],
   "test_volume": [
+    "fstatfs01_64", "link08", "mkdir03", "mkdir09", "mkdirat02", "rmdir02", "statfs01_64",
     "fstatfs01", "fgetxattr01", "fremovexattr01", "fremovexattr02", "fsetxattr01", "fsync01", "getxattr03", "ioctl05", "mount01", "rename01", "rename03", "rename04", "rename05", "rename06", "rename07", "rename08", "rename10", "rename13", "setxattr01", "statfs01", "statx12", "umount01", "umount02", "utime01", "utime04", "utimensat01"
   ],
   "deferred": [
