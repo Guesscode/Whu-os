@@ -25,6 +25,8 @@
 #include "linux_socket.h"
 #include "lwext4/backend/alloc.h"
 
+static int linux_fcntl_setflags(struct file *, uint64);
+
 static int
 fdavailable_locked(struct files_context *files, int first)
 {
@@ -592,7 +594,7 @@ sys_linux_fcntl(void)
     else { p->files->cloexec[fd] = arg & 1; result = 0; }
     release(&p->files->lock);
   } else if (cmd == 3) result = filegetflags(f);
-  else if (cmd == 4) result = filesetflags(f, arg);
+  else if (cmd == 4) result = linux_fcntl_setflags(f, arg);
   else if ((cmd >= LINUX_F_GETLK && cmd <= LINUX_F_SETLKW) ||
            (cmd >= LINUX_F_OFD_GETLK && cmd <= LINUX_F_OFD_SETLKW))
     result = record_fcntl(p, fd, f, cmd, arg);
@@ -1162,6 +1164,23 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
   } else return -9;
   return 0;
 }
+
+static int
+linux_fcntl_setflags(struct file *f, uint64 flags)
+{
+  int may_set_noatime = 0;
+  if (flags & LINUX_O_NOATIME) {
+    struct linux_dac_cred cred = linux_fs_dac_cred(myproc());
+    if (cred.caps & LINUX_CAP_FOWNER) {
+      may_set_noatime = 1;
+    } else {
+      struct linux_stat st;
+      if (!linux_file_stat(f, &st, 0)) may_set_noatime = linux_dac_owner(&cred, st.uid);
+    }
+  }
+  return filesetflags(f, flags, may_set_noatime);
+}
+
 uint64 sys_linux_fstat(void)
 {
   int fd;uint64 addr;argint(0,&fd);argaddr(1,&addr);
@@ -2287,8 +2306,7 @@ linux_fat_open_path(char *path, int flags, const struct linux_dac_cred *cred)
   linux_mount_lock(mount);
   if(mode && !linux_mount_volume(mount)->io.write)rc=-30;
   if (!rc && !created) {
-    rc = linux_dac_permission(cred, 0, linux_mount_gid(mount), linux_fat_mode(&node),
-                               linux_dac_open_mask(flags));
+    rc = linux_dac_open(cred, 0, linux_mount_gid(mount), linux_fat_mode(&node), flags);
   }
   if(!rc && (flags&0x200))rc=fat16_truncate(linux_mount_volume(mount),&node,0);
   linux_mount_unlock(mount);
@@ -2296,7 +2314,7 @@ linux_fat_open_path(char *path, int flags, const struct linux_dac_cred *cred)
   struct file *f=filealloc();if(!f){linux_mount_put(mount);return -23;}
   f->mount=mount;f->fat_node=node;f->type=FD_FAT;
   f->readable=mode!=1;f->writable=mode!=0;
-  f->status_flags=mode|(flags&(LINUX_O_APPEND|LINUX_O_NONBLOCK|LINUX_O_LARGEFILE|0x10000));
+  f->status_flags=mode|(flags&(LINUX_O_APPEND|LINUX_O_NONBLOCK|LINUX_O_LARGEFILE|LINUX_O_NOATIME|0x10000));
   safestrcpy(f->linux_path,path,MAXPATH);
   int fd=fdalloc_from(f,0,!!(flags&LINUX_O_CLOEXEC));
   if(fd<0){fileclose(f);return -24;}
@@ -2304,7 +2322,7 @@ linux_fat_open_path(char *path, int flags, const struct linux_dac_cred *cred)
 }
 
 #define LINUX_OPENAT_FLAGS (0x302c3 | LINUX_O_LARGEFILE | LINUX_O_CLOEXEC | \
-                            LINUX_O_APPEND | LINUX_O_NONBLOCK)
+                            LINUX_O_APPEND | LINUX_O_NONBLOCK | LINUX_O_NOATIME)
 
 static uint64
 linux_open_pathfd(int dirfd, const char *input, int flags, uint resolve,
@@ -2355,12 +2373,13 @@ fail:
 }
 
 static int
-linux_open_file_permission(struct file *f, const struct linux_dac_cred *cred, uint access)
+linux_open_file_permission(struct file *f, const struct linux_dac_cred *cred, uint flags)
 {
-  if (cred->caps & LINUX_CAP_DAC_OVERRIDE) return 0;
+  if ((cred->caps & LINUX_CAP_DAC_OVERRIDE) &&
+      (!(flags & LINUX_O_NOATIME) || (cred->caps & LINUX_CAP_FOWNER))) return 0;
   struct linux_stat st;
   int rc = linux_file_stat(f, &st, 0);
-  return rc ? rc : linux_dac_permission(cred, st.uid, st.gid, st.mode, access);
+  return rc ? rc : linux_dac_open(cred, st.uid, st.gid, st.mode, flags);
 }
 
 static uint64
@@ -2383,7 +2402,6 @@ linux_openat_impl(int dirfd, int flags, int permissions, uint resolve,
   if (create_flag)
     permissions = linux_creation_mode(permissions);
   if (trunc && !mode) return -22;
-  uint access = linux_dac_open_mask(flags);
   int rc = linux_resolve_at_dac(dirfd, input, path,
                                !(exclusive || (flags & 0x20000)), resolve, &cred);
   if (rc) return rc;
@@ -2399,9 +2417,9 @@ linux_openat_impl(int dirfd, int flags, int permissions, uint resolve,
       if (mode || trunc) return -26; // Executed object is read-only text.
       f=filealloc();if(!f)return -23;
       rc=linux_proc_exe_copy(f,pid);
-      if (!rc) rc = linux_open_file_permission(f, &cred, access);
+      if (!rc) rc = linux_open_file_permission(f, &cred, flags);
       if(rc){fileclose(f);return rc;}
-      f->status_flags=flags&(LINUX_O_NONBLOCK|LINUX_O_LARGEFILE);
+      f->status_flags=flags&(LINUX_O_NONBLOCK|LINUX_O_LARGEFILE|LINUX_O_NOATIME);
       int fd=fdalloc_from(f,0,!!(flags&LINUX_O_CLOEXEC));
       if(fd<0){fileclose(f);return -24;}
       return fd;
@@ -2410,10 +2428,10 @@ linux_openat_impl(int dirfd, int flags, int permissions, uint resolve,
     if ((flags&0x10000) && !linux_proc_is_dir(kind)) return -20;
     f=filealloc();if(!f)return -23;
     rc=linux_proc_open(f,kind,pid);
-    if (!rc) rc = linux_open_file_permission(f, &cred, access);
+    if (!rc) rc = linux_open_file_permission(f, &cred, flags);
     if(rc){fileclose(f);return rc;}
     f->readable=mode!=1;f->writable=mode!=0;
-    f->status_flags=mode|(flags&(LINUX_O_NONBLOCK|LINUX_O_LARGEFILE|0x10000));
+    f->status_flags=mode|(flags&(LINUX_O_NONBLOCK|LINUX_O_LARGEFILE|LINUX_O_NOATIME|0x10000));
     if (linux_proc_writable(kind)) f->status_flags |= flags & LINUX_O_APPEND;
     safestrcpy(f->linux_path,path,MAXPATH);
     int fd=fdalloc_from(f,0,!!(flags&LINUX_O_CLOEXEC));
@@ -2442,7 +2460,7 @@ linux_openat_impl(int dirfd, int flags, int permissions, uint resolve,
     rc = f ? ext4_rw_open_access(path, flags, permissions, f, &cred) : -23;
     if (!rc) {
       f->status_flags = mode | (flags & (LINUX_O_APPEND | LINUX_O_NONBLOCK |
-                                        LINUX_O_LARGEFILE | 0x10000));
+                                        LINUX_O_LARGEFILE | LINUX_O_NOATIME | 0x10000));
       if ((f->rw_stat.mode & 0170000) == 0010000) {
         *fifo = f;
         *fifo_fd = fd;
@@ -2471,7 +2489,7 @@ linux_openat_impl(int dirfd, int flags, int permissions, uint resolve,
   // A lower object must pass permission checks before materialising any
   // directory or truncation shadow in the native filesystem.
   if (!ip && !ext_rc) {
-    rc = linux_dac_permission(&cred, inode.uid, inode.gid, inode.mode, access);
+    rc = linux_dac_open(&cred, inode.uid, inode.gid, inode.mode, flags);
     if (rc) { end_op(); return rc; }
   }
   if (!ip && !ext_rc && (inode.mode & 0170000) == 0040000 && !mode && overlay_ok) {
@@ -2523,7 +2541,7 @@ linux_openat_impl(int dirfd, int flags, int permissions, uint resolve,
   if (!ip && inode.size > 0xffffffffULL) { end_op(); return -95; }
   if (ip && !created) {
     uint inode_mode = (ip->type == T_DIR ? 0040000U : 0100000U) | ip->mode;
-    rc = linux_dac_permission(&cred, ip->uid, ip->gid, inode_mode, access);
+    rc = linux_dac_open(&cred, ip->uid, ip->gid, inode_mode, flags);
     if (rc) { iunlockput(ip); end_op(); return rc; }
   }
   if (ip && (ip->type == T_DEVICE || ip->type == T_BLOCK) &&
@@ -2544,7 +2562,7 @@ linux_openat_impl(int dirfd, int flags, int permissions, uint resolve,
   f->readable = mode != 1;
   f->writable = mode != 0;
   f->status_flags = mode | (flags & (LINUX_O_APPEND | LINUX_O_NONBLOCK |
-                                    LINUX_O_LARGEFILE | 0x10000));
+                                    LINUX_O_LARGEFILE | LINUX_O_NOATIME | 0x10000));
   if (ip && ip->type == T_DIR && !ext_rc && (inode.mode & 0170000) == 0040000) {
     f->ext4_dir_valid = 1;
     f->ext4_volume = volume;

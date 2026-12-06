@@ -307,7 +307,7 @@ ext4_rw_open_access(const char *path, int flags, uint permissions, struct file *
     flags &= ~create; // An existing inode can be opened read-only with O_CREAT.
   }
   if (!missing && cred) {
-    rc = linux_dac_permission(cred, s.uid, s.gid, s.mode, linux_dac_open_mask(flags));
+    rc = linux_dac_open(cred, s.uid, s.gid, s.mode, flags);
     if (rc) goto done;
   }
   struct ext4_rw_handle *h=(void *)kalloc();

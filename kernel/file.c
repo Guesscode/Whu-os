@@ -76,15 +76,14 @@ filegetflags(struct file *f)
 }
 
 int
-filesetflags(struct file *f, uint64 flags)
+filesetflags(struct file *f, uint64 flags, int may_set_noatime)
 {
   // Access/creation/fd flags and immutable open flags do not change via SETFL.
-  // Packet pipes retain their creation mode. ASYNC, NOATIME and unknown
-  // features are not implemented.
+  // Packet pipes retain their creation mode. ASYNC remains unsupported.
   const uint64 ignored = 3 | 0x40 | 0x80 | 0x100 | 0x200 | 0x1000 |
                          0x8000 | 0x10000 | 0x20000 | 0x80000 |
                          0x100000 | 0x400000;
-  const uint changeable = LINUX_O_APPEND | LINUX_O_NONBLOCK;
+  const uint changeable = LINUX_O_APPEND | LINUX_O_NONBLOCK | LINUX_O_NOATIME;
   const uint direct = f->type == FD_PIPE && f->writable ? LINUX_O_DIRECT : 0;
   if (flags & ~(ignored | changeable | direct)) return -22;
   if (f->type == FD_DEVICE) {
@@ -93,6 +92,10 @@ filesetflags(struct file *f, uint64 flags)
     if (rc) return rc;
   }
   acquire(&ftable.lock);
+  if ((flags & ~f->status_flags & LINUX_O_NOATIME) && !may_set_noatime) {
+    release(&ftable.lock);
+    return -1;
+  }
   if ((flags ^ f->status_flags) & direct) {
     int rc = f->status_flags & direct ? -95 : -22;
     release(&ftable.lock);

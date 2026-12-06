@@ -83,6 +83,15 @@ linux_dac_open_mask(uint flags)
 }
 
 static inline int
+linux_dac_open(const struct linux_dac_cred *cred, uint uid, uint gid, uint mode, uint flags)
+{
+  int rc = linux_dac_permission(cred, uid, gid, mode, linux_dac_open_mask(flags));
+  if (rc) return rc;
+  if ((flags & LINUX_O_NOATIME) && !linux_dac_owner(cred, uid)) return -1;
+  return 0;
+}
+
+static inline int
 linux_dac_exec_permission(const struct linux_dac_cred *cred, uint uid, uint gid, uint mode)
 {
   if ((mode & 0170000U) != 0100000U) return -13;

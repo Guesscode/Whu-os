@@ -11,6 +11,7 @@
 #define LINUX_O_TRUNC     0x00200
 #define LINUX_O_NONBLOCK  0x00800
 #define LINUX_O_DIRECT    0x04000
+#define LINUX_O_NOATIME   0x40000
 #define LINUX_O_PATH      0x200000
 
 #define LINUX_RESOLVE_NO_XDEV       0x01

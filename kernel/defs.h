@@ -66,7 +66,7 @@ int             fileclose(struct file*);
 struct file*    filedup(struct file*);
 void            fileinit(void);
 uint            filegetflags(struct file*);
-int             filesetflags(struct file*, uint64);
+int             filesetflags(struct file*, uint64, int);
 long            fileseek(struct file*, long, int);
 long            fileoffset(struct file*, long, int, int);
 int             fileseekable(struct file*);
