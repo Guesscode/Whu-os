@@ -508,7 +508,11 @@
     "setresuid02", "setresuid03", "setfsuid01", "setfsuid03", "mkdir04", "mkdir05", "rename09", "unlink08",
     "fchdir03", "fchown03", "msgget02", "msgsnd02", "msgrcv02", "msgctl06", "semget02", "semctl02",
     "semctl04", "semctl09", "mlock02", "mlock202", "mincore02", "msgctl04", "semop02", "creat05",
-    "chmod05", "fchmod05"
+    "chmod05", "fchmod05",
+    "creat04", "creat08", "faccessat202", "fchmod03", "kill05", "pidfd_send_signal02", "readlink01", "sched_setparam05",
+    "setegid02", "setfsgid01", "setfsgid02", "setfsuid02", "setgid02", "setregid02", "setregid03", "setresgid03",
+    "setresuid04", "setresuid05", "setreuid02", "setreuid05", "setreuid07", "setrlimit02", "shmat02", "shmctl02",
+    "shmget04", "stat01", "stat01_64"
   ],
   "test_volume": [
     "fstatfs01_64", "link08", "mkdir03", "mkdir09", "mkdirat02", "rmdir02", "statfs01_64",
