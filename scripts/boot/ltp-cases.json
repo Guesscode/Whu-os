@@ -503,7 +503,12 @@
     "fstatfs01", "mlock203",
     "fstatfs01_64", "statfs01_64", "mkdir09", "sbrk02", "setrlimit03",
     "link08", "mkdir03", "mkdirat02", "rmdir02",
-    "ioprio_get01", "ioprio_set01", "ioprio_set02", "ioprio_set03"
+    "ioprio_get01", "ioprio_set01", "ioprio_set02", "ioprio_set03",
+    "setuid01", "setuid03", "setuid04", "setreuid01", "setreuid03", "setreuid04", "setreuid06", "setresuid01",
+    "setresuid02", "setresuid03", "setfsuid01", "setfsuid03", "mkdir04", "mkdir05", "rename09", "unlink08",
+    "fchdir03", "fchown03", "msgget02", "msgsnd02", "msgrcv02", "msgctl06", "semget02", "semctl02",
+    "semctl04", "semctl09", "mlock02", "mlock202", "mincore02", "msgctl04", "semop02", "creat05",
+    "chmod05", "fchmod05"
   ],
   "test_volume": [
     "fstatfs01_64", "link08", "mkdir03", "mkdir09", "mkdirat02", "rmdir02", "statfs01_64",
