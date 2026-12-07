@@ -24,10 +24,12 @@ PARTITIONS = ((0x7f, NATIVE_START, NATIVE_SECTORS),
               (0x0e, FAT_START, FAT_SECTORS),
               (0x83, EXT4_START, EXT4_SECTORS),
               (0x83, LTP_START, LTP_SECTORS))
+EXT4_UUID = '57485533-0000-4000-8000-000000000003'
+EXT4_BUILD_TIME = '946684800'  # 2000-01-01 00:00:00 UTC
 EXT4_ARGS = ['-q', '-F', '-b', '4096', '-I', '256', '-m', '0',
-             '-U', '57485533-0000-4000-8000-000000000003',
+             '-U', EXT4_UUID,
              '-O', '^has_journal,^ext_attr,^resize_inode,^dir_index,^64bit,^flex_bg,^huge_file,^dir_nlink,^metadata_csum',
-             '-E', 'lazy_itable_init=0']
+             '-E', f'lazy_itable_init=0,hash_seed={EXT4_UUID}']
 FAT_ARGS = ['-F', '16', '-S', '512', '-s', '4', '-R', '1', '-r', '512',
             '-f', '2', '-a', '-h', str(FAT_START), '--invariant',
             '-i', '57485532', '-n', 'WHU_FAT16']
@@ -123,7 +125,9 @@ def build(native, output, *, ltp_partition=False):
         subprocess.run(['fsck.fat', '-n', str(fat)], check=True)
         with ext4.open('xb') as stream:
             stream.truncate(EXT4_SECTORS*SECTOR)
-        subprocess.run(['mkfs.ext4', *EXT4_ARGS, str(ext4)], check=True)
+        # Keep an empty p3 volume byte-identical when make rebuilds it.
+        ext4_env = dict(os.environ, E2FSPROGS_FAKE_TIME=EXT4_BUILD_TIME)
+        subprocess.run(['mkfs.ext4', *EXT4_ARGS, str(ext4)], check=True, env=ext4_env)
         subprocess.run(['e2fsck', '-fn', str(ext4)], check=True)
         mbr = bytearray(SECTOR)
         partitions = PARTITIONS if ltp_partition else PARTITIONS[:3]
