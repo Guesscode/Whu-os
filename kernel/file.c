@@ -1191,7 +1191,7 @@ filecopyrange(struct file *in, long *in_position, struct file *out,
   if (count > ~0UL - source || count > ~0UL - destination) goto finish;
   result = -22;
   if (source > 0x7fffffffffffffffUL || destination > 0x7fffffffffffffffUL) goto finish;
-  uint64 size, limit;
+  uint64 size = 0, limit;
   result = copy_range_size(in, &size);
   if (result) goto finish;
   if (source >= size) count = 0;
