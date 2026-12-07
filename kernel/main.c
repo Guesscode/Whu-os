@@ -7,6 +7,9 @@
 #include "boot/boot.h"
 #include "virtio_ro.h"
 #include "linux_device.h"
+#ifdef PLATFORM_SUBMISSION
+#include "ltp_runtest.h"
+#endif
 
 // 公共启动顺序只有一份；架构 start 只完成固件/CPU 本地入口契约。
 void kernel_main(void)
@@ -17,6 +20,10 @@ void kernel_main(void)
     printk("WHU-OS %s boot-hwid=%lu cpus=%u hz=%lu dtb=%lu bytes\n",
       ARCH_NAME,boot_hartid,boot_info.cpu_count,
       clock_frequency(),boot_info.resources.dtb_size);
+#ifdef PLATFORM_SUBMISSION
+    printk("submission: ltp cases=%d selection=%s\n",
+      LTP_SELECTION_COUNT, LTP_SELECTION_SHA256);
+#endif
     kinit();kvminit();procinit();trapinit();irq_init();
     kvminithart();trapinithart();platform_irq_init_cpu();boot_realtime_init();
     binit();iinit();fileinit();linux_device_init();virtio_disk_init();virtio_ro_init();userinit();

@@ -1,4 +1,5 @@
 """Build the bounded submission selection from reviewed LTP runtest rows."""
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -57,15 +58,18 @@ def expected_tags(text, manifest_path=MANIFEST):
 
 
 if __name__ == '__main__':
+    test_volume = set(json.loads(MANIFEST.read_text()).get('test_volume', []))
+    cases = [(words, seconds, int(words[0] in test_volume)) for words, seconds in selection()]
+    identity = hashlib.sha256(json.dumps(cases, separators=(',', ':')).encode()).hexdigest()
     print(f'#define LTP_GROUP_SECONDS {GROUP_BUDGET}')
     print(f'#define LTP_REAP_SECONDS {REAP_BUDGET}')
     print(f'#define LTP_CLEANUP_SECONDS {CLEANUP_BUDGET}')
     print(f'#define LTP_REAP_RESERVE_SECONDS {REAP_RESERVE}')
+    print(f'#define LTP_SELECTION_COUNT {len(cases)}')
+    print(f'#define LTP_SELECTION_SHA256 "{identity}"')
     print('#ifdef LTP_DEFINE_CASES')
     print('static const struct ltp_case ltp_cases[] = {')
-    test_volume = set(json.loads(MANIFEST.read_text()).get('test_volume', []))
-    for words, seconds in selection():
-        fixture = int(words[0] in test_volume)
+    for words, seconds, fixture in cases:
         print(f'  {{ {{{", ".join(map(json.dumps, words))}, 0}}, {seconds}, {fixture} }},')
     print('};')
     print('#endif')

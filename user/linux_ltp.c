@@ -40,6 +40,7 @@ struct ltp_case {
 #define LTP_DEFINE_CASES
 #include "ltp_runtest.h"
 #define CASE_COUNT (sizeof(ltp_cases) / sizeof(ltp_cases[0]))
+_Static_assert(CASE_COUNT == LTP_SELECTION_COUNT, "LTP selection count");
 
 static char manifest[64 * 1024];
 static char *commands[CASE_COUNT][9];
@@ -792,6 +793,11 @@ ltp_entry(word *stack)
 #endif
   char line[128];
   int rotation_failed = 0;
+#if defined(PLATFORM_SUBMISSION)
+  char *info = copy(copy(copy(line, "linux-ltp: "), libc), " cases=");
+  copy(number(info, CASE_COUNT), " selection=" LTP_SELECTION_SHA256 "\n");
+  print(line);
+#endif
   copy(copy(copy(line, "#### OS COMP TEST GROUP START ltp-"), libc), " ####\n");
   print(line);
   for (unsigned position = 0; position < CASE_COUNT; position++) {

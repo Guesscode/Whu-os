@@ -95,6 +95,7 @@ submission: build
 	mv $(SUBMIT_KERNEL).tmp $(SUBMIT_KERNEL)
 	cp $(AUX_COPY_FLAGS) $(FS_IMAGE) $(SUBMIT_DISK).tmp
 	mv $(SUBMIT_DISK).tmp $(SUBMIT_DISK)
+	sha256sum $(SUBMIT_KERNEL) $(SUBMIT_DISK)
 
 # 分离内核/用户配置，诊断开关不改写已有用户镜像。
 $(B)/kernel-config.stamp $(B)/user-config.stamp: config-force
@@ -310,10 +311,15 @@ $(B)/user/_linux_devtest $(B)/user/_linux_mounttest $(B)/user/_linux_systemtest 
 	@mkdir -p $(@D)
 	$(CC) $(UFLAGS) -g0 -nostdlib -static -no-pie -Wl,--strip-all,-Ttext-segment=0x10000,-z,max-page-size=4096 -o $@ $<
 $(B)/user/_linux_libctest: user/linux_libctest_locale.h
-$(B)/user/ltp_runtest.h: $(LTP_INPUTS)
+$(B)/user/ltp_runtest.h: $(LTP_INPUTS) config-force
 	@mkdir -p $(@D)
-	python3 $< > $@.tmp
-	mv $@.tmp $@
+	@python3 $< > $@.tmp
+	@cmp -s $@ $@.tmp || mv $@.tmp $@
+	@rm -f $@.tmp
+ifeq ($(SUBMISSION),1)
+$(B)/kernel/main.o: private CFLAGS += -I$(B)/user
+$(B)/kernel/main.o: $(B)/user/ltp_runtest.h
+endif
 $(B)/user/contest.o: private UFLAGS += -I$(B)/user
 $(B)/user/contest.o: $(B)/user/ltp_runtest.h
 $(B)/user/_linux_ltp: user/linux_ltp.c $(B)/user/ltp_runtest.h $(B)/user-config.stamp
@@ -345,10 +351,22 @@ $(B)/host/mkfs: mkfs/mkfs.c kernel/fs.h kernel/param.h
 	gcc -Wno-unknown-attributes -I. -o $@ $<
 $(NATIVE_FS_IMAGE): $(B)/host/mkfs README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE) $(SCHED_RUNTIME) $(MKFS_EXT2)
 	@mkdir -p $(@D)
+ifeq ($(SUBMISSION),1)
+	@set -e; dir=$$(mktemp -d '$(@D)/native-build-XXXXXXXX'); \
+	  trap 'rm -rf "$$dir"' EXIT; \
+	  $(B)/host/mkfs --accounts "$$dir/native.img" README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE) $(SCHED_RUNTIME) $(MKFS_EXT2); \
+	  mv "$$dir/native.img" "$@"
+else
 	@test -e $@ || $(B)/host/mkfs --accounts $@ README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE) $(SCHED_RUNTIME) $(MKFS_EXT2)
+endif
 $(FS_IMAGE): $(NATIVE_FS_IMAGE) scripts/mkaux.py
 	@mkdir -p $(@D)
-ifeq ($(origin FS_IMAGE),file)
+ifeq ($(SUBMISSION):$(origin FS_IMAGE),1:file)
+	@set -e; dir=$$(mktemp -d '$(@D)/submission-build-XXXXXXXX'); \
+	  trap 'rm -rf "$$dir"' EXIT; \
+	  python3 scripts/mkaux.py --native $(NATIVE_FS_IMAGE) --output "$$dir/aux.img" $(MK_AUX_FLAGS); \
+	  mv "$$dir/aux.img" "$@"
+else ifeq ($(origin FS_IMAGE),file)
 	@test -e $@ || python3 scripts/mkaux.py --native $(NATIVE_FS_IMAGE) --output $@ $(MK_AUX_FLAGS)
 else
 	python3 scripts/mkaux.py --native $(NATIVE_FS_IMAGE) --output $@ $(MK_AUX_FLAGS)
