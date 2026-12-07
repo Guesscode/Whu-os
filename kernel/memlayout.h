@@ -3,8 +3,8 @@
 #define KERNBASE 0x9000000000200000UL
 #define RTC0 0x80000000100d0100UL
 #else
-#define KERNBASE 0x80200000UL
-#define RTC0 0x00101000UL
+#define KERNBASE (RV_KERNEL_HALF + 0x80200000UL)
+#define RTC0 (RV_KERNEL_HALF + 0x00101000UL)
 #endif
 #define UART0 platform_uart_base
 #define UART0_IRQ platform_uart_irq
@@ -14,10 +14,11 @@
 #define PLIC platform_plic_base
 #define TRAMPOLINE (MAXVA - PGSIZE)
 #define KSTACK_PAGES 2
-#define KSTACK(p) (TRAMPOLINE - ((p) + 1) * (KSTACK_PAGES + 1) * PGSIZE)
+#define KSTACK_TOP (0UL - PGSIZE)
+#define KSTACK(p) (KSTACK_TOP - ((p) + 1) * (KSTACK_PAGES + 1) * PGSIZE)
 #define TRAPFRAME (TRAMPOLINE - PGSIZE) // Slot zero; each task has its own slot.
 #define TF_BANK_BASE (TRAMPOLINE - NPROC * PGSIZE)
-#define SIGTRAMP (TF_BANK_BASE - PGSIZE) // Shared user RX rt_sigreturn code only
+#define SIGTRAMP (TF_BANK_BASE - PGSIZE) // Shared user RX vDSO and rt_sigreturn stub
 #ifndef __ASSEMBLER__
 extern unsigned long platform_uart_base, platform_plic_base;
 extern unsigned long platform_virtio_base[2];

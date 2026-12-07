@@ -9,8 +9,8 @@
 #include "fs.h"
 #include "file.h"
 #include "linux_poll.h"
-#include "linux_signal.h"
 #include "linux_socket.h"
+#include "linux_signal.h"
 #include "syscall.h"
 
 struct linux_pollfd {
@@ -22,19 +22,44 @@ struct poll_time {
   long sec, nsec;
 };
 
+typedef uint64 poll_word __attribute__((__may_alias__));
+
+struct poll_sleeper {
+  struct proc *proc;
+  struct poll_sleeper *next;
+};
+
+static struct {
+  struct spinlock lock;
+  uint64 generation;
+  struct poll_sleeper *sleepers;
+} poll_events;
+
+void
+linux_poll_init(void)
+{
+  initlock(&poll_events.lock, "poll readiness");
+}
+
+void
+linux_poll_notify(void)
+{
+  acquire(&poll_events.lock);
+  // All writers hold this lock. A scanner may sample the generation without
+  // taking it, then recheck under the lock before registering for a wakeup.
+  uint64 generation = __atomic_load_n(&poll_events.generation, __ATOMIC_RELAXED);
+  __atomic_store_n(&poll_events.generation, generation + 1, __ATOMIC_RELEASE);
+  for (struct poll_sleeper *waiter = poll_events.sleepers; waiter; waiter = waiter->next)
+    proc_wake_on(waiter->proc, &poll_events);
+  release(&poll_events.lock);
+}
+
 #define SELECT_WORDS ((NOFILE + 63) / 64)
-enum { SELECT_SOCKET_WATCHES = 8 };
 struct select_bits {
   uint64 input[3][SELECT_WORDS];
   uint64 output[3][SELECT_WORDS];
 };
 _Static_assert(sizeof(struct select_bits) <= PGSIZE, "select sets fit one scratch page");
-
-static const int select_masks[] = {
-  LINUX_POLLIN | LINUX_POLLRDNORM | LINUX_POLLRDBAND | LINUX_POLLHUP | LINUX_POLLERR,
-  LINUX_POLLOUT | LINUX_POLLWRNORM | LINUX_POLLWRBAND | LINUX_POLLERR,
-  LINUX_POLLPRI,
-};
 
 _Static_assert(sizeof(struct linux_pollfd) == 8, "Linux pollfd size");
 _Static_assert(__builtin_offsetof(struct linux_pollfd, revents) == 6,
@@ -68,6 +93,20 @@ poll_time_left(uint64 start, const struct poll_time *requested,
 }
 
 static int
+fd_events(struct proc *p, int fd, int select)
+{
+  int events = linux_socket_fd_events(p, fd);
+  if (events >= 0) return events;
+  struct file *f = select ? proc_fdget_any(p, fd) : proc_fdget(p, fd);
+  if (!f) return LINUX_POLLNVAL;
+  // A valid path-only slot satisfies all requested select sets. In ppoll the
+  // ordinary fd lookup has already rejected it.
+  events = f->path_only ? LINUX_POLLIN | LINUX_POLLOUT | LINUX_POLLPRI : filepoll(f);
+  fileclose(f);
+  return events;
+}
+
+static int
 poll_scan(struct proc *p, struct linux_pollfd *fds, uint nfds)
 {
   int ready = 0;
@@ -75,74 +114,47 @@ poll_scan(struct proc *p, struct linux_pollfd *fds, uint nfds)
     int fd = fds[i].fd;
     fds[i].revents = 0;
     if (fd < 0) continue;
-    struct file *f = proc_fdget(p, fd);
-    if (!f) {
-      fds[i].revents = LINUX_POLLNVAL;
-    } else {
-      // A close may remove the slot while readiness is sampled. Keep the
-      // open file alive without holding a spinlock across backend probes.
-      int mask = (ushort)fds[i].events |
-                 LINUX_POLLERR | LINUX_POLLHUP | LINUX_POLLNVAL;
-      fds[i].revents = filepoll(f) & mask;
-      fileclose(f);
-    }
+    int mask = (ushort)fds[i].events | LINUX_POLLERR | LINUX_POLLHUP | LINUX_POLLNVAL;
+    fds[i].revents = fd_events(p, fd, 0) & mask;
     if (fds[i].revents) ready++;
   }
   return ready;
 }
 
 static int
-select_scan(struct proc *p, struct select_bits *sets, uint nfds, int *has_socket)
+select_scan(struct proc *p, struct select_bits *sets, uint nfds, int sockets_irqoff)
 {
-  if (!nfds) return 0;
-  memset(sets->output, 0, sizeof(sets->output));
   int ready = 0;
-  for (uint fd = 0; fd < nfds; fd++) {
-    uint slot = fd / 64;
-    uint64 bit = 1UL << (fd % 64);
-    if (!((sets->input[0][slot] | sets->input[1][slot] |
-           sets->input[2][slot]) & bit)) continue;
-    // Like ppoll, pin only the object being sampled. No file reference
-    // survives a sleep or internal exec pause; wait_reset remains pure kfree.
-    struct file *f = proc_fdget_any(p, fd);
-    if (!f) return -9;
-    if (!f->path_only && f->type == FD_SOCKET) *has_socket = 1;
-    // select reports every requested set for a valid path-only descriptor;
-    // ppoll samples through the ordinary lookup and returns POLLNVAL.
-    int events = f->path_only ? LINUX_POLLIN | LINUX_POLLOUT | LINUX_POLLPRI : filepoll(f);
-    fileclose(f);
-    if (events & LINUX_POLLNVAL) return -9;
-    for (int i = 0; i < 3; i++) {
-      if ((sets->input[i][slot] & bit) && (events & select_masks[i])) {
-        sets->output[i][slot] |= bit;
+  for (uint base = 0; base < nfds; base += 64) {
+    uint slot = base / 64;
+    uint64 reads = sets->input[0][slot], writes = sets->input[1][slot];
+    uint64 excepts = sets->input[2][slot], pending = reads | writes | excepts;
+    uint64 readable = 0, writable = 0, exceptional = 0;
+    for (uint fd = base; pending && fd < nfds; fd++, pending >>= 1) {
+      if (!(pending & 1)) continue;
+      int events = sockets_irqoff ? linux_socket_fd_events_irqoff(p, fd) : fd_events(p, fd, 1);
+      if (events < 0 || (events & LINUX_POLLNVAL)) return -9;
+      uint64 bit = 1UL << (fd - base);
+      if ((reads & bit) && (events & (LINUX_POLLIN | LINUX_POLLRDNORM | LINUX_POLLRDBAND |
+                                      LINUX_POLLHUP | LINUX_POLLERR))) {
+        readable |= bit;
+        ready++;
+      }
+      if ((writes & bit) && (events & (LINUX_POLLOUT | LINUX_POLLWRNORM | LINUX_POLLWRBAND |
+                                       LINUX_POLLERR))) {
+        writable |= bit;
+        ready++;
+      }
+      if ((excepts & bit) && (events & LINUX_POLLPRI)) {
+        exceptional |= bit;
         ready++;
       }
     }
+    sets->output[0][slot] = readable;
+    sets->output[1][slot] = writable;
+    sets->output[2][slot] = exceptional;
   }
   return ready;
-}
-
-static uint
-select_socket_watches(struct proc *p, const struct select_bits *sets, uint nfds,
-                   struct linux_socket_poll_watch watches[SELECT_SOCKET_WATCHES])
-{
-  uint count = 0;
-  for (uint fd = 0; fd < nfds && count < SELECT_SOCKET_WATCHES; fd++) {
-    uint slot = fd / 64;
-    uint64 bit = 1UL << (fd % 64);
-    int events = 0;
-    for (int i = 0; i < 3; i++)
-      if (sets->input[i][slot] & bit) events |= select_masks[i];
-    if (!events) continue;
-
-    struct file *file = proc_fdget(p, fd);
-    if (!file) continue;
-    if (linux_socket_poll_watchable(file))
-      watches[count++] = (struct linux_socket_poll_watch){.file = file, .events = events};
-    else
-      fileclose(file);
-  }
-  return count;
 }
 
 static uint64
@@ -166,6 +178,8 @@ poll_wait(uint64 address,uint64 count,uint64 timeaddr,uint64 maskaddr,uint64 mas
   uint64 start;
   int result = 0;
   struct linux_pollfd *fds;
+  struct select_bits initial_sets;
+  void *buffer = saved->buffer;
   if (!saved->active) {
     if (timeaddr) {
       if (timeaddr > ~0UL - sizeof(requested) ||
@@ -185,33 +199,43 @@ poll_wait(uint64 address,uint64 count,uint64 timeaddr,uint64 maskaddr,uint64 mas
     saved->timed = timeaddr != 0;
     saved->mask_installed = 1;
     if (bytes) {
-      saved->buffer = kalloc();
-      if (!saved->buffer) { result = -12; goto out; }
       if (setaddr) {
-        struct select_bits *sets = saved->buffer;
-        memset(sets, 0, sizeof(*sets));
+        // Ready descriptors can complete in a single scan. Keep the initial
+        // snapshot on this stack until a wait or internal restart is possible.
+        buffer = &initial_sets;
+        memset(&initial_sets, 0, sizeof(initial_sets));
         for (int i = 0; i < 3; i++)
-          if (setaddr[i] && copyin(p->mm->root, p->mm->sz, (char *)sets->input[i],
+          if (setaddr[i] && copyin(p->mm->root, p->mm->sz, (char *)initial_sets.input[i],
                                   setaddr[i], bytes) < 0) {
             result = -14;
             goto out;
           }
-      } else if (copyin(p->mm->root, p->mm->sz, saved->buffer, address, bytes) < 0) {
-        result = -14;
-        goto out;
+      } else {
+        buffer = saved->buffer = kalloc();
+        if (!buffer) { result = -12; goto out; }
+        if (copyin(p->mm->root, p->mm->sz, buffer, address, bytes) < 0) {
+          result = -14;
+          goto out;
+        }
       }
     }
   }
   start = saved->start;
   requested = (struct poll_time){saved->sec, saved->nsec};
-  fds = saved->buffer;
+  fds = buffer;
+  struct poll_sleeper waiter = {.proc = p};
 
   for (;;) {
-    int has_socket = 0;
-    result = setaddr ? select_scan(p, saved->buffer, (uint)count, &has_socket) :
+    uint64 generation = __atomic_load_n(&poll_events.generation, __ATOMIC_ACQUIRE);
+    result = setaddr ? select_scan(p, buffer, (uint)count, 0) :
                        poll_scan(p, fds, (uint)count);
     if (result || (timeaddr && !poll_time_left(start, &requested, &left)))
       break;
+    if (buffer == &initial_sets) {
+      buffer = saved->buffer = kalloc();
+      if (!buffer) { result = -12; goto out; }
+      memmove(buffer, &initial_sets, sizeof(initial_sets));
+    }
     result = linux_signal_wait_interrupt(p);
     if (result) {
       // A default STOP/ignored wake does not finish pselect. Classify it
@@ -234,23 +258,34 @@ poll_wait(uint64 address,uint64 count,uint64 timeaddr,uint64 maskaddr,uint64 mas
       sleep();continue;
     }
 
-    // Pin IPv4 socket files before preparing to sleep. The socket side rechecks their
-    // readiness and uses the same channel as the fallback tick.
-    struct linux_socket_poll_watch watches[SELECT_SOCKET_WATCHES];
-    uint watched = has_socket ? select_socket_watches(p, saved->buffer, (uint)count, watches) : 0;
-    acquire(&tickslock);
-    int expired = timeaddr && !poll_time_left(start, &requested, &left);
-    int error = expired ? 0 : sleep_prepare_interruptible(&ticks);
-    release(&tickslock);
-    int block = !expired && !error;
-    if (watched) linux_socket_poll_wait(watches, watched, block);
-    else if (block) sleep();
-    if (expired) break;
+    // File probes can take backend locks. Sample outside the event lock and
+    // retry if a notification raced with the scan before we could register.
+    acquire(&poll_events.lock);
+    if (generation != __atomic_load_n(&poll_events.generation, __ATOMIC_RELAXED)) {
+      release(&poll_events.lock);
+      continue;
+    }
+    if (timeaddr && !poll_time_left(start, &requested, &left)) {
+      release(&poll_events.lock);
+      break;
+    }
+    int error = sleep_prepare_interruptible(&poll_events);
+    if (!error) {
+      waiter.next = poll_events.sleepers;
+      poll_events.sleepers = &waiter;
+    }
+    release(&poll_events.lock);
     if (error < 0) {
       result = error;
       if(result==-4 && p->trapframe->a7==LINUX_SYS_pselect6 && linux_signal_futex_stop(p))continue;
       break;
     }
+    sleep();
+    acquire(&poll_events.lock);
+    struct poll_sleeper **link = &poll_events.sleepers;
+    while (*link != &waiter) link = &(*link)->next;
+    *link = waiter.next;
+    release(&poll_events.lock);
   }
 
   // Preserve the copied input, temporary mask and deadline until an internal
@@ -263,7 +298,7 @@ poll_wait(uint64 address,uint64 count,uint64 timeaddr,uint64 maskaddr,uint64 mas
   if (setaddr) {
     // Inputs were snapshotted before any write. Aliased sets therefore have
     // Linux's read/write/except copyout order; errors/EINTR leave them alone.
-    struct select_bits *sets = saved->buffer;
+    struct select_bits *sets = buffer;
     if (result >= 0 && bytes)
       for (int i = 0; i < 3; i++)
         if (setaddr[i] && copyout(p->mm->root, p->mm->sz, setaddr[i],
@@ -288,8 +323,7 @@ out:
   // Raw Linux ppoll updates nonzero timeouts; libc hides that with a copy.
   // As in Linux poll_select_finish(), this special writeback may fail without
   // replacing the syscall result (for example, a read-only timeout object).
-  if (timeaddr && (requested.sec || requested.nsec) &&
-      !(p->personality & LINUX_STICKY_TIMEOUTS)) {
+  if (timeaddr && (requested.sec || requested.nsec) && !(p->personality & LINUX_STICKY_TIMEOUTS)) {
     poll_time_left(start, &requested, &left);
     copyout(p->mm->root, p->mm->sz, timeaddr, (char *)&left, sizeof(left));
   }
@@ -308,6 +342,92 @@ uint64 sys_linux_ppoll(void)
   return poll_wait(address,count,timeaddr,maskaddr,masksize,0);
 }
 
+// One socket bitmap word can be sampled and returned in a single bounded
+// non-scheduling section. A fault, other file type or actual wait goes through
+// poll_wait before any output is changed.
+static int
+select_resident(struct proc *p, uint nfds, const uint64 addr[3], uint64 timeaddr)
+{
+  int enabled = arch_irq_save();
+  int result = -1;
+  struct select_bits sets;
+  char *user[3], *timeout = 0;
+  struct poll_time requested = {0}, left;
+  if (p->signals.mask_active || p->signals.restore_mask) goto out;
+  if (timeaddr) {
+    timeout = vm_resident_span_irqoff(p->mm->root, timeaddr, sizeof(requested), 1);
+    if (!timeout) goto out;
+    memmove(&requested, timeout, sizeof(requested));
+    if (requested.sec < 0 || requested.nsec < 0 || requested.nsec >= 1000000000L)
+      goto out;
+  }
+  int timed = requested.sec || requested.nsec;
+  uint64 start = timed ? r_time() : 0;
+  uint64 last_page = PGROUNDDOWN(timeaddr);
+  char *mapping = timeout ? timeout - (timeaddr - last_page) : 0;
+  for (int i = 0; i < 3; i++) {
+    user[i] = 0;
+    sets.input[i][0] = 0;
+    if (!addr[i]) continue;
+    uint64 page = PGROUNDDOWN(addr[i]), offset = addr[i] - page;
+    // All three masks need the same permissions. Interrupts stay disabled
+    // until copyout finishes, so a validated page is still writable here.
+    if (mapping && page == last_page && offset <= PGSIZE - sizeof(uint64)) {
+      user[i] = mapping + offset;
+    } else {
+      user[i] = vm_resident_span_irqoff(p->mm->root, addr[i], sizeof(uint64), 1);
+      if (!user[i]) goto out;
+      last_page = page;
+      mapping = user[i] - offset;
+    }
+    if (offset % sizeof(uint64) == 0)
+      sets.input[i][0] = *(const poll_word *)user[i];
+    else
+      memmove(&sets.input[i][0], user[i], sizeof(uint64));
+  }
+  int ready = select_scan(p, &sets, nfds, 1);
+  if (ready < 0 || (!ready && (timed || !timeaddr))) goto out;
+  // Inputs and socket states were all captured before the first write. Match
+  // the normal read/write/except/timeout copy order even for aliased pointers.
+  for (int i = 0; i < 3; i++) {
+    if (!user[i]) continue;
+    if (addr[i] % sizeof(uint64) == 0)
+      *(poll_word *)user[i] = sets.output[i][0];
+    else
+      memmove(user[i], &sets.output[i][0], sizeof(uint64));
+    p->mm->copy_seq++;
+  }
+  if (timed && !(p->personality & LINUX_STICKY_TIMEOUTS)) {
+    poll_time_left(start, &requested, &left);
+    memmove(timeout, &left, sizeof(left));
+    p->mm->copy_seq++;
+  }
+  result = ready;
+out:
+  if (enabled) intr_on();
+  return result;
+}
+
+// Only the active user hart can change this task's tables or socket state.
+// Inputs which would require fault handling or a temporary mask use normal entry.
+int
+linux_pselect_user_ready(struct proc *p)
+{
+  struct trapframe *tf = p->trapframe;
+  int nfds = (int)tf->a0;
+  if (nfds <= 0 || nfds > 64 || p->wait_restart.active || p->wait_restart.buffer)
+    return -1;
+  if (tf->a5) {
+    uint64 mask[2];
+    char *input = vm_resident_span_irqoff(p->mm->root, tf->a5, sizeof(mask), 0);
+    if (!input) return -1;
+    memmove(mask, input, sizeof(mask));
+    if (mask[0]) return -1;
+  }
+  uint64 sets[3] = {tf->a1, tf->a2, tf->a3};
+  return select_resident(p, nfds, sets, tf->a4);
+}
+
 // The Linux fd table is fixed at NOFILE. As with max_fds in Linux select,
 // higher nfds is clipped to allocated table capacity, not the soft rlimit.
 uint64 sys_linux_pselect6(void)
@@ -320,5 +440,10 @@ uint64 sys_linux_pselect6(void)
   struct proc *p=myproc();
   if(!p->wait_restart.active && maskarg &&
      copyin(p->mm->root,p->mm->sz,(char *)mask,maskarg,sizeof(mask))<0)return -14;
+  if (boot_info.cpu_count == 1 && nfds > 0 && nfds <= 64 &&
+      !p->wait_restart.active && !mask[0]) {
+    int ready = select_resident(p, nfds, sets, timeaddr);
+    if (ready >= 0) return ready;
+  }
   return poll_wait(0,nfds,timeaddr,mask[0],mask[1],sets);
 }

@@ -17,10 +17,15 @@
 #define LINUX_POLLRDHUP  0x2000
 
 struct file;
+struct proc;
+int linux_pselect_user_ready(struct proc *);
 
 // Snapshot all ready bits; the caller applies the requested event mask.
 // The backend holds its own readiness lock and does not sleep for I/O.
 int filepoll(struct file *);
+void linux_poll_init(void);
+// Called after a socket readiness transition and on the periodic timeout tick.
+void linux_poll_notify(void);
 uint64 sys_linux_ppoll(void);
 uint64 sys_linux_pselect6(void);
 

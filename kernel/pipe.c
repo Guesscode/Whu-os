@@ -758,12 +758,13 @@ struct pipe_iov_cursor {
   uint64 offset;
 };
 
-static int
+static uint
 pipe_copy_slot(struct proc *pr, struct file_iovec **pages, int count,
                struct pipe_iov_cursor *cursor, char *data, uint size, int writing)
 {
-  while (size) {
-    if (cursor->index == count) return -14;
+  uint copied = 0;
+  while (copied < size) {
+    if (cursor->index == count) break;
     struct file_iovec *v = file_iov_at(pages, cursor->index);
     uint64 available = v->len - cursor->offset;
     if (!available) {
@@ -771,18 +772,22 @@ pipe_copy_slot(struct proc *pr, struct file_iovec **pages, int count,
       cursor->offset = 0;
       continue;
     }
-    uint chunk = available < size ? available : size;
-    if (v->base > ~0UL - cursor->offset || v->base + cursor->offset > ~0UL - chunk)
-      return -14;
+    uint chunk = size - copied;
+    if (chunk > available) chunk = available;
+    if (v->base > ~0UL - cursor->offset) break;
     uint64 addr = v->base + cursor->offset;
+    // Account for completed user pages before a later page faults.
+    uint page_left = PGSIZE - addr % PGSIZE;
+    if (chunk > page_left) chunk = page_left;
+    if (addr > ~0UL - chunk) break;
     int rc = writing ? copyin(pr->mm->root, pr->mm->sz, data, addr, chunk)
                      : copyout(pr->mm->root, pr->mm->sz, addr, data, chunk);
-    if (rc < 0) return -14;
+    if (rc < 0) break;
     cursor->offset += chunk;
     data += chunk;
-    size -= chunk;
+    copied += chunk;
   }
-  return 0;
+  return copied;
 }
 
 static int
@@ -820,8 +825,10 @@ pipe_slot_vector(struct pipe *pi, struct file_iovec **pages, int count, int tota
           }
         }
         uint offset = append ? end : 0;
-        error = pipe_copy_slot(pr, pages, count, &cursor, pipe_slot_data(pi, slot) + offset, size, 1);
-        if (error) break;
+        if (pipe_copy_slot(pr, pages, count, &cursor, pipe_slot_data(pi, slot) + offset, size, 1) != size) {
+          error = -14;
+          break;
+        }
         uint flags = append ? last & ~PIPE_SLOT_LENGTH_MASK : 0;
         *pipe_slot_end(pi, slot) = flags | (offset + size);
         if (!append) pi->nwrite++;
@@ -840,17 +847,18 @@ pipe_slot_vector(struct pipe *pi, struct file_iovec **pages, int count, int tota
         uint unread = pipe_slot_length(pi, slot) - pi->head_offset;
         uint size = total - done;
         if (size > unread) size = unread;
-        error = pipe_copy_slot(pr, pages, count, &cursor, pipe_slot_data(pi, slot) + pi->head_offset, size, 0);
-        if (error) break;
-        if (pi->packet_mode || size == unread) {
+        uint copied = pipe_copy_slot(pr, pages, count, &cursor,
+                                     pipe_slot_data(pi, slot) + pi->head_offset, size, 0);
+        if (!copied || (pi->packet_mode && copied != size)) { error = -14; break; }
+        if (pi->packet_mode || copied == unread) {
           pi->nread++;
           pi->head_offset = 0;
           if (pi->packet_mode || queued == slots) pi->write_events++;
         } else {
-          pi->head_offset += size;
+          pi->head_offset += copied;
         }
-        done += size;
-        if (pi->packet_mode) break;
+        done += copied;
+        if (pi->packet_mode || copied < size) break;
         continue;
       }
       if (done || (!queued && !pi->writeopen)) break;

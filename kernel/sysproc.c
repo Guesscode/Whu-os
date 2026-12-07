@@ -319,7 +319,16 @@ sys_linux_clock_gettime(void)
   int error = linux_clock_read(clock, &ts);
   if (error) return error;
   struct proc *p = myproc();
-  return copyout(p->mm->root, p->mm->sz, addr, (char *)&ts, sizeof(ts)) < 0 ? -14 : 0;
+  if (copyout(p->mm->root, p->mm->sz, addr, (char *)&ts, sizeof(ts)) < 0)
+    return -14;
+#if defined(__riscv)
+  if (clock == LINUX_CLOCK_MONOTONIC) {
+    uint64 hz = clock_frequency();
+    p->trapframe->clock_ns_scale = 1000000000UL % hz ? 0 : 1000000000UL / hz;
+    p->trapframe->clock_page = PGROUNDDOWN(addr);
+  }
+#endif
+  return 0;
 }
 
 uint64

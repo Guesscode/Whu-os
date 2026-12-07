@@ -96,7 +96,7 @@ void arch_tlb_flush_mask(uint64 mask,uint64 va,uint64 size)
 }
 void arch_tlb_flush(pagetable_t root,uint64 va,uint64 size)
 {
-  // ASID zero is shared. General callers must invalidate on all online CPUs.
+  // User tags are reused. General callers invalidate on all online CPUs.
   (void)root;
   arch_tlb_flush_mask(__atomic_load_n(&boot_online_mask,__ATOMIC_ACQUIRE),va,size);
 }

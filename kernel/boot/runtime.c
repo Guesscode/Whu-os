@@ -28,7 +28,7 @@ void boot_diag(const char *text)
 #if defined(__loongarch__)
   volatile uchar *uart = (void *)0x800000001fe001e0UL;
 #else
-  volatile uchar *uart = (void *)0x10000000UL;
+  volatile uchar *uart = (void *)pa_to_kva(0x10000000UL);
 #endif
   while (*text) {
     uint timeout=1000000;
@@ -120,10 +120,10 @@ void boot_primary(uint64 hwid,uint64 dtb)
   if(!r->timebase_hz || !r->plic || !r->uart || r->uart_irq==~0U)
     boot_panic("missing RISC-V clock/IRQ/console resource");
   boot_info.timebase_hz=r->timebase_hz;
-  platform_uart_base=r->uart;
+  platform_uart_base=pa_to_kva(r->uart);
   platform_uart_irq=r->uart_irq;
-  platform_plic_base=r->plic;
-  platform_virtio_base[0]=0x10001000UL; platform_virtio_base[1]=0x10002000UL;
+  platform_plic_base=pa_to_kva(r->plic);
+  platform_virtio_base[0]=pa_to_kva(0x10001000UL); platform_virtio_base[1]=pa_to_kva(0x10002000UL);
   for(uint i=0;i<r->cpu_count;i++)
     if(boot_cpus[i].plic_context==~0U) boot_panic("missing PLIC S-mode context");
   sbi_initialize();
@@ -165,6 +165,10 @@ void boot_primary(uint64 hwid,uint64 dtb)
   uint64 kernel_end=kva_to_pa((uint64)end), kernel_start=kva_to_pa(KERNBASE);
   int image_ram=0,dtb_ram=0;
   for(uint i=0;i<r->ram_count;i++) {
+#if defined(__riscv)
+    if (r->ram[i].end > kva_to_pa(KSTACK(NPROC - 1)))
+      boot_panic("RAM exceeds supervisor direct map");
+#endif
     if(kernel_start>=r->ram[i].start && kernel_end<=r->ram[i].end)image_ram=1;
     if(dtb>=r->ram[i].start && dtb<=r->ram[i].end && r->dtb_size<=r->ram[i].end-dtb)dtb_ram=1;
   }

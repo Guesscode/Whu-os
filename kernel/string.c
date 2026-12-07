@@ -72,6 +72,17 @@ memmove(void *dst, const void *src, uint n)
         *d++ = *s++;
         n--;
       }
+      // Amortize loop control on page-sized user and socket copies.
+      while (n >= 8 * sizeof(string_word)) {
+        string_word *out = (string_word *)d;
+        const string_word *in = (const string_word *)s;
+#pragma GCC unroll 8
+        for (uint i = 0; i < 8; i++)
+          out[i] = in[i];
+        d += 8 * sizeof(string_word);
+        s += 8 * sizeof(string_word);
+        n -= 8 * sizeof(string_word);
+      }
       while (n >= sizeof(string_word)) {
         *(string_word *)d = *(const string_word *)s;
         d += sizeof(string_word);

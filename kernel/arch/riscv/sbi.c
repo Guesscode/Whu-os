@@ -39,7 +39,7 @@ void arch_start_cpu(uint id)
   extern char _secondary_entry[];
   struct sbiret state=sbi_hart_status(id);
   if(state.error || state.value!=1)boot_panic("secondary hart not stopped");
-  if(sbi_hart_start(id,(uint64)_secondary_entry,0))boot_panic("SBI hart_start failed");
+  if(sbi_hart_start(id,kva_to_pa((uint64)_secondary_entry),0))boot_panic("SBI hart_start failed");
 }
 void arch_park(void)
 { intr_off();w_sie(0);for(;;)asm volatile("wfi"); }

@@ -837,7 +837,7 @@ proc_maps_open(struct proc_text_snapshot *maps, char *data, int pid)
                            vma->file ? vma->offset : 0, vma->file, 0);
   }
   if (!error)
-    error = proc_maps_pt(maps, data, mm, SIGTRAMP, SIGTRAMP + PGSIZE, 0);
+    error = proc_maps_pt(maps, data, mm, SIGTRAMP, SIGTRAMP + PGSIZE, "[vdso]");
   mm_vm_unlock(mm);
   return error;
 }

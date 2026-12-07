@@ -13,6 +13,7 @@
 #include "linux_signal.h"
 #include "linux_socket.h"
 #include "boot/boot.h"
+#include "page.h"
 
 enum {
   AF_UNSPEC = 0, AF_UNIX = 1, AF_INET = 2, AF_MAX = 46,
@@ -31,7 +32,7 @@ enum {
   UNIX_DGRAM_QUEUE_LIMIT = 32, UDP_QUEUE_LIMIT = 64, UDP_BYTES_LIMIT = 256 * 1024,
   UDP_DEFAULT_RCVBUF = 2 * 1024 * 1024,
   UNIX_DGRAM_OVERHEAD = 32,
-  STREAM_LIMIT = 64 * 1024, IPV4_TCP_DEFAULT_WINDOW = 256 * 1024,
+  STREAM_LIMIT = 64 * 1024, IPV4_TCP_DEFAULT_WINDOW = 1024 * 1024,
   LOOPBACK_MSS = 32768,
   BACKLOG_LIMIT = 32, EPHEMERAL_FIRST = 32768, EPHEMERAL_LAST = 60999,
   UNIX_PATH_MAX = 108, SOCKADDR_STORAGE_SIZE = 128,
@@ -72,16 +73,31 @@ unix_current_credentials(void)
   return (struct unix_credentials){proc_tgid(p), p->uids.effective, p->gids.effective};
 }
 
-struct udp_chunk {
-  struct udp_chunk *next;
-  char data[PGSIZE - sizeof(void *)];
-};
-
 struct udp_packet {
   struct udp_packet *next;
-  struct udp_chunk *data;
   struct inet_address from;
-  uint len;
+  uint len, page_count;
+  // The owner's header and tail page references live until the last queued
+  // packet using them is released. Each packet owns its own first page.
+  struct udp_packet *tail_owner;
+  uint tail_users;
+  // Small datagrams store bytes inline; larger ones store pointers to full pages.
+  void *payload[];
+};
+
+#define UDP_INLINE_BYTES (PGSIZE - sizeof(struct udp_packet))
+
+struct udp_pack_page {
+  uint live_slots;
+  _Alignas(uint64) char slots[];
+};
+
+enum {
+  UDP_PACK_SLOTS = 2,
+  UDP_PACK_MASK = (1U << UDP_PACK_SLOTS) - 1,
+  UDP_PACK_STRIDE = ((PGSIZE - sizeof(struct udp_pack_page)) / UDP_PACK_SLOTS)
+                    & ~(sizeof(uint64) - 1),
+  UDP_PACK_PAYLOAD = UDP_PACK_STRIDE - sizeof(struct udp_packet),
 };
 
 struct linux_socket {
@@ -94,33 +110,49 @@ struct linux_socket {
   struct socket_time receive_time, send_time;
   struct udp_packet *head, *tail;
   uint packets, bytes;
+  uint udp_retry_after;
   struct linux_socket *peer, *pending_head, *pending_tail, *pending_next;
   struct linux_socket *connect_head, *connect_tail, *connect_next, *connecting_to;
   struct file *unix_pin;
   struct unix_address unix_local, unix_remote;
   struct unix_credentials unix_peer;
-  struct linux_socket_poll_watch *poll_watches;
   uint pending_count, backlog;
   char *stream[STREAM_LIMIT / PGSIZE];
   uint stream_start, stream_count;
-  int stream_extended;
   uint stream_extra_slots;
   char *stream_extra[];
 };
 
-// Holds the registry, queue links, and all peer pointers. User copying here
+struct socket_sleeper {
+  struct proc *proc;
+  struct linux_socket *channel;
+  struct socket_sleeper *next;
+};
+
+// Holds the registry, queues, peer pointers and blocking waiters. User copying
 // uses the same non-sleeping copy path as pipes.
 static struct {
   struct spinlock lock;
   struct linux_socket *sockets;
+  struct socket_sleeper *sleepers;
+  // One partially occupied page may serve the next short datagram.
+  struct udp_pack_page *pack_page;
   uint next_port;
   uint64 next_inode;
 } loopback;
 
 _Static_assert(sizeof(struct sockaddr_in) == 16, "Linux sockaddr_in");
 _Static_assert(sizeof(struct socket_time) == 16, "Linux socket timeout");
+_Static_assert(2 * ((UDP_BYTES_LIMIT + PGSIZE - 1) / PGSIZE) <=
+               UDP_INLINE_BYTES / sizeof(void *), "UDP page table and retired pages fit in header");
+_Static_assert(__builtin_offsetof(struct udp_packet, payload) ==
+               sizeof(struct udp_packet), "aligned UDP payload layout");
+_Static_assert(__builtin_offsetof(struct udp_pack_page, slots) ==
+               sizeof(struct udp_pack_page), "UDP packed slot alignment");
+_Static_assert(sizeof(struct udp_pack_page) + UDP_PACK_STRIDE * UDP_PACK_SLOTS <= PGSIZE &&
+               UDP_PACK_PAYLOAD > 0 && UDP_PACK_PAYLOAD < UDP_INLINE_BYTES,
+               "two short UDP packets fit in one page");
 _Static_assert(sizeof(struct unix_credentials) == 12, "Linux socket peer credentials");
-_Static_assert(sizeof(struct udp_chunk) == PGSIZE, "UDP chunk layout");
 _Static_assert(IPV4_TCP_DEFAULT_WINDOW >= STREAM_LIMIT, "IPv4 stream capacity");
 _Static_assert(!(IPV4_TCP_DEFAULT_WINDOW & (IPV4_TCP_DEFAULT_WINDOW - 1)) &&
                !(STREAM_LIMIT & (STREAM_LIMIT - 1)), "stream rings need power-of-two capacity");
@@ -131,7 +163,7 @@ _Static_assert(sizeof(struct linux_socket) +
 static uint
 stream_capacity(const struct linux_socket *s)
 {
-  return s->stream_extended ? IPV4_TCP_DEFAULT_WINDOW : STREAM_LIMIT;
+  return s->domain == AF_INET ? IPV4_TCP_DEFAULT_WINDOW : STREAM_LIMIT;
 }
 
 static char **
@@ -143,15 +175,6 @@ stream_slot(struct linux_socket *s, uint offset)
   while (s->stream_extra_slots <= index)
     s->stream_extra[s->stream_extra_slots++] = 0;
   return &s->stream_extra[index];
-}
-
-static void
-stream_extend_empty(struct linux_socket *s, uint window)
-{
-  // Explicit SO_*BUF requests are capped at STREAM_LIMIT. Only an IPv4
-  // connection retaining both default buffers can need this tail storage.
-  if (s->stream_count || s->stream_extended || window <= STREAM_LIMIT) return;
-  s->stream_extended = 1;
 }
 
 void
@@ -277,6 +300,22 @@ write_address(uint64 address, uint64 length, struct inet_address value)
   return copy_socket_value(address, length, &output, sizeof(output), 1);
 }
 
+static struct udp_packet *
+alloc_packet(uint len)
+{
+  if (len > UDP_PACK_PAYLOAD) return (void *)kalloc();
+  struct udp_pack_page *page = loopback.pack_page;
+  if (!page) {
+    page = kalloc();
+    if (!page) return 0;
+    page->live_slots = 0;
+  }
+  uint slot = (page->live_slots & 1U) != 0;
+  page->live_slots |= 1U << slot;
+  loopback.pack_page = page->live_slots == UDP_PACK_MASK ? 0 : page;
+  return (void *)(page->slots + slot * UDP_PACK_STRIDE);
+}
+
 static int
 read_unix_address(uint64 address, int length, struct unix_address *name)
 {
@@ -302,12 +341,39 @@ write_unix_address(uint64 address, uint64 length, const struct unix_address *nam
 static void
 free_packet(struct udp_packet *packet)
 {
-  for (struct udp_chunk *chunk = packet->data; chunk;) {
-    struct udp_chunk *next = chunk->next;
-    kfree(chunk);
-    chunk = next;
+  struct udp_packet *owner = packet->tail_owner;
+  if (owner) {
+    kfree(packet->payload[0]);
+    if (packet != owner) kfree(packet);
+    if (!owner->tail_users) panic("UDP snapshot reference");
+    if (--owner->tail_users == 0) {
+      for (uint i = 1; i < owner->page_count; i++) kfree(owner->payload[i]);
+      kfree(owner);
+    }
+    return;
   }
-  kfree(packet);
+  if (packet->page_count) {
+    page_batch_free(packet->payload, packet->page_count);
+  }
+  uint64 address = (uint64)packet;
+  uint64 base = PGROUNDDOWN(address);
+  if (address == base) {
+    kfree(packet);
+    return;
+  }
+  // A whole-page packet starts at its page base. A packed packet starts at
+  // one of the two used slots after the page header.
+  struct udp_pack_page *page = (void *)base;
+  uint slot = ((char *)packet - page->slots) / UDP_PACK_STRIDE;
+  uint bit = 1U << slot;
+  if (!(page->live_slots & bit)) panic("free UDP slot");
+  page->live_slots &= ~bit;
+  if (!page->live_slots) {
+    if (loopback.pack_page == page) loopback.pack_page = 0;
+    kfree(page);
+  } else if (!loopback.pack_page) {
+    loopback.pack_page = page;
+  }
 }
 
 static void
@@ -359,10 +425,11 @@ unlink_connect_waiter(struct linux_socket *s)
 }
 
 static void
-socket_poll_notify(struct linux_socket *s, int events)
+socket_notify(struct linux_socket *s)
 {
-  for (struct linux_socket_poll_watch *watch = s->poll_watches; watch; watch = watch->next)
-    if (watch->events & events) proc_wake_on(watch->task, &ticks);
+  for (struct socket_sleeper *waiter = loopback.sleepers; waiter; waiter = waiter->next)
+    if (waiter->channel == s) proc_wake_on(waiter->proc, s);
+  linux_poll_notify();
 }
 
 static void
@@ -378,14 +445,12 @@ close_endpoint(struct linux_socket *s)
     struct linux_socket *client = s->connect_head;
     unlink_connect_waiter(client);
     client->error = 111;
-    socket_poll_notify(client, LINUX_POLLERR | LINUX_POLLHUP | WRITE_EVENTS);
-    wakeup(client);
+    socket_notify(client);
   }
   if (s->peer) {
     s->peer->peer = 0;
     if (s->stream_count) s->peer->error = 104;
-    socket_poll_notify(s->peer, READ_EVENTS | WRITE_EVENTS | LINUX_POLLHUP | LINUX_POLLERR);
-    wakeup(s->peer);
+    socket_notify(s->peer);
   }
   while (s->pending_head) {
     struct linux_socket *pending = s->pending_head;
@@ -399,13 +464,7 @@ close_endpoint(struct linux_socket *s)
     char *page = *stream_slot(s, index * PGSIZE);
     if (page) kfree(page);
   }
-  while (s->poll_watches) {
-    struct linux_socket_poll_watch *watch = s->poll_watches;
-    s->poll_watches = watch->next;
-    watch->socket = 0;
-    proc_wake_on(watch->task, &ticks);
-  }
-  wakeup(s);
+  socket_notify(s);
   kfree(s);
 }
 
@@ -479,51 +538,24 @@ linux_socket_poll(struct linux_socket *s)
   return events;
 }
 
+// On one CPU neither close nor a socket state change can run during this
+// bounded, nonblocking sample. All other file types use their pinned probes.
 int
-linux_socket_poll_watchable(struct file *file)
+linux_socket_fd_events_irqoff(struct proc *p, int fd)
 {
-  return file->type == FD_SOCKET && file->socket->domain == AF_INET;
+  if ((uint)fd >= NOFILE) return -1;
+  struct file *f = p->files->ofile[fd];
+  return f && f->type == FD_SOCKET && !f->path_only ? socket_poll_events(f->socket) : -1;
 }
 
-// Each entry arrives with a socket file reference. The caller has already
-// registered on &ticks on the blocking path. Recheck under the producer lock
-// to close the race with the last readiness scan, then drop the file pins.
-void
-linux_socket_poll_wait(struct linux_socket_poll_watch *watches, uint count, int block)
+int
+linux_socket_fd_events(struct proc *p, int fd)
 {
-  if (block) {
-    struct proc *task = myproc();
-    acquire(&loopback.lock);
-    for (uint i = 0; i < count; i++) {
-      struct linux_socket_poll_watch *watch = &watches[i];
-      struct linux_socket *socket = watch->file->socket;
-      if (socket_poll_events(socket) & watch->events) {
-        proc_wake_on(task, &ticks);
-        break;
-      }
-      watch->task = task;
-      watch->socket = socket;
-      watch->next = socket->poll_watches;
-      socket->poll_watches = watch;
-    }
-    release(&loopback.lock);
-  }
-
-  for (uint i = 0; i < count; i++) fileclose(watches[i].file);
-  if (!block) return;
-  sleep();
-
-  acquire(&loopback.lock);
-  for (uint i = 0; i < count; i++) {
-    struct linux_socket_poll_watch *watch = &watches[i];
-    if (!watch->socket) continue; // Final close may have detached this watch.
-    struct linux_socket_poll_watch **link = &watch->socket->poll_watches;
-    while (*link && *link != watch) link = &(*link)->next;
-    if (!*link) panic("socket poll watch missing");
-    *link = watch->next;
-    watch->socket = 0;
-  }
-  release(&loopback.lock);
+  if (boot_info.cpu_count != 1) return -1;
+  int enabled = arch_irq_save();
+  int events = linux_socket_fd_events_irqoff(p, fd);
+  if (enabled) intr_on();
+  return events;
 }
 
 static struct file *
@@ -595,7 +627,7 @@ socketpair_type_check(int family, int type, int protocol)
   if (family != AF_UNIX && family != AF_INET) return -97;
   if (family == AF_UNIX) {
     if (protocol && protocol != AF_UNIX) return -93;
-    return type == SOCK_STREAM || type == SOCK_DGRAM ? 0 : -94;
+    return (type == SOCK_STREAM || type == SOCK_DGRAM) ? 0 : -94;
   }
   if ((uint)protocol >= IPPROTO_MAX) return -22;
   if (type == SOCK_RAW && !protocol) return -93;
@@ -622,7 +654,8 @@ sys_linux_socketpair(void)
     error = -14;
     goto release_pair;
   }
-  error = socketpair_type_check(family, flags & SOCK_TYPE_MASK, protocol);
+  int type = flags & SOCK_TYPE_MASK;
+  error = socketpair_type_check(family, type, protocol);
   if (error) goto release_pair;
   struct file *a = filealloc(), *b = a ? filealloc() : 0;
   if (!b) {
@@ -631,7 +664,6 @@ sys_linux_socketpair(void)
     goto release_pair;
   }
   acquire(&loopback.lock);
-  int type = flags & SOCK_TYPE_MASK;
   struct linux_socket *first = new_socket(AF_UNIX, type);
   struct linux_socket *second = first ? new_socket(AF_UNIX, type) : 0;
   if (second) {
@@ -738,6 +770,7 @@ socket_wait(struct linux_socket *channel, int nonblock, struct socket_time time)
     saved->nsec = time.micros * 1000;
   }
   if (saved->nr != p->trapframe->a7) panic("socket restart owner");
+  struct socket_sleeper waiter = {.proc = p, .channel = channel};
   if (saved->timed) {
     uint64 ticks_elapsed = r_time() - saved->start;
     uint64 hz = clock_frequency();
@@ -753,10 +786,19 @@ socket_wait(struct linux_socket *channel, int nonblock, struct socket_time time)
   } else {
     int error = sleep_prepare_interruptible(channel);
     if (error) return error == -4 ? -LINUX_ERESTARTSYS : error;
+    waiter.next = loopback.sleepers;
+    loopback.sleepers = &waiter;
   }
   release(&loopback.lock);
   sleep();
   acquire(&loopback.lock);
+  if (!saved->timed) {
+    // A connect waiter can outlive its listener. The registration owns no
+    // endpoint reference and removal touches only the private wait list.
+    struct socket_sleeper **link = &loopback.sleepers;
+    while (*link != &waiter) link = &(*link)->next;
+    *link = waiter.next;
+  }
   return 0;
 }
 
@@ -777,7 +819,7 @@ sys_linux_listen(void)
     s->listening = 1;
     s->backlog = (uint)backlog >= BACKLOG_LIMIT ? BACKLOG_LIMIT : (uint)backlog + 1;
     advance_connections(s);
-    wakeup(s);
+    socket_notify(s);
   }
   release(&loopback.lock);
   fileclose(file);
@@ -829,10 +871,8 @@ establish_stream(struct linux_socket *s, struct linux_socket *listener,
   else listener->pending_head = peer;
   listener->pending_tail = peer;
   listener->pending_count++;
-  if (listener->pending_count == 1) socket_poll_notify(listener, READ_EVENTS);
-  socket_poll_notify(s, WRITE_EVENTS);
-  wakeup(listener);
-  wakeup(s);
+  socket_notify(listener);
+  socket_notify(s);
   return 0;
 }
 
@@ -845,8 +885,7 @@ advance_connections(struct linux_socket *listener)
     int result = establish_stream(client, listener, client->remote, 0);
     if (result) {
       client->error = -result;
-      socket_poll_notify(client, LINUX_POLLERR | LINUX_POLLHUP | WRITE_EVENTS);
-      wakeup(client);
+      socket_notify(client);
     }
   }
 }
@@ -994,16 +1033,19 @@ accept_socket(int flags)
   if (flags & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) return -22;
   struct file *file = get_socket(fd, &result);
   if (!file) return result;
+  struct linux_socket *s = file->socket;
+  if (s->type != SOCK_STREAM) {
+    fileclose(file);
+    return -95;
+  }
   struct file *accepted = filealloc();
   if (!accepted) {
     fileclose(file);
     return -23;
   }
   int nonblock = filegetflags(file) & SOCK_NONBLOCK;
-  struct linux_socket *s = file->socket;
   acquire(&loopback.lock);
-  if (s->type == SOCK_DGRAM) result = -95;
-  else result = !s->listening ? -22 : 0;
+  result = !s->listening ? -22 : 0;
   while (!result && !s->pending_head)
     result = socket_wait(s, nonblock, s->receive_time);
   if (!result) {
@@ -1017,7 +1059,7 @@ accept_socket(int flags)
       peer->pending_next = 0;
       s->pending_count--;
       advance_connections(s);
-      wakeup(s);
+      socket_notify(s);
     }
   }
   release(&loopback.lock);
@@ -1058,7 +1100,7 @@ uint64 sys_linux_getpeername(void) { return socket_name(1); }
 
 struct socket_iov {
   struct file_iovec **pages;
-  int count, next;
+  int count, next, same_only;
   uint64 used;
   int kernel_source;
 };
@@ -1094,38 +1136,112 @@ socket_copy(struct socket_iov *iov, char *kaddr, uint count, int to_user)
   return 0;
 }
 
-static struct udp_packet *
-make_datagram(struct socket_iov *iov, uint len, struct inet_address from, int *error)
+static int
+udp_queue_full(struct linux_socket *dest, uint length)
 {
-  struct udp_packet *packet = (void *)kalloc();
-  if (!packet) { *error = -12; return 0; }
-  *packet = (struct udp_packet){.from = from, .len = len};
-  struct udp_chunk **link = &packet->data;
-  for (uint left = len; left;) {
-    struct udp_chunk *chunk = (void *)kalloc();
-    if (!chunk) { *error = -12; free_packet(packet); return 0; }
-    *link = chunk;
-    chunk->next = 0;
-    uint n = left < sizeof(chunk->data) ? left : sizeof(chunk->data);
-    *error = socket_copy(iov, chunk->data, n, 0);
-    if (*error) { free_packet(packet); return 0; }
-    link = &chunk->next;
-    left -= n;
+  return dest->packets >= UDP_QUEUE_LIMIT ||
+    dest->bytes + length > dest->receive_buffer;
+}
+
+// Readiness can wake a receiver through either a socket read or poll.
+// On saturation, give the reader a turn. Retry once per queue of dropped
+// packets until it drains, so a slow or absent reader cannot stall send().
+static int
+udp_yield_to_receiver(struct linux_socket *dest)
+{
+  if (boot_info.cpu_count != 1) return 0;
+  if (dest->udp_retry_after) {
+    dest->udp_retry_after--;
+    return 0;
   }
-  return packet;
+  dest->udp_retry_after = UDP_QUEUE_LIMIT - 1;
+  release(&loopback.lock);
+  proc_sched_rotate();
+  acquire(&loopback.lock);
+  return 1;
+}
+
+// A contiguous, aligned send can snapshot resident full pages under one PT
+// lock. Stop at the first fault or partial page and let socket_copy handle it.
+static uint
+copy_resident_datagram_pages(struct socket_iov *iov, void **pages, uint len)
+{
+  if (iov->kernel_source || iov->count != 1 || len < PGSIZE) return 0;
+  struct file_iovec *v = file_iov_at(iov->pages, 0);
+  if ((v->base & (PGSIZE - 1)) || v->base >= MAXVA ||
+      len > MAXVA - v->base) return 0;
+  struct mm_context *mm = myproc()->mm;
+  uint copied = 0;
+  mm_pt_lock(mm);
+  while (len - copied >= PGSIZE) {
+    uint64 source = walkaddr(mm->root, v->base + copied);
+    if (!source) break;
+    memmove(pages[copied / PGSIZE], (const void *)source, PGSIZE);
+    copied += PGSIZE;
+  }
+  mm_pt_unlock(mm);
+  if (copied == v->len) iov->next++;
+  else iov->used = copied;
+  return copied;
+}
+
+static int
+copy_datagram(struct socket_iov *iov, uint len, struct inet_address from,
+              struct udp_packet *last, struct udp_packet **out)
+{
+  // Validate and copy the datagram before publishing it or reporting a drop.
+  if (len > UDP_BYTES_LIMIT) return -90;
+  struct udp_packet *packet = alloc_packet(len);
+  if (!packet) return -12;
+  *packet = (struct udp_packet){.from = from, .len = len};
+  if (len <= UDP_INLINE_BYTES) {
+    int error = socket_copy(iov, (char *)packet->payload, len, 0);
+    if (error) { free_packet(packet); return error; }
+  } else {
+    uint count = (len + PGSIZE - 1) / PGSIZE;
+    if (!iov->kernel_source && iov->count == 1 && len >= 2 * PGSIZE && !(len % PGSIZE)) {
+      struct file_iovec *v = file_iov_at(iov->pages, 0);
+      if (!(v->base % PGSIZE)) {
+        struct udp_packet *owner = last && last->page_count == count ? last->tail_owner : 0;
+        int shared = linux_mmap_snapshot_pages(myproc(), v->base, packet->payload, len,
+                                               owner ? owner->payload : 0, iov->same_only);
+        if (shared < 0) { free_packet(packet); return shared; }
+        if (shared) {
+          if (shared == SNAPSHOT_NEW) owner = packet;
+          packet->tail_owner = owner;
+          owner->tail_users++;
+          packet->page_count = count;
+          *out = packet;
+          return 0;
+        }
+      }
+    }
+    if (iov->same_only) { free_packet(packet); return -11; }
+    packet->page_count = page_batch_alloc(packet->payload, count, 0);
+    if (packet->page_count != count) { free_packet(packet); return -12; }
+    uint copied = copy_resident_datagram_pages(iov, packet->payload, len);
+    uint left = len - copied;
+    for (uint i = copied / PGSIZE; i < count; i++) {
+      uint n = left < PGSIZE ? left : PGSIZE;
+      int error = socket_copy(iov, packet->payload[i], n, 0);
+      if (error) { free_packet(packet); return error; }
+      left -= n;
+    }
+  }
+  *out = packet;
+  return 0;
 }
 
 static void
-queue_datagram(struct linux_socket *dest, struct udp_packet *packet)
+enqueue_datagram(struct linux_socket *dest, struct udp_packet *packet)
 {
-  int was_empty = dest->domain == AF_INET && !dest->head;
+  int was_empty = !dest->head;
   if (dest->tail) dest->tail->next = packet;
   else dest->head = packet;
   dest->tail = packet;
   dest->packets++;
   dest->bytes += packet->len;
-  if (was_empty) socket_poll_notify(dest, READ_EVENTS);
-  wakeup(dest);
+  if (was_empty) socket_notify(dest);
 }
 
 static long
@@ -1146,24 +1262,18 @@ send_unix_datagram(struct linux_socket *s, struct socket_iov *iov, uint len, int
     int error = socket_wait(s, nonblock, s->send_time);
     if (error) return error;
   }
-  int error;
-  struct udp_packet *packet = make_datagram(iov, len, (struct inet_address){0}, &error);
-  if (!packet) return error;
-  queue_datagram(dest, packet);
+  struct udp_packet *packet;
+  int error = copy_datagram(iov, len, (struct inet_address){0}, dest->tail, &packet);
+  if (error) return error;
+  enqueue_datagram(dest, packet);
   return len;
-}
-
-static int
-udp_queue_full(const struct linux_socket *s, uint len)
-{
-  return s->packets >= UDP_QUEUE_LIMIT || s->bytes + len > s->receive_buffer;
 }
 
 static long
 send_datagram(struct linux_socket *s, struct socket_iov *iov, uint len,
               const struct inet_address *address, int nonblock)
 {
-  if (s->domain == AF_UNIX) return send_unix_datagram(s, iov, len, nonblock);
+  if (s->domain == AF_UNIX) return address ? -95 : send_unix_datagram(s, iov, len, nonblock);
   if (!address && !s->connected) return -89;
   if (len > LINUX_IPV4_DGRAM_PAYLOAD_MAX || len > s->send_buffer) return -90;
   if (s->write_closed) return -32;
@@ -1183,18 +1293,15 @@ send_datagram(struct linux_socket *s, struct socket_iov *iov, uint len,
   struct inet_address from = s->local;
   if (!from.ip) from.ip = LOCAL_ADDRESS;
   struct linux_socket *dest = udp_destination(remote, from);
-  // Validate and copy the datagram before publishing it or reporting a drop.
-  int error;
-  struct udp_packet *packet = make_datagram(iov, len, from, &error);
-  if (!packet) return error;
-  if (dest && dest != s && !dest->read_closed && len <= dest->receive_buffer &&
-      udp_queue_full(dest, len) && !nonblock && boot_info.cpu_count == 1 &&
-      proc_sched_policy(0) == SCHED_OTHER) {
-    // The file pins the sender. Resolve the receiver again after dropping
-    // the registry lock because it can close or rebind during the yield.
-    release(&loopback.lock);
-    yield();
-    acquire(&loopback.lock);
+  // A nonempty queue has no receiver to wake. Saturation goes through the
+  // ordinary entry, which can yield before retrying delivery.
+  if (iov->same_only && (!dest || !dest->tail || !dest->tail->tail_owner ||
+                         dest->read_closed || udp_queue_full(dest, len))) return -11;
+  struct udp_packet *packet;
+  int error = copy_datagram(iov, len, from, dest ? dest->tail : 0, &packet);
+  if (error) return error;
+  if (dest && dest != s && !dest->read_closed && !nonblock && len <= dest->receive_buffer &&
+      udp_queue_full(dest, len) && proc_sched_policy(0) == SCHED_OTHER && udp_yield_to_receiver(dest)) {
     if (s->write_closed) {
       free_packet(packet);
       return -32;
@@ -1205,13 +1312,12 @@ send_datagram(struct linux_socket *s, struct socket_iov *iov, uint len,
     if (!dest && s->connected &&
         remote.ip == s->remote.ip && remote.port == s->remote.port) {
       s->error = 111;
-      socket_poll_notify(s, LINUX_POLLERR);
-      wakeup(s);
+      socket_notify(s);
     }
     free_packet(packet);
     return len;
   }
-  queue_datagram(dest, packet);
+  enqueue_datagram(dest, packet);
   return len;
 }
 
@@ -1231,16 +1337,34 @@ receive_datagram(struct linux_socket *s, struct socket_iov *iov, uint len,
   }
   struct udp_packet *packet = s->head;
   uint n = len < packet->len ? len : packet->len;
-  uint left = n;
-  for (struct udp_chunk *chunk = packet->data; left; chunk = chunk->next) {
-    uint part = left < sizeof(chunk->data) ? left : sizeof(chunk->data);
-    int error = socket_copy(iov, chunk->data, part, 1);
+  int error;
+  if (packet->page_count) {
+    uint left = n;
+    // A peek or a later sockaddr fault must leave the queued payload intact.
+    if (!address && !(flags & MSG_PEEK) && iov->count == 1) {
+      uint64 base = file_iov_at(iov->pages, 0)->base;
+      struct udp_packet *owner = packet->tail_owner;
+      void **retired = owner && (owner != packet || owner->tail_users > 1) ?
+                       packet->payload + packet->page_count : 0;
+      int delivered = owner ?
+        linux_mmap_deliver_snapshot(myproc(), base, packet->payload[0], owner->payload, n, retired, iov->same_only) :
+        linux_mmap_exchange_pages(myproc(), base, packet->payload, n);
+      if (delivered) left = 0;
+    }
+    if (iov->same_only && left) return -11;
+    for (uint i = 0; left; i++) {
+      uint part = left < PGSIZE ? left : PGSIZE;
+      struct udp_packet *source = i && packet->tail_owner ? packet->tail_owner : packet;
+      error = socket_copy(iov, source->payload[i], part, 1);
+      if (error) return error;
+      left -= part;
+    }
+  } else {
+    error = socket_copy(iov, (char *)packet->payload, n, 1);
     if (error) return error;
-    left -= part;
   }
-  int error = !address ? 0 : s->domain == AF_UNIX ?
-    copy_socket_value(address, length, 0, 0, 1) :
-    write_address(address, length, packet->from);
+  error = !address ? 0 : s->domain == AF_UNIX ?
+    copy_socket_value(address, length, 0, 0, 1) : write_address(address, length, packet->from);
   if (error) return error;
   long result = flags & MSG_TRUNC ? packet->len : n;
   if (!(flags & MSG_PEEK)) {
@@ -1248,13 +1372,45 @@ receive_datagram(struct linux_socket *s, struct socket_iov *iov, uint len,
     if (!s->head) s->tail = 0;
     s->packets--;
     s->bytes -= packet->len;
+    s->udp_retry_after = 0;
     free_packet(packet);
-    if (s->domain == AF_UNIX && s->peer) wakeup(s->peer);
+    if (s->domain == AF_UNIX && s->peer) socket_notify(s->peer);
   }
   return result;
 }
 
-// Nonblocking/exceptional operations return the committed prefix, if any.
+// A scalar read/write from the single-hart trap entry may finish against an
+// already resident datagram. Interrupts stay masked and every miss precedes
+// queue publication or copyout, so ordinary entry can retry the whole call.
+int
+linux_socket_user_ready(struct proc *p, int writing)
+{
+  struct trapframe *tf = p->trapframe;
+  int fd = (int)tf->a0;
+  uint64 addr = tf->a1, len = tf->a2;
+  if ((uint)fd >= NOFILE || len < 2 * PGSIZE || len > LINUX_IPV4_DGRAM_PAYLOAD_MAX ||
+      ((addr | len) & (PGSIZE - 1)) || p->wait_restart.active || p->wait_restart.buffer)
+    return -1;
+  struct file *f = p->files->ofile[fd];
+  if (!f || f->type != FD_SOCKET || f->path_only || (writing ? !f->writable : !f->readable))
+    return -1;
+  struct linux_socket *s = f->socket;
+  if (s->domain != AF_INET || s->type != SOCK_DGRAM || s->connecting_to) return -1;
+
+  struct file_iovec v = {addr, len}, *pages[] = {&v};
+  struct socket_iov iov = {.pages = pages, .count = 1, .same_only = 1};
+  int result = -1;
+  acquire(&loopback.lock);
+  if (writing) {
+    if (s->connected && s->owns_port && !s->error && !s->write_closed)
+      result = send_datagram(s, &iov, len, 0, 1);
+  } else if (s->head && s->head->tail_owner && s->head->len == len) {
+    result = receive_datagram(s, &iov, len, 0, 1, 0, 0);
+  }
+  release(&loopback.lock);
+  return result;
+}
+
 static long
 send_stream(struct linux_socket *s, struct socket_iov *iov, uint len, int nonblock)
 {
@@ -1277,7 +1433,6 @@ send_stream(struct linux_socket *s, struct socket_iov *iov, uint len, int nonblo
       if (error) return done ? (long)done : error;
       continue;
     }
-    stream_extend_empty(peer, window);
     uint end = (peer->stream_start + peer->stream_count) & (stream_capacity(peer) - 1);
     uint offset = end % PGSIZE;
     char **page = stream_slot(peer, end);
@@ -1287,11 +1442,10 @@ send_stream(struct linux_socket *s, struct socket_iov *iov, uint len, int nonblo
     if (n > len - done) n = len - done;
     int error = socket_copy(iov, *page + offset, n, 0);
     if (error) return done ? (long)done : error;
+    int was_empty = !peer->stream_count;
     peer->stream_count += n;
     done += n;
-    if (peer->stream_count == n && peer->poll_watches)
-      socket_poll_notify(peer, READ_EVENTS);
-    wakeup(peer);
+    if (was_empty) socket_notify(peer);
   }
   return done;
 }
@@ -1334,17 +1488,14 @@ receive_stream(struct linux_socket *s, struct socket_iov *iov, uint len,
     int error = socket_copy(iov, *stream_slot(s, start) + offset, n, 1);
     if (error) return done ? (long)done : error;
     if (!(flags & MSG_PEEK)) {
-      uint before = s->stream_count;
+      uint previous_count = s->stream_count;
       s->stream_start = (s->stream_start + n) & (capacity - 1);
       s->stream_count -= n;
       if (!s->stream_count) s->stream_start = 0;
       if (s->peer) {
-        if (s->peer->poll_watches) {
-          uint window = stream_window(s->peer);
-          if (before >= window && s->stream_count < window)
-            socket_poll_notify(s->peer, WRITE_EVENTS);
-        }
-        wakeup(s->peer);
+        uint window = stream_window(s->peer);
+        if (previous_count >= window && s->stream_count < window)
+          socket_notify(s->peer);
       }
     }
     done += n;
@@ -1489,21 +1640,20 @@ set_socket_int(struct linux_socket *s, int level, int option, int value)
     s->oob_inline = !!value;
     return;
   }
-  uint limit = s->type == SOCK_STREAM ? STREAM_LIMIT : UDP_BYTES_LIMIT;
+  uint limit = UDP_BYTES_LIMIT;
+  if (s->type == SOCK_STREAM)
+    limit = stream_capacity(s);
+  else if (s->domain == AF_INET && option == SO_RCVBUF)
+    limit = UDP_DEFAULT_RCVBUF;
   uint size = value < 0 ? 0 : (uint)value;
   size = size > limit / 2 ? limit : size * 2;
   if (size < PGSIZE) size = PGSIZE;
   if (option == SO_SNDBUF) {
     s->send_buffer = size;
-    if (s->poll_watches) socket_poll_notify(s, socket_poll_events(s) & WRITE_EVENTS);
-    wakeup(s);
+    socket_notify(s);
   } else {
     s->receive_buffer = size;
-    if (s->peer) {
-      if (s->peer->poll_watches)
-        socket_poll_notify(s->peer, socket_poll_events(s->peer) & WRITE_EVENTS);
-      wakeup(s->peer);
-    }
+    if (s->peer) socket_notify(s->peer);
   }
 }
 
@@ -1652,12 +1802,8 @@ sys_linux_shutdown(void)
       if (s->domain != AF_UNIX || s->type != SOCK_DGRAM) discard_packets(s);
     }
     if (how != 0) s->write_closed = 1;
-    if (s->poll_watches) socket_poll_notify(s, socket_poll_events(s));
-    wakeup(s);
-    if (s->peer) {
-      if (s->peer->poll_watches) socket_poll_notify(s->peer, socket_poll_events(s->peer));
-      wakeup(s->peer);
-    }
+    socket_notify(s);
+    if (s->peer) socket_notify(s->peer);
   }
   release(&loopback.lock);
   fileclose(file);

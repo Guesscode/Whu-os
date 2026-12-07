@@ -306,6 +306,26 @@ class ExtraSubmission(unittest.TestCase):
                 self.assertEqual(parsed['status'], 'incomplete')
                 self.assertIn(b'RUN LTP CASE times03\n', retained)
 
+    def test_ltp_selection_matches_kernel_and_launcher(self):
+        fields = b'cases=1 selection=' + b'a' * 64
+        boot = b'submission: ltp ' + fields + b'\n'
+        banner = b'linux-ltp: musl ' + fields + b'\n'
+        busybox = self.body('busybox', 'musl', boot.decode())
+        body = self.body('ltp', 'musl', 'RUN LTP CASE getpid01\nFAIL LTP CASE getpid01 : 0\n')
+        pos = body.index(b'####')
+
+        def parse(header, prefix):
+            data = header + busybox + body[:pos] + prefix + body[pos:]
+            return submission.parse_ltp_body(data, 'musl', ['getpid01'])[0]['status']
+
+        self.assertEqual(parse(boot, banner), 'completed-unscored')
+        for header, prefix in ((boot, b''), (b'', banner), (boot + boot, banner),
+                               (boot, banner + banner), (boot, banner.replace(b'musl', b'glibc')),
+                               (boot, banner.replace(b'a' * 64, b'b' * 64)),
+                               (boot.replace(b'cases=1', b'cases=2'), banner.replace(b'cases=1', b'cases=2'))):
+            with self.subTest(header=header, prefix=prefix):
+                self.assertEqual(parse(header, prefix), 'incomplete')
+
     @classmethod
     def cyclic(cls, libc, exit_code=0):
         lines = []

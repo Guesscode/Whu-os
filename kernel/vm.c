@@ -47,6 +47,7 @@ kvmmake(void)
 
   kpgtbl = (pagetable_t)kalloc();
   memset(kpgtbl, 0, PGSIZE);
+  kernel_pagetable = kpgtbl;
 
 #if defined(__riscv)
   // Device mappings are RISC-V platform resources; LA uses uncached DMW.
@@ -67,8 +68,8 @@ kvmmake(void)
   for(uint i=0;i<boot_info.resources.ram_count;i++) {
     uint64 first=boot_info.resources.ram[i].start;
     uint64 end=boot_info.resources.ram[i].end;
-    if(first<(uint64)erodata)first=(uint64)erodata;
-    if(first<end)kvmmap(kpgtbl,first,first,end-first,PTE_R|PTE_W);
+    if(first<kva_to_pa((uint64)erodata))first=kva_to_pa((uint64)erodata);
+    if(first<end)kvmmap(kpgtbl,pa_to_kva(first),first,end-first,PTE_R|PTE_W);
   }
 #endif
 
@@ -123,8 +124,14 @@ kvminithart()
 pte_t *
 walk(pagetable_t pagetable, uint64 va, int alloc)
 {
-  if (va >= MAXVA)
-    panic("walk");
+  if (va >= MAXVA) {
+#if defined(__riscv)
+    if (pagetable != kernel_pagetable || va < RV_KERNEL_HALF)
+#else
+    if (pagetable != kernel_pagetable || va < KSTACK(NPROC - 1) || va >= KSTACK_TOP)
+#endif
+      panic("walk");
+  }
 
   for (int level = PTLEVELS - 1; level > 0; level--) {
     pte_t *pte = &pagetable[PX(level, va)];
@@ -157,29 +164,25 @@ static pte_t *walk_span(pagetable_t root,uint64 va,uint64 *next)
   *next=va+PGSIZE;return &root[PX(0,va)];
 }
 
-// Look up a virtual address, return the physical address,
-// or 0 if not mapped.
-// Can only be used to look up user pages.
+static pte_t
+readable_user_leaf(pagetable_t root, uint64 va)
+{
+  if (va >= MAXVA)
+    return 0;
+  pte_t *slot = walk(root, va, 0);
+  pte_t pte = slot ? *slot : 0;
+  if (!(pte & PTE_V) || !pte_is_user(pte) || !pte_is_leaf(pte) ||
+      !(pte & PTE_R) || (pte & PTE_NONE))
+    return 0;
+  return pte;
+}
+
+// Return the kernel alias of a user page, or zero if it is not readable.
 uint64
 walkaddr(pagetable_t pagetable, uint64 va)
 {
-  pte_t *pte;
-  uint64 pa;
-
-  if (va >= MAXVA)
-    return 0;
-
-  pte = walk(pagetable, va, 0);
-  if (pte == 0)
-    return 0;
-  if ((*pte & PTE_V) == 0)
-    return 0;
-  if (!pte_is_user(*pte))
-    return 0;
-  if (!pte_is_leaf(*pte) || !(*pte & PTE_R) || (*pte & PTE_NONE))
-    return 0;
-  pa = PTE2PA(*pte);
-  return pa_to_kva(pa); // kernel-accessible alias; never pass this directly to DMA.
+  pte_t pte = readable_user_leaf(pagetable, va);
+  return pte ? pa_to_kva(PTE2PA(pte)) : 0;
 }
 
 // Create PTEs for virtual addresses starting at va that refer to
@@ -216,6 +219,13 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
     a += PGSIZE;
     pa += PGSIZE;
   }
+#if defined(__riscv)
+  // The hart may have cached a failed translation, even for a newly
+  // populated leaf. Kernel entry no longer implicitly invalidates it.
+  struct mm_context *mm = current_mm(pagetable);
+  uint64 installed = result ? a - va : size;
+  if (mm && installed) tlb_flush_mm_users_locked(mm, va, installed);
+#endif
   pt_leave(locked);
   return result;
 }
@@ -230,6 +240,10 @@ uvmcreate()
   if (pagetable == 0)
     return 0;
   memset(pagetable, 0, PGSIZE);
+#if defined(__riscv)
+  // The kernel half is immutable once the scheduler can create processes.
+  memmove(pagetable + 256, kernel_pagetable + 256, PGSIZE / 2);
+#endif
   return pagetable;
 }
 
@@ -354,7 +368,11 @@ uvmdealloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz)
 static void
 freewalk(pagetable_t pagetable,int level,uint64 base,uint64 owned_end)
 {
-  for(int i=0;i<512;i++) {
+  int entries = 512;
+#if defined(__riscv)
+  if (level == PTLEVELS - 1) entries = 256; // shared kernel half
+#endif
+  for(int i=0;i<entries;i++) {
     pte_t pte=pagetable[i];
     if(!(pte&PTE_V))continue;
     uint64 va=base+((uint64)i<<(PGSHIFT+9*level));
@@ -373,10 +391,10 @@ freewalk(pagetable_t pagetable,int level,uint64 base,uint64 owned_end)
 // own free list; release them after invalidating any cached table walks. This
 // also rolls back mmap's fallible destination hierarchy preallocation.
 static int
-prune_empty_tables(pagetable_t table, void **retired)
+prune_empty_tables(pagetable_t table, void **retired, int entries)
 {
   int empty = 1;
-  for (int i = 0; i < 512; i++) {
+  for (int i = 0; i < entries; i++) {
     pte_t entry = table[i];
     if (!(entry & PTE_V)) {
       if (pte_is_stack_reservation(entry)) empty = 0;
@@ -384,7 +402,7 @@ prune_empty_tables(pagetable_t table, void **retired)
     }
     if (!pte_is_leaf(entry)) {
       pagetable_t child = (void *)pa_to_kva(PTE2PA(entry));
-      if (prune_empty_tables(child, retired)) {
+      if (prune_empty_tables(child, retired, 512)) {
         table[i] = 0;
         *(void **)child = *retired;
         *retired = child;
@@ -401,7 +419,11 @@ uvmprune(pagetable_t root)
 {
   struct mm_context *locked=pt_enter(root);
   void *retired = 0;
-  prune_empty_tables(root, &retired);
+#if defined(__riscv)
+  prune_empty_tables(root, &retired, 256);
+#else
+  prune_empty_tables(root, &retired, 512);
+#endif
   if (!retired) { pt_leave(locked);return; }
   struct proc *p = myproc();
   if (p && p->mm->root == root) tlb_flush_mm_range(p->mm, 0, MAXVA);
@@ -702,12 +724,50 @@ copy_file_fault(pagetable_t root, uint64 address, uint access)
          linux_mmap_file_fault(p, address, access) > 0;
 }
 
+static inline int
+single_page_span(uint64 address, uint64 len)
+{
+  return len && len <= PGSIZE - (address & (PGSIZE - 1));
+}
+
+// The caller is on the only CPU with interrupts disabled. The returned
+// alias is valid only until interrupts are restored. Do not fault or sleep.
+char *
+vm_resident_span_irqoff(pagetable_t root, uint64 address, uint64 len, int writing)
+{
+  uint64 offset = address & (PGSIZE - 1);
+  if (!single_page_span(address, len)) return 0;
+  pte_t pte = readable_user_leaf(root, address);
+  if (!pte || (writing && (!(pte & PTE_W) || pte_is_cow(pte)))) return 0;
+  return (char *)(pa_to_kva(PTE2PA(pte)) + offset);
+}
+
+static int
+copy_single_resident(pagetable_t root, uint64 address, char *kernel, uint64 len, int writing)
+{
+  if (boot_info.cpu_count != 1 || !single_page_span(address, len)) return 0;
+  int enabled = arch_irq_save();
+  char *user = vm_resident_span_irqoff(root, address, len, writing);
+  if (user) {
+    if (writing) {
+      memmove(user, kernel, len);
+      struct mm_context *mm = current_mm(root);
+      if (mm) mm->copy_seq++;
+    } else {
+      memmove(kernel, user, len);
+    }
+  }
+  if (enabled) intr_on();
+  return user != 0;
+}
+
 // Copy from kernel to user.
 // Copy len bytes from src to virtual address dstva in a given page table.
 // Return 0 on success, -1 on error.
 int
 copyout(pagetable_t root,uint64 psz,uint64 dst,char *src,uint64 len)
 {
+  if (copy_single_resident(root, dst, src, len, 1)) return 0;
   while(len) {
     struct mm_context *locked=pt_enter(root);
     uint64 page=PGROUNDDOWN(dst),pa=walkaddr(root,page);
@@ -734,6 +794,7 @@ copyout(pagetable_t root,uint64 psz,uint64 dst,char *src,uint64 len)
 int
 copyin(pagetable_t root,uint64 psz,char *dst,uint64 src,uint64 len)
 {
+  if (copy_single_resident(root, src, dst, len, 0)) return 0;
   while(len) {
     struct mm_context *locked=pt_enter(root);
     uint64 page=PGROUNDDOWN(src),pa=walkaddr(root,page);

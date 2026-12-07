@@ -355,28 +355,50 @@ sys_linux_getdents64(void)
   return rc;
 }
 
+static long
+linux_scalar_transfer(struct proc *p, struct file *f, uint64 addr, uint64 count, int writing)
+{
+  if (writing ? !f->writable : !f->readable) return -9;
+  if (f->type == FD_EPOLL || f->type == FD_PIDFD || (writing && f->type == FD_TIMERFD))
+    return -22;
+  if (count > 0x7ffff000ULL) count = 0x7ffff000ULL;
+  if (f->type == FD_EVENTFD && (writing ? count != sizeof(uint64) : count < sizeof(uint64)))
+    return -22;
+  if (f->type == FD_TIMERFD && count < sizeof(uint64)) return -22;
+  if (!count && (writing ? f->type != FD_SOCKET : f->type != FD_INOTIFY)) return 0;
+  if (addr > ~(uint64)0 - count) return -14;
+  linux_mmap_prepare_user(p, addr, count, writing ? 1 : 2);
+  int n = writing ? filewrite(f, addr, (int)count) : fileread(f, addr, (int)count);
+  if (n == -1 && (!writing || f->type != FD_MEMFD)) n = -5;
+  return writing ? linux_fsize_result(n) : n;
+}
+
+static uint64
+linux_scalar_io(int writing)
+{
+  struct proc *p = myproc();
+  const struct trapframe *args = p->trapframe;
+  int fd = (int)args->a0;
+  if (fd < 0 || fd >= NOFILE) return -9;
+  // Only an owner can close a descriptor or publish a CLONE_FILES reference.
+  // A sole owner cannot do either until this syscall returns, including while
+  // a socket read sleeps. Shared tables keep the independent OFD pin.
+  if (boot_info.cpu_count == 1 && __atomic_load_n(&p->files->ref, __ATOMIC_ACQUIRE) == 1) {
+    struct file *socket = p->files->ofile[fd];
+    if (socket && socket->type == FD_SOCKET && !socket->path_only)
+      return linux_scalar_transfer(p, socket, args->a1, args->a2, writing);
+  }
+  struct file *f = proc_fdget(p, fd);
+  if (!f) return -9;
+  long result = linux_scalar_transfer(p, f, args->a1, args->a2, writing);
+  fileclose(f);
+  return result;
+}
+
 uint64
 sys_linux_read(void)
 {
-  struct file *f;
-  uint64 addr, count;
-  int fd;
-  argint(0, &fd);
-  argaddr(1, &addr); argaddr(2, &count);
-  if ((f = proc_fdget(myproc(), fd)) == 0) return -9;
-  if (!f->readable) { fileclose(f); return -9; }
-  if (f->type == FD_EPOLL || f->type == FD_PIDFD) { fileclose(f); return -22; }
-  if (count > 0x7ffff000ULL) count = 0x7ffff000ULL;
-  if ((f->type == FD_TIMERFD || f->type == FD_EVENTFD) && count < sizeof(uint64)) {
-    fileclose(f);
-    return -22;
-  }
-  if (!count && f->type != FD_INOTIFY) { fileclose(f); return 0; }
-  if (addr > ~(uint64)0 - count) { fileclose(f); return -14; }
-  linux_mmap_prepare_user(myproc(), addr, count, 2);
-  int n = fileread(f, addr, (int)count);
-  fileclose(f);
-  return n == -1 ? -5 : n;
+  return linux_scalar_io(0);
 }
 
 uint64
@@ -806,27 +828,7 @@ sys_linux_fcntl(void)
 uint64
 sys_linux_write(void)
 {
-  struct file *f;
-  uint64 addr, count;
-  int fd;
-  argint(0, &fd);
-  argaddr(1, &addr);
-  argaddr(2, &count);
-  if ((f = proc_fdget(myproc(), fd)) == 0) return -9;
-  if (!f->writable) { fileclose(f); return -9; }
-  if (f->type == FD_EPOLL || f->type == FD_TIMERFD || f->type == FD_PIDFD) {
-    fileclose(f);
-    return -22;
-  }
-  if (count > 0x7ffff000ULL) count = 0x7ffff000ULL;
-  if (f->type == FD_EVENTFD && count != sizeof(uint64)) { fileclose(f); return -22; }
-  if (!count && f->type != FD_SOCKET) { fileclose(f); return 0; }
-  if (addr > ~(uint64)0 - count) { fileclose(f); return -14; }
-  linux_mmap_prepare_user(myproc(), addr, count, 1);
-  int n = filewrite(f, addr, (int)count);
-  if (n == -1 && f->type != FD_MEMFD) n = -5;
-  fileclose(f);
-  return linux_fsize_result(n);
+  return linux_scalar_io(1);
 }
 
 // Store a snapshot of user pages in nonmergeable pipe slots. A full pipe

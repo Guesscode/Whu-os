@@ -13,6 +13,10 @@
 #include "linux_posix_timer.h"
 #include "syscall.h"
 #include "boot/boot.h"
+#include "clock-image.h"
+
+extern char vdso_start[], vdso_end[];
+#define RESTORER_OFFSET (PGSIZE - 16)
 
 #define SIGNAL_BIT(sig) (1UL << ((sig) - 1))
 #define UNBLOCKABLE (SIGNAL_BIT(LINUX_SIGKILL) | SIGNAL_BIT(LINUX_SIGSTOP))
@@ -260,7 +264,12 @@ linux_signal_init(void)
   if (!signal_page)
     panic("signal return page");
   memset(signal_page, 0, PGSIZE);
-  memmove(signal_page, linux_sigreturn_start,
+  uint image_size = vdso_end - vdso_start;
+  if (image_size > RESTORER_OFFSET || VDSO_FREQUENCY_OFFSET + sizeof(uint64) > image_size ||
+      linux_sigreturn_end - linux_sigreturn_start > 16) panic("vDSO layout");
+  memmove(signal_page, vdso_start, image_size);
+  *(uint64 *)((char *)signal_page + VDSO_FREQUENCY_OFFSET) = clock_frequency();
+  memmove((char *)signal_page + RESTORER_OFFSET, linux_sigreturn_start,
           linux_sigreturn_end - linux_sigreturn_start);
 }
 
@@ -1133,7 +1142,7 @@ sys_linux_sigaltstack(void)
   return 0;
 }
 
-void
+static void
 linux_signal_deliver(struct proc *p)
 {
   struct signal_frame frame;
@@ -1218,7 +1227,7 @@ linux_signal_deliver(struct proc *p)
     if (rearm) boot_clock_rearm();
     linux_posix_timer_dequeued(p->group, &info);
 
-    uint64 restorer = (action.flags & LINUX_SA_RESTORER) ? action.restorer : SIGNAL_USER_TOP;
+    uint64 restorer = (action.flags & LINUX_SA_RESTORER) ? action.restorer : SIGTRAMP + RESTORER_OFFSET;
     uint64 top = p->trapframe->sp;
     int on_stack = on_altstack(&altstack, top);
     int enter_stack = (action.flags & LINUX_SA_ONSTACK) && altstack.size && !on_stack;
@@ -1257,6 +1266,29 @@ linux_signal_deliver(struct proc *p)
     p->trapframe->a2 = sp + OFFSET(struct signal_frame, context);
     return;
   }
+}
+
+void
+linux_prepare_user_return(struct proc *p)
+{
+  if (boot_info.cpu_count == 1) {
+    // With interrupts off on the only hart, neither a signal producer nor
+    // another group member can run between these checks and restart handling.
+    int enabled = arch_irq_save();
+    struct task_group *g = p->group;
+    if (g->phase == GROUP_RUNNING && !g->stop_requested && !p->killed &&
+        !p->exec_die && !p->exec_parked && !p->exec_interrupt &&
+        !p->exec_restore_stopped && !p->signals.restore_mask &&
+        !((p->signals.pending | g->pending) & ~p->signals.blocked)) {
+      syscall_restart(p, 0);
+      return;
+    }
+    if (enabled) intr_on();
+  }
+  proc_user_checkpoint();
+  linux_signal_deliver(p);
+  proc_user_checkpoint();
+  intr_off();
 }
 
 uint64

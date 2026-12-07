@@ -4,7 +4,7 @@
 struct proc;
 struct trapframe;
 struct linux_mlock_chunk;
-// ASID=0; root, accounting, brk and VMA ownership move together with the mm.
+// Root, accounting, brk and VMA ownership move together with the mm.
 struct mm_context {
   int ref;
   int live;
@@ -47,6 +47,7 @@ void mm_vm_unlock(struct mm_context *);
 int mm_vm_holding(struct mm_context *);
 void mm_user_pause(struct mm_context *);
 void mm_user_resume(struct mm_context *);
+// Called with interrupts disabled and returns with them disabled.
 void mm_user_enter(struct mm_context *);
 void mm_user_leave(struct mm_context *);
 int mm_trapframe_map(struct mm_context *, uint64, struct trapframe *);

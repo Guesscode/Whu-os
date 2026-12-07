@@ -694,7 +694,7 @@ exec_image(char *path, char **argv, char **envp, char *execfn, struct exec_at *a
       goto bad;
     }
     uint64 random_addr = sp;
-    uint64 words[2 * MAXARG + 32];
+    uint64 words[2 * MAXARG + 34];
     int n = 0;
     words[n++] = argc;
     for (i = 0; i < argc; i++) words[n++] = work.argv[i];
@@ -716,6 +716,7 @@ exec_image(char *path, char **argv, char **envp, char *execfn, struct exec_at *a
     words[n++] = 23; words[n++] = secure_exec;     // AT_SECURE
     words[n++] = 25; words[n++] = random_addr;      // AT_RANDOM (16 bytes)
     words[n++] = 31; words[n++] = execfn;          // AT_EXECFN
+    words[n++] = 33; words[n++] = SIGTRAMP;         // AT_SYSINFO_EHDR
     words[n++] = 0; words[n++] = 0;                // AT_NULL
     sp = (sp - n * sizeof(uint64)) & ~15ULL;
     if (sp < stackbase) goto bad;

@@ -36,7 +36,7 @@ void loongarch_trap_selftest(void)
     panic("LoongArch interrupt classification selftest");
   printk("BOOT-SELFTEST: spurious IRQ classification PASS\n");
 }
-uint64 usertrap(void)
+void usertrap(void)
 {
   if((la_prmd()&3)!=3)panic("usertrap: previous PLV is not user");
   la_set_eentry((uint64)kernelvec);
@@ -57,10 +57,13 @@ uint64 usertrap(void)
     mm_pt_lock(p->mm);
     pte_t *pte=va<MAXVA?walk(p->mm->root,va,0):0;
     if(pte && (*pte&PTE_V) && pte_is_user(*pte)) {
-      int allowed=ecode==4 && (*pte&PTE_W) && (*pte&PTE_D);
-      if(allowed) {
-        // A concurrent writer can resolve COW before we take the PT lock.
-        uint64 pair=va&~8191UL,asid=0;
+      // A refill caches the even/odd pair. Its invalid half can predate a
+      // newly installed mapping. A sibling can also have resolved COW.
+      int allowed = (ecode == 1 && (*pte & PTE_R)) ||
+                    (ecode == 3 && (*pte & PTE_X)) ||
+                    ((ecode == 2 || ecode == 4) && (*pte & PTE_W) && (*pte & PTE_D));
+      if (allowed && !(*pte & PTE_NONE)) {
+        uint64 pair=va&~8191UL,asid=LA_USER_ASID;
         asm volatile("invtlb 0x6, %0, %1"::"r"(asid),"r"(pair):"memory");
         handled=1;
       }
@@ -113,32 +116,36 @@ uint64 usertrap(void)
   if (device == 2) proc_sched_timer_yield();
   else if (proc_sched_preempt()) yield();
   prepare_return();
-  return kva_to_pa((uint64)p->mm->root);
 }
 void prepare_return(void)
 {
   struct proc *p=myproc();
-  extern pagetable_t kernel_pagetable;
-  proc_user_checkpoint();
-  linux_signal_deliver(p);
-  proc_user_checkpoint();
-  intr_off();
+  linux_prepare_user_return(p);
   mm_user_enter(p->mm);
-  p->trapframe->kernel_satp=kva_to_pa((uint64)kernel_pagetable);
+  // Scheduler entry (including exec) already flushes when installing an mm.
+  // A mapping update may have skipped this hart while it was in the kernel.
+  // Admission above makes later updates include us in their shootdown.
+  struct trapframe *tf = p->trapframe;
+  uint64 gen = __atomic_load_n(&p->mm->generation, __ATOMIC_ACQUIRE);
+  if (tf->user_tlb_generation != gen) {
+    uint64 asid = LA_USER_ASID;
+    asm volatile("invtlb 0x4, %0, $zero" :: "r"(asid) : "memory");
+    tf->user_tlb_generation = gen;
+  }
   p->trapframe->kernel_sp=p->kstack+KSTACK_PAGES*PGSIZE;
   p->trapframe->kernel_trap=(uint64)usertrap;
   p->trapframe->kernel_hartid=cpuid();
   la_set_eentry((uint64)uservec);
   la_set_prmd(3|4);
   la_set_era(p->trapframe->epc);
-  uint64 tf=(uint64)p->trapframe;
-  asm volatile("csrwr %0, 0x30":"+r"(tf)::"memory");
+  uint64 slot = (uint64)tf;
+  asm volatile("csrwr %0, 0x30":"+r"(slot)::"memory");
 }
 void arch_user_return(void)
 {
-  extern void userret(uint64);
+  extern void userret(void);
   prepare_return();
-  userret(kva_to_pa((uint64)myproc()->mm->root));
+  userret();
   panic("userret returned");
 }
 void kerneltrap(void)

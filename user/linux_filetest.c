@@ -934,7 +934,10 @@ openat2_tests(void)
   how.resolve = 0x18;
   CHECK(call(LINUX_SYS_openat2, CWD, (word)path, (word)&how, 24, 0, 0) == -22);
   how.resolve = 8;
-  CHECK(call(LINUX_SYS_openat2, CWD, (word)path, (word)&how, 24, 0, 0) == -95);
+  fd = call(LINUX_SYS_openat2, CWD, (word)path, (word)&how, 24, 0, 0);
+  CHECK(fd >= 0 && ctl(fd, 1, 0) == 1);
+  close_fd(fd);
+  CHECK(call(LINUX_SYS_openat2, CWD, (word)"..", (word)&how, 24, 0, 0) == -18);
   long base = call(LINUX_SYS_mmap, 0, 2 * PAGE, 3, 0x22, -1, 0);
   CHECK(base > 0 && call(LINUX_SYS_mprotect, base + PAGE, PAGE, 0, 0, 0, 0) == 0);
   word edge = base + PAGE - 24;

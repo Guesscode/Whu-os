@@ -3,6 +3,9 @@
 #include "memlayout.h"
 #include "arch.h"
 #include "irq.h"
+#include "linux_poll.h"
+#include "linux_socket.h"
+#include "syscall.h"
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
@@ -24,12 +27,28 @@ trapinithart(void)
   arch_timer_init();
 }
 
+// Called from the trampoline with IRQs masked and user FP state still live.
+static int
+ready_syscall_entry(void)
+{
+  w_stvec((uint64)kernelvec);
+  struct proc *p = myproc();
+  int ready = -1;
+  if (!proc_sched_preempt()) {
+    uint64 nr = p->trapframe->a7;
+    ready = nr == LINUX_SYS_pselect6 ? linux_pselect_user_ready(p) :
+            linux_socket_user_ready(p, nr == LINUX_SYS_write);
+  }
+  if (ready >= 0)
+    w_stvec(TRAMPOLINE + (uservec - trampoline));
+  return ready;
+}
+
 //
 // handle an interrupt, exception, or system call from user space.
 // called from, and returns to, trampoline.S
-// return value is user satp for trampoline.S to switch to.
 //
-uint64
+void
 usertrap(void)
 {
   int which_dev = 0;
@@ -43,6 +62,12 @@ usertrap(void)
 
   struct proc *p = myproc();
   // Atomic before any PT lock: a shootdown owner may be waiting for us.
+  if (p->trapframe->clock_writes) {
+    // Only the uninterrupted single-hart path can have deferred writes.
+    // Publish them before a timer, syscall, or fault can run other kernel code.
+    p->mm->copy_seq += p->trapframe->clock_writes;
+    p->trapframe->clock_writes = 0;
+  }
   mm_user_leave(p->mm);
 
   // save user program counter.
@@ -108,11 +133,6 @@ usertrap(void)
 
   prepare_return();
 
-  // the user page table to switch to, for trampoline.S
-  uint64 satp = MAKE_SATP(p->mm->root);
-
-  // return to trampoline.S; satp value in a0.
-  return satp;
 }
 
 //
@@ -123,15 +143,35 @@ prepare_return(void)
 {
   struct proc *p = myproc();
 
-  proc_user_checkpoint();
-  linux_signal_deliver(p);
-  proc_user_checkpoint();
-
-  // we're about to switch the destination of traps from
-  // kerneltrap() to usertrap(). because a trap from kernel
-  // code to usertrap would be a disaster, turn off interrupts.
-  intr_off();
+  linux_prepare_user_return(p);
   mm_user_enter(p->mm);
+  struct trapframe *tf = p->trapframe;
+  // Switching roots always flushes. A generation change also covers edits
+  // made while this hart was in supervisor mode with the same root.
+  uint64 generation = __atomic_load_n(&p->mm->generation, __ATOMIC_ACQUIRE);
+  if (tf->user_tlb_generation != generation) {
+    arch_tlb_flush_local_all();
+    tf->user_tlb_generation = generation;
+  }
+  tf->clock_hz = 0;
+  tf->ready_syscall = boot_info.cpu_count == 1 && p->syscall_abi == ABI_LINUX &&
+      p->group->phase == GROUP_RUNNING && !p->group->stop_requested &&
+      !p->killed && !p->exec_die && !p->exec_interrupt && !p->exec_parked &&
+      !p->exec_restore_stopped && !p->signals.syscall_active &&
+      !p->signals.restore_mask && !((p->signals.pending | p->group->pending) &
+                                   ~p->signals.blocked) ? (uint64)ready_syscall_entry : 0;
+  if (tf->ready_syscall && tf->clock_page && tf->clock_page < SIGTRAMP) {
+    // Interrupts are off after admission. On one hart this PTE and the
+    // return-work state cannot change until the next full trap.
+    pte_t *pte = walk(p->mm->root, tf->clock_page, 0);
+    uint64 required = PTE_V | PTE_U | PTE_R | PTE_W | PTE_A | PTE_D;
+    if (pte && (*pte & (required | PTE_COW | PTE_NONE)) == required) {
+      // Every task root includes the supervisor direct map. The same
+      // single-hart admission that pins the PTE also pins this alias.
+      tf->clock_alias_delta = pa_to_kva(PTE2PA(*pte)) - tf->clock_page;
+      tf->clock_hz = clock_frequency();
+    }
+  }
   asm volatile("csrw sscratch, %0"::"r"(proc_trapframe_va(p)):"memory");
 
   // send syscalls, interrupts, and exceptions to uservec in trampoline.S
@@ -140,7 +180,6 @@ prepare_return(void)
 
   // set up trapframe values that uservec will need when
   // the process next traps into the kernel.
-  p->trapframe->kernel_satp = r_satp();         // kernel page table
   p->trapframe->kernel_sp = p->kstack + KSTACK_PAGES * PGSIZE; // kernel stack top
   p->trapframe->kernel_trap = (uint64)usertrap;
   p->trapframe->kernel_hartid = r_tp(); // hartid for cpuid()
@@ -240,6 +279,6 @@ void arch_user_return(void)
   extern char userret[];
   prepare_return();
   uint64 address=TRAMPOLINE+(userret-trampoline);
-  ((void (*)(uint64))address)(MAKE_SATP(myproc()->mm->root));
+  ((void (*)(void))address)();
   panic("user return returned");
 }

@@ -1,6 +1,7 @@
 #ifndef WHU_LOONGARCH_CPU_H
 #define WHU_LOONGARCH_CPU_H
 #define PTLEVELS 4
+#define LA_USER_ASID 1
 #define MAXVA (1UL << 46)
 // R/X 使用架构允许的软件位；pte_leaf 显式生成硬件 NR/NX 权限。
 #define PTE_V (1UL << 0)
@@ -39,10 +40,17 @@ LA_WRITE(la_set_ticlr, 0x44) LA_WRITE(la_set_euen, 0x2)
 #undef LA_WRITE
 static inline uint64 la_cpucfg(uint64 n) { uint64 v; asm volatile("cpucfg %0, %1" : "=r"(v) : "r"(n)); return v; }
 static inline uint64 r_time(void) { uint64 v; asm volatile("rdtime.d %0, $zero" : "=r"(v)); return v; }
-static inline int arch_irq_save(void) { uint64 v = 0, mask = 4; asm volatile("csrxchg %0, %1, 0x0" : "+r"(v) : "r"(mask) : "memory"); return !!(v & 4); }
+// Exchange only CRMD.IE, preserving all other mode bits in hardware.
+static inline uint64 la_irq_exchange(uint64 value)
+{
+  const uint64 mask = 4;
+  asm volatile("csrxchg %0, %1, 0x0" : "+r"(value) : "r"(mask) : "memory");
+  return value;
+}
+static inline int arch_irq_save(void) { return !!(la_irq_exchange(0) & 4); }
 static inline int intr_get(void) { return !!(la_crmd() & 4); }
-static inline void intr_on(void) { la_set_crmd(la_crmd() | 4); }
-static inline void intr_off(void) { la_set_crmd(la_crmd() & ~4UL); }
+static inline void intr_on(void) { la_irq_exchange(4); }
+static inline void intr_off(void) { la_irq_exchange(0); }
 static inline uint64 r_tp(void) { uint64 v; asm volatile("move %0, $tp" : "=r"(v)); return v; }
 static inline void w_tp(uint64 v) { asm volatile("move $tp, %0" :: "r"(v)); }
 static inline uint64 r_sp(void) { uint64 v; asm volatile("move %0, $sp" : "=r"(v)); return v; }

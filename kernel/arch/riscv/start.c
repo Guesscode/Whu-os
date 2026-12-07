@@ -9,10 +9,9 @@ void start(uint64 hartid,uint64 dtb,uint64 secondary)
 {
   extern char boot_early_vector[];
   w_sie(0);
-  w_satp(0);
-  arch_tlb_flush_local_all();
   w_stvec((uint64)boot_early_vector);
   w_sstatus(r_sstatus()|SSTATUS_FS);
+  asm volatile("csrsi scounteren, 2"); // Allow U-mode reads of time.
   if(secondary)
     boot_secondary(hartid);
   else {

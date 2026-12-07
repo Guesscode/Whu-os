@@ -1,6 +1,7 @@
 #ifndef WHU_RISCV_CPU_H
 #define WHU_RISCV_CPU_H
 #define PTLEVELS 3
+#define RV_KERNEL_HALF 0xffffffc000000000UL
 #define MAXVA (1UL << 38)
 #define PTE_V (1UL << 0)
 #define PTE_R (1UL << 1)
@@ -15,7 +16,7 @@
 #define PTE_FLAGS(p) ((p) & 0x3ffUL)
 #define PA2PTE(p) (((uint64)(p) >> 12) << 10)
 #define PTE2PA(p) (((p) >> 10) << 12)
-#define MAKE_SATP(p) ((8UL << 60) | ((uint64)(p) >> 12))
+#define MAKE_SATP(p) ((8UL << 60) | (kva_to_pa((uint64)(p)) >> 12))
 #define SSTATUS_SPP (1UL << 8)
 #define SSTATUS_SPIE (1UL << 5)
 #define SSTATUS_SIE (1UL << 1)
@@ -51,8 +52,8 @@ static inline uint64 r_ra(void) { uint64 v; asm volatile("mv %0, ra" : "=r"(v));
 static inline void arch_tlb_flush_local_all(void) { asm volatile("sfence.vma zero, zero" ::: "memory"); }
 static inline void io_fence(void) { asm volatile("fence iorw, iorw" ::: "memory"); }
 static inline void icache_fence(void) { asm volatile("fence.i" ::: "memory"); }
-static inline uint64 kva_to_pa(uint64 v) { return v; }
-static inline uint64 pa_to_kva(uint64 v) { return v; }
+static inline uint64 kva_to_pa(uint64 v) { return v & ~RV_KERNEL_HALF; }
+static inline uint64 pa_to_kva(uint64 v) { return RV_KERNEL_HALF | v; }
 static inline uint64 pte_leaf(uint64 pa, uint64 perm) { return PA2PTE(pa) | perm | PTE_V | PTE_A | ((perm & PTE_W) ? PTE_D : 0); }
 static inline int pte_is_cow(uint64 pte) { return !!(pte & PTE_COW); }
 static inline int pte_can_write(uint64 pte) { return !!(pte & (PTE_W | PTE_COW)); }
