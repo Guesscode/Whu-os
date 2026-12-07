@@ -4,6 +4,16 @@
 #include "kernel/param.h"
 
 typedef unsigned long word;
+
+// The compiler may lower aggregate initialization to memset in this freestanding ELF.
+void *
+memset(void *pointer, int value, word length)
+{
+  volatile unsigned char *out = pointer;
+  while (length--)
+    *out++ = (unsigned char)value;
+  return pointer;
+}
 #if defined(__loongarch__)
 __asm__(".text\n.global _start\n_start:\n move $a0,$sp\n b socktest_main\n");
 #else
@@ -77,6 +87,33 @@ bound_address(int fd)
   return addr;
 }
 
+static void
+clock_remap(void)
+{
+  struct time64 *t = (void *)SYS(mmap,0,4096,3,0x21,-1,0);
+  CHECK((word)t < (word)-4095);
+  long child = SYS(clone,17,0,0,0,0,0);
+  CHECK(child >= 0);
+  if (!child) {
+    for (int i = 0; i < 3; i++) CHECK(SYS(clock_gettime,1,t,0,0,0,0) == 0);
+    *t = (struct time64){-31,-47};
+    CHECK(SYS(munmap,t,4096,0,0,0,0) == 0);
+    // The parent keeps the old physical page. Remap the same user address
+    // to a different page, including the fast call after the first fault.
+    CHECK(SYS(mmap,t,4096,3,0x100022,-1,0) == (long)t);
+    for (int i = 0; i < 3; i++) {
+      *t = (struct time64){-1,-1};
+      CHECK(SYS(clock_gettime,1,t,0,0,0,0) == 0);
+      CHECK(t->sec >= 0 && t->subsecond >= 0 && t->subsecond < 1000000000);
+    }
+    exit_test(0);
+  }
+  int status = -1;
+  CHECK(SYS(wait4,child,&status,0,0,0,0) == child && status == 0);
+  CHECK(t->sec == -31 && t->subsecond == -47);
+  CHECK(SYS(munmap,t,4096,0,0,0,0) == 0);
+}
+
 static int
 poll_mask(int fd, short mask)
 {
@@ -87,12 +124,169 @@ poll_mask(int fd, short mask)
   return p.revents;
 }
 
+// A queued datagram must retain each byte across permission changes, kernel
+// writes, fork, and unmap of the socket buffers.
+static void
+datagram_snapshots(int tx, int rx)
+{
+  enum { page = 4096, length = 4 * page };
+  unsigned char *src = (void *)SYS(mmap, 0,length,3,0x22,-1,0);
+  unsigned char *dst = (void *)SYS(mmap, 0,length,3,0x22,-1,0);
+  CHECK((word)src < (word)-4095 && (word)dst < (word)-4095);
+  for (int i = 0; i < length; i++) src[i] = i % 239;
+  CHECK(SYS(write,tx,src,length,0,0,0) == length);
+  CHECK(SYS(write,tx,src,length,0,0,0) == length);
+  CHECK(SYS(mprotect,src+page,page,0,0,0,0) == 0);
+  CHECK(SYS(mprotect,src+page,page,3,0,0,0) == 0);
+  src[page+7] ^= 1;
+  int optlen = sizeof(int);
+  CHECK(SYS(getsockopt,tx,1,8,src+2*page,&optlen,0) == 0 && optlen == sizeof(int));
+  src[length - 1] ^= 2;
+  CHECK(SYS(read,rx,dst,length,0,0,0) == length);
+  for (int i = 0; i < length; i++) CHECK(dst[i] == i % 239);
+
+  long child = SYS(clone,17,0,0,0,0,0);
+  CHECK(child >= 0);
+  if (!child) {
+    dst[page] ^= 4;
+    src[3*page] ^= 8;
+    exit_test(0);
+  }
+  int status = -1;
+  CHECK(SYS(wait4,child,&status,0,0,0,0) == child && status == 0);
+  CHECK(dst[page] == page % 239 && src[3*page] == (3*page) % 239);
+  CHECK(SYS(mprotect,dst + page,3*page,1,0,0,0) == 0);
+  CHECK(SYS(mprotect,dst + page,3*page,3,0,0,0) == 0);
+  dst[3*page] ^= 16;
+  CHECK(src[3*page] == (3*page) % 239);
+
+  CHECK(SYS(munmap,src,length,0,0,0,0) == 0);
+  CHECK(SYS(recvfrom,rx,dst,length,2,0,0) == length);
+  dst[2*page] ^= 32;
+  CHECK(SYS(read,rx,dst,length,0,0,0) == length);
+  for (int i = 0; i < length; i++) CHECK(dst[i] == i % 239);
+  CHECK(SYS(munmap,dst,length,0,0,0,0) == 0);
+}
+
+static void
+queued_tails(int tx, int rx)
+{
+  enum { page = 4096, bytes = 3*page };
+  unsigned char *src = (void *)SYS(mmap,0,bytes,3,0x22,-1,0);
+  unsigned char *dst = (void *)SYS(mmap,0,bytes,3,0x22,-1,0);
+  CHECK((word)src < (word)-4095 && (word)dst < (word)-4095);
+  for (int i = 0; i < bytes; i++) src[i] = i % 211;
+  for (int tag = 0; tag < 3; tag++) {
+    src[0] = tag;
+    CHECK(SYS(write,tx,src,bytes,0,0,0) == bytes);
+  }
+  // Consume the first header while later messages still need its tail.
+  CHECK(SYS(read,rx,dst,bytes,0,0,0) == bytes && dst[0] == 0);
+  dst[page+13] ^= 0x80;
+  for (int tag = 3; tag < 6; tag++) {
+    src[0] = tag;
+    if (tag == 4) src[page+7] ^= 0x40;
+    CHECK(SYS(write,tx,src,bytes,0,0,0) == bytes);
+  }
+  CHECK(SYS(munmap,src,bytes,0,0,0,0) == 0);
+  for (int tag = 1; tag < 6; tag++) {
+    CHECK(SYS(recvfrom,rx,dst,bytes,2,0,0) == bytes && dst[0] == tag);
+    dst[2*page+3] ^= 1;
+    CHECK(SYS(read,rx,dst,bytes,0,0,0) == bytes && dst[0] == tag);
+    for (int i = 1; i < bytes; i++) {
+      unsigned char want = i % 211;
+      if (tag >= 4 && i == page+7) want ^= 0x40;
+      CHECK(dst[i] == want);
+    }
+  }
+  CHECK(SYS(munmap,dst,bytes,0,0,0,0) == 0);
+}
+
+// A fault after the prefix must leave the queue intact, including when the
+// preceding packet made the aligned tail eligible for sharing.
+static void
+datagram_tail_faults(int tx, int rx)
+{
+  enum { page = 4096, bytes = 2 * page };
+  unsigned char *src = (void *)SYS(mmap,0,bytes,3,0x22,-1,0);
+  unsigned char *dst = (void *)SYS(mmap,0,bytes,3,0x22,-1,0);
+  CHECK((word)src < (word)-4095 && (word)dst < (word)-4095);
+  for (int i = 0; i < bytes; i++) src[i] = i % 251;
+  for (int tag = 1; tag <= 3; tag++) {
+    src[0] = tag;
+    CHECK(SYS(write,tx,src,bytes,0,0,0) == bytes);
+  }
+  CHECK(SYS(mprotect,src+page,page,0,0,0,0) == 0);
+  CHECK(SYS(write,tx,src,bytes,0,0,0) == -14);
+  CHECK(SYS(read,rx,dst,bytes,0,0,0) == bytes && dst[0] == 1);
+  CHECK(SYS(mprotect,dst+page,page,0,0,0,0) == 0);
+  CHECK(SYS(read,rx,dst,bytes,0,0,0) == -14);
+  CHECK(SYS(mprotect,dst+page,page,3,0,0,0) == 0);
+  for (int tag = 2; tag <= 3; tag++) {
+    CHECK(SYS(read,rx,dst,bytes,0,0,0) == bytes && dst[0] == tag);
+    for (int i = 1; i < bytes; i++) CHECK(dst[i] == i % 251);
+  }
+  CHECK(poll_mask(rx,1) == 0);
+  CHECK(SYS(munmap,src,bytes,0,0,0,0) == 0);
+  CHECK(SYS(munmap,dst,bytes,0,0,0,0) == 0);
+}
+
+static void
+datagram_table_boundary(int tx, int rx)
+{
+  enum { page = 4096, table = 512 * page, length = 4 * page };
+  // Reserve two leaf-table boundaries and replace only the test buffers.
+  word arena = SYS(mmap,0,3*table,0,0x22,-1,0);
+  CHECK(arena < (word)-4095);
+  word boundary = (arena + table + 2*page - 1) & ~(word)(table - 1);
+  unsigned char *src = (void *)(boundary - page);
+  unsigned char *dst = (void *)(boundary + table - 2*page);
+  CHECK(SYS(mmap,src,length,3,0x32,-1,0) == (long)src);
+  CHECK(SYS(mmap,dst,length,3,0x32,-1,0) == (long)dst);
+  for (int i = 0; i < length; i++) src[i] = i % 251;
+  CHECK(SYS(write,tx,src,length,0,0,0) == length);
+  for (int i = 0; i < length; i += page) src[i] ^= 1;
+  CHECK(SYS(mprotect,dst+2*page,page,0,0,0,0) == 0);
+  CHECK(SYS(read,rx,dst,length,0,0,0) == -14);
+  CHECK(SYS(mprotect,dst+2*page,page,3,0,0,0) == 0);
+  CHECK(SYS(read,rx,dst,length,0,0,0) == length);
+  for (int i = 0; i < length; i++) CHECK(dst[i] == i % 251);
+  CHECK(SYS(munmap,arena,3*table,0,0,0,0) == 0);
+}
+
+static void
+socket_option_pages(int fd)
+{
+  enum { page = 4096 };
+  unsigned char *buf = (void *)SYS(mmap,0,2*page,3,0x22,-1,0);
+  CHECK((word)buf < (word)-4095);
+  int len = sizeof(int);
+  for (int i = 0; i < 2; i++) {
+    unsigned char *p = buf + (i ? page - 2 : 3);
+    p[0] = 1;
+    CHECK(SYS(setsockopt,fd,1,2,p,4,0) == 0);
+    p[0] = 0;
+    CHECK(SYS(getsockopt,fd,1,2,p,&len,0) == 0);
+    CHECK(len == 4 && p[0] == 1 && !p[1] && !p[2] && !p[3]);
+  }
+  CHECK(SYS(mprotect,buf+page,page,1,0,0,0) == 0);
+  CHECK(SYS(setsockopt,fd,1,2,buf+page,4,0) == 0);
+  CHECK(SYS(getsockopt,fd,1,2,buf+page,&len,0) == -14);
+  CHECK(SYS(mprotect,buf+page,page,0,0,0,0) == 0);
+  CHECK(SYS(setsockopt,fd,1,2,buf+page-2,4,0) == -14);
+  CHECK(SYS(getsockopt,fd,1,2,buf+page-2,&len,0) == -14);
+  CHECK(SYS(munmap,buf,2*page,0,0,0,0) == 0);
+  CHECK(SYS(setsockopt,fd,1,2,buf,4,0) == -14);
+  CHECK(SYS(getsockopt,fd,1,2,buf,&len,0) == -14);
+}
+
 static void
 datagrams(void)
 {
   int server = SYS(socket,2,2,17,0,0,0);
   int client = SYS(socket,2,2 | 0x800,0,0,0,0);
   CHECK(server >= 0 && client >= 0);
+  CHECK(SYS(accept,server,0,0,0,0,0) == -95);
   struct sockaddr_in destination = bound_address(server);
   CHECK(SYS(bind,client,&destination,sizeof(destination),0,0,0) == -98);
   CHECK(SYS(sendto,client,data,sizeof(data),0,&destination,sizeof(destination)) == sizeof(data));
@@ -105,9 +299,36 @@ datagrams(void)
   CHECK(SYS(recvfrom,server,receive,sizeof(receive),0,0,0) == sizeof(receive));
   for (word i = 0; i < sizeof(data); i++) CHECK(data[i] == receive[i]);
   CHECK(SYS(connect,client,&destination,sizeof(destination),0,0,0) == 0);
+  datagram_snapshots(client, server);
+  datagram_table_boundary(client, server);
+  queued_tails(client, server);
+  datagram_tail_faults(client, server);
+  socket_option_pages(client);
   CHECK(SYS(write,client,data,0,0,0,0) == 0 && poll_mask(server,1) == 1);
   CHECK(SYS(recvfrom,server,receive,1,0,0,0) == 0 && poll_mask(server,1) == 0);
   CHECK(SYS(recvfrom,client,receive,1,0,0,0) == -11);
+
+  char *mapped = (void *)SYS(mmap,0,12288,3,0x22,-1,0);
+  CHECK((word)mapped < (word)-4095);
+  mapped[8192] = 77;
+  for (int pass = 0; pass < 2; pass++) {
+    for (int i = 0; i < 8192; i++) data[i] = (i / 4096 + i + pass) % 103;
+    CHECK(SYS(write,client,data,8192,0,0,0) == 8192);
+    CHECK(SYS(recvfrom,server,mapped,8192,2,0,0) == 8192);
+    mapped[4096] ^= 1;
+    CHECK(SYS(read,server,mapped,8192,0,0,0) == 8192);
+    for (int i = 0; i < 8192; i++) CHECK(mapped[i] == data[i]);
+    CHECK(mapped[8192] == 77);
+  }
+  // A bad second source page must discard the copied prefix as well.
+  CHECK(SYS(mprotect,mapped + 4096,4096,0,0,0,0) == 0);
+  CHECK(SYS(write,client,mapped,8192,0,0,0) == -14);
+  CHECK(SYS(recvfrom,server,receive,1,0x40,0,0) == -11);
+  CHECK(SYS(mprotect,mapped + 4096,4096,3,0,0,0) == 0);
+  CHECK(SYS(write,client,mapped,4097,0,0,0) == 4097);
+  CHECK(SYS(read,server,receive,4097,0,0,0) == 4097);
+  for (int i = 0; i < 4097; i++) CHECK(receive[i] == mapped[i]);
+  CHECK(SYS(munmap,mapped,12288,0,0,0,0) == 0);
 
   struct time64 timeout = {0, 1000}, before, after, opt;
   len = sizeof(opt);
@@ -121,9 +342,136 @@ datagrams(void)
 }
 
 static void
+datagrams_split_ownership(void)
+{
+  int first = SYS(socket,2,2 | 0x800,0,0,0,0);
+  int second = SYS(socket,2,2 | 0x800,0,0,0,0);
+  int sender = SYS(socket,2,2,0,0,0,0);
+  CHECK(first >= 0 && second >= 0 && sender >= 0);
+  struct sockaddr_in first_address = bound_address(first);
+  struct sockaddr_in second_address = bound_address(second);
+  CHECK(SYS(sendto,sender,data,1500,0,&first_address,sizeof(first_address)) == 1500);
+  CHECK(SYS(sendto,sender,data + 2676,1500,0,&second_address,sizeof(second_address)) == 1500);
+  close_fd(first);
+  CHECK(poll_mask(second,1) == 1);
+  CHECK(SYS(recvfrom,second,1UL << 63,1500,2,0,0) == -14);
+  CHECK(SYS(recvfrom,second,receive,1500,2,0,0) == 1500);
+  for (int i = 0; i < 1500; i++) CHECK(receive[i] == data[i + 2676]);
+  CHECK(SYS(recvfrom,second,receive,1500,0,0,0) == 1500);
+  CHECK(SYS(recvfrom,second,receive,1500,0,0,0) == -11);
+  close_fd(second);
+  close_fd(sender);
+}
+
+static void
+unix_datagram_pair(void)
+{
+  int fds[2];
+  CHECK(SYS(socketpair,1,2 | 0x800 | 0x80000,0,fds,0,0) == 0);
+  CHECK(SYS(fcntl,fds[0],1,0,0,0,0) == 1);
+  CHECK(SYS(fcntl,fds[1],3,0,0,0,0) & 0x800);
+  CHECK(SYS(accept,fds[0],0,0,0,0,0) == -95);
+  CHECK(SYS(recvfrom,fds[1],receive,1,0,0,0) == -11);
+  CHECK(SYS(write,fds[0],data,sizeof(data),0,0,0) == sizeof(data));
+  CHECK(SYS(write,fds[0],data,0,0,0,0) == 0);
+  struct sockaddr_in address;
+  int address_len = sizeof(address);
+  CHECK(SYS(recvfrom,fds[1],receive,23,2 | 0x20,&address,&address_len) == sizeof(data));
+  CHECK(address_len == 0);
+  for (word i = 0; i < 23; i++) CHECK(data[i] == receive[i]);
+  CHECK(SYS(recvfrom,fds[1],1UL << 63,23,0,0,0) == -14);
+  CHECK(SYS(recvfrom,fds[1],receive,sizeof(receive),0,0,0) == sizeof(data));
+  for (word i = 0; i < sizeof(data); i++) CHECK(data[i] == receive[i]);
+  CHECK(SYS(recvfrom,fds[1],receive,23,0,0,0) == 0);
+  CHECK(poll_mask(fds[1],1) == 0);
+
+  for (int i = 0; i < 32; i++) CHECK(SYS(write,fds[0],data + i,1,0,0,0) == 1);
+  CHECK(SYS(write,fds[0],data,1,0,0,0) == -11);
+  CHECK(poll_mask(fds[0],4) == 0);
+  CHECK(SYS(read,fds[1],receive,1,0,0,0) == 1 && receive[0] == data[0]);
+  CHECK(poll_mask(fds[0],4) == 4);
+  CHECK(SYS(write,fds[0],data + 32,1,0,0,0) == 1);
+  CHECK(SYS(shutdown,fds[1],0,0,0,0,0) == 0);
+  CHECK(SYS(sendto,fds[0],data,1,0x4000,0,0) == -32);
+  for (int i = 1; i <= 32; i++) {
+    CHECK(SYS(read,fds[1],receive,1,0,0,0) == 1 && receive[0] == data[i]);
+  }
+  CHECK(SYS(recvfrom,fds[1],receive,1,0,0,0) == -11);
+  close_fd(fds[1]);
+  CHECK(SYS(sendto,fds[0],data,1,0x4000,0,0) == -111);
+  CHECK(SYS(recvfrom,fds[0],receive,1,0,0,0) == -11);
+  close_fd(fds[0]);
+}
+
+static void
+blocking_unix_datagram(void)
+{
+  int fds[2], report[2];
+  CHECK(SYS(socketpair,1,2,0,fds,0,0) == 0);
+  CHECK(SYS(pipe2,report,0,0,0,0,0) == 0);
+  for (int i = 0; i < 32; i++) CHECK(SYS(write,fds[0],data + i,1,0,0,0) == 1);
+  long child = SYS(clone,17,0,0,0,0,0);
+  CHECK(child >= 0);
+  if (!child) {
+    close_fd(fds[1]);
+    close_fd(report[0]);
+    CHECK(SYS(write,report[1],"s",1,0,0,0) == 1);
+    CHECK(SYS(write,fds[0],data + 32,1,0,0,0) == 1);
+    CHECK(SYS(write,report[1],"d",1,0,0,0) == 1);
+    close_fd(report[1]);
+    close_fd(fds[0]);
+    exit_test(0);
+  }
+  close_fd(report[1]);
+  CHECK(SYS(read,report[0],receive,1,0,0,0) == 1 && receive[0] == 's');
+  CHECK(poll_mask(report[0],1) == 0);
+  CHECK(SYS(read,fds[1],receive,1,0,0,0) == 1 && receive[0] == data[0]);
+  CHECK(SYS(read,report[0],receive,1,0,0,0) == 1 && receive[0] == 'd');
+  for (int i = 1; i <= 32; i++) {
+    CHECK(SYS(read,fds[1],receive,1,0,0,0) == 1 && receive[0] == data[i]);
+  }
+  int status = -1;
+  CHECK(SYS(wait4,child,&status,0,0,0,0) == child && status == 0);
+  close_fd(report[0]);
+  close_fd(fds[0]);
+  close_fd(fds[1]);
+}
+
+static void
 set_int(int fd, int option, int value)
 {
   CHECK(SYS(setsockopt,fd,1,option,&value,sizeof(value),0) == 0);
+}
+
+static int
+get_int(int fd, int option)
+{
+  int value = -1, length = sizeof(value);
+  CHECK(SYS(getsockopt,fd,1,option,&value,&length,0) == 0);
+  CHECK(length == sizeof(value));
+  return value;
+}
+
+static void
+socket_options(void)
+{
+  int listener = SYS(socket,2,1,0,0,0,0);
+  int client = SYS(socket,2,1,0,0,0,0);
+  CHECK(listener >= 0 && client >= 0);
+  CHECK(get_int(listener,10) == 0 && get_int(client,10) == 0);
+  set_int(listener,10,7);
+  CHECK(get_int(listener,10) == 1 && get_int(client,10) == 0);
+  struct sockaddr_in addr = bound_address(listener);
+  CHECK(SYS(listen,listener,1,0,0,0,0) == 0);
+  CHECK(SYS(connect,client,&addr,sizeof(addr),0,0,0) == 0);
+  int accepted = SYS(accept,listener,0,0,0,0,0);
+  CHECK(accepted >= 0 && get_int(accepted,10) == 1);
+  set_int(accepted,10,0);
+  CHECK(get_int(accepted,10) == 0 && get_int(listener,10) == 1);
+  close_fd(accepted);
+  close_fd(client);
+  close_fd(listener);
+  print("linux_socktest: socket options PASS\n");
 }
 
 static void
@@ -157,8 +505,87 @@ select_socket(int fd)
   struct time64 zero = {0, 0};
   CHECK(SYS(pselect6,fd+1,&reads,&writes,&except,&zero,0) == 2);
   CHECK(reads == mask && writes == mask && except == 0);
+  // Linux snapshots every input set before writing read/write/except in
+  // that order. The same ready socket contributes to two sets.
+  word alias[2] = {mask, 0};
+  CHECK(SYS(pselect6,65,alias,alias,alias,&zero,0) == 2);
+  CHECK(alias[0] == 0 && alias[1] == 0);
+  int high = SYS(fcntl,fd,0,64,0,0,0);
+  CHECK(high == 64);
+  word two_words[2] = {mask, 3};
+  CHECK(SYS(pselect6,65,two_words,0,0,&zero,0) == 2);
+  CHECK(two_words[0] == mask && two_words[1] == 1);
+  close_fd(high);
+  alias[0] = mask;
+  CHECK(SYS(pselect6,fd+1,alias,alias,alias,&zero,0) == 2 && alias[0] == 0);
   word bad = 1UL << 63;
   CHECK(SYS(pselect6,64,&bad,0,0,&zero,0) == -9 && bad == (1UL << 63));
+  reads = mask;
+  except = mask;
+  CHECK(SYS(pselect6,64,&reads,&bad,&except,&zero,0) == -9);
+  CHECK(reads == mask && bad == (1UL << 63) && except == mask);
+
+  enum { page = 4096 };
+  char *mem = (void *)SYS(mmap,0,2*page,3,0x22,-1,0);
+  CHECK((word)mem < (word)-4095);
+  // Raw pselect writes back a nonzero timeout. A read-only timeout leaves
+  // the socket result intact, while a read-only output set reports EFAULT.
+  struct time64 *timeout = (void *)mem;
+  *timeout = (struct time64){10,0};
+  writes = mask;
+  CHECK(SYS(pselect6,fd+1,0,&writes,0,timeout,0) == 1 && writes == mask);
+  CHECK(timeout->sec >= 0 && timeout->sec <= 10 &&
+        timeout->subsecond >= 0 && timeout->subsecond < 1000000000);
+  *timeout = (struct time64){10,0};
+  word *ro = (void *)(mem + 32);
+  // All bytes are in the timeout's writable page, but the mask is unaligned.
+  char *odd = mem + 25;
+  for (word j = 0; j < sizeof(mask); j++) odd[j] = ((char *)&mask)[j];
+  reads = mask;
+  CHECK(SYS(pselect6,fd+1,&reads,0,odd,timeout,0) == 1 && reads == mask);
+  for (word j = 0; j < sizeof(mask); j++) CHECK(odd[j] == 0);
+  *timeout = (struct time64){10,0};
+  *ro = mask;
+  CHECK(SYS(mprotect,mem,page,1,0,0,0) == 0);
+  CHECK(SYS(pselect6,fd+1,0,&writes,0,timeout,0) == 1);
+  CHECK(timeout->sec == 10 && timeout->subsecond == 0);
+  reads = mask | (1UL << 63);
+  CHECK(SYS(pselect6,fd+1,&reads,ro,0,&zero,0) == -14 && reads == mask && *ro == mask);
+  CHECK(SYS(mprotect,mem,page,3,0,0,0) == 0);
+  for (word j = 0; j < sizeof(mask); j++) mem[page-3+j] = ((char *)&mask)[j];
+  CHECK(SYS(pselect6,fd+1,0,0,mem+page-3,&zero,0) == 0);
+  for (word j = 0; j < sizeof(mask); j++) CHECK(mem[page-3+j] == 0);
+  long child = SYS(clone,17,0,0,0,0,0);
+  CHECK(child >= 0);
+  if (!child) {
+    CHECK(SYS(pselect6,fd+1,0,0,ro,&zero,0) == 0 && *ro == 0);
+    exit_test(0);
+  }
+  int status = -1;
+  CHECK(SYS(wait4,child,&status,0,0,0,0) == child && status == 0 && *ro == mask);
+  CHECK(SYS(munmap,mem,2*page,0,0,0,0) == 0);
+}
+
+static void
+large_stream_window(int sender, int receiver)
+{
+  enum { WINDOW = 1024 * 1024, CHUNK = 4096 };
+  int size, len = sizeof(size);
+  CHECK(SYS(getsockopt,sender,1,7,&size,&len,0) == 0 && len == sizeof(size) && size == WINDOW);
+  for (int offset = 0; offset < WINDOW; offset += CHUNK)
+    CHECK(SYS(write,sender,data,CHUNK,0,0,0) == CHUNK);
+  CHECK(SYS(write,sender,data,1,0,0,0) == -11 && poll_mask(sender,4) == 0);
+  CHECK(SYS(read,receiver,receive,CHUNK,0,0,0) == CHUNK && poll_mask(sender,4) == 4);
+  for (int i = 0; i < CHUNK; i++) CHECK(receive[i] == data[i]);
+
+  CHECK(SYS(write,sender,data + CHUNK,CHUNK,0,0,0) == CHUNK);
+  for (int offset = 0; offset < WINDOW; offset += CHUNK) {
+    const char *expected = offset == WINDOW - CHUNK ? data + CHUNK : data;
+    CHECK(SYS(read,receiver,receive,CHUNK,0,0,0) == CHUNK);
+    for (int i = 0; i < CHUNK; i++) CHECK(receive[i] == expected[i]);
+  }
+  CHECK(poll_mask(receiver,1) == 0);
+  print("linux_socktest: TCP default window, full-queue readiness and ring wrap PASS\n");
 }
 
 static void
@@ -182,8 +609,17 @@ streams(void)
   CHECK(poll_mask(second,4) == 4);
   int b = SYS(accept,listener,0,0,0,0,0);
   CHECK(b >= 0 && !(SYS(fcntl,b,3,0,0,0,0) & 0x800));
+  // A fresh stream queues this multi-page write without waiting for a reader.
+  CHECK(SYS(write,second,data,sizeof(data),0,0,0) == sizeof(data));
+  CHECK(SYS(read,b,receive,sizeof(receive),0,0,0) == sizeof(receive));
+  for (word i = 0; i < sizeof(data); i++) CHECK(data[i] == receive[i]);
+
+  large_stream_window(second, b);
+
+  // Keep exercising short nonblocking writes with an explicit 4 KiB window.
+  set_int(first, 7, 2048);
   long queued = SYS(write,first,data,sizeof(data),0,0,0);
-  CHECK(queued > 0 && queued < sizeof(data));
+  CHECK(queued == 4096);
   CHECK(SYS(write,first,data,1,0,0,0) == -11 && poll_mask(first,4) == 0);
   CHECK(SYS(shutdown,first,1,0,0,0,0) == 0);
   CHECK(SYS(read,a,receive,sizeof(receive),0,0,0) == queued);
@@ -201,6 +637,7 @@ blocking_stream(void)
   int listener = SYS(socket,2,1,0,0,0,0);
   int client = SYS(socket,2,1,0,0,0,0);
   CHECK(listener >= 0 && client >= 0);
+  set_int(client, 7, 2048);
   struct sockaddr_in addr = bound_address(listener);
   CHECK(SYS(listen,listener,1,0,0,0,0) == 0);
   long pid = SYS(clone,17,0,0,0,0,0);
@@ -284,6 +721,52 @@ static void session_ids(word *pgid,word *sid)
 }
 static void child_ok(long child)
 {int status=-1;CHECK(SYS(wait4,child,&status,0,0,0,0)==child && status==0);}
+
+static void
+blocked_fd_reuse(void)
+{
+  int old[2], replacement[2], started[2];
+  CHECK(SYS(socketpair,1,2,0,old,0,0) == 0);
+  CHECK(SYS(socketpair,1,2,0,replacement,0,0) == 0);
+  CHECK(SYS(pipe2,started,0,0,0,0,0) == 0);
+  long child = SYS(clone,0x400|17,0,0,0,0,0); // CLONE_FILES
+  CHECK(child >= 0);
+  char byte;
+  if (!child) {
+    CHECK(SYS(write,started[1],"s",1,0,0,0) == 1);
+    CHECK(SYS(read,old[0],&byte,1,0,0,0) == 1 && byte == 'a');
+    exit_test(0);
+  }
+  CHECK(SYS(read,started[0],&byte,1,0,0,0) == 1);
+  char path[48] = "/proc/", text[512];
+  decimal(path + 6,child);
+  int end = 6;
+  while (path[end]) end++;
+  const char suffix[] = "/stat";
+  for (word i = 0; i < sizeof(suffix); i++) path[end+i] = suffix[i];
+  int sleeping = 0;
+  for (int i = 0; i < 200 && !sleeping; i++) {
+    int fd = SYS(openat,-100,path,0,0,0,0);
+    CHECK(fd >= 0);
+    long n = SYS(read,fd,text,sizeof(text),0,0,0);
+    close_fd(fd);
+    CHECK(n > 0);
+    for (long j = 0; j + 3 < n; j++)
+      if (text[j] == ')' && text[j+1] == ' ') sleeping = text[j+2] == 'S';
+    if (!sleeping) SYS(sched_yield,0,0,0,0,0,0);
+  }
+  CHECK(sleeping);
+  CHECK(SYS(dup3,replacement[0],old[0],0,0,0,0) == old[0]);
+  CHECK(SYS(write,old[1],"a",1,0,0,0) == 1);
+  child_ok(child);
+  CHECK(SYS(write,replacement[1],"b",1,0,0,0) == 1);
+  CHECK(SYS(read,old[0],&byte,1,0,0,0) == 1 && byte == 'b');
+  for (int i = 0; i < 2; i++) {
+    close_fd(replacement[i]);
+    close_fd(old[i]);
+    close_fd(started[i]);
+  }
+}
 static void ownership_and_session(void)
 {
   int fd=SYS(socket,2,2|0x80000,0,0,0,0);CHECK(fd>=0);
@@ -316,8 +799,35 @@ static void descriptor_limits(void)
   while((error=SYS(socket,2,2,0,0,0,0))>=0){CHECK(n<NOFILE);fds[n++]=error;}
   CHECK(error==-24 && n>0);while(n)close_fd(fds[--n]);
   CHECK(SYS(prlimit64,0,7,&old,0,0,0)==0);
-  while((error=SYS(socket,2,2,0,0,0,0))>=0){CHECK(n<NOFILE);fds[n++]=error;}
-  CHECK(error==-23 && n>0);while(n)close_fd(fds[--n]);
+
+  // The global table can hold more files than one process has descriptors.
+  // Children fill their own tables and keep those files until release closes.
+  int report[2], release[2];
+  CHECK(SYS(pipe2,report,0,0,0,0,0) == 0 && SYS(pipe2,release,0,0,0,0,0) == 0);
+  long children[NFILE / (NOFILE / 2) + 1];
+  unsigned count = 0;
+  do {
+    CHECK(count < sizeof(children) / sizeof(children[0]));
+    long child = SYS(clone,17,0,0,0,0,0);
+    CHECK(child >= 0);
+    if (!child) {
+      close_fd(report[0]);
+      close_fd(release[1]);
+      do { error = SYS(socket,2,2,0,0,0,0); } while (error >= 0);
+      CHECK(SYS(write,report[1],&error,sizeof(error),0,0,0) == sizeof(error));
+      char unused;
+      CHECK(SYS(read,release[0],&unused,1,0,0,0) == 0);
+      exit_test(0);
+    }
+    children[count++] = child;
+    CHECK(SYS(read,report[0],&error,sizeof(error),0,0,0) == sizeof(error));
+  } while (error == -24);
+  CHECK(error == -23 && SYS(socket,2,2,0,0,0,0) == -23);
+  close_fd(release[1]);
+  close_fd(release[0]);
+  close_fd(report[1]);
+  close_fd(report[0]);
+  while (count) child_ok(children[--count]);
   int fd=SYS(socket,2,2,0,0,0,0);CHECK(fd>=0);close_fd(fd);
   print("linux_socktest: fd/file exhaustion and recovery PASS\n");
 }
@@ -354,6 +864,49 @@ static void wait_sleeping(long parent)
     CHECK(clock_ns()<deadline);
   }
 }
+
+static void
+wait_for_readiness(void)
+{
+  int listener = SYS(socket,2,1,0,0,0,0);
+  int sender = SYS(socket,2,1,0,0,0,0);
+  CHECK(listener >= 0 && sender >= 0);
+  struct sockaddr_in addr = bound_address(listener);
+  CHECK(SYS(listen,listener,1,0,0,0,0) == 0);
+  CHECK(SYS(connect,sender,&addr,sizeof(addr),0,0,0) == 0);
+  int peer = SYS(accept,listener,0,0,0,0,0);
+  CHECK(peer >= 0);
+  close_fd(listener);
+  set_int(sender, 7, 2048);
+  CHECK(SYS(write,sender,data,4096,0,0,0) == 4096);
+
+  long parent = SYS(getpid,0,0,0,0,0,0);
+  long child = SYS(clone,17,0,0,0,0,0);
+  CHECK(child >= 0);
+  if (!child) {
+    close_fd(sender);
+    wait_sleeping(parent);
+    CHECK(SYS(read,peer,receive,4096,0,0,0) == 4096);
+    wait_sleeping(parent);
+    CHECK(SYS(write,peer,"w",1,0,0,0) == 1);
+    close_fd(peer);
+    exit_test(0);
+  }
+
+  close_fd(peer);
+  struct pollfd write_fd = {sender, 4, 0};
+  struct time64 timeout = {3, 0};
+  CHECK(SYS(ppoll,&write_fd,1,&timeout,0,0,0) == 1 && (write_fd.revents & 4));
+  CHECK(sender < 64);
+  word read_set = 1UL << sender;
+  timeout = (struct time64){3, 0};
+  CHECK(SYS(pselect6,sender+1,&read_set,0,0,&timeout,0) == 1 && read_set == (1UL << sender));
+  CHECK(SYS(read,sender,receive,1,0,0,0) == 1 && receive[0] == 'w');
+  close_fd(sender);
+  child_ok(child);
+  print("linux_socktest: socket poll and select wakeups PASS\n");
+}
+
 static void signal_interrupts(void)
 {
   struct{word handler,flags,mask;}action={(word)signal_handler,0,0},old;
@@ -370,6 +923,7 @@ static void signal_interrupts(void)
       CHECK(SYS(connect,second,&addr,sizeof(addr),0,0,0)==0);
       int peer=SYS(accept,first,0,0,0,0,0);CHECK(peer>=0);close_fd(first);first=second;second=peer;
       if(op==2){
+        set_int(first, 7, 2048);
         CHECK(SYS(fcntl,first,4,0x800,0,0,0)==0);
         CHECK(SYS(write,first,data,4096,0,0,0)==4096);
         CHECK(SYS(fcntl,first,4,0,0,0,0)==0);
@@ -438,11 +992,18 @@ socktest_main(word *stack)
   CHECK(stack[0]==1);
   for (word i = 0; i < sizeof(data); i++) data[i] = (char)(i * 13 + i / 63);
   ownership_and_session();
+  clock_remap();
   descriptor_limits();
   accept_errors();
   signal_interrupts();
+  wait_for_readiness();
   datagrams();
+  datagrams_split_ownership();
+  unix_datagram_pair();
+  blocking_unix_datagram();
+  blocked_fd_reuse();
   udp_reuse();
+  socket_options();
   streams();
   blocking_stream();
   reconnect_streams();

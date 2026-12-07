@@ -95,6 +95,11 @@ submission: build
 	mv $(SUBMIT_KERNEL).tmp $(SUBMIT_KERNEL)
 	cp $(AUX_COPY_FLAGS) $(FS_IMAGE) $(SUBMIT_DISK).tmp
 	mv $(SUBMIT_DISK).tmp $(SUBMIT_DISK)
+ifeq ($(ARCH),riscv)
+	# Keep disk.img for collection and also export the filename in the platform QEMU command.
+	cp $(AUX_COPY_FLAGS) --reflink=auto $(SUBMIT_DISK) disk-rv.img.tmp
+	mv disk-rv.img.tmp disk-rv.img
+endif
 	sha256sum $(SUBMIT_KERNEL) $(SUBMIT_DISK)
 
 # 分离内核/用户配置，诊断开关不改写已有用户镜像。
@@ -125,6 +130,23 @@ $(B)/lwext4-verified.stamp: $(LWEXT4_C) $(shell find $(LWEXT4_BASE) -type f -nam
 	@mkdir -p $(@D)
 	python3 scripts/lwext4-build.py
 	@touch $@
+VDSO := $(B)/kernel/vdso
+$(VDSO)/clock.o: kernel/vdso/clock.c $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(UFLAGS) -fPIC -g0 -fno-asynchronous-unwind-tables -c -o $@ $<
+$(VDSO)/version.map: kernel/vdso/version.map.S $(B)/user-config.stamp
+	@mkdir -p $(@D)
+	$(CC) $(USER_ARCH_FLAGS) -E -P -x assembler-with-cpp $< -o $@
+$(VDSO)/linux-vdso.so: $(VDSO)/clock.o $(VDSO)/version.map kernel/vdso/page.ld
+	$(DYN_LD) $(LDFLAGS) -shared --hash-style=both -soname linux-vdso.so.1 --version-script=$(VDSO)/version.map -T kernel/vdso/page.ld -o $@ $<
+	@test -z "$$($(TOOLPREFIX)readelf -rW $@ | awk '/R_(RISCV|LARCH)/ {print}')"
+$(VDSO)/clock-image.h: $(VDSO)/linux-vdso.so
+	@$(TOOLPREFIX)nm $< | awk '$$3 == "vdso_frequency" {print "#define VDSO_FREQUENCY_OFFSET 0x" $$1; found=1} END {exit !found}' > $@
+$(VDSO)/embed.o: kernel/vdso/embed.S $(VDSO)/linux-vdso.so
+	$(CC) $(ASFLAGS) -DVDSO_IMAGE='"$(VDSO)/linux-vdso.so"' -c -o $@ $<
+$(B)/kernel/linux_signal.o: $(VDSO)/clock-image.h
+$(B)/kernel/linux_signal.o: private CFLAGS += -I$(VDSO)
+OBJECTS += $(VDSO)/embed.o
 $(KERNEL): $(OBJECTS) $(LINKER)
 	$(LD) $(LDFLAGS) -T $(LINKER) -o $@ $(OBJECTS)
 	$(OBJDUMP) -d $@ > $(B)/kernel.asm
@@ -341,7 +363,8 @@ $(B)/user/entryinterp.o: user/entryinterp.S $(B)/user-config.stamp
 $(B)/user/_entryinterp: $(B)/user/entryinterp.o user/dyninterp.ld
 	$(DYN_LD) $(LDFLAGS) --strip-all -pie --no-dynamic-linker -T user/dyninterp.ld -o $@ $<
 $(B)/user/_basic_prep: $(B)/user/basic_prep.o
-	$(LD) $(LDFLAGS) -static -e _start -Ttext=0x10000 -o $@ $<
+	# The Linux initial stack needs AT_PHDR inside a LOAD segment, including with older GNU ld.
+	$(LD) $(LDFLAGS) -static -e _start -Ttext-segment=0x10000 -o $@ $<
 $(B)/user/_dynmain: $(B)/user/dynmain.o user/dynmain.ld
 	$(DYN_LD) $(LDFLAGS) -pie --dynamic-linker /dyninterp -T user/dynmain.ld -o $@ $<
 $(B)/user/_dyninterp: $(B)/user/dyninterp.o user/dyninterp.ld

@@ -385,15 +385,19 @@ cpuid()
 struct cpu *
 mycpu(void)
 {
-  int id = cpuid();
-  struct cpu *c = &cpus[id];
-  return c;
+  if (boot_info.cpu_count == 1)
+    return &cpus[0];
+  return &cpus[cpuid()];
 }
 
 // Return the current struct proc *, or zero if none.
 struct proc *
 myproc(void)
 {
+  // A task preempted on the only CPU must resume on that same CPU, with
+  // its own current-task pointer restored before it runs another instruction.
+  if (boot_info.cpu_count == 1)
+    return cpus[0].proc;
   push_off();
   struct cpu *c = mycpu();
   struct proc *p = c->proc;
@@ -998,14 +1002,22 @@ static struct file *
 fd_get(struct proc *p, int fd, int allow_path, int *cloexec)
 {
   if (fd < 0 || fd >= NOFILE) return 0;
-  acquire(&p->files->lock);
+  // On a uniprocessor the slot lookup and its OFD pin form one short
+  // non-scheduling region, including when another task shares the table.
+  int single = boot_info.cpu_count == 1;
+  int enabled = 0;
+  if (single) enabled = arch_irq_save();
+  else acquire(&p->files->lock);
   struct file *f = p->files->ofile[fd];
   if (f && f->path_only && !allow_path) f = 0;
   if (f) {
-    filedup(f);
+    if (single) filedup_locked(f);
+    else filedup(f);
     if (cloexec) *cloexec = p->files->cloexec[fd];
   }
-  release(&p->files->lock);
+  if (single) {
+    if (enabled) intr_on();
+  } else release(&p->files->lock);
   return f;
 }
 
@@ -2876,6 +2888,10 @@ setkilled(struct proc *p)
 int
 killed(struct proc *p)
 {
+  // The caller only needs a snapshot of this flag. On one CPU an interrupt
+  // may set it on either side of the load, just as it may after lock release.
+  if (boot_info.cpu_count == 1)
+    return __atomic_load_n(&p->killed, __ATOMIC_RELAXED);
   int k;
 
   acquire(&p->lock);

@@ -7,6 +7,43 @@
 #include "arch.h"
 #include "proc.h"
 #include "defs.h"
+#include "boot/boot.h"
+
+// Save the outer IRQ state and keep the owner pointer for the lock operation.
+static inline struct cpu *
+push_off_single(void)
+{
+  struct cpu *c = &cpus[0];
+  // At nonzero nesting the only hart cannot be interrupted. At zero an
+  // interrupt before arch_irq_save must restore the interrupted context.
+  if (c->noff == 0)
+    c->intena = arch_irq_save();
+  c->noff++;
+  return c;
+}
+
+static inline struct cpu *
+push_off_multi(void)
+{
+  int enabled = arch_irq_save();
+  struct cpu *c = mycpu();
+  if (c->noff == 0)
+    c->intena = enabled;
+  c->noff++;
+  return c;
+}
+
+static inline void
+pop_off_cpu(struct cpu *c)
+{
+  if (intr_get())
+    panic("pop_off - interruptible");
+  if (c->noff < 1)
+    panic("pop_off");
+  c->noff--;
+  if (c->noff == 0 && c->intena)
+    intr_on();
+}
 
 void
 initlock(struct spinlock *lk, char *name)
@@ -21,8 +58,19 @@ initlock(struct spinlock *lk, char *name)
 void
 acquire(struct spinlock *lk)
 {
-  push_off(); // disable interrupts to avoid deadlock.
-  if (holding(lk))
+  if (boot_info.cpu_count == 1) {
+    struct cpu *c = push_off_single();
+    // IRQ masking excludes every other execution context on this hart.
+    // Preserve the acquire fence without an atomic read/modify/write.
+    if (__atomic_load_n(&lk->locked, __ATOMIC_RELAXED))
+      panic("acquire");
+    __atomic_store_n(&lk->locked, 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    lk->cpu = c;
+    return;
+  }
+  struct cpu *c = push_off_multi();
+  if (lk->locked && lk->cpu == c)
     panic("acquire");
 
   // On RISC-V, __atomic_exchange_n turns into an atomic swap:
@@ -38,14 +86,15 @@ acquire(struct spinlock *lk)
     arch_tlb_poll();
 
   // Record info about lock acquisition for holding() and debugging.
-  lk->cpu = mycpu();
+  lk->cpu = c;
 }
 
 // Release the lock.
 void
 release(struct spinlock *lk)
 {
-  if (!holding(lk))
+  struct cpu *c = boot_info.cpu_count == 1 ? &cpus[0] : mycpu();
+  if (!lk->locked || lk->cpu != c)
     panic("release");
 
   lk->cpu = 0;
@@ -70,9 +119,16 @@ release(struct spinlock *lk)
   //
   // On RISC-V, this generates a fence instruction before the store:
   //   fence rw,w
-  __atomic_store_n(&lk->locked, 0, __ATOMIC_RELEASE);
+  if (boot_info.cpu_count == 1) {
+    // Some targets lower a release store to an atomic swap. On one hart a
+    // release fence and an aligned store provide the same publication order.
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&lk->locked, 0, __ATOMIC_RELAXED);
+  } else {
+    __atomic_store_n(&lk->locked, 0, __ATOMIC_RELEASE);
+  }
 
-  pop_off();
+  pop_off_cpu(c);
 }
 
 // Check whether this cpu is holding the lock.
@@ -92,24 +148,12 @@ holding(struct spinlock *lk)
 void
 push_off(void)
 {
-  // disable interrupts to prevent an involuntary context
-  // switch while using mycpu().
-  int old = arch_irq_save();
-
-  if (mycpu()->noff == 0)
-    mycpu()->intena = old;
-  mycpu()->noff += 1;
+  if (boot_info.cpu_count == 1) push_off_single();
+  else push_off_multi();
 }
 
 void
 pop_off(void)
 {
-  struct cpu *c = mycpu();
-  if (intr_get())
-    panic("pop_off - interruptible");
-  if (c->noff < 1)
-    panic("pop_off");
-  c->noff -= 1;
-  if (c->noff == 0 && c->intena)
-    intr_on();
+  pop_off_cpu(mycpu());
 }

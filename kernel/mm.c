@@ -82,10 +82,29 @@ void mm_user_resume(struct mm_context *mm)
 }
 void mm_user_leave(struct mm_context *mm)
 {
+  if (boot_info.cpu_count == 1) {
+    __atomic_store_n(&mm->user_active, 0, __ATOMIC_RELEASE);
+    return;
+  }
   __atomic_fetch_and(&mm->user_active,~(1UL<<cpuid()),__ATOMIC_RELEASE);
 }
 void mm_user_enter(struct mm_context *mm)
 {
+  // IRQs are disabled. A sole CPU can observe the gate and publish admission
+  // without a competing VM transaction. A closed gate still registers a waiter.
+  if (boot_info.cpu_count == 1 && !mm->user_gate) {
+    __atomic_store_n(&mm->user_active, 1, __ATOMIC_RELEASE);
+    return;
+  }
+  // Publishing the active bit under the PT lock serializes admission with
+  // mm_user_pause. Only a closed gate needs a waiter registration.
+  mm_pt_lock(mm);
+  if (!mm->user_gate) {
+    __atomic_fetch_or(&mm->user_active, 1UL << cpuid(), __ATOMIC_RELEASE);
+    mm_pt_unlock(mm);
+    return;
+  }
+  mm_pt_unlock(mm);
   struct proc *p=myproc();
   for(;;) {
     intr_off();
@@ -144,11 +163,26 @@ void aspace_enter(struct mm_context *mm,struct proc *p)
   uint64 bit=1UL<<cpuid();
   if(__atomic_fetch_or(&mm->active,bit,__ATOMIC_ACQ_REL)&bit)
     panic("duplicate mm CPU entry");
+#if defined(__riscv)
+  arch_vm_activate(mm->root);
+#else
+  // PGDH keeps supervisor stacks mapped. Reusing the user ASID for a
+  // different PGDL root requires a local TLB flush.
+  la_set_pgdl(kva_to_pa((uint64)mm->root));
+  la_set_asid(LA_USER_ASID);
   arch_tlb_flush_local_all();
+#endif
 }
 void aspace_leave(struct mm_context *mm)
 {
   uint64 bit=1UL<<cpuid();
+  extern pagetable_t kernel_pagetable;
+#if defined(__riscv)
+  arch_vm_activate(kernel_pagetable);
+#else
+  la_set_pgdl(kva_to_pa((uint64)kernel_pagetable));
+  la_set_asid(0);
+#endif
   if(!(__atomic_fetch_and(&mm->active,~bit,__ATOMIC_RELEASE)&bit))
     panic("mm leave without entry");
 }
@@ -182,10 +216,9 @@ void tlb_flush_mm_users_locked(struct mm_context *mm,uint64 va,uint64 size)
 {
   if(!mm_pt_holding(mm))panic("user TLB flush without PT lock");
   // No new CPU can enter userspace through this mm while PT is held.
-  // Both trap entry and return switch roots and invalidate local translations.
+  // A returning CPU checks the generation after admission.
   uint64 targets=__atomic_load_n(&mm->user_active,__ATOMIC_ACQUIRE);
   __atomic_add_fetch(&mm->generation,1,__ATOMIC_RELEASE);
-  // Each CPU re-enters through a local flush after acquiring the PT lock.
   if(targets)arch_tlb_flush_mask(targets,va,size);
 }
 void tlb_gather_begin(struct tlb_gather *g,pagetable_t root)

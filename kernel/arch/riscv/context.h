@@ -1,7 +1,7 @@
 // 汇编偏移与 C 布局编译期核对。见 docs/spec/boot-firmware-contract.md.
 #ifndef WHU_CONTEXT_RISCV_H
 #define WHU_CONTEXT_RISCV_H
-#define TF_KERNEL_SATP 0
+#define TF_TLB_GENERATION 0
 #define TF_KERNEL_SP 8
 #define TF_KERNEL_TRAP 16
 #define TF_EPC 24
@@ -39,13 +39,21 @@
 #define TF_T6 280
 #define TF_FREGS 288
 #define TF_FCSR 544
+#define TF_CLOCK_PAGE 552
+#define TF_CLOCK_HZ 560
+#define TF_CLOCK_WRITES 568
+#define TF_CLOCK_ALIAS_DELTA 576
+#define TF_READY_SYSCALL 584
+#define TF_CLOCK_BASE 592
+#define TF_CLOCK_SECONDS 600
+#define TF_CLOCK_NS_SCALE 608
 #ifndef __ASSEMBLER__
 struct context {
   uint64 ra, sp;
   uint64 s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11;
 };
 struct trapframe {
-  uint64 kernel_satp;
+  uint64 user_tlb_generation;
   uint64 kernel_sp;
   uint64 kernel_trap;
   uint64 epc;
@@ -83,8 +91,13 @@ struct trapframe {
   uint64 t6;
   uint64 fregs[32];
   uint64 fcsr;
+  // A zero frequency disables the entry shortcut. clock_page is only a hint
+  // until prepare_return verifies it against the current user root.
+  uint64 clock_page, clock_hz, clock_writes, clock_alias_delta;
+  uint64 ready_syscall;
+  uint64 clock_base, clock_seconds, clock_ns_scale;
 };
-_Static_assert(__builtin_offsetof(struct trapframe,kernel_satp) == TF_KERNEL_SATP, "trapframe kernel_satp");
+_Static_assert(__builtin_offsetof(struct trapframe,user_tlb_generation) == TF_TLB_GENERATION, "trapframe user_tlb_generation");
 _Static_assert(__builtin_offsetof(struct trapframe,kernel_sp) == TF_KERNEL_SP, "trapframe kernel_sp");
 _Static_assert(__builtin_offsetof(struct trapframe,kernel_trap) == TF_KERNEL_TRAP, "trapframe kernel_trap");
 _Static_assert(__builtin_offsetof(struct trapframe,epc) == TF_EPC, "trapframe epc");
@@ -120,6 +133,14 @@ _Static_assert(__builtin_offsetof(struct trapframe,t3) == TF_T3, "trapframe t3")
 _Static_assert(__builtin_offsetof(struct trapframe,t4) == TF_T4, "trapframe t4");
 _Static_assert(__builtin_offsetof(struct trapframe,t5) == TF_T5, "trapframe t5");
 _Static_assert(__builtin_offsetof(struct trapframe,t6) == TF_T6, "trapframe t6");
+_Static_assert(__builtin_offsetof(struct trapframe,clock_base) == TF_CLOCK_BASE, "raw clock second base");
+_Static_assert(__builtin_offsetof(struct trapframe,clock_seconds) == TF_CLOCK_SECONDS, "raw clock seconds");
+_Static_assert(__builtin_offsetof(struct trapframe,clock_ns_scale) == TF_CLOCK_NS_SCALE, "nanoseconds per clock tick");
+_Static_assert(__builtin_offsetof(struct trapframe,ready_syscall) == TF_READY_SYSCALL, "ready syscall entry offset");
+_Static_assert(__builtin_offsetof(struct trapframe,clock_page) == TF_CLOCK_PAGE, "clock page offset");
+_Static_assert(__builtin_offsetof(struct trapframe,clock_hz) == TF_CLOCK_HZ, "clock frequency offset");
+_Static_assert(__builtin_offsetof(struct trapframe,clock_writes) == TF_CLOCK_WRITES, "clock write count offset");
+_Static_assert(__builtin_offsetof(struct trapframe,clock_alias_delta) == TF_CLOCK_ALIAS_DELTA, "clock alias delta offset");
 _Static_assert(__builtin_offsetof(struct trapframe,fregs) == TF_FREGS, "FP register offset");
 #endif
 #endif

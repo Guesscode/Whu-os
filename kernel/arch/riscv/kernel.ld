@@ -1,5 +1,7 @@
 OUTPUT_ARCH( "riscv" )
-ENTRY( _entry )
+ENTRY( _entry_physical )
+KVA_OFFSET = 0xffffffc000000000;
+_entry_physical = _entry - KVA_OFFSET;
 
 PHDRS { text PT_LOAD FLAGS(5); rodata PT_LOAD FLAGS(4); data PT_LOAD FLAGS(6); }
 SECTIONS
@@ -7,9 +9,9 @@ SECTIONS
   /*
    * OpenSBI owns the firmware area below 0x80200000.
    */
-  . = 0x80200000;
+  . = KVA_OFFSET + 0x80200000;
 
-  .text : {
+  .text : AT(ADDR(.text) - KVA_OFFSET) {
     KEEP(*(.text.entry))
     *(.text .text.*)
     . = ALIGN(0x1000);
@@ -20,7 +22,7 @@ SECTIONS
     PROVIDE(etext = .);
   } :text
 
-  .rodata : {
+  .rodata : AT(ADDR(.rodata) - KVA_OFFSET) {
     . = ALIGN(16);
     *(.srodata .srodata.*) /* do not need to distinguish this from .rodata */
     . = ALIGN(16);
@@ -29,19 +31,19 @@ SECTIONS
     PROVIDE(erodata = .);
   } :rodata
 
-  .data : {
+  .data : AT(ADDR(.data) - KVA_OFFSET) {
     . = ALIGN(16);
     *(.sdata .sdata.*) /* do not need to distinguish this from .data */
     . = ALIGN(16);
     *(.data .data.*)
   } :data
 
-  .bss.stack (NOLOAD) : {
+  .bss.stack (NOLOAD) : AT(ADDR(.bss.stack) - KVA_OFFSET) {
     . = ALIGN(16);
     *(.bss.stack)
   } :data
 
-  .bss (NOLOAD) : {
+  .bss (NOLOAD) : AT(ADDR(.bss) - KVA_OFFSET) {
     . = ALIGN(8);
     PROVIDE(bss_start = .);
     . = ALIGN(16);

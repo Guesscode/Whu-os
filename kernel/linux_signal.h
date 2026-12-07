@@ -110,7 +110,8 @@ void linux_signal_discard_realtime(struct linux_rt_pending **, uint64);
 // 调用者持 wait_lock；返回是否应自动回收，实际回收由 proc 生命周期负责。
 int linux_signal_notify_parent(struct proc *, int, int);
 void linux_signal_force(struct proc *, int, int, uint64);
-void linux_signal_deliver(struct proc *);
+// Complete signal and group work, then leave IRQs disabled for mm admission.
+void linux_prepare_user_return(struct proc *);
 int linux_signal_pending(struct proc *);
 // Real killed/deliverable signal wins over an internal safe-point request.
 int linux_signal_wait_interrupt(struct proc *);

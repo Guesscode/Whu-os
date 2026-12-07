@@ -1,7 +1,7 @@
 // 汇编偏移与 C 布局编译期核对。见 docs/spec/boot-firmware-contract.md.
 #ifndef WHU_CONTEXT_LOONGARCH_H
 #define WHU_CONTEXT_LOONGARCH_H
-#define TF_KERNEL_SATP 0
+#define TF_TLB_GENERATION 0
 #define TF_KERNEL_SP 8
 #define TF_KERNEL_TRAP 16
 #define TF_EPC 24
@@ -46,7 +46,7 @@ struct context {
   uint64 fp;
 };
 struct trapframe {
-  uint64 kernel_satp;
+  uint64 user_tlb_generation;
   uint64 kernel_sp;
   uint64 kernel_trap;
   uint64 epc;
@@ -86,7 +86,7 @@ struct trapframe {
   uint64 fcsr;
   uint64 fcc;
 };
-_Static_assert(__builtin_offsetof(struct trapframe,kernel_satp) == TF_KERNEL_SATP, "trapframe kernel_satp");
+_Static_assert(__builtin_offsetof(struct trapframe,user_tlb_generation) == TF_TLB_GENERATION, "trapframe user_tlb_generation");
 _Static_assert(__builtin_offsetof(struct trapframe,kernel_sp) == TF_KERNEL_SP, "trapframe kernel_sp");
 _Static_assert(__builtin_offsetof(struct trapframe,kernel_trap) == TF_KERNEL_TRAP, "trapframe kernel_trap");
 _Static_assert(__builtin_offsetof(struct trapframe,epc) == TF_EPC, "trapframe epc");

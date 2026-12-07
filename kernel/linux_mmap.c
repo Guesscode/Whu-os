@@ -479,6 +479,202 @@ find_vma(struct proc *p, uint64 va)
   return 0;
 }
 
+// Only private pages may be lent to a queued datagram. The PT lock and
+// user-active mask keep hardware and kernel writers out while changing PTEs.
+static int
+private_mapping(const struct linux_vma *v)
+{
+  return v && !v->shm &&
+         (v->flags & LINUX_MAP_SHARED_VALIDATE) == LINUX_MAP_PRIVATE;
+}
+
+static int
+private_buffer(struct proc *p, uint64 addr, uint bytes, int same_only)
+{
+  if (addr >= SIGTRAMP || !bytes || bytes > SIGTRAMP - addr ||
+      ((addr | bytes) & (PGSIZE - 1))) return 0;
+  struct linux_vma *v = find_vma(p, addr);
+  return private_mapping(v) && !v->memfd && v->prot == 3 && addr + bytes <= v->end &&
+         // Same-tail requests run IRQ-off on the sole hart and never edit a PTE.
+         (same_only || !__atomic_load_n(&p->mm->user_active, __ATOMIC_ACQUIRE));
+}
+
+static int
+buffer_leaf(pte_t pte)
+{
+  return (pte & PTE_V) && pte_is_leaf(pte) && pte_is_user(pte) &&
+         (pte & PTE_R) && pte_can_write(pte) && !(pte & (PTE_NONE | PTE_X));
+}
+
+// Datagram buffers fit within two leaf tables. The PT lock keeps both table
+// pages alive until the caller has finished using the validated entries.
+struct buffer_ptes {
+  pte_t *first, *second;
+  uint split;
+};
+
+static inline pte_t *
+buffer_pte(const struct buffer_ptes *span, uint page)
+{
+  return page < span->split ? span->first + page : span->second + (page - span->split);
+}
+
+static int
+buffer_ptes(pagetable_t root, uint64 addr, uint count, struct buffer_ptes *span,
+            void *const *tail, int *same_tail)
+{
+  span->split = PXMASK + 1 - PX(0, addr);
+  span->first = walk(root, addr, 0);
+  if (!span->first) return 0;
+  if (count > span->split) {
+    if (count - span->split > PXMASK + 1) return 0;
+    span->second = walk(root, addr + (uint64)span->split * PGSIZE, 0);
+    if (!span->second) return 0;
+  }
+  // A matching tail remains read-only in this address space. Check its
+  // physical identity while validating the permissions of every page.
+  int same = tail != 0;
+  for (uint i = 0; i < count; i++) {
+    pte_t pte = *buffer_pte(span, i);
+    if (!buffer_leaf(pte)) return 0;
+    if (i && same && (!pte_is_cow(pte) || (void *)pa_to_kva(PTE2PA(pte)) != tail[i]))
+      same = 0;
+  }
+  *same_tail = same;
+  return 1;
+}
+
+// Both pages are exclusively pinned and disjoint for the duration of the
+// copy. Keep the entire inner loop in one instruction page on the emulator.
+static __attribute__((noinline, aligned(256))) void
+copy_datagram_page(void *restrict to, const void *restrict from)
+{
+  typedef uint64 word __attribute__((may_alias));
+  word *out = to;
+  const word *in = from;
+  for (uint i = 0; i < PGSIZE / sizeof(word); i += 16) {
+#pragma GCC unroll 16
+    for (uint j = 0; j < 16; j++)
+      out[i + j] = in[i + j];
+  }
+}
+
+// Copy the frequently modified prefix and hold the remaining pages read-only.
+// Full validation precedes allocation, references and permission changes.
+int
+linux_mmap_snapshot_pages(struct proc *p, uint64 addr, void **pages, uint bytes,
+                          void *const *previous, int same_only)
+{
+  struct mm_context *mm = p->mm;
+  int result = 0, changed = 0;
+  mm_pt_lock(mm);
+  if (!private_buffer(p, addr, bytes, same_only)) goto out;
+  struct buffer_ptes span;
+  uint count = bytes / PGSIZE;
+  int same_tail;
+  if (!buffer_ptes(mm->root, addr, count, &span, previous, &same_tail)) goto out;
+  if (same_only && !same_tail) goto out;
+  void *head = kalloc();
+  if (!head) { result = -12; goto out; }
+  copy_datagram_page(head, (void *)pa_to_kva(PTE2PA(*span.first)));
+  pages[0] = head;
+  if (same_tail) { result = SNAPSHOT_SAME_TAIL; goto out; }
+  for (uint i = 1; i < count; i++) {
+    pte_t *pte = buffer_pte(&span, i);
+    pages[i] = (void *)pa_to_kva(PTE2PA(*pte));
+    page_get(pages[i]);
+    if (!pte_is_cow(*pte)) {
+      *pte = pte_as_cow(*pte);
+      changed = 1;
+    }
+  }
+  if (changed) tlb_flush_mm_users_locked(mm, addr + PGSIZE, bytes - PGSIZE);
+  result = SNAPSHOT_NEW;
+out:
+  mm_pt_unlock(mm);
+  return result;
+}
+
+// A unique tail transfers its references into the receiver's mapping. For a
+// shared tail, take a reference only for a PTE that actually changes. The
+// caller supplies scratch space for displaced pages until TLB invalidation.
+int
+linux_mmap_deliver_snapshot(struct proc *p, uint64 addr, void *head, void **pages,
+                            uint bytes, void **retired, int same_only)
+{
+  struct mm_context *mm = p->mm;
+  int result = 0, changed = 0;
+  uint nretired = 0;
+  mm_pt_lock(mm);
+  if (!private_buffer(p, addr, bytes, same_only)) goto out;
+  struct buffer_ptes span;
+  uint count = bytes / PGSIZE;
+  int same_tail;
+  if (!buffer_ptes(mm->root, addr, count, &span, pages, &same_tail)) goto out;
+  if (same_only && !same_tail) goto out;
+  pte_t *first = span.first;
+  // A shared prefix must take the normal COW write path before modification.
+  if (pte_is_cow(*first)) goto out;
+  copy_datagram_page((void *)pa_to_kva(PTE2PA(*first)), head);
+  for (uint i = same_tail ? count : 1; i < count; i++) {
+    pte_t *pte = buffer_pte(&span, i);
+    void *prior = (void *)pa_to_kva(PTE2PA(*pte));
+    void *next = pages[i];
+    if (prior == next && pte_is_cow(*pte)) continue;
+    if (retired) {
+      page_get(next);
+      retired[nretired++] = prior;
+    } else {
+      pages[i] = prior;
+    }
+    *pte = pte_as_cow(pte_leaf(kva_to_pa((uint64)next), PTE_R | PTE_W | PTE_U));
+    changed = 1;
+  }
+  mm->copy_seq++;
+  if (changed) tlb_flush_mm_users_locked(mm, addr + PGSIZE, bytes - PGSIZE);
+  result = 1;
+out:
+  mm_pt_unlock(mm);
+  for (uint i = 0; i < nretired; i++) kfree(retired[i]);
+  return result;
+}
+
+// Replace complete initialized pages of an exclusively owned private mapping.
+// On success the caller owns the displaced pages and must release them.
+// Validate the whole range before changing the first PTE.
+int
+linux_mmap_exchange_pages(struct proc *p, uint64 addr, void **pages, uint bytes)
+{
+  if (!bytes || ((addr | bytes) & (PGSIZE - 1)) || addr >= SIGTRAMP ||
+      bytes > SIGTRAMP - addr) return 0;
+  struct mm_context *mm = p->mm;
+  mm_pt_lock(mm);
+  struct linux_vma *v = find_vma(p, addr);
+  if (!private_mapping(v) || v->memfd ||
+      v->prot != 3 || v->end < addr + bytes ||
+      __atomic_load_n(&mm->user_active, __ATOMIC_ACQUIRE)) goto fallback;
+  for (uint off = 0; off < bytes; off += PGSIZE) {
+    pte_t *pte = walk(mm->root, addr + off, 0);
+    if (!pte || !(*pte & PTE_V) || !pte_is_user(*pte) || !pte_is_leaf(*pte) ||
+        !(*pte & PTE_W) || !(*pte & PTE_R) || (*pte & (PTE_X | PTE_NONE)) ||
+        pte_is_cow(*pte) || page_refs((void *)pa_to_kva(PTE2PA(*pte))) != 1)
+      goto fallback;
+  }
+  for (uint off = 0; off < bytes; off += PGSIZE) {
+    pte_t *pte = walk(mm->root, addr + off, 0);
+    void *old = (void *)pa_to_kva(PTE2PA(*pte));
+    *pte = pte_leaf(kva_to_pa((uint64)pages[off / PGSIZE]), PTE_FLAGS(*pte));
+    pages[off / PGSIZE] = old;
+  }
+  mm->copy_seq++;
+  tlb_flush_mm_users_locked(mm, addr, bytes);
+  mm_pt_unlock(mm);
+  return 1;
+fallback:
+  mm_pt_unlock(mm);
+  return 0;
+}
+
 // Both targets allow reads through write-only Linux mappings. Architecture
 // policy also describes whether PROT_EXEC permits data loads.
 static int
@@ -554,9 +750,17 @@ linux_mmap_fault_locked(struct proc *p, uint64 address, uint access)
   struct linux_vma *v = find_vma(p, va);
   if (v && v->memfd)
     return memfd_fault_locked(p->mm, v, va, access);
-  if (!anonymous_discarded(v) || !access || !vma_allows(v, access))
-    return 0;
+  if (!v || !access || !vma_allows(v, access)) return 0;
   pte_t *pte = walk(p->mm->root, va, 0);
+  if (access == 2 && private_mapping(v) && pte && (*pte & PTE_V) &&
+      pte_is_leaf(*pte) && pte_is_user(*pte) && !(*pte & PTE_NONE) &&
+      pte_can_write(*pte)) {
+    if (pte_is_cow(*pte)) return vm_write_page_locked(p->mm, va, pte);
+    // Another thread may have already made this private page writable.
+    arch_tlb_flush_local_all();
+    return pa_to_kva(PTE2PA(*pte));
+  }
+  if (!anonymous_discarded(v)) return 0;
   if (pte && (*pte & PTE_V)) {
     // Another CPU may have resolved the same fault before this CPU acquired
     // PT. Retry its legitimate mapping; never turn that race into SIGSEGV.
@@ -1585,7 +1789,7 @@ linux_mprotect(struct proc *p,uint64 start,uint64 len,uint64 prot)
   if(!len)return 0;
   uint64 end=start+PGROUNDUP(len);if(end>SIGTRAMP)return -22;
   struct linux_vma_table next,old;
-  int own=vm_begin(p),executable=0, has_memfd=0;
+  int own=vm_begin(p),executable=0;
   int result=alloc_vma_snapshots(p,&next,&old);
   if(result) {vm_end(p,own);return result;}
   mm_pt_lock(p->mm);
@@ -1608,8 +1812,6 @@ linux_mprotect(struct proc *p,uint64 start,uint64 len,uint64 prot)
     if(v->end && v->start<end && v->end>start && v->shm &&
        (prot&~linux_shm_prot(v->shm))) {result=-13;goto done;}
     if (v->end && v->start < end && v->end > start && v->file) {
-      if (v->memfd)
-        has_memfd = 1;
       if (v->flags == LINUX_MAP_SHARED && (prot & 2) &&
           (v->memfd ? !v->memfd->may_write : !v->file->writable)) {
         result = -13;
@@ -1641,9 +1843,9 @@ linux_mprotect(struct proc *p,uint64 start,uint64 len,uint64 prot)
     }
     if (!(*pte & PTE_V)) continue;
     uint64 entry=pte_reprotect(*pte,perm);
-    if((perm&PTE_W) &&
-       (mm_has_cow_page(p->mm,a) || (has_memfd && memfd_private(find_vma(p,a)))) &&
-       page_refs((void *)pa_to_kva(PTE2PA(entry)))>1)
+    if ((perm & PTE_W) &&
+        (mm_has_cow_page(p->mm, a) || private_mapping(find_vma(p, a))) &&
+        page_refs((void *)pa_to_kva(PTE2PA(entry))) > 1)
       entry=pte_as_cow(entry);
     *pte=entry;
   }

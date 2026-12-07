@@ -72,10 +72,8 @@ filerebasepaths(const char *old, const char *new, int apply)
 uint
 filegetflags(struct file *f)
 {
-  acquire(&ftable.lock);
-  uint flags = f->status_flags;
-  release(&ftable.lock);
-  return flags;
+  // The caller pins the OFD. F_SETFL publishes this entire word at once.
+  return __atomic_load_n(&f->status_flags, __ATOMIC_RELAXED);
 }
 
 int
@@ -104,7 +102,8 @@ filesetflags(struct file *f, uint64 flags, int may_set_noatime)
     release(&ftable.lock);
     return rc;
   }
-  f->status_flags = (f->status_flags & ~changeable) | (flags & changeable);
+  uint next = (f->status_flags & ~changeable) | (flags & changeable);
+  __atomic_store_n(&f->status_flags, next, __ATOMIC_RELAXED);
   release(&ftable.lock);
   return 0;
 }
@@ -191,14 +190,20 @@ filealloc(void)
   return 0;
 }
 
-// Increment ref count for file f.
+// The caller holds ftable.lock or has masked interrupts on the only CPU.
+void
+filedup_locked(struct file *f)
+{
+  if (f->ref < 1)
+    panic("filedup");
+  f->ref++;
+}
+
 struct file *
 filedup(struct file *f)
 {
   acquire(&ftable.lock);
-  if (f->ref < 1)
-    panic("filedup");
-  f->ref++;
+  filedup_locked(f);
   release(&ftable.lock);
   return f;
 }
@@ -223,9 +228,8 @@ filedup_live(struct file *f, uint64 generation)
   return found ? f : 0;
 }
 
-// Close file f.  (Decrement ref count, close when reaches 0.)
-int
-fileclose(struct file *f)
+static int
+fileclose_slow(struct file *f)
 {
   struct file ff;
 
@@ -265,6 +269,19 @@ fileclose(struct file *f)
     end_op();
   }
   return error;
+}
+
+int
+fileclose(struct file *f)
+{
+  if (boot_info.cpu_count == 1) {
+    int enabled = arch_irq_save();
+    int shared = f->ref > 1;
+    if (shared) f->ref--;
+    if (enabled) intr_on();
+    if (shared) return 0;
+  }
+  return fileclose_slow(f);
 }
 
 // Get metadata about file f.

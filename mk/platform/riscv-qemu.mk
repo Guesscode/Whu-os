@@ -2,7 +2,12 @@ ARCH := riscv
 MAX_CPUS := 8
 DEFAULT_TOOLPREFIX := riscv64-unknown-elf-
 DYN_LD ?= riscv64-linux-gnu-ld
-KERNEL_ARCH_FLAGS := -march=rv64gc -mabi=lp64 -mcmodel=medany -msmall-data-limit=0
+# Entry helpers may run while the floating-point registers still belong to userspace.
+# Older toolchains include CSR and fence.i in I and reject the separate extension names.
+# CC is set by the top-level Makefile after this profile is included.
+RV_KERNEL_MARCH = $(shell $(CC) -march=rv64imac_zicsr_zifencei -mabi=lp64 -x c -c /dev/null -o /dev/null 2>/dev/null \
+                    && echo rv64imac_zicsr_zifencei || echo rv64imac)
+KERNEL_ARCH_FLAGS = -march=$(RV_KERNEL_MARCH) -mabi=lp64 -mcmodel=medany -msmall-data-limit=0
 ASM_ARCH_FLAGS := -march=rv64gc -mabi=lp64 -mcmodel=medany
 USER_ARCH_FLAGS := -march=rv64gc -mabi=lp64d -mcmodel=medany -msmall-data-limit=0
 ARCH_C := kernel/arch/riscv/start.c kernel/arch/riscv/sbi.c kernel/arch/riscv/timer.c

@@ -91,15 +91,11 @@ uservec:
         st.b $t1, $t0, 559
         csrrd $t1, 0x6
         st.d $t1, $t0, TF_EPC
-        ld.d $t1, $t0, TF_KERNEL_SATP
-        csrwr $t1, 0x19
-        invtlb 0x0, $zero, $zero
+        // The task's supervisor stack is permanently mapped through PGDH.
         ld.d $sp, $t0, TF_KERNEL_SP
         ld.d $tp, $t0, TF_KERNEL_HARTID
         bl usertrap
 userret:
-        csrwr $a0, 0x19
-        invtlb 0x0, $zero, $zero
         csrrd $t0, 0x30
         li.w $t1, 1
         csrwr $t1, 0x2

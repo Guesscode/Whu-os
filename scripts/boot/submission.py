@@ -377,9 +377,21 @@ def parse_ltp_body(data, libc, tags):
         rows.append(dict(name=tag, exit=int(status[1]), timed_out=timed_out))
     group_start = f'#### OS COMP TEST GROUP START ltp-{libc} ####\n'.encode()
     group_end = f'#### OS COMP TEST GROUP END ltp-{libc} ####\n'.encode()
+    # New submission images announce the selection at boot and again in the
+    # launcher. Older images start the launcher body directly at the group.
+    # BusyBox dmesg prints the same line again during its own suite.
+    preamble = data.partition(b'contest: start ')[0]
+    announcements = re.findall(rb'^submission: ltp ([^\n]*)$', preamble, re.M)
+    prefix = body.partition(group_start)[0]
+    identity_ok = not announcements and not prefix
+    if len(announcements) == 1:
+        fields = announcements[0]
+        expected = f'cases={len(tags)} selection='.encode() + rb'[0-9a-f]{64}'
+        identity_ok = (re.fullmatch(expected, fields) is not None and
+                       prefix == f'linux-ltp: {libc} '.encode() + fields + b'\n')
     complete = (launcher_exit == 0 and len(rows) == len(tags) and next(records, None) is None and
                 body.count(group_start) == 1 and body.count(group_end) == 1 and
-                body.startswith(group_start) and body.endswith(group_end))
+                identity_ok and body.endswith(group_end))
     result = dict(libc=libc, status='completed-unscored' if complete else 'incomplete',
                   recorded_exits=len(rows), zero_exit=sum(row['exit'] == 0 for row in rows),
                   nonzero_exit=sum(row['exit'] != 0 for row in rows),

@@ -7,6 +7,7 @@
 #include "kernel/linux_itimer.h"
 #include "kernel/linux_posix_timer.h"
 #include "kernel/linux_timerfd.h"
+#include "kernel/linux_poll.h"
 #include "boot.h"
 #include "kernel/linux_system.h"
 struct spinlock tickslock;
@@ -28,6 +29,7 @@ trapinit(void)
 {
   initlock(&tickslock,"time");
   initlock(&clock_wait_lock,"clock wait");
+  linux_poll_init();
 }
 
 int
@@ -134,7 +136,10 @@ void boot_clock_tick(int user)
       linux_itimer_cpu_tick(p->group, user, elapsed * interval);
       linux_posix_timer_cpu_tick(p);
     }
-    if(slot==boot_hartid){acquire(&tickslock);ticks+=elapsed;linux_load_tick(ticks);wakeup(&ticks);release(&tickslock);}
+    if(slot==boot_hartid){
+      acquire(&tickslock);ticks+=elapsed;linux_load_tick(ticks);wakeup(&ticks);release(&tickslock);
+      linux_poll_notify();
+    }
   }
   expire_clock_waiters(now);
   futex_clock_tick(now);

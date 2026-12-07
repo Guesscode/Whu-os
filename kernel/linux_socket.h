@@ -8,20 +8,12 @@ struct file_iovec;
 struct linux_socket;
 struct proc;
 
-struct linux_socket_poll_watch {
-  struct file *file;
-  int events;
-  // Linked under the loopback lock only for the duration of a wait.
-  struct linux_socket *socket;
-  struct linux_socket_poll_watch *next;
-  struct proc *task;
-};
-
 void linux_socket_init(void);
+int linux_socket_user_ready(struct proc *, int);
 void linux_socket_close(struct linux_socket *);
 int linux_socket_poll(struct linux_socket *);
-int linux_socket_poll_watchable(struct file *);
-void linux_socket_poll_wait(struct linux_socket_poll_watch *, uint, int);
+int linux_socket_fd_events(struct proc *, int);
+int linux_socket_fd_events_irqoff(struct proc *, int);
 uint64 linux_socket_inode(struct linux_socket *);
 long linux_socket_vector(struct file *, struct file_iovec **, int, int, int);
 long linux_socket_file_vector(struct file *, struct file_iovec **, int, int);

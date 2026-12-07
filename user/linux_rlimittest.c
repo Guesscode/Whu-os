@@ -1,6 +1,7 @@
 // Raw Linux prlimit64 stack/descriptor limits and their real exec boundaries.
 #include "syscall_arch.h"
 #include "kernel/param.h"
+#include "kernel/syscall.h"
 
 typedef unsigned long word;
 #define PAGE 4096UL
@@ -135,7 +136,7 @@ static void queries_and_errors(void)
     }
   const word defaults[] = {
     ~0UL, ~0UL, ~0UL, CAP, 0, ~0UL, NPROC, NOFILE,
-    0, ~0UL, ~0UL, 0, 0, 0, 99, ~0UL
+    8 * 1024 * 1024, ~0UL, ~0UL, 0, 0, 0, 0, ~0UL
   };
   for (word resource = 0; resource < sizeof(defaults) / sizeof(defaults[0]); resource++) {
     struct guarded g = {CANARY, {17, 23}, CANARY};
@@ -144,7 +145,7 @@ static void queries_and_errors(void)
     CHECK(g.before == CANARY && g.after == CANARY);
     CHECK(limit(0, resource, 0, 1) == -14);
   }
-  const word fixed_zero[] = {8, 11, 12, 13};
+  const word fixed_zero[] = {11, 12};
   for (word i = 0; i < sizeof(fixed_zero) / sizeof(fixed_zero[0]); i++) {
     const word resource = fixed_zero[i];
     struct limit64 value = {0, 0};
@@ -156,7 +157,19 @@ static void queries_and_errors(void)
     rejected(0, resource, (word)&value, -22);
     rejected(0, resource, ~0UL, -14);
   }
-  const word unlimited[] = {0, 1, 2, 9, 15};
+  const word mutable[] = {1, 8, 13, 14}; // FSIZE, MEMLOCK, NICE, RTPRIO
+  for (word i = 0; i < sizeof(mutable) / sizeof(mutable[0]); i++) {
+    word resource = mutable[i];
+    struct limit64 initial = {defaults[resource], defaults[resource]}, changed = {1, 1}, old;
+    CHECK(limit(0, resource, (word)&changed, (word)&old) == 0);
+    CHECK(old.cur == initial.cur && old.max == initial.max);
+    CHECK(limit(0, resource, (word)&initial, (word)&old) == 0);
+    CHECK(old.cur == 1 && old.max == 1);
+    changed = (struct limit64){2, 1};
+    rejected(0, resource, (word)&changed, -22);
+    rejected(0, resource, ~0UL, -14);
+  }
+  const word unlimited[] = {0, 2, 9, 15};
   struct limit64 finite = {1, 1};
   for (word i = 0; i < sizeof(unlimited) / sizeof(unlimited[0]); i++)
     rejected(0, unlimited[i], (word)&finite, -95);
@@ -375,7 +388,7 @@ static void stack_setting_tests(void)
 // RSS and LOCKS are retained Linux ABI fields. NPROC exempts the guest's
 // fixed real uid 0. RTPRIO also constrains actual FIFO priority increases.
 static const word group_resources[] = {5, 6, 10, 14};
-static const word group_defaults[] = {~0UL, NPROC, ~0UL, 99};
+static const word group_defaults[] = {~0UL, NPROC, ~0UL, 0};
 
 static void group_queries(void)
 {
@@ -397,8 +410,15 @@ static void group_limit_tests(void)
       CHECK(limit(0, resource, (word)&value, 1) == -14);
       CHECK(limit(0, resource, (word)&value, (word)&value) == 0);
       CHECK(value.cur == group_defaults[i] && value.max == group_defaults[i]);
-      value = (struct limit64){1, 3};
-      CHECK(limit(0, resource, (word)&value, 0) == -1);
+    }
+    // The parent has CAP_SYS_RESOURCE and CAP_SYS_NICE. Exercise the limit
+    // checks below as an unprivileged child, after setting its hard limits.
+    struct { unsigned version; int pid; } header = {0x20080522, 0};
+    struct { unsigned effective, permitted, inheritable; } caps[2] = {{0}};
+    CHECK(call(LINUX_SYS_capset, (word)&header, (word)caps, 0, 0, 0, 0) == 0);
+    for (word i = 0; i < sizeof(group_resources) / sizeof(group_resources[0]); i++) {
+      struct limit64 value = {1, 3};
+      CHECK(limit(0, group_resources[i], (word)&value, 0) == -1);
     }
     group_queries();
     int priority = 1;

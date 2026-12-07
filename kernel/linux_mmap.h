@@ -46,6 +46,10 @@ int linux_vma_table_alloc(struct linux_vma_table *, uint);
 void linux_vma_table_free(struct linux_vma_table *);
 void linux_vma_table_zero(struct linux_vma_table *);
 
+enum { SNAPSHOT_NEW = 1, SNAPSHOT_SAME_TAIL = 2 };
+int linux_mmap_snapshot_pages(struct proc *, uint64, void **, uint, void *const *, int);
+int linux_mmap_deliver_snapshot(struct proc *, uint64, void *, void **, uint, void **, int);
+int linux_mmap_exchange_pages(struct proc *, uint64, void **, uint);
 uint64 linux_mmap_base(struct proc *);
 uint64 linux_mmap(struct proc *, uint64, uint64, uint64, uint64, uint64, uint64);
 int linux_munmap(struct proc *, uint64, uint64);
