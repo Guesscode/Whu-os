@@ -527,7 +527,8 @@
     "nice03", "personality01", "personality02", "sched_setaffinity01", "sched_setscheduler04", "setpriority01", "setpriority02", "setrlimit04",
     "shmctl04", "truncate03_64", "umount03", "wait402",
     "copy_file_range03", "nice05",
-    "bind04", "inotify10", "ioctl04", "ioctl06"
+    "bind04", "inotify10", "ioctl04", "ioctl06",
+    "pathconf02", "readlink03"
   ],
   "test_volume": [
     "copy_file_range02", "inotify03", "mount04", "umount03",
