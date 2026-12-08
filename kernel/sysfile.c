@@ -3551,12 +3551,9 @@ linux_symlinkat_impl(void)
   return 0;
 }
 
-static uint64
-linux_readlinkat_impl(int dirfd, uint64 address, uint length)
+static int
+linux_readlinkat_impl(int dirfd, const char *input, uint64 address, uint length)
 {
-  char input[MAXPATH];
-  int path_error = linux_argpath(1, input);
-  if (path_error) return path_error;
   struct file metadata = {0};
   struct linux_proc_fd_ref fdref = {0};
   int rc;
@@ -3880,11 +3877,14 @@ sys_linux_readlinkat(void)
   argaddr(2, &address);
   argint(3, &length);
   if (length <= 0) return -22;
-  prepare_path(1);
+  struct linux_path_input input;
+  int rc = linux_copy_path(1, &input, 1);
+  if (rc) return rc;
   linux_mmap_prepare_user(myproc(), address, length > PGSIZE ? PGSIZE : length, 2);
   linux_namespace_lock();
-  uint64 rc = linux_readlinkat_impl(dirfd, address, length);
+  rc = linux_readlinkat_impl(dirfd, input.name, address, length);
   linux_namespace_unlock();
+  linux_free_path(&input);
   return rc;
 }
 uint64 sys_linux_renameat(void) {
