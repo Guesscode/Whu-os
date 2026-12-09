@@ -12,6 +12,8 @@
 #include "file.h"
 #include "fcntl.h"
 #include "proc.h"
+#include "linux_perf.h"
+#include "linux_poll.h"
 #include "linux_system.h"
 #include "disk.h"
 #include "linux_mount.h"
@@ -2040,7 +2042,7 @@ sys_linux_set_robust_list(void)
 // PTRACE_MODE_READ_REALCREDS in the initial user namespace. The target task
 // lock protects credential fields and the lifetime of its observed mm.
 static int
-robust_list_readable(const struct proc *caller, const struct proc *target)
+task_readable(const struct proc *caller, const struct proc *target)
 {
   if (caller->group == target->group || (caller->caps.effective & LINUX_CAP_SYS_PTRACE))
     return 1;
@@ -2049,6 +2051,20 @@ robust_list_readable(const struct proc *caller, const struct proc *target)
          gid == target->gids.real && gid == target->gids.effective && gid == target->gids.saved &&
          (!target->mm || mm_dumpable(target->mm)) &&
          !(target->caps.permitted & ~caller->caps.permitted);
+}
+
+struct proc *
+proc_perf_target(int tid, int *error)
+{
+  struct proc *target = lock_task_by_tid(tid);
+  *error = -3;
+  if (!target) return 0;
+  if (!target->exiting && target->state != ZOMBIE) {
+    if (task_readable(myproc(), target)) return target; // Caller holds target->lock.
+    *error = -13;
+  }
+  release(&target->lock);
+  return 0;
 }
 
 uint64
@@ -2063,7 +2079,7 @@ sys_linux_get_robust_list(void)
     acquire(&q->lock);
     if (q->state != UNUSED && q->state != USED &&
         (tid ? q->pid == tid : q == p)) {
-      error = robust_list_readable(p, q) ? 0 : -1;
+      error = task_readable(p, q) ? 0 : -1;
       if (!error) head = q->robust_head;
     }
     release(&q->lock);
@@ -2090,6 +2106,7 @@ kexit(int status)
     group_put(p->vfork_child);
     p->vfork_child = 0;
   }
+  int perf_wake = linux_perf_detach_locked(p);
   p->exiting=1;p->exec_parked=0;g->live--;g->draining++;
   int last_group=!g->live;
   if(last_group) {
@@ -2101,6 +2118,7 @@ kexit(int status)
   if(p->group_stopped) {p->group_stopped=0;if(g->stopped)g->stopped--;}
   if(!g->exit_kind && !g->live) {g->exit_status=status;g->phase=GROUP_EXITING;g->epoch++;}
   release(&p->lock);wakeup(g);release(&wait_lock);
+  if (perf_wake) linux_poll_notify();
 
   p->set_child_tid=0;
   linux_robust_exit(p, proc_tid(p));
@@ -2671,7 +2689,12 @@ scheduler(void)
           weight = sched_nice_weight[p->nice_value - NICE_MIN];
           started = r_time();
         }
+        if (p->perf_events) p->perf_start = r_time();
         swtch(&c->context, &p->context);
+        if (p->perf_events) {
+          p->perf_runtime += r_time() - p->perf_start;
+          p->perf_start = 0;
+        }
         if (weighted) {
           uint64 runtime = (r_time() - started) * 1024 / weight;
           p->sched_vruntime = fair_start + (runtime ? runtime : 1);

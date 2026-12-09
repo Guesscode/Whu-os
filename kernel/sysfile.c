@@ -24,6 +24,7 @@
 #include "linux_mount.h"
 #include "disk.h"
 #include "linux_socket.h"
+#include "linux_perf.h"
 #include "linux_memfd.h"
 #include "lwext4/backend/alloc.h"
 
@@ -365,6 +366,7 @@ linux_scalar_transfer(struct proc *p, struct file *f, uint64 addr, uint64 count,
   if (f->type == FD_EVENTFD && (writing ? count != sizeof(uint64) : count < sizeof(uint64)))
     return -22;
   if (f->type == FD_TIMERFD && count < sizeof(uint64)) return -22;
+  if (f->type == FD_PERF && !count) return writing ? -22 : -28;
   if (f->type == FD_SIGNALFD && (writing || !count)) return -22;
   if (f->type == FD_FSCONTEXT) return writing ? -22 : -61;
   if (!count && (writing ? f->type != FD_SOCKET : f->type != FD_INOTIFY)) return 0;
@@ -1459,7 +1461,8 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
     st->mode = 0010000 | 0600; st->nlink = 1; st->blksize = PGSIZE;
     st->gid = f->synthetic_gid;
   } else if (f->type == FD_EPOLL || f->type == FD_TIMERFD || f->type == FD_EVENTFD ||
-             f->type == FD_INOTIFY || f->type == FD_SIGNALFD || f->type == FD_FSCONTEXT) {
+             f->type == FD_INOTIFY || f->type == FD_SIGNALFD || f->type == FD_FSCONTEXT ||
+             f->type == FD_PERF) {
     st->dev = 6; st->ino = 1; st->mode = 0600; st->nlink = 1; st->blksize = PGSIZE;
   } else if (f->type == FD_SOCKET) {
     st->ino = f->socket ? linux_socket_inode(f->socket) : f->off;
@@ -4558,6 +4561,8 @@ uint64 sys_linux_ioctl(void)
     int minor = file_device_minor(f);
     if (f->major == LINUX_BLOCK_MAJOR) rc = linux_block_ioctl(minor, (uint)request, address);
     else rc = linux_device_ioctl(f->major, minor, (uint)request, address);
+  } else if (f->type == FD_PERF) {
+    rc = linux_perf_ioctl(f->perf, (uint)request, address);
   } else if (f->type == FD_SOCKET) {
     rc = linux_socket_ioctl((uint)request, address);
   } else if ((f->type == FD_PIPE || f->type == FD_INOTIFY) && request == LINUX_FIONREAD) {

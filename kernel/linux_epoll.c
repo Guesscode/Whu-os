@@ -71,7 +71,7 @@ can_watch(const struct file *target)
   return target->type == FD_PIPE || target->type == FD_SOCKET ||
          target->type == FD_TIMERFD || target->type == FD_EVENTFD ||
          target->type == FD_PIDFD || target->type == FD_EPOLL ||
-         target->type == FD_INOTIFY || target->type == FD_SIGNALFD;
+         target->type == FD_INOTIFY || target->type == FD_SIGNALFD || target->type == FD_PERF;
 }
 
 static uint

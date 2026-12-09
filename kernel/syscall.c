@@ -9,6 +9,7 @@
 #include "linux_eventfd.h"
 #include "linux_inotify.h"
 #include "syscall.h"
+#include "linux_perf.h"
 #include "defs.h"
 #include "futex.h"
 #include "linux_socket.h"
@@ -408,6 +409,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_ppoll] = sys_linux_ppoll,
   [LINUX_SYS_epoll_create1] = sys_linux_epoll_create1,
   [LINUX_SYS_eventfd2] = sys_linux_eventfd2,
+  [LINUX_SYS_perf_event_open] = sys_linux_perf_event_open,
   [LINUX_SYS_signalfd4] = sys_linux_signalfd4,
   [LINUX_SYS_inotify_init1] = sys_linux_inotify_init1,
   [LINUX_SYS_inotify_add_watch] = sys_linux_inotify_add_watch,

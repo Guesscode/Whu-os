@@ -209,6 +209,7 @@
 #define LINUX_SYS_munlock     229
 #define LINUX_SYS_mincore      232
 #define LINUX_SYS_madvise     233
+#define LINUX_SYS_perf_event_open 241
 #define LINUX_SYS_wait4       260
 #define LINUX_SYS_prlimit64   261
 #define LINUX_SYS_getrandom   278

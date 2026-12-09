@@ -8,7 +8,7 @@ struct task_group;
 
 struct file {
   enum { FD_NONE, FD_PIPE, FD_INODE, FD_DEVICE, FD_EXT4, FD_PROC, FD_FAT, FD_EXT4_RW,
-         FD_SOCKET, FD_EPOLL, FD_TIMERFD, FD_EVENTFD, FD_PIDFD, FD_MEMFD, FD_INOTIFY, FD_SIGNALFD, FD_FSCONTEXT } type;
+         FD_SOCKET, FD_EPOLL, FD_TIMERFD, FD_EVENTFD, FD_PIDFD, FD_MEMFD, FD_INOTIFY, FD_SIGNALFD, FD_FSCONTEXT, FD_PERF } type;
   int ref; // reference count
   uint64 generation; // current lifetime of the file table slot
   struct linux_fscontext *fscontext;
@@ -19,6 +19,7 @@ struct file {
   uint status_flags; // Atomic snapshot; ftable.lock serializes F_SETFL updates.
   uint ofd_record_count; // Linux OFD byte-range and flock records; record lock table.
   struct linux_timerfd *timerfd;
+  struct linux_perf_event *perf;
   struct linux_eventfd *eventfd;
   uint64 signalfd_mask; // Shared by dup/fork, interpreted against the reader's pending signals.
   struct linux_memfd *memfd;

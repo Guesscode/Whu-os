@@ -147,6 +147,8 @@ struct proc {
   int nice_value;       // Linux per-task CPU priority, including for sibling threads.
   uint64 fifo_order;    // Queue order within a priority; also retained on preemption.
   uint64 sched_vruntime;
+  struct linux_perf_event *perf_events; // Task lock protects attached counting events.
+  uint64 perf_runtime, perf_start;
   void *chan;           // If non-zero, sleeping on chan
   int killed;           // If non-zero, have been killed
   int xstate;           // Exit status to be returned to parent's wait
