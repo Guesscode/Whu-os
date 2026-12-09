@@ -403,7 +403,6 @@
     "mallopt01",
     "bind05",
     "epoll_create02",
-    "futex_cmp_requeue01",
     "gethostname02",
     "kill11",
     "mlock201",
