@@ -133,6 +133,7 @@ extern uint64 sys_linux_flock(void);
 extern uint64 sys_linux_pipe2(void);
 extern uint64 sys_linux_openat(void);
 extern uint64 sys_linux_openat2(void);
+extern uint64 sys_linux_open_tree(void);
 extern uint64 sys_linux_chdir(void);
 extern uint64 sys_linux_fchdir(void);
 extern uint64 sys_linux_getcwd(void);
@@ -388,6 +389,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_fchdir] = sys_linux_fchdir,
   [LINUX_SYS_openat] = sys_linux_openat,
   [LINUX_SYS_openat2] = sys_linux_openat2,
+  [LINUX_SYS_open_tree] = sys_linux_open_tree,
   [LINUX_SYS_close] = sys_linux_close,
   [LINUX_SYS_close_range] = sys_linux_close_range,
   [LINUX_SYS_pipe2] = sys_linux_pipe2,

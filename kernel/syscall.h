@@ -70,6 +70,7 @@
 #define LINUX_SYS_fchownat    54
 #define LINUX_SYS_fchown      55
 #define LINUX_SYS_openat      56
+#define LINUX_SYS_open_tree   428
 #define LINUX_SYS_openat2     437
 #define LINUX_SYS_close       57
 #define LINUX_SYS_close_range 436

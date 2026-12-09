@@ -2852,6 +2852,44 @@ fail:
   return rc;
 }
 
+// Without OPEN_TREE_CLONE, Linux returns an O_PATH reference to the
+// existing object. This VFS has no automounts or detached bind mounts.
+uint64
+sys_linux_open_tree(void)
+{
+  enum { CLONE = 1, NO_AUTOMOUNT = 0x800, RECURSIVE = 0x8000, NOFOLLOW = 0x20000 };
+  int dirfd, flags;
+  argint(0, &dirfd);
+  argint(2, &flags);
+  if ((flags & ~(CLONE | NO_AUTOMOUNT | RECURSIVE | LINUX_AT_EMPTY_PATH |
+                 LINUX_AT_SYMLINK_NOFOLLOW | LINUX_O_CLOEXEC)) ||
+      ((flags & RECURSIVE) && !(flags & CLONE)))
+    return -22;
+  struct linux_dac_cred cred = linux_fs_dac_cred(myproc());
+  if (flags & CLONE)
+    return (cred.caps & LINUX_CAP_SYS_ADMIN) ? -95 : -1;
+
+  struct linux_path_input path;
+  int error = linux_copy_path(1, &path, flags & LINUX_AT_EMPTY_PATH);
+  if (error) return error;
+  if (!path.name[0] && dirfd != LINUX_AT_FDCWD) {
+    // An empty-path reopen needs a new description pinned to the same
+    // object even after unlink. A pathname replay would target the wrong inode.
+    struct file *source = proc_fdget_any(myproc(), dirfd);
+    if (source) fileclose(source);
+    linux_free_path(&path);
+    return source ? -95 : -9;
+  }
+  int open_flags = LINUX_O_PATH | (flags & LINUX_O_CLOEXEC);
+  if (flags & LINUX_AT_SYMLINK_NOFOLLOW) open_flags |= NOFOLLOW;
+  linux_namespace_lock();
+  error = linux_open_pathfd(dirfd, path.name[0] ? path.name : ".", open_flags,
+                            0, path.name[0] ? &cred : 0);
+  linux_namespace_unlock();
+  linux_free_path(&path);
+  return error;
+}
+
 static int
 linux_open_file_permission(struct file *f, const struct linux_dac_cred *cred, uint flags)
 {
