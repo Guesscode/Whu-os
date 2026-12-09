@@ -24,6 +24,7 @@ enum {
   SOCK_NONBLOCK = 0x800, SOCK_CLOEXEC = 0x80000,
   MSG_PEEK = 2, MSG_TRUNC = 0x20, MSG_DONTWAIT = 0x40,
   MSG_WAITALL = 0x100, MSG_NOSIGNAL = 0x4000,
+  MSG_OOB = 1, MSG_ERRQUEUE = 0x2000,
   MSG_WAITFORONE = 0x10000, MSG_CMSG_CLOEXEC = 0x40000000,
   SOCKET_BATCH_EXPIRED = -62,
   SOL_SOCKET = 1, SO_REUSEADDR = 2, SO_TYPE = 3, SO_ERROR = 4,
@@ -1737,6 +1738,14 @@ socket_message(struct file *file, uint64 address, int flags, int writing,
   if (header.name && header.name_length < 0) return -22;
   if (writing && header.control_length) return -95;
 
+  uint supported = writing ? MSG_DONTWAIT | MSG_NOSIGNAL :
+    MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT | MSG_WAITALL | MSG_CMSG_CLOEXEC;
+  if (!writing && file->socket->domain == AF_INET) {
+    supported |= MSG_ERRQUEUE;
+    if (file->socket->type == SOCK_STREAM) supported |= MSG_OOB;
+  }
+  if ((uint)flags & ~supported) return -95;
+
   struct inet_address remote, *dest = 0;
   if (writing && header.name && file->socket->type == SOCK_DGRAM) {
     if (file->socket->domain == AF_UNIX) return -95;
@@ -1748,10 +1757,15 @@ socket_message(struct file *file, uint64 address, int flags, int writing,
   }
 
   struct file_iovec small[8], *pages[FILE_IOV_MAX / FILE_IOV_PER_PAGE] = {0};
-  uint message_flags = 0;
+  uint message_flags = flags & MSG_CMSG_CLOEXEC;
   uint total = 0;
   long result = socket_message_vectors(p, pages, small, header.iov, header.iov_count,
                                        writing, &total);
+  // Extended IP errors are disabled on these endpoints. Reading that queue
+  // must not consume ordinary data or the synchronous SO_ERROR value.
+  if (!result && !writing && (flags & MSG_ERRQUEUE)) result = -11;
+  // No supported send operation enqueues an out-of-band TCP byte.
+  if (!result && !writing && (flags & MSG_OOB)) result = -22;
   if (!result) {
     struct socket_iov vectors = {.pages = pages, .count = header.iov_count,
                                  .message_flags = writing ? 0 : &message_flags,
@@ -1786,10 +1800,6 @@ sys_linux_single_message(int writing)
   argint(0, &fd);
   argaddr(1, &address);
   argint(2, &flags);
-  uint allowed = writing ? MSG_DONTWAIT | MSG_NOSIGNAL :
-    MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT | MSG_WAITALL | MSG_CMSG_CLOEXEC;
-  if (flags & ~allowed) return -95;
-
   struct file *file = get_socket(fd, &error);
   if (!file) return error;
   long result = socket_message(file, address, flags, writing, 0, 0);
@@ -1814,9 +1824,8 @@ sys_linux_message_batch(int writing)
   argint(2, &length);
   argint(3, &flags);
   if (!writing) argaddr(4, &timeout);
-  uint allowed = writing ? MSG_DONTWAIT | MSG_NOSIGNAL :
-    MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT | MSG_WAITALL | MSG_CMSG_CLOEXEC | MSG_WAITFORONE;
-  if (flags & ~allowed) return -95;
+  int wait_for_one = !writing && (flags & MSG_WAITFORONE);
+  if (wait_for_one) flags &= ~MSG_WAITFORONE;
 
   struct proc *p = myproc();
   struct linux_socket_timespec requested;
@@ -1850,7 +1859,7 @@ sys_linux_message_batch(int writing)
                 sizeof(transferred)) < 0) { result = -14; break; }
     completed++;
     if (short_stream || (deadline && r_time() >= deadline)) break;
-    if (flags & MSG_WAITFORONE) flags |= MSG_DONTWAIT;
+    if (wait_for_one) flags |= MSG_DONTWAIT;
     p->wait_restart.active = 0;  // Rebase a per-message SO_*TIMEO.
     address += sizeof(struct linux_mmsghdr);
   }
