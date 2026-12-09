@@ -466,23 +466,53 @@ sys_linux_times(void)
   return r_time() / (clock_frequency()/100);
 }
 
+// All tasks currently share the initial UTS namespace.
+enum { UTS_NAME_SIZE = 65 };
+static struct spinlock uts_lock = {.name = "utsname"};
+static struct linux_utsname {
+  char sysname[UTS_NAME_SIZE], nodename[UTS_NAME_SIZE], release[UTS_NAME_SIZE];
+  char version[UTS_NAME_SIZE], machine[UTS_NAME_SIZE], domainname[UTS_NAME_SIZE];
+} uts = {
+  .sysname = LINUX_UTS_SYSNAME, .nodename = "xv6", .release = LINUX_UTS_RELEASE,
+  .version = LINUX_UTS_VERSION, .machine = ARCH_NAME,
+};
+
 uint64
 sys_linux_uname(void)
 {
-  struct { char name[6][65]; } u;
+  struct linux_utsname snapshot;
   uint64 addr;
-  memset(&u, 0, sizeof(u));
-  safestrcpy(u.name[0], LINUX_UTS_SYSNAME, 65);
-  safestrcpy(u.name[1], "xv6", 65);
-  safestrcpy(u.name[2], LINUX_UTS_RELEASE, 65);
-  safestrcpy(u.name[3], LINUX_UTS_VERSION, 65);
-  safestrcpy(u.name[4], ARCH_NAME, 65);
   argaddr(0, &addr);
   struct proc *p = myproc();
-  if (copyout(p->mm->root, p->mm->sz, addr, (char *)&u, sizeof(u)) < 0)
+  acquire(&uts_lock);
+  snapshot = uts;
+  release(&uts_lock);
+  if (copyout(p->mm->root, p->mm->sz, addr, (char *)&snapshot, sizeof(snapshot)) < 0)
     return -14;
   return 0;
 }
+
+static uint64
+linux_set_uts_name(char *field)
+{
+  struct proc *p = myproc();
+  if (!(p->caps.effective & LINUX_CAP_SYS_ADMIN)) return -1;
+  uint64 address;
+  int length;
+  argaddr(0, &address);
+  argint(1, &length);
+  if (length < 0 || length >= UTS_NAME_SIZE) return -22;
+  char name[UTS_NAME_SIZE] = {0};
+  if (length && copyin(p->mm->root, p->mm->sz, name, address, length) < 0)
+    return -14;
+  acquire(&uts_lock);
+  memmove(field, name, sizeof(name));
+  release(&uts_lock);
+  return 0;
+}
+
+uint64 sys_linux_sethostname(void) { return linux_set_uts_name(uts.nodename); }
+uint64 sys_linux_setdomainname(void) { return linux_set_uts_name(uts.domainname); }
 
 uint64
 sys_linux_personality(void)

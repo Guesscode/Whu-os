@@ -162,6 +162,8 @@
 #define LINUX_SYS_getgroups   158
 #define LINUX_SYS_setgroups   159
 #define LINUX_SYS_uname       160
+#define LINUX_SYS_sethostname 161
+#define LINUX_SYS_setdomainname 162
 #if defined(__riscv)
 #define LINUX_SYS_getrlimit   163
 #define LINUX_SYS_setrlimit   164

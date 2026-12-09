@@ -183,6 +183,8 @@ extern uint64 sys_linux_sched_get_priority_max(void);
 extern uint64 sys_linux_sched_get_priority_min(void);
 extern uint64 sys_linux_sched_rr_get_interval(void);
 extern uint64 sys_linux_uname(void);
+extern uint64 sys_linux_sethostname(void);
+extern uint64 sys_linux_setdomainname(void);
 extern uint64 sys_linux_personality(void);
 extern uint64 sys_linux_mmap(void);
 extern uint64 sys_linux_munmap(void);
@@ -463,6 +465,8 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_times] = sys_linux_times,
   [LINUX_SYS_getrusage] = sys_linux_getrusage,
   [LINUX_SYS_uname] = sys_linux_uname,
+  [LINUX_SYS_sethostname] = sys_linux_sethostname,
+  [LINUX_SYS_setdomainname] = sys_linux_setdomainname,
   [LINUX_SYS_personality] = sys_linux_personality,
   [LINUX_SYS_getuid] = sys_linux_getuid,
   [LINUX_SYS_pread64] = sys_linux_pread64,
