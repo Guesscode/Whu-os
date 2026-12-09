@@ -56,7 +56,8 @@ struct ext4_rw_shared_page {
   int synced_orphan;
 };
 struct ext4_rw_mount {
-  uint minor, refs, mkdir_mode;
+  uint minor, refs, mkdir_mode, context_refs;
+  int detached;
   int active, leased, ext2, nodev;
   struct inode *covered;
   struct file *covered_file;
@@ -268,7 +269,7 @@ find_mount_locked(const char *path)
 {
   struct ext4_rw_mount *found = 0;
   for (uint i = 0; i < NELEM(mounts); i++)
-    if (mounts[i].leased && prefix(path, mounts[i].path) &&
+    if (mounts[i].leased && !mounts[i].detached && prefix(path, mounts[i].path) &&
         (!found || strlen(mounts[i].path) > strlen(found->path)))
       found = &mounts[i];
   return found;
@@ -328,7 +329,7 @@ int ext4_rw_protected(const char *p)
   lock(0);
   int result = 0;
   for (uint i = 0; i < NELEM(mounts); i++)
-    if (mounts[i].leased && prefix(mounts[i].path, p)) {
+    if (mounts[i].leased && !mounts[i].detached && prefix(mounts[i].path, p)) {
       result = -16;
       break;
     }
@@ -765,6 +766,7 @@ void ext4_rw_mapping_put(struct ext4_rw_mapping *m)
 }
 static void shared_bytes(struct ext4_rw_mount *owner,struct whu_lwext4_object *,uint64,const char *,char *,uint);
 static int sync_shared(struct ext4_rw_mount *owner,struct whu_lwext4_object *,uint64,uint64,int);
+static int finish_unmount(struct ext4_rw_mount *);
 int ext4_rw_mapping_read(struct ext4_rw_mapping *m,uint64 offset,void *page)
 {
   struct ext4_rw_mount *owner = m->owner;
@@ -1228,7 +1230,9 @@ int ext4_rw_sync_all(void)
   int result = 0;
   for (uint i = 0; i < NELEM(mounts); i++) {
     struct ext4_rw_mount *owner = &mounts[i];
-    int error = owner->active ? sync_shared(owner,0,0,~0UL,0) : owner->leased ? -5 : 0;
+    int error;
+    if (owner->detached && !owner->context_refs) error = finish_unmount(owner);
+    else error = owner->active ? sync_shared(owner,0,0,~0UL,0) : owner->leased ? -5 : 0;
     if (!result) result = error;
   }
   unlock(0);return result;
@@ -1517,19 +1521,70 @@ done:
   return rc;
 }
 
+// The volume pin survives removal of the mountpoint. It holds no open file
+// or directory description and does not make an ordinary umount busy.
+int
+ext4_rw_pick_root(const struct file *root, struct ext4_rw_mount **out)
+{
+  if (root->rw_stat.ino != 2) return -22;
+  lock(0);
+  struct ext4_rw_mount *owner = root->rw_mount;
+  owner->context_refs++;
+  *out = owner;
+  unlock(0);
+  return 0;
+}
+
+static int
+finish_unmount(struct ext4_rw_mount *owner)
+{
+  read_cache_invalidate_inode(owner, 0);
+  int rc = whu_lwext4_volume_unmount(&owner->volume);
+  owner->active = owner->volume.state == WHU_LWEXT4_VOLUME_MOUNTED;
+  if (!rc) {
+    owner->active = owner->leased = owner->detached = 0;
+    disk_release(owner->minor);
+    drop_covered(owner);
+  }
+  return rc;
+}
+
+int
+ext4_rw_context_put(struct ext4_rw_mount *owner)
+{
+  lock(0);
+  if (!owner->context_refs) panic("ext4 context reference");
+  int rc = !--owner->context_refs && owner->detached ? finish_unmount(owner) : 0;
+  unlock(0);
+  return rc;
+}
+
+static int
+remount_readonly(struct ext4_rw_mount *owner)
+{
+  int rc = 0;
+  if (__atomic_load_n(&owner->shared_pages, __ATOMIC_ACQUIRE))
+    rc = sync_shared(owner, 0, 0, ~0UL, 1);
+  read_cache_invalidate_inode(owner, 0);
+  return rc ? rc : whu_lwext4_volume_remount_readonly(&owner->volume);
+}
+
+int
+ext4_rw_reconfigure(struct ext4_rw_mount *owner, int readonly)
+{
+  lock(0);
+  int rc = readonly ? remount_readonly(owner) : whu_lwext4_volume_restore_writable(&owner->volume);
+  unlock(0);
+  return rc;
+}
+
 int
 ext4_rw_remount_readonly(const char *path)
 {
   lock(0);
   struct ext4_rw_mount *owner = find_mount_locked(path);
-  int rc = -22;
-  if (owner && owner->active && !strncmp(path, owner->path, MAXPATH)) {
-    rc = 0;
-    if (__atomic_load_n(&owner->shared_pages, __ATOMIC_ACQUIRE))
-      rc = sync_shared(owner, 0, 0, ~0UL, 1);
-    read_cache_invalidate_inode(owner, 0);
-    if (!rc) rc = whu_lwext4_volume_remount_readonly(&owner->volume);
-  }
+  int rc = owner && owner->active && !strncmp(path, owner->path, MAXPATH) ?
+           remount_readonly(owner) : -22;
   unlock(0);
   return rc;
 }
@@ -1543,24 +1598,22 @@ int ext4_rw_umount(const char *path)
     rc = owner->refs || linux_cwd_under(path) ? -16 : 0;
     if (!rc && owner->active && __atomic_load_n(&owner->shared_pages, __ATOMIC_ACQUIRE))
       rc = sync_shared(owner,0,0,~0UL,1);
-    if (!rc) read_cache_invalidate_inode(owner, 0);
-    if (!rc) rc = whu_lwext4_volume_unmount(&owner->volume);
-    owner->active = owner->volume.state == WHU_LWEXT4_VOLUME_MOUNTED;
-    if (!rc) {
-      owner->active = owner->leased = 0;
-      disk_release(owner->minor);
-      drop_covered(owner);
-    }
+    if (!rc && owner->context_refs) {
+      rc = whu_lwext4_volume_sync(&owner->volume);
+      if (!rc) {
+        owner->detached = 1;
+        drop_covered(owner);
+      }
+    } else if (!rc) rc = finish_unmount(owner);
   }
-  unlock(0);
-  return rc;
+  unlock(0);return rc;
 }
 int ext4_rw_mount_text(char *out,uint capacity)
 {
   lock(0);uint n=0;
   for (uint mount = 0; mount < NELEM(mounts); mount++) {
     struct ext4_rw_mount *owner = &mounts[mount];
-    if (!owner->active) continue;
+    if (!owner->active || owner->detached) continue;
     const char *parts[]={owner->source," ",owner->path,owner->ext2?" ext2 ":" ext4 ",
                          owner->volume.blockdev.device.fs->read_only?"ro":"rw",
                          owner->nodev?",nodev":""," 0 0\n"};

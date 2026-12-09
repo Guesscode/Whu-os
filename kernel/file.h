@@ -8,9 +8,10 @@ struct task_group;
 
 struct file {
   enum { FD_NONE, FD_PIPE, FD_INODE, FD_DEVICE, FD_EXT4, FD_PROC, FD_FAT, FD_EXT4_RW,
-         FD_SOCKET, FD_EPOLL, FD_TIMERFD, FD_EVENTFD, FD_PIDFD, FD_MEMFD, FD_INOTIFY, FD_SIGNALFD } type;
+         FD_SOCKET, FD_EPOLL, FD_TIMERFD, FD_EVENTFD, FD_PIDFD, FD_MEMFD, FD_INOTIFY, FD_SIGNALFD, FD_FSCONTEXT } type;
   int ref; // reference count
   uint64 generation; // current lifetime of the file table slot
+  struct linux_fscontext *fscontext;
   struct linux_epoll *epoll;
   char readable;
   char writable;

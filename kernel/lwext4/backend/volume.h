@@ -39,6 +39,7 @@ struct whu_lwext4_volume {
   uint32_t open_handles;
   uint32_t live_objects;
   bool readonly_super_pending;
+  bool write_lease_suspended;
   uint64_t generation;
   int (*has_inode_listener)(void);
   void (*inode_event)(uint64_t generation, uint32_t inode, enum whu_lwext4_inode_event);
@@ -68,6 +69,7 @@ int whu_lwext4_volume_sync(struct whu_lwext4_volume *volume);
 /* Keep the existing mount and readable inode references. Returns EBUSY
  * while any open writer, writable mapping or live orphan remains. */
 int whu_lwext4_volume_remount_readonly(struct whu_lwext4_volume *volume);
+int whu_lwext4_volume_restore_writable(struct whu_lwext4_volume *volume);
 int whu_lwext4_volume_unmount(struct whu_lwext4_volume *volume);
 
 #endif

@@ -4,6 +4,8 @@
 #include "fat16.h"
 struct file;
 struct inode;
+struct linux_fscontext;
+int linux_fscontext_close(struct linux_fscontext *);
 struct linux_mount;
 #define LINUX_BLOCK_MAJOR 4
 #define LINUX_MS_RDONLY 1UL

@@ -1684,6 +1684,24 @@ static int recover_stale_orphans(struct whu_lwext4_volume *volume)
   return 0;
 }
 
+static void verify_resuming_write_lease(struct whu_lwext4_volume *volume,
+                                        struct disk_context *disk)
+{
+  check(whu_lwext4_volume_remount_readonly(volume) == 0, "suspend writable lease");
+  check(whu_lwext4_create_file(volume, "/whu/ro-check", 0600) == -30,
+        "suspended lease rejects new files");
+  disk->fail_writes = 1;
+  check(whu_lwext4_volume_restore_writable(volume) == -EIO,
+        "report dirty superblock write failure");
+  check(whu_lwext4_create_file(volume, "/whu/ro-check", 0600) == -30,
+        "failed write lease restore keeps filesystem read only");
+  check(whu_lwext4_volume_sync(volume) == -EIO, "sync reports the deferred write error");
+  check(whu_lwext4_volume_restore_writable(volume) == 0, "retry writable lease");
+  check(whu_lwext4_create_file(volume, "/whu/ro-check", 0600) == 0,
+        "restored lease allows new files");
+  check(whu_lwext4_unlink(volume, "/whu/ro-check") == 0, "remove lease check file");
+}
+
 int main(int argc, char **argv)
 {
   const struct whu_lwext4_sleep_lock_ops lock_ops = {
@@ -1727,6 +1745,7 @@ int main(int argc, char **argv)
   if (error) fprintf(stderr, "volume_mount_disk returned %d\n", error);
   check(error == 0, "mount admitted private image");
   if (!error && !check_time_fixture && !check_time_reject) {
+    verify_resuming_write_lease(&volume, &disk);
     error = recover_stale_orphans(&volume);
     if (error) fprintf(stderr, "stale orphan recovery returned %d\n", error);
     check(error == 0, "stale orphan names are removed on the next mount");
