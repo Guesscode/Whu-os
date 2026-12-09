@@ -239,6 +239,9 @@ enum {
   LINUX_CLOCK_REALTIME_COARSE = 5,
   LINUX_CLOCK_MONOTONIC_COARSE = 6,
   LINUX_CLOCK_BOOTTIME = 7,
+  LINUX_CLOCK_REALTIME_ALARM = 8,
+  LINUX_CLOCK_BOOTTIME_ALARM = 9,
+  LINUX_CLOCK_TAI = 11,
 };
 
 uint64
@@ -284,7 +287,8 @@ linux_thread_clock_read(int clock, struct linux_time *ts)
 static int
 linux_clock_read(int clock, struct linux_time *ts)
 {
-  if ((uint)clock > LINUX_CLOCK_BOOTTIME) return linux_thread_clock_read(clock, ts);
+  if ((uint)clock > LINUX_CLOCK_BOOTTIME_ALARM && clock != LINUX_CLOCK_TAI)
+    return linux_thread_clock_read(clock, ts);
   if (clock == LINUX_CLOCK_PROCESS_CPUTIME || clock == LINUX_CLOCK_THREAD_CPUTIME) {
     struct proc *p = myproc();
     uint64 elapsed;
@@ -299,9 +303,10 @@ linux_clock_read(int clock, struct linux_time *ts)
     uint64 hz = clock_frequency() / clock_tick_interval();
     ts->sec = elapsed / hz;
     ts->subsec = (elapsed % hz) * (1000000000UL / hz);
-  } else if (clock == LINUX_CLOCK_REALTIME || clock == LINUX_CLOCK_REALTIME_COARSE) {
+  } else if (clock == LINUX_CLOCK_REALTIME || clock == LINUX_CLOCK_REALTIME_COARSE ||
+             clock == LINUX_CLOCK_REALTIME_ALARM || clock == LINUX_CLOCK_TAI) {
     uint64 ns;
-    int error = boot_realtime_ns(&ns);
+    int error = clock == LINUX_CLOCK_TAI ? boot_tai_ns(&ns) : boot_realtime_ns(&ns);
     if (error) return error;
     ts->sec = ns / 1000000000UL;
     ts->subsec = ns % 1000000000UL;
@@ -349,7 +354,12 @@ sys_linux_clock_getres(void)
   uint64 addr;
   argint(0, &clock);
   argaddr(1, &addr);
-  if ((uint)clock > LINUX_CLOCK_BOOTTIME) {
+  if (clock == LINUX_CLOCK_TAI) {
+    uint64 now;
+    int error = boot_tai_ns(&now);
+    if (error) return error;
+  }
+  if ((uint)clock > LINUX_CLOCK_BOOTTIME_ALARM && clock != LINUX_CLOCK_TAI) {
     int error = linux_thread_clock_read(clock, 0);
     if (error) return error;
     clock = LINUX_CLOCK_THREAD_CPUTIME;
@@ -457,7 +467,13 @@ sys_linux_clock_nanosleep(void)
   // the timespec or interpreting flags.
   if (clock == LINUX_CLOCK_THREAD_CPUTIME) return -95;
   // Supported clock/flag subset: no CPU timers, alarms or time namespaces.
-  if ((clock != 0 && clock != 1) || (flags & ~1)) return -22;
+  if ((clock != LINUX_CLOCK_REALTIME && clock != LINUX_CLOCK_MONOTONIC &&
+       clock != LINUX_CLOCK_BOOTTIME && clock != LINUX_CLOCK_TAI) || (flags & ~1)) return -22;
+  if (clock == LINUX_CLOCK_TAI && !(flags & 1)) {
+    uint64 now;
+    int error = boot_tai_ns(&now);
+    if (error) return error;
+  }
   return linux_clock_sleep(clock, flags & 1, addr, rem);
 }
 
