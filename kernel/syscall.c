@@ -577,7 +577,7 @@ syscall(void)
 #endif
       p->trapframe->a0 = -38; // Linux ENOSYS
     }
-    if (num == LINUX_SYS_brk || num == LINUX_SYS_execve || num == LINUX_SYS_execveat ||
+    if (num == LINUX_SYS_execve || num == LINUX_SYS_execveat ||
         num == LINUX_SYS_shmat || num == LINUX_SYS_shmdt) proc_publish_vm(p);
     return;
   }

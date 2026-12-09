@@ -64,10 +64,18 @@ sys_linux_brk(void)
 {
   struct proc *p=myproc();uint64 requested;
   argaddr(0,&requested);
+  if (!requested) {
+    mm_pt_lock(p->mm);
+    uint64 current = p->mm->linux_brk;
+    mm_pt_unlock(p->mm);
+    return current;
+  }
   mm_vm_lock(p->mm);mm_user_pause(p->mm);
   uint64 old=p->mm->linux_brk,result=old;
-  if(!requested || requested<p->mm->linux_brk_min || requested>=SIGTRAMP ||
+  int refresh = 0;
+  if(requested==old || requested<p->mm->linux_brk_min || requested>=SIGTRAMP ||
      requested-p->mm->linux_brk_min>LINUX_BRK_LIMIT)goto done;
+  refresh = PGROUNDUP(requested) != PGROUNDUP(old);
   if(requested>old) {
     if(!uvmalloc(p->mm->root,old,requested,PTE_W))goto done;
   } else if(requested<old) {
@@ -78,6 +86,9 @@ sys_linux_brk(void)
   if(p->mm->sz<requested)p->mm->sz=requested;
   mm_pt_unlock(p->mm);result=requested;
 done:
+  // A concurrent observer could have sampled a partial growth before an
+  // allocation failure rolled it back. Refresh even on that failure path.
+  if (refresh) mm_publish_vm(p->mm, 1);
   mm_user_resume(p->mm);mm_vm_unlock(p->mm);return result;
 }
 
