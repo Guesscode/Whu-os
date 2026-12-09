@@ -4432,6 +4432,8 @@ uint64 sys_linux_ioctl(void)
     int minor = file_device_minor(f);
     if (f->major == LINUX_BLOCK_MAJOR) rc = linux_block_ioctl(minor, (uint)request, address);
     else rc = linux_device_ioctl(f->major, minor, (uint)request, address);
+  } else if (f->type == FD_SOCKET) {
+    rc = linux_socket_ioctl((uint)request, address);
   } else if ((f->type == FD_PIPE || f->type == FD_INOTIFY) && request == LINUX_FIONREAD) {
     int count = f->type == FD_PIPE ? pipe_unread_bytes(f->pipe) : linux_inotify_unread(f->inotify);
     rc = copyout(p->mm->root, p->mm->sz, address, (char *)&count, sizeof(count)) < 0 ? -14 : 0;

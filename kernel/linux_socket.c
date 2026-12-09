@@ -186,6 +186,55 @@ linux_socket_init(void)
   loopback.next_port = EPHEMERAL_FIRST;
 }
 
+// IPv4 packets are routed only to the always-present loopback interface.
+enum {
+  LOOPBACK_INDEX = 1, IF_NAME_SIZE = 16,
+  SIOCGIFNAME = 0x8910, SIOCGIFCONF = 0x8912, SIOCGIFFLAGS = 0x8913,
+  SIOCGIFADDR = 0x8915, SIOCGIFNETMASK = 0x891b, SIOCGIFINDEX = 0x8933,
+};
+struct interface_request {
+  char name[IF_NAME_SIZE];
+  union { int index; short flags; struct sockaddr_in address; char storage[24]; } value;
+};
+struct interface_list { int bytes, pad; uint64 buffer; };
+_Static_assert(sizeof(struct interface_request) == 40 && sizeof(struct interface_list) == 16,
+               "Linux LP64 ifreq and ifconf");
+
+int
+linux_socket_ioctl(uint request, uint64 address)
+{
+  struct proc *p = myproc();
+  struct interface_request row = {.name = "lo"};
+  struct sockaddr_in loop = {.family = AF_INET, .ip = {127, 0, 0, 1}};
+  if (request == SIOCGIFCONF) {
+    struct interface_list list;
+    if (copyin(p->mm->root, p->mm->sz, (char *)&list, address, sizeof(list)) < 0) return -14;
+    int bytes = sizeof(row);
+    if (list.buffer) {
+      if (list.bytes < bytes) bytes = 0;
+      row.value.address = loop;
+      if (bytes && copyout(p->mm->root, p->mm->sz, list.buffer, (char *)&row, bytes) < 0) return -14;
+    }
+    return copyout(p->mm->root, p->mm->sz, address, (char *)&bytes, sizeof(bytes)) < 0 ? -14 : 0;
+  }
+  if (request != SIOCGIFNAME && request != SIOCGIFINDEX && request != SIOCGIFFLAGS &&
+      request != SIOCGIFADDR && request != SIOCGIFNETMASK) return -25;
+  if (copyin(p->mm->root, p->mm->sz, (char *)&row, address, sizeof(row)) < 0) return -14;
+  if (request == SIOCGIFNAME) {
+    if (row.value.index != LOOPBACK_INDEX) return -19;
+    safestrcpy(row.name, "lo", sizeof(row.name));
+  } else {
+    if (strncmp(row.name, "lo", IF_NAME_SIZE)) return -19;
+    switch (request) {
+    case SIOCGIFINDEX: row.value.index = LOOPBACK_INDEX; break;
+    case SIOCGIFFLAGS: row.value.flags = 0x1 | 0x8 | 0x40; break; // UP, LOOPBACK, RUNNING
+    case SIOCGIFADDR: row.value.address = loop; break;
+    case SIOCGIFNETMASK: row.value.address = (struct sockaddr_in){.family = AF_INET, .ip = {255}}; break;
+    }
+  }
+  return copyout(p->mm->root, p->mm->sz, address, (char *)&row, sizeof(row)) < 0 ? -14 : 0;
+}
+
 static int
 local_ip(uint ip)
 {

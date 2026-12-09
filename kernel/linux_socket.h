@@ -9,6 +9,7 @@ struct linux_socket;
 struct proc;
 
 void linux_socket_init(void);
+int linux_socket_ioctl(uint request, uint64 address);
 int linux_socket_user_ready(struct proc *, int);
 void linux_socket_close(struct linux_socket *);
 int linux_socket_poll(struct linux_socket *);
