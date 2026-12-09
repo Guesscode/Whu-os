@@ -3628,8 +3628,9 @@ linux_readlinkat_impl(int dirfd, const char *input, uint64 address, uint length)
     if (!source) source = linux_proc_fd_get(metadata.special_pid, metadata.proc_link_fd);
     if (!source) rc = -2;
     else {
-      if (source->type != FD_MEMFD) rc = -95;
-      else actual = linux_memfd_readlink(source->memfd, buffer, length);
+      actual = source->type == FD_MEMFD ? linux_memfd_readlink(source->memfd, buffer, length) :
+                                        linux_proc_file_readlink(source, buffer, length);
+      if (actual < 0) rc = actual;
       fileclose(source);
     }
   } else if (metadata.type == FD_INODE) {

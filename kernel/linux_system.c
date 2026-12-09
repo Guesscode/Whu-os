@@ -339,44 +339,60 @@ linux_proc_exe_copy(struct file *out, int pid)
   return 0;
 }
 
-// Namespace-serialized caller. The string describes the pinned object; it is
-// never reopened to follow the magic link. Missing/replaced native names get
-// Linux's deleted suffix even if another hard link still names the inode.
+// The namespace lock stabilizes the stored name and its current inode.
 int
-linux_proc_readlink(int kind, int pid, char *out, uint capacity)
+linux_proc_file_readlink(struct file *file, char *out, uint capacity)
 {
   char target[MAXPATH + 11];
-  uint length = 0;
-  if (kind == PROC_SELF) {
-    char reverse[12]; int n = 0; uint value = proc_tgid(myproc());
-    do { reverse[n++] = '0' + value % 10; value /= 10; } while (value);
-    while (n) target[length++] = reverse[--n];
-  } else if (kind == PROC_EXE) {
-    struct file *source;
-    int rc = linux_proc_exe_get(pid, &source);
-    if (rc) return rc;
-    if (filegetpath(source, target)) { fileclose(source); return -95; }
-    length = strlen(target);
-    if (source->type == FD_INODE) {
-      begin_op();
-      struct inode *named = namei(target);
-      int deleted = named != source->ip;
-      if (named) iput(named);
-      end_op();
-      if (deleted) {
-        memmove(target + length, " (deleted)", 10);
-        length += 10;
-      }
-    } else if(source->type==FD_EXT4_RW) {
-      struct ext4_rw_stat st;rc=ext4_rw_stat(source,&st);
-      if(rc){fileclose(source);return rc;}
-      if(!st.nlink){memmove(target+length," (deleted)",10);length+=10;}
+  if (filegetpath(file, target)) return -95;
+  int deleted = 0;
+  if (file->ip) {
+    begin_op();
+    struct inode *named = namei(target);
+    deleted = named != file->ip;
+    if (named) iput(named);
+    end_op();
+  } else if (file->rw_mount) {
+    struct file named = {0};
+    int rc = ext4_rw_metadata(target, &named);
+    if (!rc) {
+      deleted = named.rw_mount != file->rw_mount ||
+                named.rw_stat.ino != file->rw_stat.ino;
+      ext4_rw_put(&named);
+    } else if (rc == -2 || rc == -20 || rc == 1) {
+      deleted = 1;
+    } else {
+      return rc;
     }
-    fileclose(source);
-  } else return -22;
+  }
+  uint length = strlen(target);
+  if (deleted) {
+    memmove(target + length, " (deleted)", 10);
+    length += 10;
+  }
   if (length > capacity) length = capacity;
   memmove(out, target, length);
   return length;
+}
+
+int
+linux_proc_readlink(int kind, int pid, char *out, uint capacity)
+{
+  if (kind == PROC_EXE) {
+    struct file *source;
+    int rc = linux_proc_exe_get(pid, &source);
+    if (rc) return rc;
+    rc = linux_proc_file_readlink(source, out, capacity);
+    fileclose(source);
+    return rc;
+  }
+  if (kind != PROC_SELF) return -22;
+  char reverse[12];
+  uint length = 0, value = proc_tgid(myproc());
+  do { reverse[length++] = '0' + value % 10; value /= 10; } while (value);
+  uint count = length < capacity ? length : capacity;
+  for (uint i = 0; i < count; i++) out[i] = reverse[length - i - 1];
+  return count;
 }
 
 struct proc_dirent {
