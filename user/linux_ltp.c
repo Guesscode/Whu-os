@@ -30,7 +30,6 @@ __asm__(".global _start\n_start:\n .option push\n .option norelax\n lla gp, __gl
 #define AT_SYMLINK_NOFOLLOW 0x100
 #define AT_REMOVEDIR 0x200
 #define POLLIN 1
-#define LTP_CLEANUP_MAX_SECONDS 60
 
 struct ltp_case {
   const char *words[9]; // runtest tag, executable, arguments, NULL
@@ -157,7 +156,7 @@ load_commands(void)
     if (!manifest[i]) return -1;
   manifest[bytes] = 0;
 
-  unsigned found = 0;
+  unsigned original = 0, followup = LTP_ORIGINAL_COUNT;
   char *next = manifest;
   while (*next) {
     char *line = next;
@@ -181,11 +180,12 @@ load_commands(void)
         if (!ltp_cases[i].words[j] || !equal(words[j], ltp_cases[i].words[j])) return -1;
       if (ltp_cases[i].words[j]) return -1;
       for (j = 1; j < count; j++) commands[i][j - 1] = words[j];
-      order[found++] = i;
+      if (i < LTP_ORIGINAL_COUNT) order[original++] = i;
+      else order[followup++] = i;
       break;
     }
   }
-  return found == CASE_COUNT ? 0 : -1;
+  return original == LTP_ORIGINAL_COUNT && followup == CASE_COUNT ? 0 : -1;
 }
 
 struct timespec { long seconds, nanos; };
@@ -792,7 +792,7 @@ ltp_entry(word *stack)
   if (musl) env[fixture_env++] = "LD_PRELOAD=/linux-sched.so";
 #endif
   char line[128];
-  int rotation_failed = 0;
+  int rotation_failed = 0, budget_exhausted = 0;
 #if defined(PLATFORM_SUBMISSION)
   char *info = copy(copy(copy(line, "linux-ltp: "), libc), " cases=");
   copy(number(info, CASE_COUNT), " selection=" LTP_SELECTION_SHA256 "\n");
@@ -801,6 +801,17 @@ ltp_entry(word *stack)
   copy(copy(copy(line, "#### OS COMP TEST GROUP START ltp-"), libc), " ####\n");
   print(line);
   for (unsigned position = 0; position < CASE_COUNT; position++) {
+    // Preserve every original case and its watchdog. Admit the complete
+    // follow-up batch only when it fits alongside cleanup and reap reserves.
+    if (position == LTP_ORIGINAL_COUNT) {
+      long now = monotonic_ms();
+      long latest = started + 1000L * LTP_FOLLOWUP_LATEST_START;
+      if (now < started || now >= latest) {
+        print("linux-ltp: insufficient time for complete follow-up batch\n");
+        budget_exhausted = 1;
+        break;
+      }
+    }
     unsigned i = order[position];
     const char *tag = ltp_cases[i].words[0];
     copy(copy(copy(line, "RUN LTP CASE "), tag), "\n");
@@ -860,7 +871,7 @@ ltp_entry(word *stack)
     print("linux-ltp: /tmp cleanup failed\n");
     finish(2);
   }
-  if (resources_failed || rotation_failed) finish(2);
+  if (resources_failed || rotation_failed || budget_exhausted) finish(2);
   copy(copy(copy(line, "#### OS COMP TEST GROUP END ltp-"), libc), " ####\n");
   print(line);
   finish(0);

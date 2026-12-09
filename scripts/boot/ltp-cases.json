@@ -395,6 +395,12 @@
       "source": "testcases/kernel/syscalls/getppid/getppid01.c"
     }
   ],
+  "submission_followup": [
+    "gethostid01",
+    "getrusage03",
+    "mallinfo02",
+    "mallopt01"
+  ],
   "submission_syscalls": [
     "access01", "access02", "access03", "alarm02", "alarm03",
     "chmod01", "chmod03", "chown01", "chown02", "chown03", "close01", "close02", "confstr01",
