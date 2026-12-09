@@ -395,7 +395,7 @@
       "source": "testcases/kernel/syscalls/getppid/getppid01.c"
     }
   ],
-  "submission_runtests": {"net.ipv6_lib": ["in6_01"]},
+  "submission_runtests": {"net.ipv6_lib": ["in6_01", "in6_02"]},
   "submission_followup": [
     "gethostid01",
     "getrusage03",
@@ -407,11 +407,16 @@
     "gethostname02",
     "kill11",
     "mlock201",
+    "mount03",
     "nice04",
     "prctl02",
+    "recvmsg01",
+    "sendmmsg01",
+    "sendmmsg02",
     "setgroups03",
     "sigtimedwait01",
-    "sigwaitinfo01"
+    "sigwaitinfo01",
+    "statvfs01"
   ],
   "submission_syscalls": [
     "access01", "access02", "access03", "alarm02", "alarm03",
@@ -551,7 +556,7 @@
     "sethostname01", "sethostname02", "sethostname03"
   ],
   "test_volume": [
-    "copy_file_range02", "inotify03", "mount04", "umount03",
+    "copy_file_range02", "inotify03", "mount03", "mount04", "statvfs01", "umount03",
     "access04", "chdir01", "chmod06", "chown04", "creat06", "fchmod06", "fchown04", "getxattr02", "rename12", "utime02", "utime03", "utime05", "utime06", "utimes01",
     "fstatfs01_64", "link08", "mkdir03", "mkdir09", "mkdirat02", "rmdir02", "statfs01_64",
     "fstatfs01", "fgetxattr01", "fremovexattr01", "fremovexattr02", "fsetxattr01", "fsync01", "getxattr03", "ioctl05", "mount01", "rename01", "rename03", "rename04", "rename05", "rename06", "rename07", "rename08", "rename10", "rename13", "setxattr01", "statfs01", "statx12", "umount01", "umount02", "utime01", "utime04", "utimensat01",
