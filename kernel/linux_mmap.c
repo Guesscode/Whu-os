@@ -449,7 +449,7 @@ flush_range(struct linux_vma *v, uint64 start, uint64 end)
 }
 
 static void release_shared(struct linux_vma *, uint64, uint64);
-static void unmap_only(pagetable_t, struct linux_vma *, uint64, uint64);
+static uint64 unmap_only(pagetable_t, struct linux_vma *, uint64, uint64);
 
 static int
 p3_shared(struct linux_vma *v)
@@ -1322,14 +1322,13 @@ commit_vmas(struct proc *p, struct linux_vma_table *next, uint64 start, uint64 e
   memset(next, 0, sizeof(*next));
 }
 
-static void
+static uint64
 unmap_only(pagetable_t root,struct linux_vma *v,uint64 lo,uint64 hi)
 {
-  if (v->memfd) {
-    uvmunmap(root, lo, (hi - lo) / PGSIZE, 1);
-    return;
-  }
+  if (v->memfd)
+    return uvmunmap(root, lo, (hi - lo) / PGSIZE, 1);
   if(p3_shared(v)) {
+    uint64 removed = 0;
     // Remember which leaves had references before invalidation. Sparse
     // ranges can contain valid NONE leaves as well as never-faulted holes.
     for(uint64 start=lo;start<hi;) {
@@ -1340,17 +1339,34 @@ unmap_only(pagetable_t root,struct linux_vma *v,uint64 lo,uint64 hi)
         pte_t *pte=walk(root,start+i*PGSIZE,0);
         if(pte && (*pte&PTE_V))present|=1UL<<i;
       }
-      uvmunmap(root,start,count,0);
+      removed += uvmunmap(root,start,count,0);
       for(uint64 i=0;present && i<count;i++,present>>=1)
         if(present&1)
           ext4_rw_shared_put(v->rw_mapping,v->offset+start+i*PGSIZE-v->start);
       start+=count*PGSIZE;
     }
-    return;
+    return removed;
   }
   int shared_file=v->file && v->flags==LINUX_MAP_SHARED;
-  uvmunmap(root,lo,(hi-lo)/PGSIZE,!shared_file && !v->shm);
+  return uvmunmap(root,lo,(hi-lo)/PGSIZE,!shared_file && !v->shm);
 }
+// Ordinary VMA mutations commit the metadata, PTEs and process statistics
+// under the same PT lock. Hole pages count toward virtual bytes only.
+static void
+unmap_overlaps(struct mm_context *mm, uint64 start, uint64 end)
+{
+  for (uint i = 0; i < mm->vma.count; i++) {
+    struct linux_vma *v = linux_vma_at(&mm->vma, i);
+    if (v->start >= end) break;
+    if (v->end <= start) continue;
+    uint64 lo = v->start > start ? v->start : start;
+    uint64 hi = v->end < end ? v->end : end;
+    uint64 removed = unmap_only(mm->root, v, lo, hi);
+    mm->published_vm_bytes -= hi - lo;
+    mm->published_resident_pages -= removed;
+  }
+}
+
 static void
 release_shared(struct linux_vma *v,uint64 lo,uint64 hi)
 {
@@ -1695,17 +1711,17 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
   result=flush_and_lock(p,base,v.end,1);
   if(result)goto fail;
   old=p->mm->vma;
-  for(uint i=0;i<old.count;i++) {
-    struct linux_vma *o=linux_vma_at(&old,i);
-    if(o->end && o->start<v.end && o->end>base)
-      unmap_only(p->mm->root,o,o->start>base?o->start:base,o->end<v.end?o->end:v.end);
-  }
+  unmap_overlaps(p->mm, base, v.end);
+  uint64 resident = 0;
   for(uint64 a=base;a<v.end;a+=PGSIZE) {
     pte_t *src=walk(staged,a,0);
     if(src && (*src&PTE_V)) {
       pte_t *dst=walk(p->mm->root,a,0);*dst=*src;*src=0;
+      resident++;
     }
   }
+  p->mm->published_vm_bytes += size;
+  p->mm->published_resident_pages += resident;
   commit_vmas(p, &next, base, base + size, 1, shm != 0);
   merge_anonymous(p);
   if(p3_shared(&v))
@@ -1764,11 +1780,7 @@ linux_munmap(struct proc *p,uint64 start,uint64 len)
   result=flush_and_lock(p,start,end,1);
   if(result) {put_vmas(&next);goto done;}
   old=p->mm->vma;
-  for(uint i=0;i<old.count;i++) {
-    struct linux_vma *v=linux_vma_at(&old,i);
-    if(v->end && v->start<end && v->end>start)
-      unmap_only(p->mm->root,v,v->start>start?v->start:start,v->end<end?v->end:end);
-  }
+  unmap_overlaps(p->mm, start, end);
   commit_vmas(p, &next, start, end, 1, 0);
   mm_pt_unlock(p->mm);
   linux_mlock_remove(p->mm, start, end);
