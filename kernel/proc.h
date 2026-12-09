@@ -77,6 +77,7 @@ struct task_group {
   struct linux_posix_timers *posix_timers;
   uint posix_timer_nextid, posix_cpu_active;
   struct spinlock sig_lock;
+  uint64 signal_generation; // A pending signal may make a signalfd readable.
   uint64 pending;
   struct linux_rt_pending *rt_pending;
   struct linux_signal_info info[LINUX_NSIG];

@@ -87,6 +87,7 @@
 #define LINUX_SYS_pwritev     70
 #define LINUX_SYS_sendfile    71
 #define LINUX_SYS_ppoll       73
+#define LINUX_SYS_signalfd4   74
 #define LINUX_SYS_vmsplice    75
 #define LINUX_SYS_splice      76
 #define LINUX_SYS_tee         77

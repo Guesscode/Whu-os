@@ -26,6 +26,9 @@ int filepoll(struct file *);
 void linux_poll_init(void);
 // Called after a socket readiness transition and on the periodic timeout tick.
 void linux_poll_notify(void);
+struct poll_generation { uint64 events, signals; };
+struct poll_generation linux_poll_sample(struct proc *);
+int linux_poll_wait(struct proc *, struct poll_generation, uint64 deadline);
 uint64 sys_linux_ppoll(void);
 uint64 sys_linux_pselect6(void);
 

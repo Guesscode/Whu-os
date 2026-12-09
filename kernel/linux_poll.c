@@ -54,6 +54,49 @@ linux_poll_notify(void)
   release(&poll_events.lock);
 }
 
+struct poll_generation
+linux_poll_sample(struct proc *p)
+{
+  return (struct poll_generation){
+    __atomic_load_n(&poll_events.generation, __ATOMIC_ACQUIRE),
+    __atomic_load_n(&p->group->signal_generation, __ATOMIC_ACQUIRE)
+  };
+}
+
+// File readiness can change while walking descriptors. A masked signal wakes
+// its own target directly, so check its generation again after registering.
+int
+linux_poll_wait(struct proc *p, struct poll_generation before, uint64 deadline)
+{
+  struct poll_sleeper waiter = {.proc = p};
+  struct clock_waiter clock;
+  acquire(&poll_events.lock);
+  if (before.events != __atomic_load_n(&poll_events.generation, __ATOMIC_RELAXED)) {
+    release(&poll_events.lock);
+    return 0;
+  }
+  int error = deadline ? boot_clock_wait_prepare(&clock, deadline, &poll_events) :
+                         sleep_prepare_interruptible(&poll_events);
+  if (error) {
+    release(&poll_events.lock);
+    return error < 0 ? error : 0;
+  }
+  waiter.next = poll_events.sleepers;
+  poll_events.sleepers = &waiter;
+  release(&poll_events.lock);
+  if (before.signals != __atomic_load_n(&p->group->signal_generation, __ATOMIC_ACQUIRE))
+    proc_wake_on(p, &poll_events);
+  if (deadline) boot_clock_rearm();
+  sleep();
+  if (deadline) boot_clock_wait_cancel(&clock);
+  acquire(&poll_events.lock);
+  struct poll_sleeper **link = &poll_events.sleepers;
+  while (*link != &waiter) link = &(*link)->next;
+  *link = waiter.next;
+  release(&poll_events.lock);
+  return 0;
+}
+
 #define SELECT_WORDS ((NOFILE + 63) / 64)
 struct select_bits {
   uint64 input[3][SELECT_WORDS];
@@ -223,10 +266,8 @@ poll_wait(uint64 address,uint64 count,uint64 timeaddr,uint64 maskaddr,uint64 mas
   start = saved->start;
   requested = (struct poll_time){saved->sec, saved->nsec};
   fds = buffer;
-  struct poll_sleeper waiter = {.proc = p};
-
   for (;;) {
-    uint64 generation = __atomic_load_n(&poll_events.generation, __ATOMIC_ACQUIRE);
+    struct poll_generation before = linux_poll_sample(p);
     result = setaddr ? select_scan(p, buffer, (uint)count, 0) :
                        poll_scan(p, fds, (uint)count);
     if (result || (timeaddr && !poll_time_left(start, &requested, &left)))
@@ -258,34 +299,13 @@ poll_wait(uint64 address,uint64 count,uint64 timeaddr,uint64 maskaddr,uint64 mas
       sleep();continue;
     }
 
-    // File probes can take backend locks. Sample outside the event lock and
-    // retry if a notification raced with the scan before we could register.
-    acquire(&poll_events.lock);
-    if (generation != __atomic_load_n(&poll_events.generation, __ATOMIC_RELAXED)) {
-      release(&poll_events.lock);
-      continue;
-    }
-    if (timeaddr && !poll_time_left(start, &requested, &left)) {
-      release(&poll_events.lock);
-      break;
-    }
-    int error = sleep_prepare_interruptible(&poll_events);
-    if (!error) {
-      waiter.next = poll_events.sleepers;
-      poll_events.sleepers = &waiter;
-    }
-    release(&poll_events.lock);
+    if (timeaddr && !poll_time_left(start, &requested, &left)) break;
+    int error = linux_poll_wait(p, before, 0);
     if (error < 0) {
       result = error;
       if(result==-4 && p->trapframe->a7==LINUX_SYS_pselect6 && linux_signal_futex_stop(p))continue;
       break;
     }
-    sleep();
-    acquire(&poll_events.lock);
-    struct poll_sleeper **link = &poll_events.sleepers;
-    while (*link != &waiter) link = &(*link)->next;
-    *link = waiter.next;
-    release(&poll_events.lock);
   }
 
   // Preserve the copied input, temporary mask and deadline until an internal

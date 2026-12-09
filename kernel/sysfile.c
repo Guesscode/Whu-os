@@ -365,6 +365,7 @@ linux_scalar_transfer(struct proc *p, struct file *f, uint64 addr, uint64 count,
   if (f->type == FD_EVENTFD && (writing ? count != sizeof(uint64) : count < sizeof(uint64)))
     return -22;
   if (f->type == FD_TIMERFD && count < sizeof(uint64)) return -22;
+  if (f->type == FD_SIGNALFD && (writing || !count)) return -22;
   if (!count && (writing ? f->type != FD_SOCKET : f->type != FD_INOTIFY)) return 0;
   if (addr > ~(uint64)0 - count) return -14;
   linux_mmap_prepare_user(p, addr, count, writing ? 1 : 2);
@@ -1457,7 +1458,7 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
     st->mode = 0010000 | 0600; st->nlink = 1; st->blksize = PGSIZE;
     st->gid = f->synthetic_gid;
   } else if (f->type == FD_EPOLL || f->type == FD_TIMERFD || f->type == FD_EVENTFD ||
-             f->type == FD_INOTIFY) {
+             f->type == FD_INOTIFY || f->type == FD_SIGNALFD) {
     st->dev = 6; st->ino = 1; st->mode = 0600; st->nlink = 1; st->blksize = PGSIZE;
   } else if (f->type == FD_SOCKET) {
     st->ino = f->socket ? linux_socket_inode(f->socket) : f->off;

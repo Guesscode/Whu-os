@@ -114,6 +114,7 @@ filepoll(struct file *f)
   if (f->type == FD_SOCKET) return linux_socket_poll(f->socket);
   if (f->type == FD_EPOLL) return linux_epoll_poll(f->epoll);
   if (f->type == FD_TIMERFD) return linux_timerfd_poll(f->timerfd);
+  if (f->type == FD_SIGNALFD) return linux_signalfd_poll(f);
   if (f->type == FD_EVENTFD) return linux_eventfd_poll(f->eventfd);
   if (f->type == FD_INOTIFY) return linux_inotify_poll(f->inotify);
   if (f->type == FD_PIDFD) return linux_pidfd_poll(f->pidfd_group);
@@ -592,6 +593,8 @@ filevector(struct file *f, struct file_iovec **pages, int count, int total,
     if (writing) return -22;
     return total ? linux_timerfd_read(f, pages, count, total) : 0;
   }
+  if (f->type == FD_SIGNALFD)
+    return writing ? -22 : linux_signalfd_read(f, pages, count, total);
   if (f->type == FD_EVENTFD)
     return linux_eventfd_vector(f, pages, count, total, writing);
   if (f->type == FD_INOTIFY) {
@@ -1368,7 +1371,7 @@ filewrite(struct file *f, uint64 addr, int n)
 long
 fileseek(struct file *f, long delta, int whence)
 {
-  if (f->type == FD_EVENTFD) return (uint)whence > 4 ? -22 : 0;
+  if (f->type == FD_EVENTFD || f->type == FD_SIGNALFD) return (uint)whence > 4 ? -22 : 0;
   if (whence != 3 && whence != 4)
     return fileoffset(f, delta, whence, 1);
   if (!fileseekable(f)) return -29;

@@ -400,6 +400,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_ppoll] = sys_linux_ppoll,
   [LINUX_SYS_epoll_create1] = sys_linux_epoll_create1,
   [LINUX_SYS_eventfd2] = sys_linux_eventfd2,
+  [LINUX_SYS_signalfd4] = sys_linux_signalfd4,
   [LINUX_SYS_inotify_init1] = sys_linux_inotify_init1,
   [LINUX_SYS_inotify_add_watch] = sys_linux_inotify_add_watch,
   [LINUX_SYS_inotify_rm_watch] = sys_linux_inotify_rm_watch,
