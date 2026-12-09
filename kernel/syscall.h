@@ -242,6 +242,10 @@
 #define LINUX_SYS_getpeername 205
 #define LINUX_SYS_sendto 206
 #define LINUX_SYS_recvfrom 207
+#define LINUX_SYS_sendmsg 211
+#define LINUX_SYS_recvmsg 212
+#define LINUX_SYS_recvmmsg 243
+#define LINUX_SYS_sendmmsg 269
 #define LINUX_SYS_setsockopt 208
 #define LINUX_SYS_getsockopt 209
 #define LINUX_SYS_shutdown 210
