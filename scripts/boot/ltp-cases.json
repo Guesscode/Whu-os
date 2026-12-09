@@ -528,7 +528,9 @@
     "shmctl04", "truncate03_64", "umount03", "wait402",
     "copy_file_range03", "nice05",
     "bind04", "inotify10", "ioctl04", "ioctl06",
-    "pathconf02", "readlink03"
+    "pathconf02", "readlink03",
+    "setdomainname01", "setdomainname02", "setdomainname03",
+    "sethostname01", "sethostname02", "sethostname03"
   ],
   "test_volume": [
     "copy_file_range02", "inotify03", "mount04", "umount03",
