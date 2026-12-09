@@ -35,13 +35,15 @@ struct ltp_case {
   const char *words[9]; // runtest tag, executable, arguments, NULL
   int seconds;
   int test_volume;
+  unsigned source;
 };
 #define LTP_DEFINE_CASES
 #include "ltp_runtest.h"
 #define CASE_COUNT (sizeof(ltp_cases) / sizeof(ltp_cases[0]))
 _Static_assert(CASE_COUNT == LTP_SELECTION_COUNT, "LTP selection count");
 
-static char manifest[64 * 1024];
+#define SOURCE_COUNT (sizeof(ltp_runtest_files) / sizeof(ltp_runtest_files[0]))
+static char manifests[SOURCE_COUNT][64 * 1024];
 static char *commands[CASE_COUNT][9];
 static unsigned order[CASE_COUNT];
 static long reap_reserve_ms = 1000 * LTP_REAP_RESERVE_SECONDS;
@@ -140,23 +142,23 @@ finish(int status)
 // Check every selected row before running any of them. argv comes from the
 // mounted disk after its tag, executable and arguments match the reviewed row.
 static int
-load_commands(void)
+load_source(unsigned source, unsigned *original, unsigned *followup)
 {
-  long fd = call(LINUX_SYS_openat, AT_FDCWD, (word)"ltp/runtest/syscalls", O_CLOEXEC, 0, 0);
+  char *manifest = manifests[source];
+  long fd = call(LINUX_SYS_openat, AT_FDCWD, (word)ltp_runtest_files[source], O_CLOEXEC, 0, 0);
   if (fd < 0) return -1;
   word bytes = 0;
   long n;
   do {
-    n = call(LINUX_SYS_read, fd, (word)(manifest + bytes), sizeof(manifest) - bytes, 0, 0);
+    n = call(LINUX_SYS_read, fd, (word)(manifest + bytes), sizeof(manifests[0]) - bytes, 0, 0);
     if (n > 0) bytes += n;
-  } while (n == -EINTR || (n > 0 && bytes < sizeof(manifest)));
+  } while (n == -EINTR || (n > 0 && bytes < sizeof(manifests[0])));
   long closed = call(LINUX_SYS_close, fd, 0, 0, 0, 0);
-  if (n < 0 || closed < 0 || bytes == sizeof(manifest)) return -1;
+  if (n < 0 || closed < 0 || bytes == sizeof(manifests[0])) return -1;
   for (word i = 0; i < bytes; i++)
     if (!manifest[i]) return -1;
   manifest[bytes] = 0;
 
-  unsigned original = 0, followup = LTP_ORIGINAL_COUNT;
   char *next = manifest;
   while (*next) {
     char *line = next;
@@ -173,18 +175,27 @@ load_commands(void)
     }
     if (!count) continue;
     for (unsigned i = 0; i < CASE_COUNT; i++) {
-      if (!equal(words[0], ltp_cases[i].words[0])) continue;
+      if (ltp_cases[i].source != source || !equal(words[0], ltp_cases[i].words[0])) continue;
       if (commands[i][0] || count >= 9) return -1;
       unsigned j;
       for (j = 0; j < count; j++)
         if (!ltp_cases[i].words[j] || !equal(words[j], ltp_cases[i].words[j])) return -1;
       if (ltp_cases[i].words[j]) return -1;
       for (j = 1; j < count; j++) commands[i][j - 1] = words[j];
-      if (i < LTP_ORIGINAL_COUNT) order[original++] = i;
-      else order[followup++] = i;
+      if (i < LTP_ORIGINAL_COUNT) order[(*original)++] = i;
+      else order[(*followup)++] = i;
       break;
     }
   }
+  return 0;
+}
+
+static int
+load_commands(void)
+{
+  unsigned original = 0, followup = LTP_ORIGINAL_COUNT;
+  for (unsigned source = 0; source < SOURCE_COUNT; source++)
+    if (load_source(source, &original, &followup) < 0) return -1;
   return original == LTP_ORIGINAL_COUNT && followup == CASE_COUNT ? 0 : -1;
 }
 
@@ -690,7 +701,7 @@ ltp_entry(word *stack)
   if (!musl && !equal(libc, "glibc")) finish(2);
   const char *directory = musl ? "/musl" : "/glibc";
   if (call(LINUX_SYS_chdir, (word)directory, 0, 0, 0, 0) < 0 || load_commands() < 0) {
-    print("linux-ltp: runtest/syscalls missing or selected command differs\n");
+    print("linux-ltp: runtest file missing or selected command differs\n");
     finish(2);
   }
   if ((musl && prepare_musl()) || mkdir_path("/dev/shm", 01777) < 0) {

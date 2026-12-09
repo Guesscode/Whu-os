@@ -395,11 +395,23 @@
       "source": "testcases/kernel/syscalls/getppid/getppid01.c"
     }
   ],
+  "submission_runtests": {"net.ipv6_lib": ["in6_01"]},
   "submission_followup": [
     "gethostid01",
     "getrusage03",
     "mallinfo02",
-    "mallopt01"
+    "mallopt01",
+    "bind05",
+    "epoll_create02",
+    "futex_cmp_requeue01",
+    "gethostname02",
+    "kill11",
+    "mlock201",
+    "nice04",
+    "prctl02",
+    "setgroups03",
+    "sigtimedwait01",
+    "sigwaitinfo01"
   ],
   "submission_syscalls": [
     "access01", "access02", "access03", "alarm02", "alarm03",

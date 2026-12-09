@@ -513,15 +513,19 @@ def run_guest(cmd, out, budget, lmbench, extra=False):
 
 
 def extra_inputs(profile, disk, out):
-    from ltp_runtest import MANIFEST, expected_tags
+    from ltp_runtest import MANIFEST, expected_tags, extra_runtests
     manifest = out / 'ltp-cases.json'
     manifest.write_bytes(MANIFEST.read_bytes())
+    runtests = ('syscalls', *extra_runtests(json.loads(manifest.read_bytes())))
     tags, cyclictest = {}, {}
     elf_machine = 243 if profile == 'riscv-qemu' else 258
     for libc in LIBCS:
-        listing = disk_file(disk, f'/{libc}/ltp/runtest/syscalls')
-        (out / f'ltp-{libc}-syscalls.txt').write_bytes(listing)
-        tags[libc] = expected_tags(listing.decode('ascii'), manifest)
+        listings = {}
+        for name in runtests:
+            listing = disk_file(disk, f'/{libc}/ltp/runtest/{name}')
+            (out / f'ltp-{libc}-{name}.txt').write_bytes(listing)
+            listings[name] = listing.decode('ascii')
+        tags[libc] = expected_tags(listings, manifest)
         files = {}
         for name in ('cyclictest_testcode.sh', 'cyclictest', 'hackbench', 'busybox'):
             contents = disk_file(disk, f'/{libc}/{name}')

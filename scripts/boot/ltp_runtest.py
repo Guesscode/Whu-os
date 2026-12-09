@@ -16,6 +16,17 @@ CLEANUP_MAX_SECONDS = 60
 REAP_RESERVE = 6
 
 
+def extra_runtests(manifest):
+    sources = manifest.get('submission_runtests', {})
+    if not isinstance(sources, dict):
+        raise ValueError('invalid LTP runtest source mapping')
+    for name, tags in sources.items():
+        if (not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', name)
+                or name == 'syscalls' or not isinstance(tags, list) or not tags):
+            raise ValueError(f'invalid LTP runtest source: {name}')
+    return sources
+
+
 def batches(manifest):
     rows = []
     seen = set()
@@ -28,17 +39,19 @@ def batches(manifest):
         seen.add(words[0])
         rows.append((words, LONG_CASES.get(words[0], CASE_BUDGET)))
 
-    def syscall_rows(names):
+    def simple_rows(names):
         batch = []
         for name in names:
             if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_]{1,63}', name) or name in seen:
-                raise ValueError(f'invalid or duplicate submission syscall case: {name}')
+                raise ValueError(f'invalid or duplicate submission LTP case: {name}')
             seen.add(name)
             batch.append(([name, name], LONG_CASES.get(name, SYSCALL_CASE_BUDGET)))
         return batch
 
-    rows += syscall_rows(manifest.get('submission_syscalls', []))
-    followup = syscall_rows(manifest.get('submission_followup', []))
+    rows += simple_rows(manifest.get('submission_syscalls', []))
+    followup = simple_rows(manifest.get('submission_followup', []))
+    for names in extra_runtests(manifest).values():
+        followup += simple_rows(names)
     if not rows or batch_cost(rows) + CLEANUP_BUDGET + REAP_BUDGET + REAP_RESERVE >= GROUP_BUDGET:
         raise ValueError('LTP selection exceeds the group budget')
     if latest_followup_start(followup) <= 0:
@@ -60,22 +73,32 @@ def selection(manifest_path=MANIFEST):
 
 
 def expected_tags(text, manifest_path=MANIFEST):
-    original, followup = batches(json.loads(manifest_path.read_text()))
+    manifest = json.loads(manifest_path.read_text())
+    original, followup = batches(manifest)
+    sources = extra_runtests(manifest)
+    owners = {tag: name for name, names in sources.items() for tag in names}
+    listings = {'syscalls': text} if isinstance(text, str) else text
     expected = {words[0]: words for words, _ in original + followup}
     followup_names = {words[0] for words, _ in followup}
     tags = []
     later_tags = []
     seen = set()
-    for line in text.splitlines():
-        words = line.split()
-        if words and words[0] in expected:
-            if words != expected.pop(words[0]):
-                raise ValueError(f'unexpected LTP command: {line}')
-            group = later_tags if words[0] in followup_names else tags
-            group.append(words[0])
-            seen.add(words[0])
-        elif words and words[0] in seen:
-            raise ValueError(f'duplicate LTP tag: {words[0]}')
+    for source in ('syscalls', *sources):
+        if source not in listings:
+            raise ValueError(f'missing LTP runtest source: {source}')
+        for line in listings[source].splitlines():
+            words = line.split()
+            if not words or owners.get(words[0], 'syscalls') != source:
+                continue
+            tag = words[0]
+            if tag in seen:
+                raise ValueError(f'duplicate LTP tag: {tag}')
+            if tag in expected:
+                if words != expected.pop(tag):
+                    raise ValueError(f'unexpected LTP command: {line}')
+                group = later_tags if tag in followup_names else tags
+                group.append(tag)
+                seen.add(tag)
     if expected:
         raise ValueError(f'missing LTP tags: {", ".join(expected)}')
     return tags + later_tags
@@ -90,6 +113,12 @@ if __name__ == '__main__':
     if followup:
         # The split changes execution order and must be covered by the identity.
         identity = hashlib.sha256(f'{identity}:{len(original)}'.encode()).hexdigest()
+    sources = extra_runtests(manifest)
+    files = ['syscalls', *sources]
+    source_ids = {tag: i for i, tags in enumerate(sources.values(), 1) for tag in tags}
+    if sources:
+        mapping = json.dumps(list(sources.items()), separators=(',', ':'))
+        identity = hashlib.sha256(f'{identity}:{mapping}'.encode()).hexdigest()
     print(f'#define LTP_ORIGINAL_COUNT {len(original)}')
     print(f'#define LTP_FOLLOWUP_LATEST_START {latest_followup_start(followup)}')
     print(f'#define LTP_CLEANUP_MAX_SECONDS {CLEANUP_MAX_SECONDS}')
@@ -100,8 +129,10 @@ if __name__ == '__main__':
     print(f'#define LTP_SELECTION_COUNT {len(cases)}')
     print(f'#define LTP_SELECTION_SHA256 "{identity}"')
     print('#ifdef LTP_DEFINE_CASES')
+    paths = ', '.join(json.dumps('ltp/runtest/' + name) for name in files)
+    print(f'static const char *const ltp_runtest_files[] = {{{paths}}};')
     print('static const struct ltp_case ltp_cases[] = {')
     for words, seconds, fixture in cases:
-        print(f'  {{ {{{", ".join(map(json.dumps, words))}, 0}}, {seconds}, {fixture} }},')
+        print(f'  {{ {{{", ".join(map(json.dumps, words))}, 0}}, {seconds}, {fixture}, {source_ids.get(words[0], 0)} }},')
     print('};')
     print('#endif')
