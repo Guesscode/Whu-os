@@ -130,26 +130,70 @@ static int fat_read(void *unused,uint64 off,void *dst,uint n) { (void)unused;ret
 static int fat_write(void *unused,uint64 off,const void *src,uint n) { (void)unused;return disk_write(DISK_FAT,off,src,n); }
 static int fat_time(void *unused,uint64 *now) { (void)unused;return boot_realtime_ns(now); }
 
+static int
+mount_source_path(const char *source, char *device)
+{
+  int rc = linux_abspath(source, device);
+  if (rc) return rc;
+  struct file metadata;
+  rc = ext4_rw_metadata(device, &metadata);
+  if (rc == 1) return 0; // Native block device registration is checked by the backend.
+  if (rc) return rc;
+  uint type = metadata.rw_stat.mode & 0170000;
+  ext4_rw_put(&metadata);
+  return type == 0060000 ? -19 : -15;
+}
+
+static int
+remount_writable_unsupported(const char *path)
+{
+  struct file metadata;
+  int rc = ext4_rw_metadata(path, &metadata);
+  if (!rc) {
+    int mountpoint = ext4_rw_is_root_inode(metadata.rw_stat.ino);
+    ext4_rw_put(&metadata);
+    return mountpoint ? -95 : -22;
+  }
+  if (rc != 1) return rc;
+  struct linux_mount *m = &fat_mount;
+  acquire(&m->ref_lock);
+  int fat_root = m->active && !strncmp(path, m->path, MAXPATH);
+  release(&m->ref_lock);
+  if (fat_root || !strncmp(path, "/", 2) || !strncmp(path, "/proc", 6)) return -95;
+  rc = linux_lookup_existing_path(path);
+  return rc ? rc : -22;
+}
+
 static long mount_impl(void) {
-  char source[MAXPATH],input[MAXPATH],path[MAXPATH],type[16];uint64 flags,data;
+  char source[MAXPATH],input[MAXPATH],path[MAXPATH],type[16];
+  uint64 flags, data, source_address, type_address;
   const uint64 remount = 32UL, readonly = LINUX_MS_RDONLY;
   argaddr(3,&flags);argaddr(4,&data);
   if (flags & remount) {
-    if (flags != (remount | readonly) || data) return -95;
+    if ((flags != remount && flags != (remount | readonly)) || data) return -95;
     int error = linux_argpath(1, input);
     if (!error) error = linux_resolve_at_flags(LINUX_AT_FDCWD, input, path, 1);
-    return error ? error : ext4_rw_remount_readonly(path);
+    if (error) return error;
+    return (flags & readonly) ? ext4_rw_remount_readonly(path) : remount_writable_unsupported(path);
   }
-  int rc = linux_argpath(0, source);
+  argaddr(0, &source_address);
+  argaddr(2, &type_address);
+  int rc = source_address ? linux_argpath(0, source) : 0;
   if (!rc) rc = linux_argpath(1, input);
   if (rc) return rc;
+  if (!type_address) return -22;
   if (argstr(2, type, sizeof(type)) < 0) return -14;
   if(flags & ~(readonly | LINUX_MS_NODEV))return -22;
   if(data)return -95;
   int ext2 = !strncmp(type,"ext2",5);
   if(strncmp(type,"vfat",5) && strncmp(type,"ext4",5) && !ext2)return -19;
+  if (!source_address) return -22;
   rc=linux_abspath(input,path);if(rc)return rc;
-  if(ext2 || !strncmp(type,"ext4",5))return ext4_rw_mount(source,path,ext2,flags);
+  if (ext2 || !strncmp(type, "ext4", 5)) {
+    char device[MAXPATH];
+    rc = mount_source_path(source, device);
+    return rc ? rc : ext4_rw_mount(device, path, ext2, flags);
+  }
   if(flags & LINUX_MS_NODEV)return -22;
   if(ext4_rw_covered(path)||ext4_rw_protected(path))return -16;
   if(!strncmp(path,"/",2)||(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/')))return -16;

@@ -417,7 +417,8 @@
     "setgroups03",
     "sigtimedwait01",
     "sigwaitinfo01",
-    "statvfs01"
+    "statvfs01",
+    "mount02"
   ],
   "submission_syscalls": [
     "access01", "access02", "access03", "alarm02", "alarm03",
@@ -561,7 +562,8 @@
     "access04", "chdir01", "chmod06", "chown04", "creat06", "fchmod06", "fchown04", "getxattr02", "rename12", "utime02", "utime03", "utime05", "utime06", "utimes01",
     "fstatfs01_64", "link08", "mkdir03", "mkdir09", "mkdirat02", "rmdir02", "statfs01_64",
     "fstatfs01", "fgetxattr01", "fremovexattr01", "fremovexattr02", "fsetxattr01", "fsync01", "getxattr03", "ioctl05", "mount01", "rename01", "rename03", "rename04", "rename05", "rename06", "rename07", "rename08", "rename10", "rename13", "setxattr01", "statfs01", "statx12", "umount01", "umount02", "utime01", "utime04", "utimensat01",
-    "ioctl04", "ioctl06"
+    "ioctl04", "ioctl06",
+    "mount02"
   ],
   "deferred": [
     {
