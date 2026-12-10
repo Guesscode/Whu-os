@@ -334,8 +334,14 @@ sys_linux_timer_create(void)
   case CLOCK_REALTIME: case CLOCK_MONOTONIC: case CLOCK_BOOTTIME:
   case CLOCK_PROCESS_CPU: case CLOCK_THREAD_CPU:
     break;
+  case CLOCK_TAI: {
+    uint64 now;
+    int error = boot_tai_ns(&now);
+    if (error) return error;
+    break;
+  }
   case CLOCK_MONOTONIC_RAW: case CLOCK_REALTIME_COARSE: case CLOCK_MONOTONIC_COARSE:
-  case CLOCK_REALTIME_ALARM: case CLOCK_BOOTTIME_ALARM: case CLOCK_TAI:
+  case CLOCK_REALTIME_ALARM: case CLOCK_BOOTTIME_ALARM:
     return -95;
   default:
     return -22;
@@ -492,9 +498,9 @@ sys_linux_timer_settime(void)
   if (expiry_ns) {
     if (!(flags & TIMER_ABSTIME)) {
       deadline = add_ticks(now, clock_ns_to_ticks(expiry_ns));
-    } else if (timer->clock == CLOCK_REALTIME) {
+    } else if (timer->clock == CLOCK_REALTIME || timer->clock == CLOCK_TAI) {
       uint64 realtime;
-      int error = boot_realtime_ns(&realtime);
+      int error = timer->clock == CLOCK_TAI ? boot_tai_ns(&realtime) : boot_realtime_ns(&realtime);
       if (error) {
         proc_signal_unlock();
         return error;

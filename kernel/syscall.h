@@ -70,6 +70,9 @@
 #define LINUX_SYS_fchownat    54
 #define LINUX_SYS_fchown      55
 #define LINUX_SYS_openat      56
+#define LINUX_SYS_open_tree   428
+#define LINUX_SYS_fsconfig    431
+#define LINUX_SYS_fspick      433
 #define LINUX_SYS_openat2     437
 #define LINUX_SYS_close       57
 #define LINUX_SYS_close_range 436
@@ -86,6 +89,7 @@
 #define LINUX_SYS_pwritev     70
 #define LINUX_SYS_sendfile    71
 #define LINUX_SYS_ppoll       73
+#define LINUX_SYS_signalfd4   74
 #define LINUX_SYS_vmsplice    75
 #define LINUX_SYS_splice      76
 #define LINUX_SYS_tee         77
@@ -162,6 +166,8 @@
 #define LINUX_SYS_getgroups   158
 #define LINUX_SYS_setgroups   159
 #define LINUX_SYS_uname       160
+#define LINUX_SYS_sethostname 161
+#define LINUX_SYS_setdomainname 162
 #if defined(__riscv)
 #define LINUX_SYS_getrlimit   163
 #define LINUX_SYS_setrlimit   164
@@ -203,6 +209,7 @@
 #define LINUX_SYS_munlock     229
 #define LINUX_SYS_mincore      232
 #define LINUX_SYS_madvise     233
+#define LINUX_SYS_perf_event_open 241
 #define LINUX_SYS_wait4       260
 #define LINUX_SYS_prlimit64   261
 #define LINUX_SYS_getrandom   278
@@ -238,6 +245,10 @@
 #define LINUX_SYS_getpeername 205
 #define LINUX_SYS_sendto 206
 #define LINUX_SYS_recvfrom 207
+#define LINUX_SYS_sendmsg 211
+#define LINUX_SYS_recvmsg 212
+#define LINUX_SYS_recvmmsg 243
+#define LINUX_SYS_sendmmsg 269
 #define LINUX_SYS_setsockopt 208
 #define LINUX_SYS_getsockopt 209
 #define LINUX_SYS_shutdown 210

@@ -268,7 +268,7 @@ uint64          vm_write_page_locked(struct mm_context *, uint64, pte_t *);
 void            uvmfree(pagetable_t);
 void            uvmfree_final(pagetable_t, uint64);
 void            uvmprune(pagetable_t);
-void            uvmunmap(pagetable_t, uint64, uint64, int);
+uint64          uvmunmap(pagetable_t, uint64, uint64, int);
 void            uvmclear(pagetable_t, uint64);
 pte_t *         walk(pagetable_t, uint64, int);
 uint64          walkaddr(pagetable_t, uint64);

@@ -169,6 +169,7 @@ volume_mount_locked(struct whu_lwext4_volume *volume,
   volume->open_handles = 0;
   volume->live_objects = 0;
   volume->readonly_super_pending = false;
+  volume->write_lease_suspended = false;
   if (++registry.next_generation == 0) ++registry.next_generation;
   volume->generation = registry.next_generation;
   strcpy(volume->device_name, device_name);
@@ -295,10 +296,44 @@ whu_lwext4_volume_remount_readonly(struct whu_lwext4_volume *volume)
 
   // A failed superblock write or flush may have reached the disk. Once the
   // clean state is staged, keep the write barrier in force until it is durable.
+  volume->write_lease_suspended = true;
   fs->read_only = true;
   ext4_set16(&fs->sb, state, EXT4_SUPERBLOCK_STATE_VALID_FS);
   volume->readonly_super_pending = true;
   rc = whu_lwext4_volume_sync(volume);
+out:
+  mount_unlock();
+  return rc;
+}
+
+// Resume only a lease that was mounted writable and subsequently suspended.
+int
+whu_lwext4_volume_restore_writable(struct whu_lwext4_volume *volume)
+{
+  if (!registry.locks || !volume) return -22;
+  mount_lock();
+  int rc = -22;
+  if (volume->state != WHU_LWEXT4_VOLUME_MOUNTED) goto out;
+  struct ext4_fs *fs = volume->blockdev.device.fs;
+  if (!fs->read_only) { rc = 0; goto out; }
+  if (!volume->write_lease_suspended) { rc = -30; goto out; }
+  rc = whu_lwext4_volume_sync(volume);
+  if (rc) goto out;
+
+  // The dirty marker must reach stable storage before any writer can run.
+  ext4_set16(&fs->sb, state, EXT4_SUPERBLOCK_STATE_ERROR_FS);
+  int error = ext4_sb_write(fs->bdev, &fs->sb);
+  if (!error) error = whu_lwext4_blockdev_flush(&volume->blockdev);
+  rc = whu_lwext4_to_linux_errno(error);
+  if (rc) {
+    // The failed transfer may have reached the medium. Keep writers blocked
+    // and restore the clean marker on the next sync or unmount.
+    ext4_set16(&fs->sb, state, EXT4_SUPERBLOCK_STATE_VALID_FS);
+    volume->readonly_super_pending = true;
+  } else {
+    fs->read_only = false;
+    volume->write_lease_suspended = false;
+  }
 out:
   mount_unlock();
   return rc;

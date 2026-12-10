@@ -20,6 +20,7 @@
 #include "linux_mount.h"
 #include "linux_mmap.h"
 #include "linux_signal.h"
+#include "linux_perf.h"
 #include "disk.h"
 #include "linux_socket.h"
 #include "linux_epoll.h"
@@ -111,9 +112,12 @@ filesetflags(struct file *f, uint64 flags, int may_set_noatime)
 int
 filepoll(struct file *f)
 {
+  if (f->type == FD_FSCONTEXT) return LINUX_POLLIN | LINUX_POLLOUT | LINUX_POLLRDNORM | LINUX_POLLWRNORM;
   if (f->type == FD_SOCKET) return linux_socket_poll(f->socket);
   if (f->type == FD_EPOLL) return linux_epoll_poll(f->epoll);
   if (f->type == FD_TIMERFD) return linux_timerfd_poll(f->timerfd);
+  if (f->type == FD_SIGNALFD) return linux_signalfd_poll(f);
+  if (f->type == FD_PERF) return linux_perf_poll(f->perf);
   if (f->type == FD_EVENTFD) return linux_eventfd_poll(f->eventfd);
   if (f->type == FD_INOTIFY) return linux_inotify_poll(f->inotify);
   if (f->type == FD_PIDFD) return linux_pidfd_poll(f->pidfd_group);
@@ -160,6 +164,7 @@ filealloc(void)
       f->ref = 1;
       if (++f->generation == 0) f->generation = 1;
       f->epoll = 0;
+      f->fscontext = 0;
       f->status_flags = 0;
       f->ofd_record_count = 0;
       f->special_data = 0;
@@ -255,9 +260,11 @@ fileclose_slow(struct file *f)
   if (ff.rw_mount)
     error = ext4_rw_put(&ff);
   if (ff.type == FD_SOCKET) linux_socket_close(ff.socket);
+  if (ff.type == FD_FSCONTEXT) error = linux_fscontext_close(ff.fscontext);
   if (ff.type == FD_EPOLL) linux_epoll_close(ff.epoll);
   if (ff.type == FD_TIMERFD) linux_timerfd_close(ff.timerfd);
   if (ff.type == FD_EVENTFD) linux_eventfd_close(ff.eventfd);
+  if (ff.type == FD_PERF) linux_perf_close(ff.perf);
   if (ff.type == FD_MEMFD) linux_memfd_put(ff.memfd);
   if (ff.type == FD_INOTIFY) linux_inotify_close(ff.inotify);
   if (ff.pidfd_group) linux_pidfd_close(ff.pidfd_group);
@@ -592,6 +599,9 @@ filevector(struct file *f, struct file_iovec **pages, int count, int total,
     if (writing) return -22;
     return total ? linux_timerfd_read(f, pages, count, total) : 0;
   }
+  if (f->type == FD_PERF) return writing ? -22 : linux_perf_read(f->perf, pages, count, total);
+  if (f->type == FD_SIGNALFD)
+    return writing ? -22 : linux_signalfd_read(f, pages, count, total);
   if (f->type == FD_EVENTFD)
     return linux_eventfd_vector(f, pages, count, total, writing);
   if (f->type == FD_INOTIFY) {
@@ -607,6 +617,7 @@ filevector(struct file *f, struct file_iovec **pages, int count, int total,
     }
     return done;
   }
+  if (f->type == FD_FSCONTEXT) return writing ? -22 : -61;
   if (!total) return 0;
   if (writing && f->type == FD_PROC)
     return linux_proc_write(f, pages, count, total, position);
@@ -1368,7 +1379,7 @@ filewrite(struct file *f, uint64 addr, int n)
 long
 fileseek(struct file *f, long delta, int whence)
 {
-  if (f->type == FD_EVENTFD) return (uint)whence > 4 ? -22 : 0;
+  if (f->type == FD_EVENTFD || f->type == FD_SIGNALFD) return (uint)whence > 4 ? -22 : 0;
   if (whence != 3 && whence != 4)
     return fileoffset(f, delta, whence, 1);
   if (!fileseekable(f)) return -29;

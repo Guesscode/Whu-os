@@ -64,10 +64,18 @@ sys_linux_brk(void)
 {
   struct proc *p=myproc();uint64 requested;
   argaddr(0,&requested);
+  if (!requested) {
+    mm_pt_lock(p->mm);
+    uint64 current = p->mm->linux_brk;
+    mm_pt_unlock(p->mm);
+    return current;
+  }
   mm_vm_lock(p->mm);mm_user_pause(p->mm);
   uint64 old=p->mm->linux_brk,result=old;
-  if(!requested || requested<p->mm->linux_brk_min || requested>=SIGTRAMP ||
+  int refresh = 0;
+  if(requested==old || requested<p->mm->linux_brk_min || requested>=SIGTRAMP ||
      requested-p->mm->linux_brk_min>LINUX_BRK_LIMIT)goto done;
+  refresh = PGROUNDUP(requested) != PGROUNDUP(old);
   if(requested>old) {
     if(!uvmalloc(p->mm->root,old,requested,PTE_W))goto done;
   } else if(requested<old) {
@@ -78,6 +86,9 @@ sys_linux_brk(void)
   if(p->mm->sz<requested)p->mm->sz=requested;
   mm_pt_unlock(p->mm);result=requested;
 done:
+  // A concurrent observer could have sampled a partial growth before an
+  // allocation failure rolled it back. Refresh even on that failure path.
+  if (refresh) mm_publish_vm(p->mm, 1);
   mm_user_resume(p->mm);mm_vm_unlock(p->mm);return result;
 }
 
@@ -228,6 +239,9 @@ enum {
   LINUX_CLOCK_REALTIME_COARSE = 5,
   LINUX_CLOCK_MONOTONIC_COARSE = 6,
   LINUX_CLOCK_BOOTTIME = 7,
+  LINUX_CLOCK_REALTIME_ALARM = 8,
+  LINUX_CLOCK_BOOTTIME_ALARM = 9,
+  LINUX_CLOCK_TAI = 11,
 };
 
 uint64
@@ -273,7 +287,8 @@ linux_thread_clock_read(int clock, struct linux_time *ts)
 static int
 linux_clock_read(int clock, struct linux_time *ts)
 {
-  if ((uint)clock > LINUX_CLOCK_BOOTTIME) return linux_thread_clock_read(clock, ts);
+  if ((uint)clock > LINUX_CLOCK_BOOTTIME_ALARM && clock != LINUX_CLOCK_TAI)
+    return linux_thread_clock_read(clock, ts);
   if (clock == LINUX_CLOCK_PROCESS_CPUTIME || clock == LINUX_CLOCK_THREAD_CPUTIME) {
     struct proc *p = myproc();
     uint64 elapsed;
@@ -288,9 +303,10 @@ linux_clock_read(int clock, struct linux_time *ts)
     uint64 hz = clock_frequency() / clock_tick_interval();
     ts->sec = elapsed / hz;
     ts->subsec = (elapsed % hz) * (1000000000UL / hz);
-  } else if (clock == LINUX_CLOCK_REALTIME || clock == LINUX_CLOCK_REALTIME_COARSE) {
+  } else if (clock == LINUX_CLOCK_REALTIME || clock == LINUX_CLOCK_REALTIME_COARSE ||
+             clock == LINUX_CLOCK_REALTIME_ALARM || clock == LINUX_CLOCK_TAI) {
     uint64 ns;
-    int error = boot_realtime_ns(&ns);
+    int error = clock == LINUX_CLOCK_TAI ? boot_tai_ns(&ns) : boot_realtime_ns(&ns);
     if (error) return error;
     ts->sec = ns / 1000000000UL;
     ts->subsec = ns % 1000000000UL;
@@ -338,7 +354,12 @@ sys_linux_clock_getres(void)
   uint64 addr;
   argint(0, &clock);
   argaddr(1, &addr);
-  if ((uint)clock > LINUX_CLOCK_BOOTTIME) {
+  if (clock == LINUX_CLOCK_TAI) {
+    uint64 now;
+    int error = boot_tai_ns(&now);
+    if (error) return error;
+  }
+  if ((uint)clock > LINUX_CLOCK_BOOTTIME_ALARM && clock != LINUX_CLOCK_TAI) {
     int error = linux_thread_clock_read(clock, 0);
     if (error) return error;
     clock = LINUX_CLOCK_THREAD_CPUTIME;
@@ -446,7 +467,13 @@ sys_linux_clock_nanosleep(void)
   // the timespec or interpreting flags.
   if (clock == LINUX_CLOCK_THREAD_CPUTIME) return -95;
   // Supported clock/flag subset: no CPU timers, alarms or time namespaces.
-  if ((clock != 0 && clock != 1) || (flags & ~1)) return -22;
+  if ((clock != LINUX_CLOCK_REALTIME && clock != LINUX_CLOCK_MONOTONIC &&
+       clock != LINUX_CLOCK_BOOTTIME && clock != LINUX_CLOCK_TAI) || (flags & ~1)) return -22;
+  if (clock == LINUX_CLOCK_TAI && !(flags & 1)) {
+    uint64 now;
+    int error = boot_tai_ns(&now);
+    if (error) return error;
+  }
   return linux_clock_sleep(clock, flags & 1, addr, rem);
 }
 
@@ -466,23 +493,53 @@ sys_linux_times(void)
   return r_time() / (clock_frequency()/100);
 }
 
+// All tasks currently share the initial UTS namespace.
+enum { UTS_NAME_SIZE = 65 };
+static struct spinlock uts_lock = {.name = "utsname"};
+static struct linux_utsname {
+  char sysname[UTS_NAME_SIZE], nodename[UTS_NAME_SIZE], release[UTS_NAME_SIZE];
+  char version[UTS_NAME_SIZE], machine[UTS_NAME_SIZE], domainname[UTS_NAME_SIZE];
+} uts = {
+  .sysname = LINUX_UTS_SYSNAME, .nodename = "xv6", .release = LINUX_UTS_RELEASE,
+  .version = LINUX_UTS_VERSION, .machine = ARCH_NAME,
+};
+
 uint64
 sys_linux_uname(void)
 {
-  struct { char name[6][65]; } u;
+  struct linux_utsname snapshot;
   uint64 addr;
-  memset(&u, 0, sizeof(u));
-  safestrcpy(u.name[0], LINUX_UTS_SYSNAME, 65);
-  safestrcpy(u.name[1], "xv6", 65);
-  safestrcpy(u.name[2], LINUX_UTS_RELEASE, 65);
-  safestrcpy(u.name[3], LINUX_UTS_VERSION, 65);
-  safestrcpy(u.name[4], ARCH_NAME, 65);
   argaddr(0, &addr);
   struct proc *p = myproc();
-  if (copyout(p->mm->root, p->mm->sz, addr, (char *)&u, sizeof(u)) < 0)
+  acquire(&uts_lock);
+  snapshot = uts;
+  release(&uts_lock);
+  if (copyout(p->mm->root, p->mm->sz, addr, (char *)&snapshot, sizeof(snapshot)) < 0)
     return -14;
   return 0;
 }
+
+static uint64
+linux_set_uts_name(char *field)
+{
+  struct proc *p = myproc();
+  if (!(p->caps.effective & LINUX_CAP_SYS_ADMIN)) return -1;
+  uint64 address;
+  int length;
+  argaddr(0, &address);
+  argint(1, &length);
+  if (length < 0 || length >= UTS_NAME_SIZE) return -22;
+  char name[UTS_NAME_SIZE] = {0};
+  if (length && copyin(p->mm->root, p->mm->sz, name, address, length) < 0)
+    return -14;
+  acquire(&uts_lock);
+  memmove(field, name, sizeof(name));
+  release(&uts_lock);
+  return 0;
+}
+
+uint64 sys_linux_sethostname(void) { return linux_set_uts_name(uts.nodename); }
+uint64 sys_linux_setdomainname(void) { return linux_set_uts_name(uts.domainname); }
 
 uint64
 sys_linux_personality(void)

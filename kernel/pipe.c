@@ -27,14 +27,19 @@ struct pipe_buffer {
   uint end[LINUX_PIPE_MAX_SIZE / PGSIZE];
 };
 
+struct pipe_waiter {
+  struct proc *proc;
+  struct pipe_waiter *next;
+};
+
 _Static_assert(sizeof(struct pipe_buffer) <= PGSIZE, "pipe page table fits one page");
 
 struct pipe {
   struct spinlock lock;
   uint nread;    // Bytes for native pipes, page slots for Linux pipes.
   uint nwrite;
-  uint readers_waiting;
-  uint writers_waiting;
+  struct pipe_waiter *readers_waiting;
+  struct pipe_waiter *writers_waiting;
   uint64 read_events, write_events;
   int readopen;  // read fd is still open
   int writeopen; // write fd is still open
@@ -49,7 +54,7 @@ struct pipe {
   struct pipe *fifo_next;
   uint64 fifo_key;
   uint64 readers_opened, writers_opened;
-  uint open_waiters;
+  struct pipe_waiter *open_waiters;
   char data[PIPESIZE];
 };
 
@@ -169,10 +174,10 @@ pipe_buffer_alloc(uint capacity)
 }
 
 static void
-pipe_wake(uint waiters, void *channel)
+pipe_wake(struct pipe_waiter *waiters, void *channel)
 {
-  if (waiters)
-    wakeup(channel);
+  for (struct pipe_waiter *w = waiters; w; w = w->next)
+    proc_wake_on(w->proc, channel);
 }
 
 int
@@ -327,19 +332,21 @@ pipe_set_capacity(struct pipe *pi, uint requested)
   return result;
 }
 
-// The pipe lock covers registration as well as readiness. A waiter is
-// counted before releasing it, even if woken before actually sleeping.
+// The pipe lock protects the stack entry until the waiter unlinks it.
 static int
-pipe_wait(struct pipe *pi, uint *waiters, void *channel)
+pipe_wait(struct pipe *pi, struct pipe_waiter **waiters, void *channel)
 {
   int rc = sleep_prepare_interruptible(channel);
   if (rc < 0)
     return rc;
-  (*waiters)++;
+  struct pipe_waiter waiter = { .proc = myproc(), .next = *waiters };
+  *waiters = &waiter;
   release(&pi->lock);
   sleep();
   acquire(&pi->lock);
-  (*waiters)--;
+  struct pipe_waiter **link = waiters;
+  while (*link != &waiter) link = &(*link)->next;
+  *link = waiter.next;
   return 0;
 }
 

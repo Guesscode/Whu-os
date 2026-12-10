@@ -16,7 +16,7 @@ import submission
 import libcbench_validate as bench
 import iozone_validate as iozone
 import lmbench_validate as lmbench
-from ltp_runtest import GROUP_BUDGET
+from ltp_runtest import GROUP_BUDGET, batches, expected_tags
 
 spec = importlib.util.spec_from_file_location('libctest_fixtures', ROOT / 'scripts' / 'test-libctest.py')
 fixtures = importlib.util.module_from_spec(spec)
@@ -305,6 +305,40 @@ class ExtraSubmission(unittest.TestCase):
                 parsed, retained, _ = submission.parse_ltp_body(changed, 'musl', tags)
                 self.assertEqual(parsed['status'], 'incomplete')
                 self.assertIn(b'RUN LTP CASE times03\n', retained)
+
+    def test_ltp_followup_preserves_original_order_and_budget(self):
+        manifest = dict(selected=[], submission_extra=[], submission_syscalls=['clock01', 'write01'],
+                        submission_followup=['read01', 'accept01'])
+        listing = 'accept01 accept01\nclock01 clock01\nread01 read01\nwrite01 write01\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'ltp.json'
+            path.write_text(json.dumps(manifest))
+            self.assertEqual(expected_tags(listing, path), ['clock01', 'write01', 'accept01', 'read01'])
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            batches(dict(manifest, submission_followup=['clock01']))
+        with self.assertRaisesRegex(ValueError, 'budget'):
+            batches(dict(manifest, submission_syscalls=[f'case{i}' for i in range(850)]))
+        with self.assertRaisesRegex(ValueError, 'budget'):
+            batches(dict(manifest, submission_followup=[f'case{i}' for i in range(850)]))
+
+    def test_ltp_followup_checks_the_declared_runtest_file(self):
+        manifest = dict(selected=[], submission_extra=[], submission_syscalls=['read01'],
+                        submission_followup=['write01'], submission_runtests={'net.ipv6_lib': ['in6_01']})
+        listings = {'syscalls': 'in6_01 other\nwrite01 write01\nread01 read01\n',
+                    'net.ipv6_lib': 'in6_01 in6_01\n'}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'ltp.json'
+            path.write_text(json.dumps(manifest))
+            self.assertEqual(expected_tags(listings, path), ['read01', 'write01', 'in6_01'])
+            for source in ('', 'in6_01 other', listings['net.ipv6_lib'] * 2):
+                with self.subTest(source=source), self.assertRaises(ValueError):
+                    expected_tags(dict(listings, **{'net.ipv6_lib': source}), path)
+            with self.assertRaisesRegex(ValueError, 'missing'):
+                expected_tags(listings['syscalls'], path)
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            batches(dict(manifest, submission_runtests={'other': ['read01']}))
+        with self.assertRaisesRegex(ValueError, 'source'):
+            batches(dict(manifest, submission_runtests={'../elsewhere': ['in6_01']}))
 
     def test_ltp_selection_matches_kernel_and_launcher(self):
         fields = b'cases=1 selection=' + b'a' * 64

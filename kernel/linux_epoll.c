@@ -71,7 +71,7 @@ can_watch(const struct file *target)
   return target->type == FD_PIPE || target->type == FD_SOCKET ||
          target->type == FD_TIMERFD || target->type == FD_EVENTFD ||
          target->type == FD_PIDFD || target->type == FD_EPOLL ||
-         target->type == FD_INOTIFY;
+         target->type == FD_INOTIFY || target->type == FD_SIGNALFD || target->type == FD_PERF;
 }
 
 static uint
@@ -383,6 +383,7 @@ wait_for_events(int precise)
   if (bytes > EP_WATCH_LIMIT * sizeof(struct epoll_event))
     bytes = EP_WATCH_LIMIT * sizeof(struct epoll_event);
   for (;;) {
+    struct poll_generation before = linux_poll_sample(p);
     linux_mmap_prepare_user(p, addr, bytes, 2);
     result = deliver_events(p, file->epoll, addr, maxevents);
     if (result) break;
@@ -390,16 +391,8 @@ wait_for_events(int precise)
     if (saved->timed && now >= end) break;
     result = linux_signal_wait_interrupt(p);
     if (result) break;
-    if (saved->timed && end - now < clock_tick_interval()) {
-      result = boot_clock_sleep_until(end);
-      if (result) break;
-      continue;
-    }
-    acquire(&tickslock);
-    result = sleep_prepare_interruptible(&ticks);
-    release(&tickslock);
+    result = linux_poll_wait(p, before, end);
     if (result) break;
-    sleep();
   }
 out:
   if (file) fileclose(file);

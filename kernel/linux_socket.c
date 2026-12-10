@@ -24,6 +24,9 @@ enum {
   SOCK_NONBLOCK = 0x800, SOCK_CLOEXEC = 0x80000,
   MSG_PEEK = 2, MSG_TRUNC = 0x20, MSG_DONTWAIT = 0x40,
   MSG_WAITALL = 0x100, MSG_NOSIGNAL = 0x4000,
+  MSG_OOB = 1, MSG_ERRQUEUE = 0x2000,
+  MSG_WAITFORONE = 0x10000, MSG_CMSG_CLOEXEC = 0x40000000,
+  SOCKET_BATCH_EXPIRED = -62,
   SOL_SOCKET = 1, SO_REUSEADDR = 2, SO_TYPE = 3, SO_ERROR = 4,
   SO_SNDBUF = 7, SO_RCVBUF = 8, SO_OOBINLINE = 10,
   TCP_NODELAY = 1, TCP_MAXSEG = 2, TCP_INFO = 11, TCP_CONGESTION = 13,
@@ -182,6 +185,55 @@ linux_socket_init(void)
 {
   initlock(&loopback.lock, "IPv4 loopback");
   loopback.next_port = EPHEMERAL_FIRST;
+}
+
+// IPv4 packets are routed only to the always-present loopback interface.
+enum {
+  LOOPBACK_INDEX = 1, IF_NAME_SIZE = 16,
+  SIOCGIFNAME = 0x8910, SIOCGIFCONF = 0x8912, SIOCGIFFLAGS = 0x8913,
+  SIOCGIFADDR = 0x8915, SIOCGIFNETMASK = 0x891b, SIOCGIFINDEX = 0x8933,
+};
+struct interface_request {
+  char name[IF_NAME_SIZE];
+  union { int index; short flags; struct sockaddr_in address; char storage[24]; } value;
+};
+struct interface_list { int bytes, pad; uint64 buffer; };
+_Static_assert(sizeof(struct interface_request) == 40 && sizeof(struct interface_list) == 16,
+               "Linux LP64 ifreq and ifconf");
+
+int
+linux_socket_ioctl(uint request, uint64 address)
+{
+  struct proc *p = myproc();
+  struct interface_request row = {.name = "lo"};
+  struct sockaddr_in loop = {.family = AF_INET, .ip = {127, 0, 0, 1}};
+  if (request == SIOCGIFCONF) {
+    struct interface_list list;
+    if (copyin(p->mm->root, p->mm->sz, (char *)&list, address, sizeof(list)) < 0) return -14;
+    int bytes = sizeof(row);
+    if (list.buffer) {
+      if (list.bytes < bytes) bytes = 0;
+      row.value.address = loop;
+      if (bytes && copyout(p->mm->root, p->mm->sz, list.buffer, (char *)&row, bytes) < 0) return -14;
+    }
+    return copyout(p->mm->root, p->mm->sz, address, (char *)&bytes, sizeof(bytes)) < 0 ? -14 : 0;
+  }
+  if (request != SIOCGIFNAME && request != SIOCGIFINDEX && request != SIOCGIFFLAGS &&
+      request != SIOCGIFADDR && request != SIOCGIFNETMASK) return -25;
+  if (copyin(p->mm->root, p->mm->sz, (char *)&row, address, sizeof(row)) < 0) return -14;
+  if (request == SIOCGIFNAME) {
+    if (row.value.index != LOOPBACK_INDEX) return -19;
+    safestrcpy(row.name, "lo", sizeof(row.name));
+  } else {
+    if (strncmp(row.name, "lo", IF_NAME_SIZE)) return -19;
+    switch (request) {
+    case SIOCGIFINDEX: row.value.index = LOOPBACK_INDEX; break;
+    case SIOCGIFFLAGS: row.value.flags = 0x1 | 0x8 | 0x40; break; // UP, LOOPBACK, RUNNING
+    case SIOCGIFADDR: row.value.address = loop; break;
+    case SIOCGIFNETMASK: row.value.address = (struct sockaddr_in){.family = AF_INET, .ip = {255}}; break;
+    }
+  }
+  return copyout(p->mm->root, p->mm->sz, address, (char *)&row, sizeof(row)) < 0 ? -14 : 0;
 }
 
 static int
@@ -754,9 +806,20 @@ sys_linux_bind(void)
   return result;
 }
 
-// Preserve an SO_*TIMEO deadline across the kernel's internal exec checkpoint.
+static uint64
+socket_deadline(uint64 now, uint64 seconds, uint64 nanoseconds)
+{
+  uint64 hz = clock_frequency();
+  if (seconds > (~0UL - now) / hz) return ~0UL;
+  uint64 whole = now + seconds * hz;
+  uint64 fraction = clock_ns_to_ticks(nanoseconds);
+  return fraction > ~0UL - whole ? ~0UL : whole + fraction;
+}
+
+// Preserve an SO_*TIMEO deadline across the kernel's exec checkpoint.
 static int
-socket_wait(struct linux_socket *channel, int nonblock, struct socket_time time)
+socket_wait(struct linux_socket *channel, int nonblock, struct socket_time time,
+             uint64 batch_end)
 {
   if (nonblock) return -11;
   struct proc *p = myproc();
@@ -765,40 +828,39 @@ socket_wait(struct linux_socket *channel, int nonblock, struct socket_time time)
     saved->active = 1;
     saved->timed = time.seconds || time.micros;
     saved->nr = p->trapframe->a7;
-    saved->start = r_time();
+    saved->start = saved->timed ? r_time() : 0;
     saved->sec = time.seconds;
     saved->nsec = time.micros * 1000;
   }
   if (saved->nr != p->trapframe->a7) panic("socket restart owner");
-  struct socket_sleeper waiter = {.proc = p, .channel = channel};
+
+  uint64 deadline = batch_end;
+  int expired = SOCKET_BATCH_EXPIRED;
   if (saved->timed) {
-    uint64 ticks_elapsed = r_time() - saved->start;
-    uint64 hz = clock_frequency();
-    uint64 sec = ticks_elapsed / hz;
-    if (sec > (uint64)saved->sec ||
-        (sec == (uint64)saved->sec &&
-         clock_ticks_to_ns(ticks_elapsed % hz) >= (uint64)saved->nsec)) return -11;
-    // Recheck timeout and socket readiness each tick.
-    acquire(&tickslock);
-    int error = sleep_prepare_interruptible(&ticks);
-    release(&tickslock);
-    if (error) return error;
-  } else {
-    int error = sleep_prepare_interruptible(channel);
-    if (error) return error == -4 ? -LINUX_ERESTARTSYS : error;
-    waiter.next = loopback.sleepers;
-    loopback.sleepers = &waiter;
+    uint64 option_end = socket_deadline(saved->start, saved->sec, saved->nsec);
+    if (!deadline || option_end < deadline) {
+      deadline = option_end;
+      expired = -11;
+    }
   }
+  struct clock_waiter clock;
+  int error = deadline ? boot_clock_wait_prepare(&clock, deadline, channel) :
+                         sleep_prepare_interruptible(channel);
+  if (error > 0) return expired;
+  if (error < 0) return error == -4 && !deadline ? -LINUX_ERESTARTSYS : error;
+  struct socket_sleeper waiter = {.proc = p, .channel = channel, .next = loopback.sleepers};
+  loopback.sleepers = &waiter;
   release(&loopback.lock);
+  if (deadline) boot_clock_rearm();
   sleep();
+  if (deadline) boot_clock_wait_cancel(&clock);
   acquire(&loopback.lock);
-  if (!saved->timed) {
-    // A connect waiter can outlive its listener. The registration owns no
-    // endpoint reference and removal touches only the private wait list.
-    struct socket_sleeper **link = &loopback.sleepers;
-    while (*link != &waiter) link = &(*link)->next;
-    *link = waiter.next;
-  }
+
+  // The registration owns no endpoint reference. Its channel is only
+  // compared as an address, so listener teardown can finish before we do.
+  struct socket_sleeper **link = &loopback.sleepers;
+  while (*link != &waiter) link = &(*link)->next;
+  *link = waiter.next;
   return 0;
 }
 
@@ -910,7 +972,7 @@ connect_stream(struct linux_socket *s, struct inet_address remote, int nonblock)
       listener->connect_tail = s;
       return -115;
     }
-    int error = socket_wait(listener, 0, s->send_time);
+    int error = socket_wait(listener, 0, s->send_time, 0);
     if (error) return error;
   }
 }
@@ -939,7 +1001,7 @@ connect_unix_stream(struct linux_socket *s, const struct file *pin, int nonblock
     if (!listener || !listener->listening) return -111;
     if (listener->pending_count < listener->backlog)
       return establish_stream(s, listener, (struct inet_address){0}, &connector);
-    int error = socket_wait(listener, nonblock, s->send_time);
+    int error = socket_wait(listener, nonblock, s->send_time, 0);
     if (error) return error;
   }
 }
@@ -1047,7 +1109,7 @@ accept_socket(int flags)
   acquire(&loopback.lock);
   result = !s->listening ? -22 : 0;
   while (!result && !s->pending_head)
-    result = socket_wait(s, nonblock, s->receive_time);
+    result = socket_wait(s, nonblock, s->receive_time, 0);
   if (!result) {
     struct linux_socket *peer = s->pending_head;
     result = s->domain == AF_UNIX ? write_unix_address(address, length, &peer->unix_remote) :
@@ -1103,6 +1165,8 @@ struct socket_iov {
   int count, next, same_only;
   uint64 used;
   int kernel_source;
+  uint *message_flags;
+  uint64 batch_end;
 };
 
 static int
@@ -1259,7 +1323,7 @@ send_unix_datagram(struct linux_socket *s, struct socket_iov *iov, uint len, int
     }
     if (dest->read_closed) return -32;
     if (unix_datagram_room(s, dest, len)) break;
-    int error = socket_wait(s, nonblock, s->send_time);
+    int error = socket_wait(s, nonblock, s->send_time, 0);
     if (error) return error;
   }
   struct udp_packet *packet;
@@ -1332,7 +1396,7 @@ receive_datagram(struct linux_socket *s, struct socket_iov *iov, uint len,
       return -error;
     }
     if (s->read_closed) return s->domain == AF_UNIX && nonblock ? -11 : 0;
-    int error = socket_wait(s, nonblock, s->receive_time);
+    int error = socket_wait(s, nonblock, s->receive_time, iov->batch_end);
     if (error) return error;
   }
   struct udp_packet *packet = s->head;
@@ -1366,6 +1430,7 @@ receive_datagram(struct linux_socket *s, struct socket_iov *iov, uint len,
   error = !address ? 0 : s->domain == AF_UNIX ?
     copy_socket_value(address, length, 0, 0, 1) : write_address(address, length, packet->from);
   if (error) return error;
+  if (iov->message_flags && n < packet->len) *iov->message_flags |= MSG_TRUNC;
   long result = flags & MSG_TRUNC ? packet->len : n;
   if (!(flags & MSG_PEEK)) {
     s->head = packet->next;
@@ -1429,7 +1494,7 @@ send_stream(struct linux_socket *s, struct socket_iov *iov, uint len, int nonblo
     uint window = stream_window(s);
     if (peer->stream_count >= window) {
       if (nonblock && done) break;
-      int error = socket_wait(s, nonblock, s->send_time);
+      int error = socket_wait(s, nonblock, s->send_time, 0);
       if (error) return done ? (long)done : error;
       continue;
     }
@@ -1469,7 +1534,7 @@ receive_stream(struct linux_socket *s, struct socket_iov *iov, uint len,
         return -error;
       }
       if (s->read_closed || !s->peer || s->peer->write_closed) break;
-      int error = socket_wait(s, nonblock, s->receive_time);
+      int error = socket_wait(s, nonblock, s->receive_time, iov->batch_end);
       if (error) return done ? (long)done : error;
       continue;
     }
@@ -1517,7 +1582,7 @@ socket_io(struct file *file, struct socket_iov *iov, uint len, int writing,
     goto out;
   }
   while (s->connecting_to) {
-    result = socket_wait(s, nonblock, writing ? s->send_time : s->receive_time);
+    result = socket_wait(s, nonblock, writing ? s->send_time : s->receive_time, iov->batch_end);
     if (result) goto out;
   }
   if (s->type == SOCK_STREAM && !s->connected && s->error) {
@@ -1606,6 +1671,213 @@ sys_linux_recvfrom(void)
   fileclose(file);
   return n;
 }
+
+// Native 64-bit Linux wire layout on both contest architectures.
+struct linux_msghdr {
+  uint64 name;
+  int name_length;
+  uint name_pad;
+  uint64 iov, iov_count, control, control_length;
+  uint flags, end_pad;
+};
+
+struct linux_mmsghdr {
+  struct linux_msghdr message;
+  uint length, pad;
+};
+
+_Static_assert(sizeof(struct linux_msghdr) == 56 &&
+               __builtin_offsetof(struct linux_msghdr, iov) == 16 &&
+               __builtin_offsetof(struct linux_msghdr, flags) == 48 &&
+               sizeof(struct linux_mmsghdr) == 64, "Linux socket message ABI");
+
+static int
+socket_message_vectors(struct proc *p, struct file_iovec **pages,
+                        struct file_iovec *small, uint64 base, uint count,
+                        int writing, uint *total)
+{
+  unsigned at = 0;
+  uint64 sum = 0;
+  if (base > ~0UL - (uint64)count * sizeof(*small)) return -14;
+  while (at < count) {
+    uint amount = count - at;
+    if (amount > FILE_IOV_PER_PAGE) amount = FILE_IOV_PER_PAGE;
+    struct file_iovec *page = count <= 8 ? small : kalloc();
+    if (!page) return -12;
+    pages[at / FILE_IOV_PER_PAGE] = page;
+    if (copyin(p->mm->root, p->mm->sz, (char *)page, base + at * sizeof(*page),
+               amount * sizeof(*page)) < 0)
+      return -14;
+    for (uint j = 0; j < amount; j++) {
+      if (page[j].len > 0x7fffffffffffffffUL - sum) return -22;
+      sum += page[j].len;
+    }
+    at += amount;
+  }
+  if (sum > 0x7ffff000UL) sum = 0x7ffff000UL;
+  *total = sum;
+  for (uint i = 0; i < count && sum; i++) {
+    struct file_iovec *vec = file_iov_at(pages, i);
+    uint64 chunk = vec->len < sum ? vec->len : sum;
+    linux_mmap_prepare_user(p, vec->base, chunk, writing ? 1 : 2);
+    sum -= chunk;
+  }
+  return 0;
+}
+
+static long
+socket_message(struct file *file, uint64 address, int flags, int writing,
+                uint64 batch_end, int *short_stream)
+{
+  struct proc *p = myproc();
+  struct linux_msghdr header;
+  if (address > ~0UL - sizeof(header) ||
+      copyin(p->mm->root, p->mm->sz, (char *)&header, address, sizeof(header)) < 0)
+    return -14;
+  if (header.iov_count > FILE_IOV_MAX) return -90;
+  if (header.name && header.name_length < 0) return -22;
+  if (writing && header.control_length) return -95;
+
+  uint supported = writing ? MSG_DONTWAIT | MSG_NOSIGNAL :
+    MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT | MSG_WAITALL | MSG_CMSG_CLOEXEC;
+  if (!writing && file->socket->domain == AF_INET) {
+    supported |= MSG_ERRQUEUE;
+    if (file->socket->type == SOCK_STREAM) supported |= MSG_OOB;
+  }
+  if ((uint)flags & ~supported) return -95;
+
+  struct inet_address remote, *dest = 0;
+  if (writing && header.name && file->socket->type == SOCK_DGRAM) {
+    if (file->socket->domain == AF_UNIX) return -95;
+    int family;
+    int rc = read_address(header.name, header.name_length, &remote, &family);
+    if (rc) return rc;
+    if (family != AF_INET) return -97;
+    dest = &remote;
+  }
+
+  struct file_iovec small[8], *pages[FILE_IOV_MAX / FILE_IOV_PER_PAGE] = {0};
+  uint message_flags = flags & MSG_CMSG_CLOEXEC;
+  uint total = 0;
+  long result = socket_message_vectors(p, pages, small, header.iov, header.iov_count,
+                                       writing, &total);
+  // Extended IP errors are disabled on these endpoints. Reading that queue
+  // must not consume ordinary data or the synchronous SO_ERROR value.
+  if (!result && !writing && (flags & MSG_ERRQUEUE)) result = -11;
+  // No supported send operation enqueues an out-of-band TCP byte.
+  if (!result && !writing && (flags & MSG_OOB)) result = -22;
+  if (!result) {
+    struct socket_iov vectors = {.pages = pages, .count = header.iov_count,
+                                 .message_flags = writing ? 0 : &message_flags,
+                                 .batch_end = batch_end};
+    uint64 source = !writing && file->socket->type == SOCK_DGRAM ? header.name : 0;
+    uint64 name_length = address + __builtin_offsetof(struct linux_msghdr, name_length);
+    result = socket_io(file, &vectors, total, writing, flags, dest, source, name_length);
+    if (result >= 0 && !writing) {
+      int zero = 0;
+      uint64 control_length = 0;
+      if ((!source && copyout(p->mm->root, p->mm->sz, name_length,
+                               (char *)&zero, sizeof(zero)) < 0) ||
+          copyout(p->mm->root, p->mm->sz, address + __builtin_offsetof(struct linux_msghdr, control_length),
+                  (char *)&control_length, sizeof(control_length)) < 0 ||
+          copyout(p->mm->root, p->mm->sz, address + __builtin_offsetof(struct linux_msghdr, flags),
+                  (char *)&message_flags, sizeof(message_flags)) < 0)
+        result = -14;
+    }
+    if (short_stream)
+      *short_stream = result >= 0 && (uint64)result < total && file->socket->type == SOCK_STREAM;
+  }
+  for (uint i = 0; i < NELEM(pages) && pages[i]; i++)
+    if (pages[i] != small) kfree(pages[i]);
+  return result;
+}
+
+static uint64
+sys_linux_single_message(int writing)
+{
+  int fd, flags, error;
+  uint64 address;
+  argint(0, &fd);
+  argaddr(1, &address);
+  argint(2, &flags);
+  struct file *file = get_socket(fd, &error);
+  if (!file) return error;
+  long result = socket_message(file, address, flags, writing, 0, 0);
+  fileclose(file);
+  return result;
+}
+
+uint64 sys_linux_sendmsg(void) { return sys_linux_single_message(1); }
+uint64 sys_linux_recvmsg(void) { return sys_linux_single_message(0); }
+
+struct linux_socket_timespec {
+  long seconds, nanoseconds;
+};
+
+static uint64
+sys_linux_message_batch(int writing)
+{
+  int fd, length, flags, error;
+  uint64 address, timeout = 0;
+  argint(0, &fd);
+  argaddr(1, &address);
+  argint(2, &length);
+  argint(3, &flags);
+  if (!writing) argaddr(4, &timeout);
+  int wait_for_one = !writing && (flags & MSG_WAITFORONE);
+  if (wait_for_one) flags &= ~MSG_WAITFORONE;
+
+  struct proc *p = myproc();
+  struct linux_socket_timespec requested;
+  uint64 deadline = 0;
+  if (timeout) {
+    if (timeout > ~0UL - sizeof(requested) ||
+        copyin(p->mm->root, p->mm->sz, (char *)&requested, timeout, sizeof(requested)) < 0)
+      return -14;
+    if (requested.seconds < 0 || requested.nanoseconds < 0 || requested.nanoseconds >= 1000000000L)
+      return -22;
+    struct linux_wait_restart *saved = &p->wait_restart;
+    deadline = saved->active ? saved->wanted :
+      socket_deadline(r_time(), requested.seconds, requested.nanoseconds);
+    saved->wanted = deadline;
+  }
+
+  struct file *file = get_socket(fd, &error);
+  if (!file) return error;
+  uint count = (uint)length < FILE_IOV_MAX ? (uint)length : FILE_IOV_MAX;
+  uint completed = 0;
+  long result = 0;
+  while (completed < count) {
+    if (address > ~0UL - sizeof(struct linux_mmsghdr)) { result = -14; break; }
+    int short_stream = 0;
+    result = socket_message(file, address, flags, writing, deadline,
+                            writing ? &short_stream : 0);
+    if (result < 0) break;
+    uint transferred = result;
+    uint64 output = address + __builtin_offsetof(struct linux_mmsghdr, length);
+    if (copyout(p->mm->root, p->mm->sz, output, (char *)&transferred,
+                sizeof(transferred)) < 0) { result = -14; break; }
+    completed++;
+    if (short_stream || (deadline && r_time() >= deadline)) break;
+    if (wait_for_one) flags |= MSG_DONTWAIT;
+    p->wait_restart.active = 0;  // Rebase a per-message SO_*TIMEO.
+    address += sizeof(struct linux_mmsghdr);
+  }
+  fileclose(file);
+  if (timeout && (completed || result == SOCKET_BATCH_EXPIRED)) {
+    uint64 now = r_time();
+    uint64 remaining = deadline > now ? deadline - now : 0;
+    uint64 hz = clock_frequency();
+    struct linux_socket_timespec left = {remaining / hz, clock_ticks_to_ns(remaining % hz)};
+    if (copyout(p->mm->root, p->mm->sz, timeout, (char *)&left, sizeof(left)) < 0)
+      return -14;
+  }
+  if (completed) return completed;
+  return result == SOCKET_BATCH_EXPIRED ? 0 : result;
+}
+
+uint64 sys_linux_sendmmsg(void) { return sys_linux_message_batch(1); }
+uint64 sys_linux_recvmmsg(void) { return sys_linux_message_batch(0); }
 
 static struct socket_time *
 socket_timeout(struct linux_socket *s, int option)

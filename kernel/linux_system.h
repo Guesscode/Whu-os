@@ -54,6 +54,7 @@ int linux_proc_is_dir(int kind);
 int linux_proc_writable(int kind);
 int linux_proc_exe_get(int, struct file**);
 int linux_proc_exe_copy(struct file*, int);
+int linux_proc_file_readlink(struct file*, char*, uint);
 int linux_proc_readlink(int, int, char*, uint);
 int linux_proc_open(struct file*, int, int);
 void linux_proc_close(struct file*);

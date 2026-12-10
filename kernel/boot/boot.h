@@ -82,6 +82,7 @@ uint64 clock_ns_to_ticks(uint64);
 uint64 clock_tick_interval(void);
 void boot_realtime_init(void);
 int boot_realtime_ns(uint64 *);
+int boot_tai_ns(uint64 *);
 void boot_clock_init(void);
 void boot_clock_rearm(void);
 int boot_clock_sleep_until(uint64 deadline);

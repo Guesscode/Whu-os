@@ -9,6 +9,7 @@
 #include "linux_eventfd.h"
 #include "linux_inotify.h"
 #include "syscall.h"
+#include "linux_perf.h"
 #include "defs.h"
 #include "futex.h"
 #include "linux_socket.h"
@@ -133,6 +134,9 @@ extern uint64 sys_linux_flock(void);
 extern uint64 sys_linux_pipe2(void);
 extern uint64 sys_linux_openat(void);
 extern uint64 sys_linux_openat2(void);
+extern uint64 sys_linux_open_tree(void);
+extern uint64 sys_linux_fsconfig(void);
+extern uint64 sys_linux_fspick(void);
 extern uint64 sys_linux_chdir(void);
 extern uint64 sys_linux_fchdir(void);
 extern uint64 sys_linux_getcwd(void);
@@ -183,6 +187,8 @@ extern uint64 sys_linux_sched_get_priority_max(void);
 extern uint64 sys_linux_sched_get_priority_min(void);
 extern uint64 sys_linux_sched_rr_get_interval(void);
 extern uint64 sys_linux_uname(void);
+extern uint64 sys_linux_sethostname(void);
+extern uint64 sys_linux_setdomainname(void);
 extern uint64 sys_linux_personality(void);
 extern uint64 sys_linux_mmap(void);
 extern uint64 sys_linux_munmap(void);
@@ -325,6 +331,10 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_getpeername] = sys_linux_getpeername,
   [LINUX_SYS_sendto] = sys_linux_sendto,
   [LINUX_SYS_recvfrom] = sys_linux_recvfrom,
+  [LINUX_SYS_sendmsg] = sys_linux_sendmsg,
+  [LINUX_SYS_recvmsg] = sys_linux_recvmsg,
+  [LINUX_SYS_recvmmsg] = sys_linux_recvmmsg,
+  [LINUX_SYS_sendmmsg] = sys_linux_sendmmsg,
   [LINUX_SYS_setsockopt] = sys_linux_setsockopt,
   [LINUX_SYS_getsockopt] = sys_linux_getsockopt,
   [LINUX_SYS_shutdown] = sys_linux_shutdown,
@@ -386,6 +396,9 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_fchdir] = sys_linux_fchdir,
   [LINUX_SYS_openat] = sys_linux_openat,
   [LINUX_SYS_openat2] = sys_linux_openat2,
+  [LINUX_SYS_open_tree] = sys_linux_open_tree,
+  [LINUX_SYS_fsconfig] = sys_linux_fsconfig,
+  [LINUX_SYS_fspick] = sys_linux_fspick,
   [LINUX_SYS_close] = sys_linux_close,
   [LINUX_SYS_close_range] = sys_linux_close_range,
   [LINUX_SYS_pipe2] = sys_linux_pipe2,
@@ -396,6 +409,8 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_ppoll] = sys_linux_ppoll,
   [LINUX_SYS_epoll_create1] = sys_linux_epoll_create1,
   [LINUX_SYS_eventfd2] = sys_linux_eventfd2,
+  [LINUX_SYS_perf_event_open] = sys_linux_perf_event_open,
+  [LINUX_SYS_signalfd4] = sys_linux_signalfd4,
   [LINUX_SYS_inotify_init1] = sys_linux_inotify_init1,
   [LINUX_SYS_inotify_add_watch] = sys_linux_inotify_add_watch,
   [LINUX_SYS_inotify_rm_watch] = sys_linux_inotify_rm_watch,
@@ -463,6 +478,8 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_times] = sys_linux_times,
   [LINUX_SYS_getrusage] = sys_linux_getrusage,
   [LINUX_SYS_uname] = sys_linux_uname,
+  [LINUX_SYS_sethostname] = sys_linux_sethostname,
+  [LINUX_SYS_setdomainname] = sys_linux_setdomainname,
   [LINUX_SYS_personality] = sys_linux_personality,
   [LINUX_SYS_getuid] = sys_linux_getuid,
   [LINUX_SYS_pread64] = sys_linux_pread64,
@@ -562,8 +579,7 @@ syscall(void)
 #endif
       p->trapframe->a0 = -38; // Linux ENOSYS
     }
-    if (num == LINUX_SYS_brk || num == LINUX_SYS_mmap || num == LINUX_SYS_munmap ||
-        num == LINUX_SYS_mprotect || num == LINUX_SYS_execve || num == LINUX_SYS_execveat ||
+    if (num == LINUX_SYS_execve || num == LINUX_SYS_execveat ||
         num == LINUX_SYS_shmat || num == LINUX_SYS_shmdt) proc_publish_vm(p);
     return;
   }

@@ -814,32 +814,52 @@ namecmp(const char *s, const char *t)
   return strncmp(s, t, DIRSIZ);
 }
 
-// Look for a directory entry in a directory.
-// If found, set *poff to byte offset of entry.
+_Static_assert(BSIZE % sizeof(struct dirent) == 0, "whole directory entries per block");
+
+// Caller holds the directory inode lock. Directories cannot be mmap'ed, so
+// their current entries live in the same disk buffers that writei updates.
+static uint
+dirscan(struct inode *dp, const char *name, uint *found, uint *vacant)
+{
+  if (dp->type != T_DIR || dp->size % sizeof(struct dirent))
+    panic("dirscan invalid directory");
+  if (vacant)
+    *vacant = dp->size;
+
+  for (uint base = 0; base < dp->size; base += BSIZE) {
+    uint block = bmap_existing(dp, base / BSIZE);
+    if (!block) {
+      if (vacant && *vacant == dp->size)
+        *vacant = base;
+      continue;
+    }
+
+    struct buf *bp = bread(dp->dev, block);
+    uint used = min(BSIZE, dp->size - base);
+    for (uint pos = 0; pos < used; pos += sizeof(struct dirent)) {
+      const struct dirent *entry = (const struct dirent *)(bp->data + pos);
+      if (!entry->inum) {
+        if (vacant && *vacant == dp->size)
+          *vacant = base + pos;
+      } else if (!namecmp(name, entry->name)) {
+        uint inum = entry->inum;
+        if (found)
+          *found = base + pos;
+        brelse(bp);
+        return inum;
+      }
+    }
+    brelse(bp);
+  }
+  return 0;
+}
+
+// Look for a directory entry and optionally return its byte offset.
 struct inode *
 dirlookup(struct inode *dp, char *name, uint *poff)
 {
-  uint off, inum;
-  struct dirent de;
-
-  if (dp->type != T_DIR)
-    panic("dirlookup not DIR");
-
-  for (off = 0; off < dp->size; off += sizeof(de)) {
-    if (readi(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
-      panic("dirlookup read");
-    if (de.inum == 0)
-      continue;
-    if (namecmp(name, de.name) == 0) {
-      // entry matches path element
-      if (poff)
-        *poff = off;
-      inum = de.inum;
-      return iget(dp->dev, inum);
-    }
-  }
-
-  return 0;
+  uint inum = dirscan(dp, name, poff, 0);
+  return inum ? iget(dp->dev, inum) : 0;
 }
 
 // Write a new directory entry (name, inum) into the directory dp.
@@ -847,23 +867,11 @@ dirlookup(struct inode *dp, char *name, uint *poff)
 int
 dirlink(struct inode *dp, char *name, uint inum)
 {
-  int off;
+  uint off;
   struct dirent de;
-  struct inode *ip;
 
-  // Check that name is not present.
-  if ((ip = dirlookup(dp, name, 0)) != 0) {
-    iput(ip);
+  if (dirscan(dp, name, 0, &off))
     return -1;
-  }
-
-  // Look for an empty dirent.
-  for (off = 0; off < dp->size; off += sizeof(de)) {
-    if (readi(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
-      panic("dirlink read");
-    if (de.inum == 0)
-      break;
-  }
 
   strncpy(de.name, name, DIRSIZ);
   de.inum = inum;

@@ -9,6 +9,8 @@
 #include "proc.h"
 #include "defs.h"
 #include "linux_signal.h"
+#include "linux_poll.h"
+#include "fcntl.h"
 #include "linux_itimer.h"
 #include "linux_posix_timer.h"
 #include "syscall.h"
@@ -475,6 +477,7 @@ linux_signal_exec(struct proc *p, int new_linux_abi, struct linux_sighand *prepa
 static void
 wake_signal_locked(struct proc *p)
 {
+  __atomic_add_fetch(&p->group->signal_generation, 1, __ATOMIC_RELEASE);
   p->chan = 0;
   if (p->state == SLEEPING)
     proc_make_runnable_locked(p);
@@ -924,6 +927,167 @@ save_info(struct signal_info *info, int sig, struct linux_signal_info *pending)
   }
 }
 
+// claim_pending_locked selects one signal while preserving group timer rearming.
+static int
+dequeue_wanted_locked(struct proc *p, uint64 wanted, int *rearm,
+                      struct linux_signal_info *info)
+{
+  uint64 ready = claim_pending_locked(p, wanted, rearm, 0);
+  if (!ready) return 0;
+  for (int sig = 1; sig <= LINUX_NSIG; sig++) {
+    if (ready & SIGNAL_BIT(sig)) {
+      *info = take_signal(&p->signals.pending, p->signals.info, &p->signals.rt_pending, sig);
+      return sig;
+    }
+  }
+  return 0;
+}
+
+uint64
+sys_linux_signalfd4(void)
+{
+  int fd, flags;
+  uint64 address, size, mask;
+  struct proc *p = myproc();
+  argint(0, &fd);
+  argaddr(1, &address);
+  argaddr(2, &size);
+  argint(3, &flags);
+  if (size != sizeof(mask)) return -22;
+  if (read_user(p, &mask, address, sizeof(mask)) < 0) return -14;
+  if (flags & ~(LINUX_O_NONBLOCK | LINUX_O_CLOEXEC)) return -22;
+  mask = clean_mask(mask);
+
+  if (fd != -1) {
+    struct file *f = proc_fdget_any(p, fd);
+    if (!f) return -9;
+    if (f->type != FD_SIGNALFD) { fileclose(f); return -22; }
+    __atomic_store_n(&f->signalfd_mask, mask, __ATOMIC_RELEASE);
+    wakeup(f);
+    linux_poll_notify();
+    fileclose(f);
+    return fd;
+  }
+  struct file *f = filealloc();
+  if (!f) return -23;
+  f->type = FD_SIGNALFD;
+  f->readable = f->writable = 1;
+  f->status_flags = O_RDWR | (flags & LINUX_O_NONBLOCK);
+  f->signalfd_mask = mask;
+  fd = fdalloc_from(f, 0, !!(flags & LINUX_O_CLOEXEC));
+  if (fd < 0) { fileclose(f); return -24; }
+  return fd;
+}
+
+int
+linux_signalfd_poll(struct file *f)
+{
+  struct proc *p = myproc();
+  acquire(&p->lock);
+  acquire(&p->group->sig_lock);
+  uint64 ready = (p->signals.pending | p->group->pending) &
+                 __atomic_load_n(&f->signalfd_mask, __ATOMIC_ACQUIRE);
+  release(&p->group->sig_lock);
+  release(&p->lock);
+  return ready ? LINUX_POLLIN : 0;
+}
+
+// Read the first matching private or shared notification for the calling task.
+// The open file owns only a filter. Enqueue and registration share p.lock.
+static int
+signalfd_dequeue(struct file *f, struct linux_signal_info *info, int nonblock)
+{
+  struct proc *p = myproc();
+  for (;;) {
+    proc_signal_lock();
+    acquire(&p->lock);
+    int rearm = 0;
+    uint64 mask = __atomic_load_n(&f->signalfd_mask, __ATOMIC_ACQUIRE);
+    int sig = dequeue_wanted_locked(p, mask, &rearm, info);
+    int error = sig ? 0 : nonblock ? -11 : wait_interrupt_locked(p);
+    if (!sig && !error) p->chan = f;
+    release(&p->lock);
+    proc_signal_unlock();
+    if (sig) {
+      if (rearm) boot_clock_rearm();
+      linux_posix_timer_dequeued(p->group, info);
+      return sig;
+    }
+    if (error) return error == -4 ? -LINUX_ERESTARTSYS : error;
+    sleep();
+  }
+}
+
+struct signalfd_record {
+  uint signo;
+  int error, code;
+  uint pid, uid;
+  int fd;
+  uint timer_id, band, overrun, trapno;
+  int status, value;
+  uint64 ptr, utime, stime, address;
+  char reserved[48];
+};
+_Static_assert(sizeof(struct signalfd_record) == 128, "signalfd_siginfo ABI");
+
+static struct signalfd_record
+signalfd_record(int sig, const struct linux_signal_info *info)
+{
+  struct signalfd_record record = {.signo = sig, .error = info->error, .code = info->code};
+  if (info->code == LINUX_SI_TIMER) {
+    record.timer_id = info->sender;
+    record.overrun = info->status;
+    record.ptr = info->value;
+    record.value = (int)info->value;
+  } else if (info->code > 0 &&
+             (sig == 4 || sig == 5 || sig == 7 || sig == 8 || sig == 11)) {
+    record.address = info->address;
+  } else {
+    record.pid = info->sender;
+    record.uid = info->uid;
+    if (sig == LINUX_SIGCHLD && info->code > 0) {
+      record.status = info->status;
+      record.utime = info->utime;
+      record.stime = info->stime;
+    } else if (info->code < 0 && info->code != LINUX_SI_TKILL) {
+      record.ptr = info->value;
+      record.value = (int)info->value;
+    }
+  }
+  return record;
+}
+
+long
+linux_signalfd_read(struct file *f, struct file_iovec **pages, int count, int total)
+{
+  if (total < (int)sizeof(struct signalfd_record)) return -22;
+  int nonblock = filegetflags(f) & LINUX_O_NONBLOCK;
+  struct proc *p = myproc();
+  int done = 0, index = 0;
+  uint64 offset = 0;
+  while (total - done >= (int)sizeof(struct signalfd_record)) {
+    struct linux_signal_info info;
+    int sig = signalfd_dequeue(f, &info, nonblock || done);
+    if (sig < 0) return done ? done : sig;
+    struct signalfd_record record = signalfd_record(sig, &info);
+    uint copied = 0;
+    while (copied < sizeof(record)) {
+      if (index >= count) return done ? done : -14;
+      const struct file_iovec *v = file_iov_at(pages, index);
+      uint64 bytes = v->len - offset;
+      if (bytes > sizeof(record) - copied) bytes = sizeof(record) - copied;
+      if (bytes && copyout(p->mm->root, p->mm->sz, v->base + offset,
+                           (char *)&record + copied, bytes) < 0)
+        return done ? done : -14;
+      offset += bytes;
+      copied += bytes;
+      if (offset == v->len) { index++; offset = 0; }
+    }
+    done += sizeof(record);
+  }
+  return done;
+}
+
 struct signal_wait_time { long sec, nsec; };
 _Static_assert(sizeof(struct signal_wait_time) == 16, "sigtimedwait timespec64");
 
@@ -973,17 +1137,9 @@ sys_linux_rt_sigtimedwait(void)
     else if (timed) acquire(&tickslock);
     acquire(&p->lock);
     int rearm = 0;
-    uint64 ready = claim_pending_locked(p, wanted, &rearm, 0);
-    // Linux next_signal prioritizes its synchronous ordinary-signal set.
-    uint64 synchronous = ready & (SIGNAL_BIT(4) | SIGNAL_BIT(5) | SIGNAL_BIT(7) |
-                                  SIGNAL_BIT(8) | SIGNAL_BIT(11) | SIGNAL_BIT(31));
-    if (synchronous) ready = synchronous;
-    int sig = 0;
-    for (int n = 1; ready && n <= LINUX_NSIG; n++)
-      if (ready & SIGNAL_BIT(n)) { sig = n; break; }
+    struct linux_signal_info pending;
+    int sig = dequeue_wanted_locked(p, wanted, &rearm, &pending);
     if (sig) {
-      struct linux_signal_info pending = take_signal(&p->signals.pending, p->signals.info,
-                                                      &p->signals.rt_pending, sig);
       p->chan = 0;
       release(&p->lock);
       if (alarm) proc_signal_unlock();
