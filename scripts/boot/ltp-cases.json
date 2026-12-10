@@ -418,7 +418,7 @@
     "sigtimedwait01",
     "sigwaitinfo01",
     "statvfs01",
-    "mount02"
+    "mount02", "execl01"
   ],
   "submission_syscalls": [
     "access01", "access02", "access03", "alarm02", "alarm03",

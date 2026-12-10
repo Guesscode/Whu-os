@@ -1456,8 +1456,8 @@ linux_rlimit(uint resource, uint64 newaddr, uint64 oldaddr)
     // The core slot retains its existing policy. Raising the hard limit of
     // a resource with privilege checks requires CAP_SYS_RESOURCE.
     int may_raise_hard = resource == RLIMIT_CORE ||
-        ((resource == RLIMIT_FSIZE || resource == RLIMIT_MEMLOCK || resource == RLIMIT_RTPRIO ||
-          resource == RLIMIT_NICE) &&
+        ((resource == RLIMIT_FSIZE || resource == RLIMIT_STACK || resource == RLIMIT_MEMLOCK ||
+          resource == RLIMIT_RTPRIO || resource == RLIMIT_NICE) &&
          (p->caps.effective & LINUX_CAP_SYS_RESOURCE));
     if (newaddr && next.maximum > limit.maximum && !may_raise_hard)
       error = -1;

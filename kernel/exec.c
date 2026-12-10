@@ -515,6 +515,10 @@ exec_image(char *path, char **argv, char **envp, char *execfn, struct exec_at *a
   if(linux_stack) {
     proc_signal_lock();stack_bytes=p->group->limits.stack.current;proc_signal_unlock();
     if(!stack_bytes){error=-7;goto bad;}
+    // Preserve the Linux rlimit in the task group. The loader's reserved
+    // stack is still bounded, including when the configured limit is infinity.
+    uint64 stack_capacity = (uint64)LINUX_USERSTACK * PGSIZE;
+    if (stack_bytes > stack_capacity) stack_bytes = stack_capacity;
     stack_pages=PGROUNDUP(stack_bytes)/PGSIZE;
   }
   if ((pagetable = proc_pagetable(p)) == 0) {
