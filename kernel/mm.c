@@ -192,6 +192,11 @@ void aspace_leave(struct mm_context *mm)
 int mm_trapframe_map(struct mm_context *mm,uint64 va,struct trapframe *tf)
 {
   if(va<TF_BANK_BASE || va>=TRAMPOLINE || va%PGSIZE)return -1;
+#if defined(__loongarch__)
+  (void)mm;
+  (void)tf;
+  return 0;
+#else
   mm_pt_lock(mm);
   pte_t *pte=walk(mm->root,va,1);
   int result=-1;
@@ -200,15 +205,20 @@ int mm_trapframe_map(struct mm_context *mm,uint64 va,struct trapframe *tf)
     tlb_flush_mm_range(mm,va,PGSIZE);result=0;
   }
   mm_pt_unlock(mm);return result;
+#endif
 }
 void mm_trapframe_unmap(struct mm_context *mm,uint64 va)
 {
   if(va<TF_BANK_BASE || va>=TRAMPOLINE || va%PGSIZE)panic("trapframe slot");
+#if defined(__loongarch__)
+  (void)mm;
+#else
   if(!mm->root)return; // allocproc may fail before publishing a page-table root.
   mm_pt_lock(mm);
   pte_t *pte=walk(mm->root,va,0);
   if(pte && (*pte&PTE_V)) { *pte=0;tlb_flush_mm_range(mm,va,PGSIZE); }
   mm_pt_unlock(mm);
+#endif
 }
 void tlb_flush_mm_range(struct mm_context *mm,uint64 va,uint64 size)
 {

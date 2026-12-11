@@ -1485,8 +1485,8 @@ freeproc(struct proc *p)
     panic("task slot underflow");
 }
 
-// Create a user page table for a given process, with no user memory,
-// but with trampoline and trapframe pages.
+// Create an empty user page table. RISC-V also needs supervisor aliases
+// for the trampoline and trapframe while this page table is installed.
 pagetable_t
 proc_pagetable(struct proc *p)
 {
@@ -1497,6 +1497,10 @@ proc_pagetable(struct proc *p)
   if (pagetable == 0)
     return 0;
 
+#if defined(__loongarch__)
+  // The exception vector uses the direct-mapped trapframe from CSR 0x30.
+  (void)p;
+#else
   // map the trampoline code (for system call return)
   // at the highest user virtual address.
   // only the supervisor uses it, on the way
@@ -1515,6 +1519,7 @@ proc_pagetable(struct proc *p)
     uvmfree(pagetable);
     return 0;
   }
+#endif
 
   return pagetable;
 }
