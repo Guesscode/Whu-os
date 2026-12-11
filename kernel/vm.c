@@ -902,7 +902,7 @@ vmfault_locked(pagetable_t pagetable, uint64 psz, uint64 va, uint access, int us
   }
   if (va >= psz) return 0;
   if (p && p->mm->root == pagetable && p->syscall_abi == ABI_LINUX)
-    return linux_mmap_fault_locked(p, va, access);
+    return linux_mmap_fault_locked(p, va, access, user_fault);
   if (access == 4) return 0; // Native lazy sbrk never grants execute access.
   va = PGROUNDDOWN(va);
   if (ismapped(pagetable, va)) {

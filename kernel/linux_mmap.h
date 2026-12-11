@@ -88,7 +88,7 @@ int linux_mmap_clear(struct proc *, int);
 int linux_mmap_fork(struct proc *, struct proc *);
 // Only discarded anonymous PRIVATE holes can be restored. Caller holds PT;
 // this takes no VM transaction or filesystem lock, including for user copies.
-uint64 linux_mmap_fault_locked(struct proc *, uint64, uint);
+uint64 linux_mmap_fault_locked(struct proc *, uint64, uint, int user_fault);
 // Fault classification; initial mappings remain eagerly populated.
 int linux_mmap_fault_signal(struct proc *, uint64, uint);
 uint64 linux_mmap_hole_pages(struct mm_context *);

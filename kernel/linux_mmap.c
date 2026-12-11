@@ -13,6 +13,9 @@
 #include "file.h"
 #include "stat.h"
 #include "page.h"
+#if defined(__loongarch__)
+#include "boot/boot.h"
+#endif
 
 #define SHARED_PAGES 128
 
@@ -743,7 +746,7 @@ memfd_fault_locked(struct mm_context *mm, struct linux_vma *v, uint64 va, uint a
 }
 
 uint64
-linux_mmap_fault_locked(struct proc *p, uint64 address, uint access)
+linux_mmap_fault_locked(struct proc *p, uint64 address, uint access, int user_fault)
 {
   if (!mm_pt_holding(p->mm)) panic("mmap fault without PT lock");
   uint64 va = PGROUNDDOWN(address);
@@ -782,7 +785,21 @@ linux_mmap_fault_locked(struct proc *p, uint64 address, uint access)
     kfree(page);
     return 0;
   }
-  tlb_flush_mm_range(p->mm, va, PGSIZE);
+#if defined(__loongarch__)
+  // A user fault owns the current PGDL and holds PT with IRQs off. The newly
+  // published leaf is non-global; invalidate its even/odd pair on this CPU.
+  // Keep any outstanding generation change for prepare_return().
+  if (user_fault && boot_info.cpu_count == 1 &&
+      !__atomic_load_n(&p->mm->user_active, __ATOMIC_RELAXED)) {
+    uint64 pair = va & ~(2UL * PGSIZE - 1);
+    uint64 asid = LA_USER_ASID;
+    io_fence();
+    asm volatile("invtlb 0x5, %0, %1" :: "r"(asid), "r"(pair) : "memory");
+  } else if (boot_info.cpu_count == 1) {
+    tlb_flush_mm_users_locked(p->mm, va, PGSIZE);
+  } else
+#endif
+    tlb_flush_mm_range(p->mm, va, PGSIZE);
   p->mm->published_resident_pages++;
   return (uint64)page;
 }
