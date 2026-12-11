@@ -380,7 +380,10 @@ disk_set_readahead(uint minor, uint64 sectors)
 
 // The two writeback windows share the DMA buffer and disk.io_lock.
 // Blocks are indexed relative to their slice's MBR start.
-#define WRITEBACK_SLOTS 64U
+#define WRITEBACK_P3_SLOTS 256U
+#define WRITEBACK_P4_SLOTS 64U
+_Static_assert(WRITEBACK_P3_SLOTS <= 256U && WRITEBACK_P4_SLOTS <= 256U,
+               "writeback slot index fits in an unsigned byte");
 #define WRITEBACK_SECTORS (PGSIZE / DISK_SECTOR_SIZE)
 _Static_assert(WRITEBACK_SECTORS == 8, "writeback dirty mask represents one 4 KiB block");
 
@@ -395,10 +398,18 @@ _Static_assert(__builtin_offsetof(struct writeback_page, data) % sizeof(uint64) 
 struct writeback_cache {
   int enabled;
   uint used;
-  uchar order[WRITEBACK_SLOTS];
-  struct writeback_page pages[WRITEBACK_SLOTS];
+  uint slots;
+  uchar *order;
+  struct writeback_page *pages;
 };
-static struct writeback_cache writeback_p3, writeback_p4;
+static uchar order_p3[WRITEBACK_P3_SLOTS], order_p4[WRITEBACK_P4_SLOTS];
+static struct writeback_page pages_p3[WRITEBACK_P3_SLOTS], pages_p4[WRITEBACK_P4_SLOTS];
+static struct writeback_cache writeback_p3 = {
+  .slots = WRITEBACK_P3_SLOTS, .order = order_p3, .pages = pages_p3,
+};
+static struct writeback_cache writeback_p4 = {
+  .slots = WRITEBACK_P4_SLOTS, .order = order_p4, .pages = pages_p4,
+};
 
 static struct writeback_cache *
 writeback_for(uint minor)
@@ -484,7 +495,7 @@ writeback_record(uint minor, struct writeback_cache *cache, uint64 offset,
   uint needed = 0;
   for (uint64 block = first; block <= last; ++block)
     needed += writeback_lookup(cache, block, writeback_position(cache, block)) == 0;
-  if (needed > WRITEBACK_SLOTS - cache->used) {
+  if (needed > cache->slots - cache->used) {
     int rc = writeback_drain(minor, cache);
     if (rc)
       return rc;
