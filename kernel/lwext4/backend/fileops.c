@@ -395,6 +395,7 @@ whu_lwext4_stat_open(struct whu_lwext4_open *open_file,
     stat->uid = ext4_inode_get_uid(&inode);
     stat->gid = ext4_inode_get_gid(&inode);
     stat->nlink = ext4_inode_get_links_cnt(&inode);
+    stat->flags = ext4_inode_get_flags(&inode);
     if (whu_lwext4_object_removed_directory(open_file->object)) {
       stat->nlink = 0;
       stat->size = 0;
@@ -445,6 +446,7 @@ whu_lwext4_mapping_page_read(struct whu_lwext4_object *object,
 {
   struct whu_lwext4_volume *volume;
   ext4_file page_file;
+  struct ext4_inode inode;
   uint64_t saved_position, file_size;
   size_t valid, received = 0;
   int error;
@@ -460,7 +462,12 @@ whu_lwext4_mapping_page_read(struct whu_lwext4_object *object,
   error = whu_lwext4_object_mapping_check(object, offset,
                                           page_size, 0);
   saved_position = page_file.fpos;
-  if (!error) error = refresh_size(&page_file);
+  if (!error) {
+    // Check EOF against the current inode before installing the read offset.
+    error = ext4_raw_inode_fill_file(&page_file, &inode);
+    if (error == EOK)
+      page_file.fsize = ext4_inode_get_size(&volume->blockdev.device.fs->sb, &inode);
+  }
   file_size = page_file.fsize;
   if (!error && offset >= file_size) error = -6;
   valid = !error && file_size - offset < page_size ?

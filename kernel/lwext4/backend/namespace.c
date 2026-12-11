@@ -130,7 +130,8 @@ static int reserve_orphan_name(struct whu_lwext4_volume *volume,
 }
 
 int
-whu_lwext4_unlink(struct whu_lwext4_volume *volume, const char *path)
+whu_lwext4_unlink_open(struct whu_lwext4_volume *volume, const char *path,
+                      int *open_handles)
 {
   struct ext4_inode raw_inode;
   struct ext4_sblock *superblock;
@@ -159,6 +160,8 @@ whu_lwext4_unlink(struct whu_lwext4_volume *volume, const char *path)
   }
 
   int deferred = whu_lwext4_object_has_other_refs(object);
+  if (open_handles)
+    *open_handles = deferred ? whu_lwext4_object_open_count(object) : 0;
   if (deferred) {
     error = whu_lwext4_object_get_orphan(object, orphan_path,
                                           sizeof(orphan_path));
@@ -188,6 +191,12 @@ whu_lwext4_unlink(struct whu_lwext4_volume *volume, const char *path)
   result = whu_lwext4_object_put(object);
   leave(volume);
   return error ? error : result;
+}
+
+int
+whu_lwext4_unlink(struct whu_lwext4_volume *volume, const char *path)
+{
+  return whu_lwext4_unlink_open(volume, path, NULL);
 }
 
 static int
@@ -567,8 +576,12 @@ whu_lwext4_rename2(struct whu_lwext4_volume *volume, const char *old_path,
   error = 0;
 put_target:
   if (target_object) {
-    if (result && result->moved && !target_is_dir && volume->inode_event)
-      volume->inode_event(volume->generation, target_inode, WHU_LWEXT4_INODE_LINK_COUNT);
+    if (result && result->moved && !target_is_dir) {
+      if (whu_lwext4_object_open_count(target_object))
+        result->replaced_open_inode = target_inode;
+      if (volume->inode_event)
+        volume->inode_event(volume->generation, target_inode, WHU_LWEXT4_INODE_LINK_COUNT);
+    }
     int put_error = whu_lwext4_object_put(target_object);
     if (!error) error = put_error;
   }
@@ -687,7 +700,7 @@ get_user_xattr(struct ext4_inode_ref *inode, uint8_t index, const char *suffix,
 static bool
 supported_xattr_name(const char *name)
 {
-  return !strncmp(name, "user.", 5) ||
+  return !strncmp(name, "user.", 5) || !strncmp(name, "trusted.", 8) ||
          (!strncmp(name, "security.", 9) && strcmp(name, "security.capability"));
 }
 
@@ -795,19 +808,20 @@ out:
 }
 
 static const char *
-list_xattr_prefix(const struct ext4_xattr_list_entry *entry, size_t *length)
+list_xattr_prefix(const struct ext4_xattr_list_entry *entry, size_t *length, bool show_trusted)
 {
   const char *prefix = ext4_get_xattr_name_prefix(entry->name_index, length);
   if (!prefix || !entry->name_len || *length + entry->name_len > 255)
     return NULL;
-  if (!strcmp(prefix, "user.") ||
+  if (!strcmp(prefix, "user.") || (show_trusted && !strcmp(prefix, "trusted.")) ||
       (!strcmp(prefix, "security.") && strcmp(entry->name, "capability")))
     return prefix;
   return NULL;
 }
 
 static int
-list_xattrs(struct ext4_inode_ref *inode, char *output, size_t capacity, size_t *size)
+list_xattrs(struct ext4_inode_ref *inode, char *output, size_t capacity, size_t *size,
+            bool show_trusted)
 {
   size_t bytes = 0;
   int error = ext4_xattr_list(inode, NULL, &bytes);
@@ -818,7 +832,7 @@ list_xattrs(struct ext4_inode_ref *inode, char *output, size_t capacity, size_t 
   if (error) goto done;
   for (const struct ext4_xattr_list_entry *entry = list; entry; entry = entry->next) {
     size_t prefix;
-    if (list_xattr_prefix(entry, &prefix))
+    if (list_xattr_prefix(entry, &prefix, show_trusted))
       *size += prefix + entry->name_len + 1;
   }
   if (capacity && *size > capacity) {
@@ -828,7 +842,7 @@ list_xattrs(struct ext4_inode_ref *inode, char *output, size_t capacity, size_t 
   if (capacity)
     for (const struct ext4_xattr_list_entry *entry = list; entry; entry = entry->next) {
       size_t prefix_length;
-      const char *prefix = list_xattr_prefix(entry, &prefix_length);
+      const char *prefix = list_xattr_prefix(entry, &prefix_length, show_trusted);
       if (!prefix) continue;
       memcpy(output, prefix, prefix_length);
       output += prefix_length;
@@ -842,7 +856,7 @@ done:
 
 int
 whu_lwext4_list_xattr(struct whu_lwext4_volume *volume, uint32_t number,
-                     char *output, size_t capacity)
+                     char *output, size_t capacity, bool show_trusted)
 {
   if (!number || (capacity && !output)) return -22;
   int error = enter(volume);
@@ -851,7 +865,7 @@ whu_lwext4_list_xattr(struct whu_lwext4_volume *volume, uint32_t number,
   size_t length = 0;
   error = ext4_fs_get_inode_ref(volume->blockdev.device.fs, number, &inode);
   if (!error) {
-    error = list_xattrs(&inode, output, capacity, &length);
+    error = list_xattrs(&inode, output, capacity, &length, show_trusted);
     int release = ext4_fs_put_inode_ref(&inode);
     if (!error) error = release;
   }
@@ -1068,6 +1082,7 @@ stat_inode(struct ext4_sblock *superblock, struct ext4_inode *inode,
           &stat->atime, &stat->atime_nsec);
   }
   stat->mode = ext4_inode_get_mode(superblock, inode);
+  stat->flags = ext4_inode_get_flags(inode);
   uint32_t type = stat->mode & EXT4_INODE_MODE_TYPE_MASK;
   if (type == EXT4_INODE_MODE_CHARDEV || type == EXT4_INODE_MODE_BLOCKDEV)
     stat->rdev = ext4_inode_get_dev(inode);
@@ -1103,6 +1118,36 @@ whu_lwext4_stat_path(struct whu_lwext4_volume *volume, const char *path,
   else error = whu_lwext4_to_linux_errno(error);
   leave(volume);
   return error;
+}
+
+int
+whu_lwext4_stat_inode(struct whu_lwext4_volume *volume, uint32_t ino,
+                      uint32_t type, struct whu_lwext4_stat *stat)
+{
+  if (!stat) return -22;
+  int rc = enter(volume);
+  if (rc) return rc;
+  struct ext4_fs *fs = volume->blockdev.device.fs;
+  if (!ino || ino > ext4_get32(&fs->sb, inodes_count) ||
+      ext4_get16(&fs->sb, inode_size) < sizeof(struct ext4_inode)) {
+    leave(volume);
+    return -116;
+  }
+
+  struct ext4_inode_ref ref;
+  int error = ext4_fs_get_inode_ref(fs, ino, &ref);
+  if (error == EOK) {
+    if (ext4_inode_type(&fs->sb, ref.inode) == type &&
+        ext4_inode_get_links_cnt(ref.inode)) {
+      memset(stat, 0, sizeof(*stat));
+      rc = stat_inode(&fs->sb, ref.inode, ino, stat);
+    } else {
+      rc = -116;
+    }
+    error = ext4_fs_put_inode_ref(&ref);
+  }
+  leave(volume);
+  return error == EOK ? rc : whu_lwext4_to_linux_errno(error);
 }
 
 int

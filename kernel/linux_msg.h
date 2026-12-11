@@ -14,6 +14,8 @@ struct linux_msg_proc_info {
 
 uint linux_msg_queue_limit(void);
 int linux_msg_set_queue_limit(uint);
+int linux_msg_next_id(void);
+void linux_msg_set_next_id(int);
 int linux_msg_proc_info(uint slot, struct linux_msg_proc_info *);
 
 #endif

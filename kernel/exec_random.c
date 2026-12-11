@@ -23,6 +23,13 @@ void exec_random_init(const uchar *seed)
   }
 }
 
+// Boot publishes the trusted seed before starting the other CPUs. Output
+// generation leaves this initialization credit unchanged, as Linux reports it.
+int user_random_entropy_bits(void)
+{
+  return seeded ? 8 * sizeof(random_key) : 0;
+}
+
 int exec_random(uchar out[16])
 {
   const uchar nonce[12] = {0};

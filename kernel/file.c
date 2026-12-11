@@ -27,6 +27,7 @@
 #include "linux_timerfd.h"
 #include "linux_eventfd.h"
 #include "linux_memfd.h"
+#include "linux_mqueue.h"
 #include "linux_inotify.h"
 
 // Leave space in a transaction for inode, indirect and allocation blocks,
@@ -36,6 +37,7 @@
 struct devsw devsw[NDEV];
 struct {
   struct spinlock lock;
+  uint ext4_unlinked_count;
   struct file file[NFILE];
 } ftable;
 
@@ -59,6 +61,7 @@ filerebasepaths(const char *old, const char *new, int apply)
   for (struct file *f = ftable.file; f < ftable.file + NFILE; f++) {
     if (!f->ref || strncmp(f->linux_path, old, a) ||
         (f->linux_path[a] && f->linux_path[a] != '/')) continue;
+    if (f->ext4_unlinked_parent && !f->linux_path[a]) continue;
     int tail = strlen(f->linux_path + a);
     if (b + tail >= MAXPATH) { result = -36; break; }
     if (apply) {
@@ -68,6 +71,35 @@ filerebasepaths(const char *old, const char *new, int apply)
   }
   release(&ftable.lock);
   return result;
+}
+
+void
+file_ext4_unlinked(struct ext4_rw_mount *mount, uint64 inode, const char *path, uint parent)
+{
+  acquire(&ftable.lock);
+  for (struct file *f = ftable.file; f < ftable.file + NFILE; f++) {
+    if (!f->ref || f->rw_mount != mount || f->rw_stat.ino != inode ||
+        f->ext4_unlinked_parent || strncmp(f->linux_path, path, MAXPATH))
+      continue;
+    f->ext4_unlinked_parent = parent;
+    if (parent != EXT4_UNLINKED_PARENT_GONE)
+      __atomic_add_fetch(&ftable.ext4_unlinked_count, 1, __ATOMIC_RELAXED);
+  }
+  release(&ftable.lock);
+}
+
+void
+file_ext4_forget_parent(struct ext4_rw_mount *mount, uint parent)
+{
+  if (!__atomic_load_n(&ftable.ext4_unlinked_count, __ATOMIC_RELAXED)) return;
+  acquire(&ftable.lock);
+  for (struct file *f = ftable.file; f < ftable.file + NFILE; f++) {
+    if (!f->ref || f->rw_mount != mount || f->ext4_unlinked_parent != parent)
+      continue;
+    f->ext4_unlinked_parent = EXT4_UNLINKED_PARENT_GONE;
+    __atomic_sub_fetch(&ftable.ext4_unlinked_count, 1, __ATOMIC_RELAXED);
+  }
+  release(&ftable.lock);
 }
 
 uint
@@ -85,7 +117,8 @@ filesetflags(struct file *f, uint64 flags, int may_set_noatime)
   const uint64 ignored = 3 | 0x40 | 0x80 | 0x100 | 0x200 | LINUX_O_SYNC |
                          0x8000 | 0x10000 | 0x20000 | 0x80000 | 0x400000;
   const uint changeable = LINUX_O_APPEND | LINUX_O_NONBLOCK | LINUX_O_NOATIME;
-  const uint direct = f->type == FD_PIPE && f->writable ? LINUX_O_DIRECT : 0;
+  const uint direct = f->type == FD_PIPE && f->writable ? LINUX_O_DIRECT :
+                      f->type == FD_EXT4_RW ? filegetflags(f) & LINUX_O_DIRECT : 0;
   if (flags & ~(ignored | changeable | direct)) return -22;
   if (f->type == FD_DEVICE) {
     int minor = file_device_minor(f), access = filegetflags(f) & 3;
@@ -119,6 +152,7 @@ filepoll(struct file *f)
   if (f->type == FD_SIGNALFD) return linux_signalfd_poll(f);
   if (f->type == FD_PERF) return linux_perf_poll(f->perf);
   if (f->type == FD_EVENTFD) return linux_eventfd_poll(f->eventfd);
+  if (f->type == FD_MQUEUE) return linux_mqueue_poll(f->mqueue);
   if (f->type == FD_INOTIFY) return linux_inotify_poll(f->inotify);
   if (f->type == FD_PIDFD) return linux_pidfd_poll(f->pidfd_group);
   if (f->type == FD_PIPE) return pipepoll(f);
@@ -142,6 +176,7 @@ fileinit(void)
   ext4_rw_init();
   linux_mmap_init();
   linux_msg_init();
+  linux_mqueue_init();
   linux_sem_init();
   linux_socket_init();
   linux_timerfd_init();
@@ -182,6 +217,7 @@ filealloc(void)
       f->pidfd_group = 0;
       f->special_kind = f->special_pid = f->special_size = 0;
       f->proc_link_fd = f->proc_link_mode = 0;
+      f->ext4_unlinked_parent = 0;
       f->readable = f->writable = 0;
       f->path_only = 0;
       f->off = 0;
@@ -247,6 +283,8 @@ fileclose_slow(struct file *f)
   }
   int records_released = record_ofd_close(f);
   ff = *f;
+  if (f->ext4_unlinked_parent && f->ext4_unlinked_parent != EXT4_UNLINKED_PARENT_GONE)
+    __atomic_sub_fetch(&ftable.ext4_unlinked_count, 1, __ATOMIC_RELAXED);
   f->ref = 0;
   f->type = FD_NONE;
   release(&ftable.lock);
@@ -261,9 +299,11 @@ fileclose_slow(struct file *f)
     error = ext4_rw_put(&ff);
   if (ff.type == FD_SOCKET) linux_socket_close(ff.socket);
   if (ff.type == FD_FSCONTEXT) error = linux_fscontext_close(ff.fscontext);
+  if (ff.type == FD_MOUNT) error = ext4_rw_mount_put(ff.mount_object);
   if (ff.type == FD_EPOLL) linux_epoll_close(ff.epoll);
   if (ff.type == FD_TIMERFD) linux_timerfd_close(ff.timerfd);
   if (ff.type == FD_EVENTFD) linux_eventfd_close(ff.eventfd);
+  if (ff.type == FD_MQUEUE) linux_mqueue_close(ff.mqueue);
   if (ff.type == FD_PERF) linux_perf_close(ff.perf);
   if (ff.type == FD_MEMFD) linux_memfd_put(ff.memfd);
   if (ff.type == FD_INOTIFY) linux_inotify_close(ff.inotify);
@@ -363,6 +403,11 @@ static int file_copy_prefix(char *dst,uint64 src,uint length)
 // addresses into a filesystem. O_APPEND selects EOF in the backend's lock.
 static int file_rw_io(struct file *f,uint64 address,int length,int writing,uint64 limit)
 {
+  uint status = filegetflags(f);
+  int append = writing && (status & LINUX_O_APPEND);
+  if ((status & LINUX_O_DIRECT) &&
+      ((address | (uint)length | (append ? 0 : f->off)) & (DISK_SECTOR_SIZE - 1)))
+    return -22;
   char *buffer=kalloc();if(!buffer)return -12;
   int done=0,error=0;
   while(done<length) {
@@ -370,7 +415,7 @@ static int file_rw_io(struct file *f,uint64 address,int length,int writing,uint6
     if (killed(myproc())) { error = -4; break; }
     uint n=writing?PGSIZE:PGSIZE-(address+done)%PGSIZE;
     if(n>(uint)(length-done))n=length-done;
-    int append = writing && (filegetflags(f) & LINUX_O_APPEND);
+    append = writing && (filegetflags(f) & LINUX_O_APPEND);
     int clipped = 0;
     if (writing && !append) {
       int allowed = linux_fsize_write_count(limit, f->off, n);
@@ -1400,7 +1445,8 @@ fileoffset(struct file *f, long delta, int whence, int move)
 {
   if (!fileseekable(f)) return -29;
   if (whence < 0 || whence > 2) return -22;
-  if (whence == 2 && f->type == FD_PROC && f->special_kind == PROC_MAPS) return -22;
+  if (whence == 2 && f->type == FD_PROC &&
+      (f->special_kind == PROC_MAPS || f->special_kind == PROC_PAGEMAP)) return -22;
   acquiresleep(&f->ext4_lock);
   uint64 base = whence == 1 ? f->off : 0;
   if (whence == 2) {

@@ -32,7 +32,7 @@ struct inotify_block {
 
 struct inotify_watch {
   uint64 mount;
-  uint ino, mask;
+  uint ino, mask, device;
   int wd;
 };
 
@@ -166,7 +166,7 @@ next_watch_id(struct linux_inotify *q)
 }
 
 int
-linux_inotify_watch(struct linux_inotify *q, uint64 mount, uint ino, uint mask)
+linux_inotify_watch(struct linux_inotify *q, uint64 mount, uint ino, uint device, uint mask)
 {
   uint events = mask & (IN_EVENTS | LINUX_IN_ONESHOT | LINUX_IN_EXCL_UNLINK);
   acquire(&inotify_lock);
@@ -187,11 +187,30 @@ linux_inotify_watch(struct linux_inotify *q, uint64 mount, uint ino, uint mask)
   int wd = -28;
   if (free) {
     wd = next_watch_id(q);
-    *free = (struct inotify_watch){.mount = mount, .ino = ino, .mask = events, .wd = wd};
+    *free = (struct inotify_watch){
+      .mount = mount, .ino = ino, .mask = events, .device = device, .wd = wd,
+    };
     __atomic_add_fetch(&watch_count, 1, __ATOMIC_RELEASE);
   }
   release(&inotify_lock);
   return wd;
+}
+
+uint
+linux_inotify_snapshot(struct linux_inotify *queue, struct linux_inotify_watch_info *output)
+{
+  _Static_assert(IN_WATCH_LIMIT * sizeof(*output) <= PGSIZE, "watch snapshot fits one page");
+  uint count = 0;
+  acquire(&inotify_lock);
+  for (uint i = 0; i < IN_WATCH_LIMIT; i++) {
+    const struct inotify_watch *watch = &queue->watches[i];
+    if (watch->wd)
+      output[count++] = (struct linux_inotify_watch_info){
+        .wd = watch->wd, .inode = watch->ino, .device = watch->device, .mask = watch->mask,
+      };
+  }
+  release(&inotify_lock);
+  return count;
 }
 
 uint64
@@ -218,9 +237,8 @@ sys_linux_inotify_rm_watch(void)
   return rc;
 }
 
-void
-linux_inotify_event(uint64 mount, uint ino, uint mask, uint cookie,
-                    const char *name)
+static void
+inotify_event(uint64 mount, uint ino, uint mask, uint cookie, const char *name, int unlinked)
 {
   if (!ino || !linux_inotify_active()) return;
   if (name && strlen(name) >= IN_NAME_SIZE) return;
@@ -229,11 +247,24 @@ linux_inotify_event(uint64 mount, uint ino, uint mask, uint cookie,
     for (uint i = 0; i < IN_WATCH_LIMIT; i++) {
       struct inotify_watch *watch = &q->watches[i];
       if (!watch->wd || watch->mount != mount || watch->ino != ino ||
-          !(watch->mask & mask & IN_EVENTS)) continue;
+          !(watch->mask & mask & IN_EVENTS) ||
+          (unlinked && (watch->mask & LINUX_IN_EXCL_UNLINK))) continue;
       queue_event(q, watch->wd, mask, cookie, name);
       if (watch->mask & LINUX_IN_ONESHOT) remove_watch(q, watch);
     }
   release(&inotify_lock);
+}
+
+void
+linux_inotify_event(uint64 mount, uint ino, uint mask, uint cookie, const char *name)
+{
+  inotify_event(mount, ino, mask, cookie, name, 0);
+}
+
+void
+linux_inotify_unlinked_event(uint64 mount, uint ino, uint mask, const char *name)
+{
+  inotify_event(mount, ino, mask, 0, name, 1);
 }
 
 void

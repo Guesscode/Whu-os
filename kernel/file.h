@@ -6,12 +6,17 @@ struct linux_mount;
 struct linux_memfd;
 struct task_group;
 
+#define EXT4_UNLINKED_PARENT_GONE (~0U)
+
 struct file {
   enum { FD_NONE, FD_PIPE, FD_INODE, FD_DEVICE, FD_EXT4, FD_PROC, FD_FAT, FD_EXT4_RW,
-         FD_SOCKET, FD_EPOLL, FD_TIMERFD, FD_EVENTFD, FD_PIDFD, FD_MEMFD, FD_INOTIFY, FD_SIGNALFD, FD_FSCONTEXT, FD_PERF } type;
+         FD_SOCKET, FD_EPOLL, FD_TIMERFD, FD_EVENTFD, FD_PIDFD, FD_MEMFD, FD_INOTIFY, FD_SIGNALFD, FD_FSCONTEXT, FD_PERF, FD_MOUNT, FD_MQUEUE } type;
   int ref; // reference count
   uint64 generation; // current lifetime of the file table slot
-  struct linux_fscontext *fscontext;
+  union {
+    struct linux_fscontext *fscontext;
+    struct ext4_rw_mount *mount_object;
+  };
   struct linux_epoll *epoll;
   char readable;
   char writable;
@@ -20,7 +25,10 @@ struct file {
   uint ofd_record_count; // Linux OFD byte-range and flock records; record lock table.
   struct linux_timerfd *timerfd;
   struct linux_perf_event *perf;
-  struct linux_eventfd *eventfd;
+  union {
+    struct linux_eventfd *eventfd;
+    struct linux_mqueue *mqueue;
+  };
   uint64 signalfd_mask; // Shared by dup/fork, interpreted against the reader's pending signals.
   struct linux_memfd *memfd;
   struct linux_inotify *inotify;
@@ -33,6 +41,7 @@ struct file {
   int special_kind, special_pid; // FD_PROC
   int proc_link_fd;              // A proc fd link names a live descriptor slot.
   uint proc_link_mode;
+  uint ext4_unlinked_parent; // Zero for an attached dentry.
   char *special_data;
   uint special_size;
   struct linux_mount *mount;

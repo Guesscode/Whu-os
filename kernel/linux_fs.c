@@ -42,9 +42,10 @@ ext4_errno(int rc)
 // No caller transaction is held: each native lookup owns its short operation.
 // Components already followed by the caller contain no unresolved symlinks.
 static int
-lookup_raw(const char *path, int *type, char *target, struct linux_proc_fd_ref *fdref)
+lookup_raw(const char *path, int *type, char *target, struct linux_proc_fd_ref *fdref,
+           int keep_expiry)
 {
-  int rw=ext4_rw_lookup(path,type,target);if(rw!=1)return rw;
+  int rw=ext4_rw_lookup(path,type,target,keep_expiry);if(rw!=1)return rw;
   struct linux_mount *mount;struct fat16_node node;
   int fat=linux_fat_lookup(path,&mount,&node);
   if(fat!=1) {
@@ -52,11 +53,12 @@ lookup_raw(const char *path, int *type, char *target, struct linux_proc_fd_ref *
     *type=(node.attr&FAT16_ATTR_DIRECTORY)?T_DIR:T_FILE;
     linux_mount_put(mount);return 0;
   }
-  if (!strncmp(path,"/proc",5) && (!path[5] || path[5]=='/')) {
+  if (linux_virtual_path(path)) {
     int kind,pid,rc=linux_proc_lookup_fdref(path,&kind,&pid,fdref);
     if(rc)return rc;
     *type=linux_proc_is_dir(kind)?T_DIR:
-          (kind==PROC_SELF || kind==PROC_EXE || kind==PROC_FD)?T_SYMLINK:T_FILE;
+          (kind==PROC_SELF || kind==PROC_EXE || kind==PROC_FD ||
+           linux_proc_namespace(kind))?T_SYMLINK:T_FILE;
     if (target && kind == PROC_SELF) {
       rc = linux_proc_readlink(kind, pid, target, MAXPATH - 1);
       if (rc < 0) return rc;
@@ -64,7 +66,7 @@ lookup_raw(const char *path, int *type, char *target, struct linux_proc_fd_ref *
     }
     // A final executable magic link must reach the backend as an object,
     // never be expanded to a pathname that unlink/rename can redirect.
-    if (target && kind == PROC_EXE) return 1;
+    if (target && (kind == PROC_EXE || linux_proc_namespace(kind))) return 1;
     return 0;
   }
   begin_op();
@@ -111,7 +113,7 @@ linux_lookup_existing_path(const char *path)
 {
   int type;
   struct linux_proc_fd_ref fdref = {0};
-  int rc = lookup_raw(path, &type, 0, &fdref);
+  int rc = lookup_raw(path, &type, 0, &fdref, 0);
   if (fdref.file) fileclose(fdref.file);
   return rc;
 }
@@ -123,7 +125,7 @@ path_mount(const char *path)
   uint mount = ext4_rw_mount_id(path);
   if (mount) return mount;
   if (linux_fat_covered(path)) return FAT_MOUNT;
-  if (!strncmp(path, "/proc", 5) && (!path[5] || path[5] == '/')) return PROC_MOUNT;
+  if (linux_virtual_path(path)) return PROC_MOUNT;
   return ROOT_MOUNT;
 }
 
@@ -180,6 +182,7 @@ resolve_path(const char *cwd, const char *input, char *out, int follow_final,
   int in_root = resolve & LINUX_RESOLVE_IN_ROOT;
   int no_xdev = resolve & LINUX_RESOLVE_NO_XDEV;
   int no_symlinks = resolve & LINUX_RESOLVE_NO_SYMLINKS;
+  int mountpoint = resolve & LINUX_RESOLVE_MOUNTPOINT;
   char pending[MAXPATH], target[MAXPATH];
   char *path = pending;
   if (length >= sizeof(pending)) {
@@ -235,7 +238,8 @@ resolve_path(const char *cwd, const char *input, char *out, int follow_final,
     int follow = more || follow_final > 0 ||
                  (follow_final == 0 && (slash || force_directory));
     struct linux_proc_fd_ref fdref = {0};
-    int error = lookup_raw(out, &type, follow && !no_symlinks ? target : 0, &fdref);
+    int error = lookup_raw(out, &type, follow && !no_symlinks ? target : 0,
+                           &fdref, mountpoint);
     if (error == 1 || fdref.file) {
       int rc = 0;
       if (follow) {
@@ -252,7 +256,7 @@ resolve_path(const char *cwd, const char *input, char *out, int follow_final,
       // The final magic link is followed by the object consumer.
       return rc;
     }
-    if (error == -2 && !more) {
+    if (error == -2 && !more && !mountpoint) {
       // Creation callers may materialise the final component. Keep a trailing
       // slash so file creation cannot erase a directory-only request.
       if (slash || force_directory) {

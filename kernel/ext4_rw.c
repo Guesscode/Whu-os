@@ -57,7 +57,7 @@ struct ext4_rw_shared_page {
 };
 struct ext4_rw_mount {
   uint minor, refs, mkdir_mode, context_refs;
-  int detached;
+  int detached, expiry_mark;
   int active, leased, ext2, nodev;
   struct inode *covered;
   struct file *covered_file;
@@ -74,8 +74,20 @@ static struct ext4_rw_mount mounts[] = {
   {.minor = DISK_TEST},
 };
 
+#define EXT4_RW_LOOKUP_SLOTS 16U
+struct ext4_rw_lookup_entry {
+  char path[MAXPATH+5];
+  uint32_t inode, type;
+};
+
+// Only the p3 volume uses this cache. The mount gate owns all entries.
+static struct ext4_rw_lookup_entry p3_lookup[EXT4_RW_LOOKUP_SLOTS];
+static uint p3_lookup_valid;
+
 static struct sleeplock mount_gate;
 static uint lock_depth;
+static struct spinlock read_window_lock;
+static int read_window_open;
 
 #define EXT4_RW_READ_SLOTS 1024U
 struct ext4_rw_read_page {
@@ -85,7 +97,7 @@ struct ext4_rw_read_page {
   _Alignas(uint64) char data[PGSIZE];
 };
 
-// The ext4 mount gate protects the p3 cache and its mutation hooks.
+// Cache mutations hold the mount gate and close the disk read window.
 static struct ext4_rw_read_page read_cache[EXT4_RW_READ_SLOTS];
 
 static struct ext4_rw_read_page *
@@ -143,16 +155,25 @@ read_cache_invalidate_write(const struct ext4_rw_mount *owner, struct whu_lwext4
   }
 }
 
+// The mount gate serializes list changes. A reader can also inspect the list
+// while it holds an open device-read window, which pins the gate owner.
+static int
+read_cache_mapped(const struct ext4_rw_mount *owner,
+                  const struct whu_lwext4_object *object, int writable_only)
+{
+  for (const struct ext4_rw_mapping *m = owner->mappings; m; m = m->next)
+    if (m->object == object && (!writable_only || m->shared_writable))
+      return 1;
+  return 0;
+}
+
 static int
 read_cache_allowed(const struct ext4_rw_mount *owner, const struct whu_lwext4_object *object)
 {
   if (owner->minor != DISK_EXT4 || !owner->active || owner->volume.block_size != PGSIZE ||
       owner->volume.blockdev.write_error_sticky)
     return 0;
-  for (const struct ext4_rw_mapping *m = owner->mappings; m; m = m->next)
-    if (m->object == object && m->shared_writable)
-      return 0;
-  return 1;
+  return !read_cache_mapped(owner, object, 1);
 }
 
 static void
@@ -196,30 +217,117 @@ read_cache_after_write(const struct ext4_rw_mount *owner, struct whu_lwext4_obje
                     buffer + head, count - head);
 }
 
+static int
+read_cache_request(const struct file *f, uint64 pos, const void *buffer, uint n)
+{
+  return f->readable && (f->rw_stat.mode & 0170000) == 0100000 &&
+         buffer && n && n <= PGSIZE - pos % PGSIZE && pos <= ~0UL - n;
+}
+
+static int
+read_cache_covers(const struct ext4_rw_read_page *slot, uint inside, uint n)
+{
+  uint first = inside / DISK_SECTOR_SIZE;
+  uint end = (inside + n + DISK_SECTOR_SIZE - 1) / DISK_SECTOR_SIZE;
+  uint mask = (1U << end) - (1U << first);
+  return (slot->valid_sectors & mask) == mask;
+}
+
+// While the current owner is in device read, it cannot change a published
+// cache entry. Pin the window through the copy so it cannot resume mutation.
+static int
+read_cache_resident(struct file *f, struct whu_lwext4_open *open,
+                    uint64 pos, void *buffer, uint n)
+{
+  struct ext4_rw_mount *owner = f->rw_mount;
+  if (owner->minor != DISK_EXT4 ||
+      !__atomic_load_n(&read_window_open, __ATOMIC_RELAXED) ||
+      !read_cache_request(f, pos, buffer, n))
+    return 0;
+  acquire(&read_window_lock);
+  int hit = 0;
+  struct whu_lwext4_object_key key;
+  struct whu_lwext4_object *object = whu_lwext4_open_object(open);
+  if (__atomic_load_n(&read_window_open, __ATOMIC_RELAXED) &&
+      !owner->volume.blockdev.write_error_sticky &&
+      !whu_lwext4_object_key(object, &key) && !read_cache_mapped(owner, object, 0)) {
+    uint64 index = pos / PGSIZE;
+    uint inside = pos % PGSIZE;
+    struct ext4_rw_read_page *slot = read_cache_slot(key.inode, index);
+    if (read_cache_matches(slot, &key, index) && read_cache_covers(slot, inside, n)) {
+      memmove(buffer, slot->data + inside, n);
+      hit = 1;
+    }
+  }
+  release(&read_window_lock);
+  return hit;
+}
+
+static int
+read_cache_device_read(uint minor, uint64 offset, void *buffer, uint n)
+{
+  acquire(&read_window_lock);
+  __atomic_store_n(&read_window_open, 1, __ATOMIC_RELAXED);
+  release(&read_window_lock);
+  int rc = disk_read(minor, offset, buffer, n);
+  acquire(&read_window_lock);
+  __atomic_store_n(&read_window_open, 0, __ATOMIC_RELAXED);
+  release(&read_window_lock);
+  return rc;
+}
+
+static long
+read_cache_backend_read(struct ext4_rw_mount *owner, struct whu_lwext4_open *open,
+                        uint64 pos, void *buffer, uint n)
+{
+  // Mapped files and watch delivery still use the normal read path. Mappings
+  // of other files do not change this file's cache or shared page state.
+  if (linux_inotify_active() || read_cache_mapped(owner, whu_lwext4_open_object(open), 0))
+    return whu_lwext4_read_at(open, pos, buffer, n);
+  struct whu_lwext4_disk_bridge *bridge = &owner->volume.disk_bridge;
+  bridge->read_override = read_cache_device_read;
+  long rc = whu_lwext4_read_at(open, pos, buffer, n);
+  bridge->read_override = 0;
+  return rc;
+}
+
 static long
 read_cache_read(struct file *f, struct whu_lwext4_open *open, uint64 pos, void *buffer, uint n)
 {
-  const struct ext4_rw_mount *owner = f->rw_mount;
+  struct ext4_rw_mount *owner = f->rw_mount;
   struct whu_lwext4_object *object = whu_lwext4_open_object(open);
   struct whu_lwext4_object_key key;
   uint inside = pos % PGSIZE;
-  if (!f->readable || (f->rw_stat.mode & 0170000) != 0100000 ||
-      !buffer || !n || n > PGSIZE - inside || pos > ~0UL - n ||
-      !read_cache_allowed(owner, object) || whu_lwext4_object_key(object, &key))
+  if (!read_cache_request(f, pos, buffer, n) || !read_cache_allowed(owner, object) ||
+      whu_lwext4_object_key(object, &key))
     return whu_lwext4_read_at(open, pos, buffer, n);
 
   uint64 index = pos / PGSIZE;
   struct ext4_rw_read_page *slot = read_cache_slot(key.inode, index);
-  uint first = inside / DISK_SECTOR_SIZE;
-  uint end = (inside + n + DISK_SECTOR_SIZE - 1) / DISK_SECTOR_SIZE;
-  uint mask = (1U << end) - (1U << first);
   int matches = read_cache_matches(slot, &key, index);
-  if (matches && (slot->valid_sectors & mask) == mask) {
+  if (matches && read_cache_covers(slot, inside, n)) {
     memmove(buffer, slot->data + inside, n);
     return n;
   }
 
-  long result = whu_lwext4_read_at(open, pos, buffer, n);
+  // Fetch a whole cold page only when the original demand begins at its
+  // first sector. On an error or insufficient prefix, retry the exact demand.
+  if (!matches && !inside && n >= DISK_SECTOR_SIZE && n < PGSIZE &&
+      pos <= ~0UL - PGSIZE) {
+    slot->valid_sectors = 0;
+    long filled = read_cache_backend_read(owner, open, pos, slot->data, PGSIZE);
+    if (filled >= n && filled <= PGSIZE) {
+      if (!owner->volume.blockdev.write_error_sticky) {
+        slot->key = key;
+        slot->index = index;
+        slot->valid_sectors = (1U << (filled / DISK_SECTOR_SIZE)) - 1U;
+      }
+      memmove(buffer, slot->data, n);
+      return n;
+    }
+  }
+
+  long result = read_cache_backend_read(owner, open, pos, buffer, n);
   if (result > 0 && (uint64)result <= n && !owner->volume.blockdev.write_error_sticky)
     read_cache_fill(slot, &key, index, inside, buffer, result);
   return result;
@@ -257,6 +365,7 @@ init_created_inode(const struct ext4_inode_ref *parent, struct ext4_inode_ref *c
 void ext4_rw_init(void)
 {
   initsleeplock(&mount_gate,"ext4 mounts");
+  initlock(&read_window_lock, "ext4 resident read");
   for (uint i = 0; i < NELEM(mounts); i++)
     initlock(&mounts[i].shared_lock,"ext4 shared pages");
   if(whu_lwext4_allocator_init())panic("ext4 allocator init");
@@ -313,6 +422,13 @@ int ext4_rw_file_readonly(const struct file *f)
   unlock(0);
   return readonly;
 }
+int
+ext4_rw_file_inode_flags(const struct file *f)
+{
+  // The ext2 compatibility mount retains its original ioctl contract.
+  return f->rw_mount && !f->rw_mount->ext2;
+}
+
 int ext4_rw_file_nodev(const struct file *f)
 {
   // The mount is pinned by this reference and nodev is immutable while mounted.
@@ -339,11 +455,11 @@ int ext4_rw_protected(const char *p)
 static void convert(struct ext4_rw_stat *out,const struct whu_lwext4_stat *s)
 {
   *out=(struct ext4_rw_stat){s->inode,s->size,s->blocks,s->atime,s->mtime,s->ctime,
-    s->mode,s->nlink,s->uid,s->gid,s->atime_nsec,s->mtime_nsec,s->ctime_nsec,s->rdev};
+    s->mode,s->nlink,s->uid,s->gid,s->atime_nsec,s->mtime_nsec,s->ctime_nsec,s->rdev,s->flags};
 }
 // B lookup addresses a named directory entry; the mounted root has no final
 // component. Its actual inode metadata comes from the directory stat API.
-static int lookup_locked(struct ext4_rw_mount *owner,const char *path,uint32_t *inode,uint32_t *mode)
+static int lookup_uncached(struct ext4_rw_mount *owner,const char *path,uint32_t *inode,uint32_t *mode)
 {
   if(!strncmp(path,owner->volume.mount_path,5)) {
     struct whu_lwext4_stat s;int rc=whu_lwext4_stat_path(&owner->volume,path,&s);
@@ -353,6 +469,76 @@ static int lookup_locked(struct ext4_rw_mount *owner,const char *path,uint32_t *
   while(n>4 && name[n-1]=='/')name[--n]=0;
   return whu_lwext4_lookup(&owner->volume,name,inode,mode);
 }
+static void
+lookup_invalidate(const struct ext4_rw_mount *owner)
+{
+  if (owner->minor == DISK_EXT4)
+    p3_lookup_valid = 0;
+}
+
+static int
+lookup_slot(const struct ext4_rw_mount *owner, const char *path)
+{
+  if (owner->minor != DISK_EXT4 || owner->detached ||
+      owner->volume.state != WHU_LWEXT4_VOLUME_MOUNTED ||
+      owner->volume.blockdev.write_error_sticky ||
+      !strncmp(path, owner->volume.mount_path, 5))
+    return -1;
+
+  uint32_t hash = 2166136261U;
+  for (const uchar *p = (const uchar *)path; *p; p++)
+    hash = (hash ^ *p) * 16777619U;
+  return hash % EXT4_RW_LOOKUP_SLOTS;
+}
+
+static const struct ext4_rw_lookup_entry *
+lookup_hit(const char *path, uint slot)
+{
+  const struct ext4_rw_lookup_entry *entry = &p3_lookup[slot];
+  return (p3_lookup_valid & (1U << slot)) && !strncmp(entry->path, path, sizeof(entry->path)) ?
+         entry : 0;
+}
+
+// Return the named inode and its file type. Permissions and other metadata
+// are fetched by the caller when needed and never enter the identity cache.
+// Hidden-path recovery can restore an absent name but cannot replace an
+// existing one; misses and mount-root lookups never enter this cache.
+static int
+lookup_locked(struct ext4_rw_mount *owner, const char *path, uint32_t *inode, uint32_t *type)
+{
+  int slot = lookup_slot(owner, path);
+  if (slot < 0) return lookup_uncached(owner, path, inode, type);
+  const struct ext4_rw_lookup_entry *hit = lookup_hit(path, slot);
+  if (hit) {
+    *inode = hit->inode;
+    *type = hit->type;
+    return 0;
+  }
+  int rc = lookup_uncached(owner, path, inode, type);
+  if (!rc) {
+    *type &= 0170000;
+    struct ext4_rw_lookup_entry *entry = &p3_lookup[slot];
+    safestrcpy(entry->path, path, sizeof(entry->path));
+    entry->inode = *inode;
+    entry->type = *type;
+    p3_lookup_valid |= 1U << slot;
+  }
+  return rc;
+}
+
+// The mount gate keeps the exact cached name attached to its inode.
+static int
+stat_cached_name(struct ext4_rw_mount *owner, const char *path, struct whu_lwext4_stat *stat)
+{
+  int slot = lookup_slot(owner, path);
+  if (slot >= 0 && path[strlen(path) - 1] != '/') {
+    const struct ext4_rw_lookup_entry *hit = lookup_hit(path, slot);
+    if (hit && !whu_lwext4_stat_inode(&owner->volume, hit->inode, hit->type, stat))
+      return 0;
+  }
+  return whu_lwext4_stat_path(&owner->volume, path, stat);
+}
+
 // The ext4 gate serializes delivery with watch installation and inode reuse.
 // Watches retain the mount generation and inode number without pinning either.
 static void
@@ -376,7 +562,7 @@ ext4_rw_inotify_watch(const struct file *metadata, struct linux_inotify *queue, 
   lock(0);
   struct ext4_rw_mount *owner = metadata->rw_mount;
   int rc = owner->active ? linux_inotify_watch(queue, owner->volume.generation,
-                                              metadata->rw_stat.ino, mask) : -116;
+                                              metadata->rw_stat.ino, ext4_rw_file_dev(metadata), mask) : -116;
   unlock(0);
   return rc;
 }
@@ -387,10 +573,9 @@ struct inotify_name {
 };
 
 static struct inotify_name
-inotify_parent(struct ext4_rw_mount *owner, const char *path)
+inotify_parent_lookup(struct ext4_rw_mount *owner, const char *path)
 {
   struct inotify_name result = {0};
-  if (!linux_inotify_active()) return result;
   char parent[MAXPATH+5];
   if (path_locked(owner, path, parent)) return result;
   int end = strlen(parent);
@@ -403,6 +588,12 @@ inotify_parent(struct ext4_rw_mount *owner, const char *path)
   uint mode;
   if (lookup_locked(owner, parent, &result.parent, &mode)) result.parent = 0;
   return result;
+}
+
+static struct inotify_name
+inotify_parent(struct ext4_rw_mount *owner, const char *path)
+{
+  return linux_inotify_active() ? inotify_parent_lookup(owner, path) : (struct inotify_name){0};
 }
 
 static uint
@@ -427,7 +618,14 @@ inotify_file(struct file *f, uint mask)
   char internal[MAXPATH+5];
   uint named, mode;
   mask |= inotify_dir_mask(f->rw_stat.mode);
-  if (!path_locked(owner, f->linux_path, internal) &&
+  if (f->ext4_unlinked_parent) {
+    if (f->ext4_unlinked_parent != EXT4_UNLINKED_PARENT_GONE) {
+      const char *name = f->linux_path + strlen(f->linux_path);
+      while (name > f->linux_path && name[-1] != '/') name--;
+      linux_inotify_unlinked_event(owner->volume.generation, f->ext4_unlinked_parent,
+                                   mask, name);
+    }
+  } else if (!path_locked(owner, f->linux_path, internal) &&
       !lookup_locked(owner, internal, &named, &mode) && named == inode) {
     struct inotify_name entry = inotify_parent(owner, f->linux_path);
     inotify_child(owner, &entry, mask, 0);
@@ -441,22 +639,26 @@ int ext4_rw_metadata(const char *path,struct file *f)
   lock(0);
   struct ext4_rw_mount *owner = find_mount_locked(path);
   int rc=path_locked(owner,path,internal);
-  if(!rc)rc=whu_lwext4_stat_path(&owner->volume,internal,&s);
-  if(!rc){f->type=FD_EXT4_RW;f->rw_handle=0;f->rw_mount=owner;convert(&f->rw_stat,&s);owner->refs++;safestrcpy(f->linux_path,path,MAXPATH);}
+  if(!rc)rc=stat_cached_name(owner,internal,&s);
+  if(!rc){f->type=FD_EXT4_RW;f->rw_handle=0;f->rw_mount=owner;f->ext4_unlinked_parent=0;convert(&f->rw_stat,&s);owner->refs++;safestrcpy(f->linux_path,path,MAXPATH);}
   unlock(0);return rc;
 }
-int ext4_rw_lookup(const char *path,int *type,char *target)
+int ext4_rw_lookup(const char *path,int *type,char *target,int keep_expiry)
 {
   char internal[MAXPATH+5];uint32_t inode,mode;
   lock(0);
   struct ext4_rw_mount *owner = find_mount_locked(path);
   int rc=path_locked(owner,path,internal);
+  if (owner && owner->expiry_mark && !keep_expiry)
+    owner->expiry_mark = 0;
   if(!rc)rc=lookup_locked(owner,internal,&inode,&mode);
   if(!rc) {
     mode&=0170000;
     *type=mode==0040000?T_DIR:mode==0120000?T_SYMLINK:mode==0100000?T_FILE:
           mode==0010000?T_FIFO:T_DEVICE;
     if(target && *type==T_SYMLINK) {
+      // Following a link will release this mount before the final lookup.
+      owner->expiry_mark = 0;
       size_t n=0;rc=whu_lwext4_readlink(&owner->volume,internal,target,MAXPATH,&n);
       if(!rc){if(n>=MAXPATH)rc=-36;else if(!n)rc=-2;else {target[n]=0;if(strlen(target)!=n)rc=-5;}}
     }
@@ -537,7 +739,7 @@ ext4_rw_open_access(const char *path, int flags, uint permissions, struct file *
   }
   uint32_t inode,mode;rc=lookup_locked(owner,internal,&inode,&mode);
   if(!rc && (mode&0170000)==0120000){rc=(flags&0xc0)==0xc0?-17:-40;goto done;}
-  if(!rc)rc=whu_lwext4_stat_path(&owner->volume,internal,&s);
+  if(!rc)rc=stat_cached_name(owner,internal,&s);
   if(rc==-2){missing=1;if(!(flags&0x40))goto done;}
   else if(rc)goto done;
   else if((flags&0xc0)==0xc0){rc=-17;goto done;}
@@ -550,6 +752,9 @@ ext4_rw_open_access(const char *path, int flags, uint permissions, struct file *
   if(directory && ((flags&3)||(flags&0x40))){rc=-21;goto done;}
   if(!missing && (s.mode&0170000)==0140000){rc=-6;goto done;}
   if(!missing && !directory && !fifo && !character && (s.mode&0170000)!=0100000){rc=-95;goto done;}
+  // Only the uncached auxiliary volume supports direct data transfer.
+  if ((flags & LINUX_O_DIRECT) &&
+      (owner->minor != DISK_TEST || directory || fifo || character)) { rc = -22; goto done; }
   if (!directory && !fifo && !character && owner->volume.blockdev.device.fs->read_only) {
     if (missing || (flags & (3 | truncate))) { rc = -30; goto done; }
     flags &= ~create; // An existing inode can be opened read-only with O_CREAT.
@@ -574,7 +779,10 @@ ext4_rw_open_access(const char *path, int flags, uint permissions, struct file *
   // Keep that capability on the private handle; the public OFD still rejects
   // reads on O_WRONLY before reaching the backend.
   else {
-    if (missing) read_cache_invalidate_inode(owner, 0);
+    if (missing) {
+      lookup_invalidate(owner);
+      read_cache_invalidate_inode(owner, 0);
+    }
     else if (flags & truncate) read_cache_invalidate_inode(owner, s.inode);
     rc=whu_lwext4_open(&owner->volume,internal,((flags&3)==1?(flags&~3)|2:flags)&0x6c3,&h->file);
   }
@@ -628,6 +836,7 @@ int ext4_rw_put(struct file *f)
     if(!rc)rc=e;
     kfree(h);
   }
+  owner->expiry_mark = 0;
   owner->refs--;unlock(0);return rc;
 }
 int ext4_rw_stat(struct file *f,struct ext4_rw_stat *out)
@@ -660,13 +869,13 @@ ext4_rw_get_user_xattr(struct file *f, const char *name, void *buffer, uint size
   return rc;
 }
 int
-ext4_rw_list_xattr(struct file *f, char *buffer, uint size)
+ext4_rw_list_xattr(struct file *f, char *buffer, uint size, int show_trusted)
 {
   struct ext4_rw_mount *owner = f->rw_mount;
   lock(0);
   uint64 inode = f->rw_handle ? f->rw_handle->stat.ino : f->rw_stat.ino;
   int rc = !owner->active || !owner->leased || !inode || inode > UINT32_MAX ? -116 :
-    whu_lwext4_list_xattr(&owner->volume, inode, buffer, size);
+    whu_lwext4_list_xattr(&owner->volume, inode, buffer, size, show_trusted);
   unlock(0);
   return rc;
 }
@@ -784,7 +993,7 @@ ext4_rw_mapping_prefetch(struct ext4_rw_mapping *m, uint64 offset, uint64 length
   if (!page) return;
   struct whu_lwext4_disk_bridge *bridge = &m->owner->volume.disk_bridge;
   lock(0);
-  bridge->prefetch_read = disk_prefetch_read;
+  bridge->read_override = disk_prefetch_read;
   for (uint64 done = 0; done < length; done += PGSIZE) {
     size_t valid;
     if (linux_signal_wait_interrupt(myproc()) ||
@@ -792,7 +1001,7 @@ ext4_rw_mapping_prefetch(struct ext4_rw_mapping *m, uint64 offset, uint64 length
         valid < PGSIZE)
       break;
   }
-  bridge->prefetch_read = 0;
+  bridge->read_override = 0;
   unlock(0);
   kfree(page);
 }
@@ -1020,6 +1229,7 @@ long ext4_rw_read_at(struct file *f,uint64 pos,void *buffer,uint n)
   struct ext4_rw_mount *owner = f->rw_mount;
   if(!f->rw_handle||!f->rw_handle->file)return -21;
   struct whu_lwext4_open *open=f->rw_handle->file;
+  if (read_cache_resident(f, open, pos, buffer, n)) return n;
   lock(0);
   long rc = read_cache_read(f, open, pos, buffer, n);
   if (rc > 0) {
@@ -1074,9 +1284,21 @@ ext4_rw_write_at(struct file *f, uint64 pos, const void *buffer, uint n, int app
     unlock(0);
     return allowed < 0 ? allowed : -16;
   }
+  if (filegetflags(f) & LINUX_O_DIRECT) {
+    if (append) {
+      struct whu_lwext4_stat stat;
+      int rc = whu_lwext4_stat_open(open, &stat);
+      if (rc) { unlock(0); return rc; }
+      pos = stat.size;
+    }
+    if ((pos | (uint)allowed) & (DISK_SECTOR_SIZE - 1)) { unlock(0); return -22; }
+  }
   struct whu_lwext4_object *object = whu_lwext4_open_object(open);
   read_cache_invalidate_write(owner, object, pos, allowed, append);
-  if (owner->minor == DISK_EXT4 && !append && !frozen_size)
+  int buffered = owner->minor == DISK_EXT4 ||
+                 (owner->minor == DISK_TEST && !owner->ext2 &&
+                  !(filegetflags(f) & (LINUX_O_DIRECT | LINUX_O_SYNC)));
+  if (buffered && !append && !frozen_size)
     owner->volume.disk_bridge.buffered_write = disk_buffered_write;
   long rc = append ? whu_lwext4_append(open, buffer, allowed, start) :
                      whu_lwext4_write_at(open, pos, buffer, allowed);
@@ -1207,6 +1429,15 @@ int ext4_rw_sync(struct file *f)
 }
 
 int
+ext4_rw_sync_volume(struct file *f)
+{
+  lock(0);
+  int result = sync_shared(f->rw_mount, 0, 0, ~0UL, 0);
+  unlock(0);
+  return result;
+}
+
+int
 ext4_rw_sync_range(struct file *f, uint64 start, uint64 end, int write,
                   int wait_before)
 {
@@ -1231,7 +1462,7 @@ int ext4_rw_sync_all(void)
   for (uint i = 0; i < NELEM(mounts); i++) {
     struct ext4_rw_mount *owner = &mounts[i];
     int error;
-    if (owner->detached && !owner->context_refs) error = finish_unmount(owner);
+    if (owner->detached && !owner->context_refs && !owner->refs) error = finish_unmount(owner);
     else error = owner->active ? sync_shared(owner,0,0,~0UL,0) : owner->leased ? -5 : 0;
     if (!result) result = error;
   }
@@ -1265,6 +1496,7 @@ int ext4_rw_mkdir(const char *path,uint mode)
     rc = whu_lwext4_stat_path(&owner->volume, internal, &stat);
     if (rc == -2) {
       read_cache_invalidate_inode(owner, 0);
+      lookup_invalidate(owner);
       owner->mkdir_mode = 0040000 | mode;
       rc = whu_lwext4_mkdir(&owner->volume, internal);
       owner->mkdir_mode = 0;
@@ -1289,6 +1521,7 @@ ext4_rw_create_node(const char *path, uint mode, uint dev)
   int rc = path_locked(owner,path, internal);
   if (!rc) {
     read_cache_invalidate_inode(owner, 0);
+    lookup_invalidate(owner);
     uint type = mode & 0170000;
     if (type == 0010000)
       rc = whu_lwext4_create_fifo(&owner->volume, internal, mode & 07777);
@@ -1313,11 +1546,24 @@ int ext4_rw_unlink(const char *path,int directory)
   uint32_t inode,mode;
   if(!rc)rc=lookup_locked(owner,internal,&inode,&mode);
   if(!rc && directory && (mode&0170000)!=0040000)rc=-20;
-  if (!rc) read_cache_invalidate_inode(owner, inode);
-  if(!rc)rc=directory?whu_lwext4_rmdir(&owner->volume,internal):whu_lwext4_unlink(&owner->volume,internal);
   if (!rc) {
-    if (directory) linux_cwd_ext4_removed(owner, inode, owner->path);
-    struct inotify_name entry = inotify_parent(owner, path);
+    lookup_invalidate(owner);
+    read_cache_invalidate_inode(owner, inode);
+  }
+  int open_handles = 0;
+  if (!rc)
+    rc = directory ? whu_lwext4_rmdir(&owner->volume, internal) :
+                     whu_lwext4_unlink_open(&owner->volume, internal, &open_handles);
+  if (!rc) {
+    if (directory) {
+      linux_cwd_ext4_removed(owner, inode, owner->path);
+      file_ext4_forget_parent(owner, inode);
+    }
+    struct inotify_name entry = open_handles ? inotify_parent_lookup(owner, path) :
+                                               inotify_parent(owner, path);
+    if (open_handles)
+      file_ext4_unlinked(owner, inode, path,
+                         entry.parent ? entry.parent : EXT4_UNLINKED_PARENT_GONE);
     inotify_child(owner, &entry, LINUX_IN_DELETE | inotify_dir_mask(mode), 0);
   }
   unlock(0);return rc;
@@ -1336,8 +1582,10 @@ ext4_rw_link(const char *old, const char *new)
     rc = lookup_locked(owner,source, &inode, &mode);
     if (!rc && (mode & 0170000) == 0040000)
       rc = -1;
-    if (!rc)
+    if (!rc) {
+      lookup_invalidate(owner);
       rc = whu_lwext4_link(&owner->volume, source, target);
+    }
     if (!rc && linux_inotify_active()) {
       linux_inotify_event(owner->volume.generation, inode, LINUX_IN_ATTRIB, 0, 0);
       struct inotify_name entry = inotify_parent(owner, new);
@@ -1360,10 +1608,21 @@ int ext4_rw_rename(const char *old,const char *new,uint flags)
     if(!rc)rc=linux_cwd_rebase(old,new,0);
     if(!rc)rc=filerebasepaths(old,new,0);
     struct whu_lwext4_rename_result result={0};
-    if (!rc) read_cache_invalidate_inode(owner, 0);
+    if (!rc) {
+      lookup_invalidate(owner);
+      read_cache_invalidate_inode(owner, 0);
+    }
     if(!rc)rc=whu_lwext4_rename2(&owner->volume,a,b,flags,&result);
-    if(result.removed_dir)linux_cwd_ext4_removed(owner,result.removed_dir,owner->path);
+    if (result.removed_dir) {
+      linux_cwd_ext4_removed(owner, result.removed_dir, owner->path);
+      file_ext4_forget_parent(owner, result.removed_dir);
+    }
     if (result.moved) {
+      if (result.replaced_open_inode) {
+        struct inotify_name entry = inotify_parent_lookup(owner, new);
+        file_ext4_unlinked(owner, result.replaced_open_inode, new,
+                           entry.parent ? entry.parent : EXT4_UNLINKED_PARENT_GONE);
+      }
       if (linux_inotify_active()) {
         uint inode, mode;
         if (!lookup_locked(owner, b, &inode, &mode)) {
@@ -1389,7 +1648,10 @@ int ext4_rw_symlink(const char *target, const char *path)
 
   int rc = path_locked(owner,path, internal);
   if (!rc && path[strlen(path)-1] == '/') rc = -2;
-  if (!rc) read_cache_invalidate_inode(owner, 0);
+  if (!rc) {
+    lookup_invalidate(owner);
+    read_cache_invalidate_inode(owner, 0);
+  }
   if (!rc) rc = whu_lwext4_symlink(&owner->volume, target, internal);
   if (!rc) {
     struct inotify_name entry = inotify_parent(owner, path);
@@ -1426,16 +1688,50 @@ static void drop_covered(struct ext4_rw_mount *owner)
   }
 }
 
-int ext4_rw_mount(const char *source,const char *path,int ext2,uint64 flags)
+static int
+check_mount_target(const char *path)
 {
-  if(flags & ~(LINUX_MS_NODEV | LINUX_MS_RDONLY))return -95;
-  int readonly = !!(flags & LINUX_MS_RDONLY);
   if(!strncmp(path,"/",2)||(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/')))return -16;
   if(linux_mount_protected(path)||linux_fat_covered(path)||
      linux_mount_cover_busy(path)||linux_cwd_under(path))return -16;
+  return 0;
+}
 
+// The caller holds the namespace lock and mount gate.
+static int
+pin_covered(struct ext4_rw_mount *owner, const char *path)
+{
+  if (find_mount_locked(path)) {
+    struct file *covered = filealloc();
+    if (!covered) return -23;
+    int rc = ext4_rw_open_path(path, LINUX_O_PATH | 0x10000, 0, covered);
+    if (rc) { fileclose(covered); return rc; }
+    owner->covered_file = covered;
+    return 0;
+  }
+  int rc = 0;
+  begin_op();
+  owner->covered = namei((char *)path);
+  if (!owner->covered) rc = -2;
+  else {
+    ilock(owner->covered);
+    if (owner->covered->type != T_DIR) rc = -20;
+    iunlock(owner->covered);
+  }
+  end_op();
+  if (rc) drop_covered(owner);
+  return rc;
+}
+
+static int
+mount_volume(const char *source, const char *path, int ext2, uint64 flags,
+             struct ext4_rw_mount **created)
+{
+  if (flags & ~(LINUX_MS_NODEV | LINUX_MS_RDONLY)) return -95;
+  int readonly = !!(flags & LINUX_MS_RDONLY);
   char device[MAXPATH];
-  int rc = linux_abspath(source,device);
+  int rc = path ? check_mount_target(path) : 0;
+  if (!rc) rc = linux_abspath(source, device);
   if (rc) return rc;
 
   lock(0);
@@ -1462,26 +1758,7 @@ int ext4_rw_mount(const char *source,const char *path,int ext2,uint64 flags)
   if (!owner) { rc = -22; goto done; }
   if (owner->leased) { rc = -16; goto done; }
 
-  // A nested mount retains the actual directory on the parent volume.
-  struct ext4_rw_mount *parent = find_mount_locked(path);
-  if (parent) {
-    struct file *covered = filealloc();
-    if (!covered) { rc = -23; goto done; }
-    rc = ext4_rw_open_path(path, LINUX_O_PATH | 0x10000, 0, covered);
-    if (rc) { fileclose(covered); goto done; }
-    owner->covered_file = covered;
-  } else {
-    begin_op();
-    owner->covered = namei((char *)path);
-    if (!owner->covered) rc = -2;
-    else {
-      ilock(owner->covered);
-      if (owner->covered->type != T_DIR) rc = -20;
-      iunlock(owner->covered);
-    }
-    end_op();
-  }
-  if (rc) goto unpin;
+  if (path && (rc = pin_covered(owner, path))) goto done;
   rc = disk_claim(minor, !readonly);
   if (rc) goto unpin;
   if (ext2) {
@@ -1492,10 +1769,13 @@ int ext4_rw_mount(const char *source,const char *path,int ext2,uint64 flags)
   }
 
   read_cache_invalidate_inode(owner, 0);
+  lookup_invalidate(owner);
   owner->leased = 1;
+  owner->detached = !path;
+  owner->expiry_mark = 0;
   owner->ext2 = ext2;
   owner->nodev = !!(flags & LINUX_MS_NODEV);
-  safestrcpy(owner->path,path,MAXPATH);
+  safestrcpy(owner->path, path ? path : "", MAXPATH);
   safestrcpy(owner->source,device,MAXPATH);
   rc = whu_lwext4_volume_mount_disk_mode(&owner->volume, minor,
       minor == DISK_EXT4 ? "aux-ext4" : "aux-p4",
@@ -1505,18 +1785,105 @@ int ext4_rw_mount(const char *source,const char *path,int ext2,uint64 flags)
     owner->volume.has_inode_listener = linux_inotify_active;
     owner->volume.inode_event = inotify_inode_event;
     owner->volume.unmounted = inotify_volume_unmounted;
-    if (!readonly && minor == DISK_EXT4 && owner->volume.block_size == PGSIZE)
+    if (!readonly && (minor == DISK_EXT4 || !ext2) && owner->volume.block_size == PGSIZE)
       disk_enable_writeback(minor);
     owner->active = 1;
+    if (created) {
+      owner->context_refs = 1;
+      *created = owner;
+    }
   } else if (owner->volume.state == WHU_LWEXT4_VOLUME_EMPTY) {
     disk_release(minor);
-    owner->leased = 0;
+    owner->leased = owner->detached = 0;
     goto unpin;
+  } else if (created) {
+    // The unmount retry path retains a faulted lease if cleanup fails.
+    (void)finish_unmount(owner);
   }
   goto done;
 unpin:
   drop_covered(owner);
 done:
+  unlock(0);
+  return rc;
+}
+
+int
+ext4_rw_mount(const char *source, const char *path, int ext2, uint64 flags)
+{
+  return mount_volume(source, path, ext2, flags, 0);
+}
+
+int
+ext4_rw_create_context(const char *source, int ext2, int readonly,
+                       struct ext4_rw_mount **created)
+{
+  return mount_volume(source, 0, ext2, readonly ? LINUX_MS_RDONLY : 0, created);
+}
+
+static int remount_readonly(struct ext4_rw_mount *);
+
+int
+ext4_rw_stage_mount(struct ext4_rw_mount *owner, int readonly, int nodev)
+{
+  lock(0);
+  int rc = !owner->active || !owner->detached ? -16 : 0;
+  if (!rc && readonly)
+    rc = remount_readonly(owner);
+  if (!rc) {
+    owner->nodev = nodev;
+    owner->refs++;
+  }
+  unlock(0);
+  return rc;
+}
+
+// Resolve relative members of an unattached root without publishing a route.
+int
+ext4_rw_mount_member(struct ext4_rw_mount *owner, const char *name)
+{
+  char internal[MAXPATH + 5];
+  if (strlen(name) >= MAXPATH) return -36;
+  lock(0);
+  int rc = -16;
+  if (owner->active && owner->detached && !owner->path[0]) {
+    struct whu_lwext4_stat st;
+    safestrcpy(internal, owner->volume.mount_path, sizeof(internal));
+    safestrcpy(internal + strlen(internal), name, MAXPATH);
+    rc = whu_lwext4_stat_path(&owner->volume, internal, &st);
+  }
+  unlock(0);
+  return rc;
+}
+
+int
+ext4_rw_attach_mount(struct ext4_rw_mount *owner, const char *path)
+{
+  int rc = check_mount_target(path);
+  if (rc) return rc;
+  lock(0);
+  rc = owner->active && owner->detached && !owner->path[0] ? pin_covered(owner, path) : -16;
+  if (!rc) {
+    safestrcpy(owner->path, path, sizeof(owner->path));
+    owner->detached = 0;
+  }
+  unlock(0);
+  return rc;
+}
+
+int
+ext4_rw_mount_stat(struct ext4_rw_mount *owner, struct ext4_rw_stat *out,
+                   uint *dev, uint *block_size)
+{
+  lock(0);
+  struct whu_lwext4_stat st;
+  int rc = owner->active ?
+    whu_lwext4_stat_path(&owner->volume, owner->volume.mount_path, &st) : -5;
+  if (!rc) {
+    convert(out, &st);
+    *dev = mount_device_id(owner);
+    *block_size = owner->volume.block_size;
+  }
   unlock(0);
   return rc;
 }
@@ -1538,6 +1905,7 @@ ext4_rw_pick_root(const struct file *root, struct ext4_rw_mount **out)
 static int
 finish_unmount(struct ext4_rw_mount *owner)
 {
+  lookup_invalidate(owner);
   read_cache_invalidate_inode(owner, 0);
   int rc = whu_lwext4_volume_unmount(&owner->volume);
   owner->active = owner->volume.state == WHU_LWEXT4_VOLUME_MOUNTED;
@@ -1549,12 +1917,38 @@ finish_unmount(struct ext4_rw_mount *owner)
   return rc;
 }
 
+void
+ext4_rw_mount_get(struct ext4_rw_mount *owner)
+{
+  lock(0);
+  owner->refs++;
+  unlock(0);
+}
+
+static int
+release_detached(struct ext4_rw_mount *owner)
+{
+  return owner->detached && !owner->context_refs && !owner->refs ? finish_unmount(owner) : 0;
+}
+
+int
+ext4_rw_mount_put(struct ext4_rw_mount *owner)
+{
+  lock(0);
+  if (!owner->refs) panic("ext4 mount reference");
+  owner->refs--;
+  int rc = release_detached(owner);
+  unlock(0);
+  return rc;
+}
+
 int
 ext4_rw_context_put(struct ext4_rw_mount *owner)
 {
   lock(0);
   if (!owner->context_refs) panic("ext4 context reference");
-  int rc = !--owner->context_refs && owner->detached ? finish_unmount(owner) : 0;
+  owner->context_refs--;
+  int rc = release_detached(owner);
   unlock(0);
   return rc;
 }
@@ -1565,6 +1959,7 @@ remount_readonly(struct ext4_rw_mount *owner)
   int rc = 0;
   if (__atomic_load_n(&owner->shared_pages, __ATOMIC_ACQUIRE))
     rc = sync_shared(owner, 0, 0, ~0UL, 1);
+  lookup_invalidate(owner);
   read_cache_invalidate_inode(owner, 0);
   return rc ? rc : whu_lwext4_volume_remount_readonly(&owner->volume);
 }
@@ -1573,6 +1968,7 @@ int
 ext4_rw_reconfigure(struct ext4_rw_mount *owner, int readonly)
 {
   lock(0);
+  if (!readonly) lookup_invalidate(owner);
   int rc = readonly ? remount_readonly(owner) : whu_lwext4_volume_restore_writable(&owner->volume);
   unlock(0);
   return rc;
@@ -1589,16 +1985,25 @@ ext4_rw_remount_readonly(const char *path)
   return rc;
 }
 
-int ext4_rw_umount(const char *path)
+int ext4_rw_umount(const char *path, int expire)
 {
   lock(0);
   struct ext4_rw_mount *owner = find_mount_locked(path);
   int rc = 1;
   if (owner && !strncmp(path,owner->path,MAXPATH)) {
     rc = owner->refs || linux_cwd_under(path) ? -16 : 0;
+    if (!rc && expire) {
+      if (!owner->active) rc = -22;
+      else if (owner->context_refs) rc = -16;
+      else if (!owner->expiry_mark) {
+        owner->expiry_mark = 1;
+        rc = -11;
+      }
+    }
     if (!rc && owner->active && __atomic_load_n(&owner->shared_pages, __ATOMIC_ACQUIRE))
       rc = sync_shared(owner,0,0,~0UL,1);
     if (!rc && owner->context_refs) {
+      lookup_invalidate(owner);
       rc = whu_lwext4_volume_sync(&owner->volume);
       if (!rc) {
         owner->detached = 1;

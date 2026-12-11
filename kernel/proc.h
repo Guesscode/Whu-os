@@ -40,12 +40,12 @@ enum syscall_abi { ABI_XV6, ABI_LINUX };
 
 struct linux_rlimit64 { uint64 current, maximum; };
 struct group_limits {
-  struct linux_rlimit64 stack, core, rss, nproc, locks, rtprio, memlock, fsize, nice;
+  struct linux_rlimit64 stack, core, rss, nproc, locks, rtprio, memlock, fsize, nice, sigpending, cpu;
 };
 
 enum group_phase { GROUP_RUNNING, GROUP_EXEC_PREPARE, GROUP_EXEC_COMMIT, GROUP_EXITING };
 struct linux_cpu_itimer {
-  uint64 remaining, interval;
+  uint64 remaining, interval, initial_charge_skip;
 };
 struct linux_posix_timers;
 // Relationship/state fields use wait_lock. Signal pending has its own inner
@@ -61,6 +61,7 @@ struct task_group {
   struct proc *anchor;
   uint64 anchor_cookie;
   struct task_group *parent; // borrowed; reparent before the parent is reaped
+  uint64 parent_creator; // Cookie of the parent thread at fork.
   uint live, preparing, draining, stopped;
   int exit_kind, exit_status, fatal_signum, zombie, notified;
   int pidfd_events; // Published atomically for poll without wait_lock.
@@ -147,6 +148,8 @@ struct proc {
   int nice_value;       // Linux per-task CPU priority, including for sibling threads.
   uint64 fifo_order;    // Queue order within a priority; also retained on preemption.
   uint64 sched_vruntime;
+  uint sched_weight;
+  uint64 timer_slack_ns, default_timer_slack_ns;
   struct linux_perf_event *perf_events; // Task lock protects attached counting events.
   uint64 perf_runtime, perf_start;
   void *chan;           // If non-zero, sleeping on chan
@@ -160,11 +163,15 @@ struct proc {
   struct linux_gids gids; // Current task writes under p->lock for procfs readers.
   struct linux_uids uids;
   struct linux_caps caps;
+  int parent_death_signal;
 
   // Constructor/retirement and exec ownership use wait_lock, then p->lock.
   struct task_group *clone_source;
   struct task_group *vfork_child; // Reference owned by the waiting creator.
   uint64 clone_epoch;
+  struct proc *parent_death_next;
+  uint64 watched_parent;
+  int parent_death_watching;
   int constructing, exiting, retired;
   // exec_interrupt requests a resource-safe checkpoint for exec or group stop.
   int exec_interrupt, exec_parked, exec_die, exec_restore_stopped, group_stopped;

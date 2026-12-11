@@ -11,6 +11,7 @@
 #define KTIME_MAX_NS 0x7fffffffffffffffUL
 
 enum { ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF };
+enum { ACTIVE_VIRTUAL = 1, ACTIVE_PROF = 2, ACTIVE_CPU_LIMIT = 4 };
 
 struct itimer_timeval { long sec, usec; };
 struct itimerval64 {
@@ -107,18 +108,42 @@ linux_itimer_clock_tick(uint64 now)
   if (wake) proc_group_kick();
 }
 
-static void
-publish_cpu_timers_locked(struct task_group *g)
+void
+linux_itimer_publish_cpu_locked(struct task_group *g)
 {
-  uint active = (g->cpu_itimer[0].remaining != 0) |
-                ((g->cpu_itimer[1].remaining != 0) << 1);
+  uint active = 0;
+  if (!g->exit_kind) {
+    if (g->cpu_itimer[0].remaining) active |= ACTIVE_VIRTUAL;
+    if (g->cpu_itimer[1].remaining) active |= ACTIVE_PROF;
+    if (g->limits.cpu.current != ~0UL) active |= ACTIVE_CPU_LIMIT;
+  }
   __atomic_store_n(&g->cpu_itimer_active, active, __ATOMIC_RELEASE);
+}
+
+static int
+check_cpu_limit_locked(struct task_group *g)
+{
+  if (g->exit_kind || g->limits.cpu.current == ~0UL) return 0;
+  struct linux_cpu_usage usage;
+  proc_group_cpu_ticks_locked(g, &usage);
+  uint64 ticks_per_second = clock_frequency() / clock_tick_interval();
+  uint64 seconds = (usage.user + usage.system) / ticks_per_second;
+  if (seconds >= g->limits.cpu.maximum) {
+    struct linux_signal_info info = {.code = LINUX_SI_KERNEL};
+    int queued;
+    return proc_group_timer_event_locked(g, LINUX_SIGKILL, info, &queued);
+  }
+  if (seconds < g->limits.cpu.current) return 0;
+  // Notify once per additional CPU second while the soft limit can advance.
+  g->limits.cpu.current++;
+  return proc_group_timer_locked(g, LINUX_SIGXCPU);
 }
 
 void
 linux_itimer_cpu_tick(struct task_group *g, int user, uint64 elapsed)
 {
-  unsigned int eligible = user ? 3 : 2;
+  uint eligible = ACTIVE_PROF | ACTIVE_CPU_LIMIT;
+  if (user) eligible |= ACTIVE_VIRTUAL;
   if (!(__atomic_load_n(&g->cpu_itimer_active, __ATOMIC_ACQUIRE) & eligible))
     return;
 
@@ -127,16 +152,20 @@ linux_itimer_cpu_tick(struct task_group *g, int user, uint64 elapsed)
   for (int index = user ? 0 : 1; index < 2; index++) {
     struct linux_cpu_itimer *timer = &g->cpu_itimer[index];
     if (!timer->remaining) continue;
-    if (elapsed < timer->remaining) {
-      timer->remaining -= elapsed;
+    uint64 skipped = elapsed < timer->initial_charge_skip ? elapsed : timer->initial_charge_skip;
+    timer->initial_charge_skip -= skipped;
+    uint64 charged = elapsed - skipped;
+    if (charged < timer->remaining) {
+      timer->remaining -= charged;
       continue;
     }
     // Standard signals coalesce; skip completed periods while preserving phase.
-    uint64 late = elapsed - timer->remaining;
+    uint64 late = charged - timer->remaining;
     timer->remaining = timer->interval ? timer->interval - late % timer->interval : 0;
     wake |= proc_group_timer_locked(g, index == 0 ? LINUX_SIGVTALRM : LINUX_SIGPROF);
   }
-  publish_cpu_timers_locked(g);
+  wake |= check_cpu_limit_locked(g);
+  linux_itimer_publish_cpu_locked(g);
   proc_signal_unlock();
   if (wake) proc_group_kick();
 }
@@ -239,9 +268,13 @@ sys_linux_setitimer(void)
   if (which != ITIMER_REAL) {
     old = snapshot_cpu_locked(g, which);
     uint64 tick = clock_tick_interval(), limit = clock_ns_to_ticks(KTIME_MAX_NS);
-    if (delay) delay += tick < limit - delay ? tick : limit - delay;
-    g->cpu_itimer[which - ITIMER_VIRTUAL] = (struct linux_cpu_itimer){delay, interval};
-    publish_cpu_timers_locked(g);
+    // The first CPU accounting bucket may include time before arming.
+    // Keep that allowance in the charge path so snapshots report the delay.
+    uint64 skip = delay ? (tick < limit - delay ? tick : limit - delay) : 0;
+    g->cpu_itimer[which - ITIMER_VIRTUAL] = (struct linux_cpu_itimer){
+      .remaining = delay, .interval = interval, .initial_charge_skip = skip,
+    };
+    linux_itimer_publish_cpu_locked(g);
     proc_signal_unlock();
     return oldaddr ? copy_value(p, oldaddr, &old) : 0;
   }

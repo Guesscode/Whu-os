@@ -717,7 +717,7 @@ ltp_entry(word *stack)
   enum {
     CAT_RESOURCE = 1, SHELL_RESOURCE, COPY_RESOURCE, ZCAT_RESOURCE, TRUE_RESOURCE,
 #if defined(LTP_AUX_P4)
-    MKFS_RESOURCE,
+    MKFS_RESOURCE, MKFS_EXT4_RESOURCE,
 #endif
     APPLET_RESOURCE_COUNT
   };
@@ -730,6 +730,7 @@ ltp_entry(word *stack)
     [TRUE_RESOURCE] = { .path = "/bin/true", .allow_existing_program = 1 },
 #if defined(LTP_AUX_P4)
     [MKFS_RESOURCE] = { .path = "/bin/mkfs.ext2", .target = "/mkfs.ext2" },
+    [MKFS_EXT4_RESOURCE] = { .path = "/bin/mkfs.ext4", .target = "/mkfs.ext4" },
 #endif
 #if defined(__loongarch__)
     { .path = "/usr" },
@@ -795,7 +796,7 @@ ltp_entry(word *stack)
     musl ? "LD_LIBRARY_PATH=/musl/lib" : "LD_LIBRARY_PATH=/glibc/lib",
     musl ? "LTPROOT=/musl/ltp" : "LTPROOT=/glibc/ltp",
     tmpdir_env, "LC_ALL=C", "TERM=vt100",
-    0, 0, 0, 0
+    0, 0, 0, 0, 0
   };
   unsigned fixture_env = 0;
   while (env[fixture_env]) fixture_env++;
@@ -832,7 +833,9 @@ ltp_entry(word *stack)
 #if defined(LTP_AUX_P4)
     int test_volume = ltp_cases[i].test_volume;
     env[fixture_env] = test_volume ? "LTP_DEV=/dev/vda4" : 0;
-    env[fixture_env + 1] = test_volume ? "LTP_SINGLE_FS_TYPE=ext2" : 0;
+    env[fixture_env + 1] = test_volume == 2 ? "LTP_SINGLE_FS_TYPE=ext4" :
+                           test_volume ? "LTP_SINGLE_FS_TYPE=ext2" : 0;
+    env[fixture_env + 2] = test_volume == 2 ? "LTP_DEV_FS_TYPE=ext4" : 0;
 #endif
     int code = run_child(program, commands[i], env, ltp_cases[i].seconds, tag, 0);
     if (code < 0) {

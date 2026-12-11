@@ -27,6 +27,9 @@ static struct {
 #define KERNEL_LOG_BYTES 4096
 static char kernel_log[KERNEL_LOG_BYTES];
 static uint64 kernel_log_head;
+enum { CONSOLE_LEVEL, DEFAULT_MESSAGE_LEVEL, MIN_CONSOLE_LEVEL, DEFAULT_CONSOLE_LEVEL };
+static uint printk_levels[4] = {7, 4, 1, 7};
+static int saved_console_level = -1;
 
 static void kputc(int c)
 {
@@ -34,10 +37,46 @@ static void kputc(int c)
   // the existing panic console path; no user stdout is captured here.
   kernel_log[kernel_log_head % KERNEL_LOG_BYTES] = c;
   kernel_log_head++;
-  consputc(c);
+  if (panicking || printk_levels[DEFAULT_MESSAGE_LEVEL] < printk_levels[CONSOLE_LEVEL])
+    consputc(c);
 }
 
 int kernel_log_size(void) { return KERNEL_LOG_BYTES; }
+
+void
+kernel_log_levels(uint levels[4], int count)
+{
+  acquire(&pr.lock);
+  if (count) memmove(printk_levels, levels, count * sizeof(levels[0]));
+  else memmove(levels, printk_levels, sizeof(printk_levels));
+  release(&pr.lock);
+}
+
+int
+kernel_log_console(int action, int level)
+{
+  acquire(&pr.lock);
+  switch (action) {
+  case 6:
+    if (saved_console_level < 0) saved_console_level = printk_levels[CONSOLE_LEVEL];
+    printk_levels[CONSOLE_LEVEL] = printk_levels[MIN_CONSOLE_LEVEL];
+    break;
+  case 7:
+    if (saved_console_level >= 0) printk_levels[CONSOLE_LEVEL] = saved_console_level;
+    saved_console_level = -1;
+    break;
+  case 8:
+    if ((uint)level < printk_levels[MIN_CONSOLE_LEVEL]) level = printk_levels[MIN_CONSOLE_LEVEL];
+    printk_levels[CONSOLE_LEVEL] = level;
+    saved_console_level = -1;
+    break;
+  default:
+    release(&pr.lock);
+    return -22;
+  }
+  release(&pr.lock);
+  return 0;
+}
 int kernel_log_read(uint64 address, int length)
 {
   if (length < 0) return -22;

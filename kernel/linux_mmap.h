@@ -12,6 +12,7 @@
 #define LINUX_MAP_FIXED 0x10
 #define LINUX_MAP_ANONYMOUS 0x20
 #define LINUX_MAP_DENYWRITE 0x800 // ignored by Linux; it grants no write denial
+#define LINUX_MAP_POPULATE 0x8000
 #define LINUX_MAP_NORESERVE 0x4000 // Advisory; allocation still fails honestly on fault/OOM.
 #define LINUX_MAP_STACK 0x20000 // Linux advisory no-op; not automatic stack growth.
 #define LINUX_MAP_FIXED_NOREPLACE 0x100000

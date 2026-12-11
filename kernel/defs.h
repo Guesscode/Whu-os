@@ -15,6 +15,7 @@ struct superblock;
 struct file_iovec;
 struct ext4_ro_volume;
 struct ext4_ro_inode;
+struct ext4_rw_mount;
 
 // linux_mmap.c: readi/writei callers hold the inode sleeplock.
 void            linux_mmap_init(void);
@@ -55,6 +56,7 @@ int             kexecat(int, char*, char**, char**, int);
 void            exec_random_init(const uchar*);
 int             exec_random(uchar[16]);
 int             user_random(uchar*, uint);
+int             user_random_entropy_bits(void);
 
 // sysfile.c: takes over the file reference only on successful installation.
 int             fdalloc_from(struct file*, int, int);
@@ -130,6 +132,8 @@ void            linux_namespace_lock(void);
 void            linux_namespace_unlock(void);
 int             filegetpath(struct file*, char*);
 int             filerebasepaths(const char*, const char*, int);
+void            file_ext4_unlinked(struct ext4_rw_mount *, uint64, const char *, uint);
+void            file_ext4_forget_parent(struct ext4_rw_mount *, uint);
 int             linux_cwd_rebase(const char*, const char*, int);
 struct ext4_rw_mount;
 void            linux_cwd_ext4_removed(struct ext4_rw_mount *, uint, const char*);

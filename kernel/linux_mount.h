@@ -10,6 +10,8 @@ struct linux_mount;
 #define LINUX_BLOCK_MAJOR 4
 #define LINUX_MS_RDONLY 1UL
 #define LINUX_MS_NODEV 4UL
+// Private resolver mode for the final lookup of an unmount target.
+#define LINUX_RESOLVE_MOUNTPOINT 0x40
 
 void linux_mount_init(void);
 // Path lookup returns 1 only when no mount covers the path; a covered miss is

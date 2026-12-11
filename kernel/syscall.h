@@ -25,6 +25,11 @@
 #define SYS_poweroff 25
 
 // Linux RISC-V asm-generic 编号。
+#define LINUX_SYS_io_setup      0
+#define LINUX_SYS_io_destroy    1
+#define LINUX_SYS_io_submit     2
+#define LINUX_SYS_io_cancel     3
+#define LINUX_SYS_io_getevents  4
 #define LINUX_SYS_setxattr       5
 #define LINUX_SYS_lsetxattr      6
 #define LINUX_SYS_fsetxattr      7
@@ -62,7 +67,9 @@
 #define LINUX_SYS_faccessat    48
 #define LINUX_SYS_faccessat2  439
 #define LINUX_SYS_pidfd_send_signal 424
+#define LINUX_SYS_kcmp       272
 #define LINUX_SYS_pidfd_open 434
+#define LINUX_SYS_pidfd_getfd 438
 #define LINUX_SYS_chdir       49
 #define LINUX_SYS_fchdir      50
 #define LINUX_SYS_fchmod      52
@@ -71,7 +78,10 @@
 #define LINUX_SYS_fchown      55
 #define LINUX_SYS_openat      56
 #define LINUX_SYS_open_tree   428
+#define LINUX_SYS_move_mount  429
+#define LINUX_SYS_fsopen      430
 #define LINUX_SYS_fsconfig    431
+#define LINUX_SYS_fsmount     432
 #define LINUX_SYS_fspick      433
 #define LINUX_SYS_openat2     437
 #define LINUX_SYS_close       57
@@ -184,6 +194,11 @@
 #define LINUX_SYS_getgid      176
 #define LINUX_SYS_getegid     177
 #define LINUX_SYS_gettid      178
+#define LINUX_SYS_mq_open     180
+#define LINUX_SYS_mq_unlink   181
+#define LINUX_SYS_mq_timedsend 182
+#define LINUX_SYS_mq_timedreceive 183
+#define LINUX_SYS_mq_getsetattr 185
 #define LINUX_SYS_msgget      186
 #define LINUX_SYS_msgctl      187
 #define LINUX_SYS_msgrcv      188
@@ -212,11 +227,13 @@
 #define LINUX_SYS_perf_event_open 241
 #define LINUX_SYS_wait4       260
 #define LINUX_SYS_prlimit64   261
+#define LINUX_SYS_syncfs      267
 #define LINUX_SYS_getrandom   278
 #define LINUX_SYS_memfd_create 279
 
 #define LINUX_SYS_renameat2 276
 #define LINUX_SYS_execveat 281
+#define LINUX_SYS_membarrier 283
 #define LINUX_SYS_mlock2 284
 #define LINUX_SYS_copy_file_range 285
 #define LINUX_SYS_preadv2 286

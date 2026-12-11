@@ -6,6 +6,7 @@
 #include "defs.h"
 #include "boot/boot.h"
 #include "memlayout.h"
+#include "linux_aio.h"
 
 void aspace_init(struct mm_context *mm,pagetable_t root)
 {
@@ -155,6 +156,8 @@ int mm_live_put(struct mm_context *mm)
 {
   int previous=__atomic_fetch_sub(&mm->live,1,__ATOMIC_ACQ_REL);
   if(previous<=0)panic("mm live underflow");
+  if(previous==1 && __atomic_load_n(&mm->aio_used,__ATOMIC_ACQUIRE))
+    linux_aio_release_mm(mm);
   return previous==1;
 }
 void aspace_enter(struct mm_context *mm,struct proc *p)

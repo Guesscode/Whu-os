@@ -201,6 +201,9 @@ MKFS_EXT2_FLAGS := -Os -std=gnu11 -fno-pie -ffunction-sections -fdata-sections \
   -I$(LWEXT4_BASE)/upstream/include \
   $(USER_ARCH_FLAGS)
 MKFS_EXT2 := $(MKFS_EXT2_DIR)/mkfs.ext2
+MKFS_EXT4 := $(MKFS_EXT2_DIR)/mkfs.ext4
+$(MKFS_EXT4): $(MKFS_EXT2)
+	@cp $< $@
 $(MKFS_EXT2_DIR)/%.o: %.c $(B)/user-config.stamp $(MKFS_EXT2_TOOL) $(B)/lwext4-verified.stamp
 	@mkdir -p $(@D)
 	$(MKFS_EXT2_CC) $(MKFS_EXT2_FLAGS) -fno-builtin -I$(LWEXT4_BASE)/port \
@@ -372,15 +375,15 @@ $(B)/user/_dyninterp: $(B)/user/dyninterp.o user/dyninterp.ld
 $(B)/host/mkfs: mkfs/mkfs.c kernel/fs.h kernel/param.h
 	@mkdir -p $(@D)
 	gcc -Wno-unknown-attributes -I. -o $@ $<
-$(NATIVE_FS_IMAGE): $(B)/host/mkfs README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE) $(SCHED_RUNTIME) $(MKFS_EXT2)
+$(NATIVE_FS_IMAGE): $(B)/host/mkfs README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE) $(SCHED_RUNTIME) $(MKFS_EXT2) $(MKFS_EXT4)
 	@mkdir -p $(@D)
 ifeq ($(SUBMISSION),1)
 	@set -e; dir=$$(mktemp -d '$(@D)/native-build-XXXXXXXX'); \
 	  trap 'rm -rf "$$dir"' EXIT; \
-	  $(B)/host/mkfs --accounts "$$dir/native.img" README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE) $(SCHED_RUNTIME) $(MKFS_EXT2); \
+	  $(B)/host/mkfs --accounts "$$dir/native.img" README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE) $(SCHED_RUNTIME) $(MKFS_EXT2) $(MKFS_EXT4); \
 	  mv "$$dir/native.img" "$@"
 else
-	@test -e $@ || $(B)/host/mkfs --accounts $@ README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE) $(SCHED_RUNTIME) $(MKFS_EXT2)
+	@test -e $@ || $(B)/host/mkfs --accounts $@ README $(UPROGS) $(UNWIND_FILES) $(LOCALE_FILE) $(SCHED_RUNTIME) $(MKFS_EXT2) $(MKFS_EXT4)
 endif
 $(FS_IMAGE): $(NATIVE_FS_IMAGE) scripts/mkaux.py
 	@mkdir -p $(@D)

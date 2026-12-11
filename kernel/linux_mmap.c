@@ -1011,7 +1011,7 @@ populate(pagetable_t root, struct linux_vma *v, uint64 *prepared)
   struct file *f = v->file;
   // Memfd faults always read the current backing under PT. A staged
   // leaf could otherwise be published after a concurrent invalidation.
-  if (p3_shared(v) || v->memfd) {
+  if (p3_shared(v) || v->memfd || anonymous_discarded(v)) {
     *prepared = v->end;
     return 0;
   }
@@ -1627,7 +1627,7 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
   int anonymous=flags&LINUX_MAP_ANONYMOUS;
   int noreplace = !!(flags & LINUX_MAP_FIXED_NOREPLACE);
   uint type=flags&LINUX_MAP_SHARED_VALIDATE;
-  uint64 unsupported=flags&~(LINUX_MAP_SHARED_VALIDATE|LINUX_MAP_ANONYMOUS|
+  uint64 unsupported=flags&~(LINUX_MAP_SHARED_VALIDATE|LINUX_MAP_ANONYMOUS|LINUX_MAP_POPULATE|
                              LINUX_MAP_FIXED|LINUX_MAP_FIXED_NOREPLACE|LINUX_MAP_DENYWRITE|LINUX_MAP_STACK|
                              LINUX_MAP_NORESERVE);
   if(type==LINUX_MAP_SHARED_VALIDATE) {
@@ -1652,7 +1652,8 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
     }
   }
   struct linux_vma v={.start=base,.end=base+size,.offset=off,.prot=prot,
-    .shm=shm,.flags=type|(anonymous?LINUX_MAP_ANONYMOUS:0),.discarded=anonymous && type==LINUX_MAP_PRIVATE && !prot};
+    .shm=shm,.flags=type|(anonymous?LINUX_MAP_ANONYMOUS:0),
+    .discarded=anonymous && type==LINUX_MAP_PRIVATE && (!prot || !(flags & LINUX_MAP_POPULATE))};
   struct linux_vma_table next,old;
   int result=alloc_vma_snapshots(p,&next,&old),held=0;
   if(result)return result;
@@ -1697,7 +1698,8 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
   if(!staged) {drop_vma(&v);result=-12;goto done;}
   result=populate(staged,&v,&prepared);
   if(result)goto fail;
-  for(uint64 a=base;a<v.end;a+=PGSIZE) {
+  uint64 populated_end = anonymous_discarded(&v) ? base : v.end;
+  for(uint64 a=base;a<populated_end;a+=PGSIZE) {
     pte_t *src=walk(staged,a,0);
     if(src && (*src&PTE_V)) {
       mm_pt_lock(p->mm);
@@ -1713,7 +1715,7 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
   old=p->mm->vma;
   unmap_overlaps(p->mm, base, v.end);
   uint64 resident = 0;
-  for(uint64 a=base;a<v.end;a+=PGSIZE) {
+  for(uint64 a=base;a<populated_end;a+=PGSIZE) {
     pte_t *src=walk(staged,a,0);
     if(src && (*src&PTE_V)) {
       pte_t *dst=walk(p->mm->root,a,0);*dst=*src;*src=0;
@@ -1761,6 +1763,19 @@ linux_mmap(struct proc *p,uint64 hint,uint64 len,uint64 prot,uint64 flags,uint64
   int own=vm_begin(p);
   uint64 result=mmap_locked(p,hint,len,prot,flags,f,off,0);
   vm_end(p,own);
+  if ((long)result >= 0 && (flags & LINUX_MAP_POPULATE) && prot && f &&
+      (f->type == FD_MEMFD ||
+       (f->type == FD_EXT4_RW && (flags & LINUX_MAP_SHARED_VALIDATE) != LINUX_MAP_PRIVATE))) {
+    // The normal mmap path already populates eagerly. Materialize the two
+    // lazy file-backed classes on request, stopping at the first unavailable page.
+    uint access = prot & 1 ? 1 : prot & 4 ? 4 : 2;
+    if (f->type == FD_MEMFD) {
+      for (uint64 page = result; page < result + len; page += PGSIZE)
+        if (!vmfault_access(p->mm->root, p->mm->sz, page, access)) break;
+    } else {
+      linux_mmap_prepare_user(p, result, len, access);
+    }
+  }
   if(f)fileclose(f);
   return result;
 }

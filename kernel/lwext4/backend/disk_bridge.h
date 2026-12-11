@@ -11,7 +11,8 @@ struct whu_lwext4_disk_bridge {
   uint64 capacity_bytes;
   // Optional submission for a buffered write, protected by the volume lock.
   int (*buffered_write)(uint minor, uint64 offset, const void *data, uint length);
-  int (*prefetch_read)(uint minor, uint64 offset, void *data, uint length);
+  // Optional read submission, protected by the volume lock.
+  int (*read_override)(uint minor, uint64 offset, void *data, uint length);
   struct whu_lwext4_sector_ops sector_ops;
 };
 

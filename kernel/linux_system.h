@@ -26,6 +26,7 @@ int linux_process_info(int, struct linux_process_info *);
 int linux_process_next(int);
 int linux_task_info(int tgid, int tid, struct linux_process_info *);
 int linux_task_snapshot(int tgid, int *tids);
+int proc_timerslack(int tid, uint64 *cookie, uint64 *value, int write);
 int linux_fd_snapshot(int tgid, uchar *published);
 void linux_load_tick(uint);
 uint linux_system_processes(uint64 loads[3]);
@@ -38,7 +39,41 @@ enum { PROC_ROOT=1, PROC_PID, PROC_STAT, PROC_MEMINFO, PROC_MOUNTS,
        PROC_FDS, PROC_MAPS, PROC_CONFIG, PROC_CPUINFO, PROC_SEM_LIMITS,
        PROC_SYSVIPC, PROC_SYSVSEM, PROC_MSGMNI, PROC_SYSVMSG, PROC_VERSION, PROC_SYSVSHM,
        PROC_FD, PROC_SYS_FS_INOTIFY, PROC_INOTIFY_QUEUE_LIMIT,
+       PROC_SYS_KERNEL_RANDOM, PROC_RANDOM_ENTROPY_AVAIL, PROC_PAGEMAP,
+       PROC_AIO_MAX_NR, PROC_TIMERSLACK, PROC_SMAPS, PROC_PRINTK,
+       PROC_SYS_FS_MQUEUE, PROC_MQUEUE_LIMIT, PROC_FDINFO_DIR, PROC_FDINFO,
+       PROC_MSG_NEXT_ID, PROC_SHM_NEXT_ID,
+       PROC_NS_DIR, PROC_NS_USER, PROC_NS_PID, PROC_NS_UTS,
+       SYSFS_ROOT, SYSFS_BLOCK, SYSFS_DISK, SYSFS_TEST_PARTITION, SYSFS_TEST_STAT,
        PROC_KIND_END };
+static inline int
+linux_sysfs_path(const char *path)
+{
+  return path[0] == '/' && path[1] == 's' && path[2] == 'y' && path[3] == 's' &&
+         (!path[4] || path[4] == '/');
+}
+
+static inline int
+linux_virtual_path(const char *path)
+{
+  if (path[0] != '/') return 0;
+  if (path[1] == 'p')
+    return path[2] == 'r' && path[3] == 'o' && path[4] == 'c' &&
+           (!path[5] || path[5] == '/');
+  return linux_sysfs_path(path);
+}
+
+static inline int
+linux_sysfs_kind(int kind)
+{
+  return (uint)(kind - SYSFS_ROOT) <= SYSFS_TEST_STAT - SYSFS_ROOT;
+}
+
+static inline int
+linux_proc_namespace(int kind)
+{
+  return (uint)(kind - PROC_NS_USER) <= PROC_NS_UTS - PROC_NS_USER;
+}
 // Proc file contents are bounded per-open snapshots. SELF is a dynamic link;
 // EXE follows the current task's pinned object, never its displayed pathname.
 int linux_proc_lookup(const char*, int*, int*);
@@ -70,6 +105,8 @@ uint64 sys_linux_getrandom(void);
 int linux_random_read(int user, uint64 address, int count);
 int kernel_log_read(uint64, int);
 int kernel_log_size(void);
+int kernel_log_console(int action, int level);
+void kernel_log_levels(uint levels[4], int count);
 int linux_mounts_text(char *, uint);
 
 // File I/O returns this internal result after a limit check. The syscall

@@ -16,6 +16,7 @@ struct task_group;
 #define LINUX_SIGCHLD 17
 #define LINUX_SIGCONT 18
 #define LINUX_SIGSTOP 19
+#define LINUX_SIGXCPU 24
 #define LINUX_SIGXFSZ 25
 #define LINUX_SIG_DFL 0UL
 #define LINUX_SIG_IGN 1UL
@@ -47,7 +48,7 @@ struct linux_sigaction {
 
 struct linux_signal_info {
   int sender, code, status, error;
-  uint uid;
+  uint uid, charge_slot; // charge_slot is private, never copied into userspace.
   union {
     uint64 address, value;
   };
@@ -106,7 +107,8 @@ int linux_signal_group_timer_queue_locked(struct proc *, int, struct linux_signa
 int linux_signal_timer_slot_reserve_locked(struct task_group *);
 void linux_signal_timer_slots_release_locked(struct task_group *, uint);
 void linux_signal_posix_exec_locked(struct proc *);
-void linux_signal_discard_realtime(struct linux_rt_pending **, uint64);
+void linux_signal_discard_pending(uint64 *, struct linux_signal_info *,
+                                  struct linux_rt_pending **, uint64);
 // 调用者持 wait_lock；返回是否应自动回收，实际回收由 proc 生命周期负责。
 int linux_signal_notify_parent(struct proc *, int, int);
 void linux_signal_force(struct proc *, int, int, uint64);

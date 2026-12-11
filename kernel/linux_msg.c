@@ -9,10 +9,9 @@
 #include "defs.h"
 #include "linux_signal.h"
 #include "linux_msg.h"
+#include "linux_ipc_ids.h"
 #include "boot/boot.h"
 
-#define IPC_INDEX_BITS 15
-#define IPC_INDEX_MASK ((1U << IPC_INDEX_BITS) - 1)
 #define IPC_PRIVATE 0
 #define IPC_CREAT 01000
 #define IPC_EXCL 02000
@@ -61,6 +60,7 @@ struct message {
 
 struct msg_queue {
   int id, active;
+  uint64 cookie;
   struct msg_queue64 status;
   struct message *first, *last;
 };
@@ -75,10 +75,10 @@ _Static_assert(sizeof(struct message) <= PGSIZE, "message header and contents fi
 static struct {
   struct spinlock lock;
   struct msg_queue slots[LINUX_MSG_SLOTS];
-  uint sequence[LINUX_MSG_SLOTS];
+  struct linux_ipc_ids ids;
   int highest, used;
   uint limit;
-  uint64 bytes, count;
+  uint64 bytes, count, cookie;
 } queues;
 
 void
@@ -86,7 +86,25 @@ linux_msg_init(void)
 {
   initlock(&queues.lock, "SysV messages");
   queues.highest = -1;
+  queues.ids.next = -1;
   queues.limit = LINUX_MSG_SLOTS;
+}
+
+int
+linux_msg_next_id(void)
+{
+  acquire(&queues.lock);
+  int value = queues.ids.next;
+  release(&queues.lock);
+  return value;
+}
+
+void
+linux_msg_set_next_id(int value)
+{
+  acquire(&queues.lock);
+  queues.ids.next = value;
+  release(&queues.lock);
 }
 
 uint
@@ -138,10 +156,9 @@ wall_seconds(void)
 static struct msg_queue *
 find_queue(int id, int by_index)
 {
-  if (id < 0) return 0;
-  uint index = (uint)id & IPC_INDEX_MASK;
-  if (index >= LINUX_MSG_SLOTS) return 0;
-  struct msg_queue *q = &queues.slots[index];
+  int slot = linux_ipc_id_slot(&queues.ids, id);
+  if (slot < 0) return 0;
+  struct msg_queue *q = &queues.slots[slot];
   return q->active && (by_index || q->id == id) ? q : 0;
 }
 
@@ -282,21 +299,22 @@ sys_linux_msgget(void)
   }
   for (uint i = 0; i < LINUX_MSG_SLOTS; i++) {
     struct msg_queue *q = &queues.slots[i];
-    if (q->active || queues.sequence[i] > 0xffffU) continue;
-    uint generation = queues.sequence[i]++;
+    if (q->active) continue;
+    int id = linux_ipc_id_claim(&queues.ids, i);
+    if (id < 0) break;
     memset(q, 0, sizeof(*q));
     q->active = 1;
-    q->id = (generation << IPC_INDEX_BITS) | i;
+    q->id = id;
+    q->cookie = ++queues.cookie;
     q->status.perm.key = key;
     q->status.perm.uid = q->status.perm.cuid = p->uids.effective;
     q->status.perm.gid = q->status.perm.cgid = p->gids.effective;
     q->status.perm.mode = flags & 0777;
-    q->status.perm.sequence = generation;
+    q->status.perm.sequence = (uint)id >> IPC_INDEX_BITS;
     q->status.changed = wall_seconds();
     q->status.limit = MSG_QUEUE_DEFAULT;
     queues.used++;
     if ((int)i > queues.highest) queues.highest = i;
-    int id = q->id;
     release(&queues.lock);
     return id;
   }
@@ -315,7 +333,12 @@ msg_info_copy(struct proc *p, uint64 addr, int command)
   d.seg = 0xffff;
   acquire(&queues.lock);
   d.mni = queues.limit;
-  int highest = queues.highest < 0 ? 0 : queues.highest;
+  int highest = 0;
+  for (int i = 0; i <= queues.highest; i++) {
+    const struct msg_queue *q = &queues.slots[i];
+    int index = (uint)q->id & IPC_INDEX_MASK;
+    if (q->active && index > highest) highest = index;
+  }
   if (command == MSG_INFO) {
     d.pool = queues.used;
     d.map = queues.count > 0x7fffffffUL ? 0x7fffffff : queues.count;
@@ -335,6 +358,7 @@ remove_queue(struct msg_queue *q)
 {
   struct message *first = q->first;
   q->first = q->last = 0;
+  linux_ipc_id_release(&queues.ids, q->id);
   q->active = 0;
   queues.used--;
   queues.bytes -= q->status.bytes;
@@ -451,12 +475,15 @@ sys_linux_msgsnd(void)
   int error = message_load(p, addr + sizeof(type), size, type, &msg);
   if (error) return error;
 
-  int waited = 0;
+  uint64 waiting_on = 0;
   acquire(&queues.lock);
   for (;;) {
     struct msg_queue *q = find_queue(id, 0);
-    if (!q) { error = waited ? -43 : -22; break; }
-    if (waited && (error = linux_signal_wait_interrupt(p))) break;
+    if (!q || (waiting_on && waiting_on != q->cookie)) {
+      error = waiting_on ? -43 : -22;
+      break;
+    }
+    if (waiting_on && (error = linux_signal_wait_interrupt(p))) break;
     if (!msg_permitted(&q->status.perm, p, MSG_WRITE)) { error = -13; break; }
     if (message_fits(q, msg->size)) {
       if (q->last) q->last->next = msg;
@@ -473,8 +500,8 @@ sys_linux_msgsnd(void)
       return 0;
     }
     if (flags & IPC_NOWAIT) { error = -11; break; }
+    waiting_on = q->cookie;
     if ((error = message_wait(q))) break;
-    waited = 1;
   }
   release(&queues.lock);
   message_put(msg);
@@ -547,13 +574,17 @@ sys_linux_msgrcv(void)
     return -22;
 
   struct proc *p = myproc();
-  int waited = 0, error;
+  uint64 waiting_on = 0;
+  int error;
   if (copying && (error = check_copy_buffer(p, addr, limit))) return error;
   acquire(&queues.lock);
   for (;;) {
     struct msg_queue *q = find_queue(id, 0);
-    if (!q) { error = waited ? -43 : -22; break; }
-    if (waited && (error = linux_signal_wait_interrupt(p))) break;
+    if (!q || (waiting_on && waiting_on != q->cookie)) {
+      error = waiting_on ? -43 : -22;
+      break;
+    }
+    if (waiting_on && (error = linux_signal_wait_interrupt(p))) break;
     if (!msg_permitted(&q->status.perm, p, MSG_READ)) { error = -13; break; }
     struct message *prev = 0;
     struct message *m = message_select(q, (long)requested, flags, &prev);
@@ -583,8 +614,8 @@ sys_linux_msgrcv(void)
       return result;
     }
     if (flags & IPC_NOWAIT) { error = -42; break; }
+    waiting_on = q->cookie;
     if ((error = message_wait(q))) break;
-    waited = 1;
   }
   release(&queues.lock);
   return error;

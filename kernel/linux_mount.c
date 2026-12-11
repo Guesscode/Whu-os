@@ -13,6 +13,7 @@
 #include "linux_mmap.h"
 #include "linux_mount.h"
 #include "linux_poll.h"
+#include "linux_system.h"
 #include "boot/boot.h"
 
 // There is one actual FAT partition. No unattached filesystem or synthetic
@@ -189,6 +190,7 @@ static long mount_impl(void) {
   if(strncmp(type,"vfat",5) && strncmp(type,"ext4",5) && !ext2)return -19;
   if (!source_address) return -22;
   rc=linux_abspath(input,path);if(rc)return rc;
+  if (linux_sysfs_path(path)) return -16;
   if (ext2 || !strncmp(type, "ext4", 5)) {
     char device[MAXPATH];
     rc = mount_source_path(source, device);
@@ -253,22 +255,21 @@ sys_linux_mount(void)
   return rc;
 }
 static long umount_impl(void) {
+  enum { MNT_EXPIRE = 4, UMOUNT_NOFOLLOW = 8 };
   char input[MAXPATH],path[MAXPATH];int flags;argint(1,&flags);
-  if(flags)return -22;
+  if (flags & ~(MNT_EXPIRE | UMOUNT_NOFOLLOW)) return -22;
   int rc = linux_argpath(0, input);
   if (rc) return rc;
-  rc=linux_abspath(input,path);if(rc)return rc;
-  int rw=ext4_rw_umount(path);if(rw!=1)return rw;
+  rc = linux_resolve_at_open(LINUX_AT_FDCWD, input, path, !(flags & UMOUNT_NOFOLLOW),
+                             LINUX_RESOLVE_MOUNTPOINT);
+  if (rc) return rc;
+  int rw=ext4_rw_umount(path, flags & MNT_EXPIRE);if(rw!=1)return rw;
   struct linux_mount *m=&fat_mount;
   acquire(&m->ref_lock);
   if(!m->active||strncmp(path,m->path,MAXPATH))rc=-22;
+  else if (flags & MNT_EXPIRE) rc=-95;
   else if(m->refs)rc=-16;
   release(&m->ref_lock);
-  if (rc == -22) {
-    // The resolver allows a missing final component for creation callers.
-    int found = linux_lookup_existing_path(path);
-    return found < 0 ? found : -22;
-  }
   if(rc)return rc;
   linux_mount_lock(m);
   if(m->volume.faulted)rc=-5;
@@ -297,7 +298,7 @@ sys_linux_umount2(void)
 }
 
 int linux_mounts_text(char *buf,uint capacity) {
-  const char *root="/dev/vda1 / xv6 rw 0 0\nproc /proc proc ro 0 0\n";
+  const char *root="/dev/vda1 / xv6 rw 0 0\nproc /proc proc ro 0 0\nsysfs /sys sysfs ro 0 0\n";
   uint n=strlen(root);if(capacity<=n)return -75;memmove(buf,root,n);
   struct linux_mount *m=&fat_mount;acquire(&m->ref_lock);
   if(m->active) {

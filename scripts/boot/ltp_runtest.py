@@ -52,6 +52,21 @@ def batches(manifest):
     followup = simple_rows(manifest.get('submission_followup', []))
     for names in extra_runtests(manifest).values():
         followup += simple_rows(names)
+    arguments = manifest.get('submission_followup_argv', {})
+    if not isinstance(arguments, dict) or arguments.keys() - {argv[0] for argv, _ in followup}:
+        raise ValueError('invalid LTP follow-up argument mapping')
+    for index, (words, seconds) in enumerate(followup):
+        tag = words[0]
+        if tag not in arguments:
+            continue
+        argv = arguments[tag]
+        if (not isinstance(argv, list) or not 1 <= len(argv) <= 7
+                or not isinstance(argv[0], str)
+                or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}', argv[0])
+                or any(not isinstance(word, str) or not re.fullmatch(r'-?[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}', word)
+                       for word in argv[1:])):
+            raise ValueError(f'invalid LTP follow-up argv for {tag}')
+        followup[index] = ([tag, *argv], seconds)
     if not rows or batch_cost(rows) + CLEANUP_BUDGET + REAP_BUDGET + REAP_RESERVE >= GROUP_BUDGET:
         raise ValueError('LTP selection exceeds the group budget')
     if latest_followup_start(followup) <= 0:
@@ -108,7 +123,11 @@ if __name__ == '__main__':
     manifest = json.loads(MANIFEST.read_text())
     original, followup = batches(manifest)
     test_volume = set(manifest.get('test_volume', []))
-    cases = [(words, seconds, int(words[0] in test_volume)) for words, seconds in original + followup]
+    ext4_volume = set(manifest.get('ext4_test_volume', []))
+    if ext4_volume & test_volume:
+        raise ValueError('conflicting LTP volume format')
+    cases = [(words, seconds, 2 if words[0] in ext4_volume else int(words[0] in test_volume))
+             for words, seconds in original + followup]
     identity = hashlib.sha256(json.dumps(cases, separators=(',', ':')).encode()).hexdigest()
     if followup:
         # The split changes execution order and must be covered by the identity.

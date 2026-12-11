@@ -1,9 +1,12 @@
 #include "kernel/arch.h"
 #include "kernel/memlayout.h"
+#include "kernel/spinlock.h"
+#include "kernel/defs.h"
 #include "boot.h"
 static uint64 epoch_ns,epoch_ticks;
 static int available;
 static uint64 tai_offset_ns;
+static struct spinlock rtc_lock;
 
 // UTC epochs and TAI-UTC offsets from IERS Bulletin C, distributed in
 // tzdb leap-seconds.list. Anchor TAI once alongside the UTC RTC at boot,
@@ -26,34 +29,98 @@ tai_offset_at_boot(uint64 utc)
   return 0;  // The table starts with the 1972 introduction of leap seconds.
 }
 
+// Match the two virtual RTCs while keeping the kernel's realtime anchor
+// independent of later writes to the hardware clock.
+static int
+calendar_ns(const struct boot_rtc_time *date, uint64 *result)
+{
+  const uint64 ns_per_second = 1000000000;
+  static const uchar days[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+  uint year = date->year, month = date->month;
+#if defined(__loongarch__)
+  const uint max_year = 2399;
+#else
+  const uint max_year = 2554;
+#endif
+  int leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+  if (year < 1970 || year > max_year || month < 1 || month > 12 ||
+      date->day < 1 || date->day > (uint)days[month - 1] + (month == 2 && leap) ||
+      date->hour > 23 || date->minute > 59 || date->second > 59)
+    return -22;
+  uint64 total = date->day - 1;
+  for (uint y = 1970; y < year; y++)
+    total += 365 + (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0));
+  for (uint m = 1; m < month; m++) total += days[m - 1] + (m == 2 && leap);
+  uint64 seconds = total * 86400 + date->hour * 3600 + date->minute * 60 + date->second;
+  if (seconds > ~0UL / ns_per_second) return -75;
+  *result = seconds * ns_per_second;
+  return 0;
+}
+
+static int
+read_rtc(uint64 *out)
+{
+  volatile uint *rtc = (void *)RTC0;
+#if defined(__loongarch__)
+  uint year = 0, raw = 0;
+  for (int retry = 0; retry < 8; retry++) {
+    year = rtc[0x30 / 4];
+    raw = rtc[0x2c / 4];
+    if (year == rtc[0x30 / 4]) break;
+    if (retry == 7) return -5;
+  }
+  struct boot_rtc_time date = {
+    year + 1900, (raw >> 26) & 63, (raw >> 21) & 31, (raw >> 16) & 31,
+    (raw >> 10) & 63, (raw >> 4) & 63,
+  };
+  return calendar_ns(&date, out);
+#else
+  // Reading the low word latches the matching high word on Goldfish RTC.
+  uint low = rtc[0];
+  uint high = rtc[1];
+  *out = ((uint64)high << 32) | low;
+  return 0;
+#endif
+}
+
+int
+boot_rtc_read(uint64 *out)
+{
+  acquire(&rtc_lock);
+  int result = read_rtc(out);
+  release(&rtc_lock);
+  return result;
+}
+
+int
+boot_rtc_set(const struct boot_rtc_time *date)
+{
+  uint64 ns;
+  int result = calendar_ns(date, &ns);
+  if (result) return result;
+  acquire(&rtc_lock);
+  volatile uint *rtc = (void *)RTC0;
+#if defined(__loongarch__)
+  // The year write precedes the calendar fields so leap days use the new year.
+  rtc[0x28 / 4] = date->year - 1900;
+  rtc[0x24 / 4] = date->month << 26 | date->day << 21 | date->hour << 16 |
+                  date->minute << 10 | date->second << 4;
+#else
+  rtc[1] = ns >> 32;
+  rtc[0] = ns;
+#endif
+  release(&rtc_lock);
+  return 0;
+}
+
 void boot_realtime_init(void)
 {
+  initlock(&rtc_lock, "hardware RTC");
 #if defined(__loongarch__)
-  volatile uint *rtc=(void *)RTC0;
-  rtc[0x40/4]|=(1U<<11)|(1U<<8);
-  uint year=0,raw=0;
-  for(int retry=0;retry<8;retry++) {
-    year=rtc[0x30/4];raw=rtc[0x2c/4];
-    if(year==rtc[0x30/4])break;
-    if(retry==7)return;
-  }
-  year+=1900;
-  uint month=(raw>>26)&63,day=(raw>>21)&31,hour=(raw>>16)&31;
-  uint minute=(raw>>10)&63,second=(raw>>4)&63;
-  static const uchar days[]={31,28,31,30,31,30,31,31,30,31,30,31};
-  int leap=year%4==0 && (year%100!=0 || year%400==0);
-  if(year<1970 || year>2399 || month<1 || month>12 || !day ||
-     day>days[month-1]+(month==2&&leap) || hour>23 || minute>59 || second>59)return;
-  uint64 total=0;
-  for(uint y=1970;y<year;y++)total+=365+(y%4==0 && (y%100!=0 || y%400==0));
-  for(uint m=1;m<month;m++)total+=days[m-1]+(m==2&&leap);
-  total+=day-1;
-  epoch_ns=(((total*24+hour)*60+minute)*60+second)*1000000000UL;
-#else
-  volatile uint *rtc=(void *)RTC0;
-  uint low=rtc[0],high=rtc[1];
-  epoch_ns=((uint64)high<<32)|low;
+  volatile uint *rtc = (void *)RTC0;
+  rtc[0x40 / 4] |= (1U << 11) | (1U << 8);
 #endif
+  if (read_rtc(&epoch_ns)) return;
   epoch_ticks=r_time();
   tai_offset_ns=tai_offset_at_boot(epoch_ns/1000000000UL);
   available=1;

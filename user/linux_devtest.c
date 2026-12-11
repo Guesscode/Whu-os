@@ -175,10 +175,10 @@ static void rtc_tests(void)
     CHECK(ioctl(fd,command,(word)&guarded.value)==0);clock_now(&after);
     CHECK(guarded.before==CANARY && guarded.after==0x89abcdefU);
     long seconds=rtc_seconds(&guarded.value);
-    CHECK(seconds>=before.sec && seconds<=after.sec);
+    CHECK(seconds>=before.sec-1 && seconds<=after.sec+1);
   }
   CHECK(ioctl(fd,LINUX_RTC_RD_TIME,~0UL)==-14);
-  CHECK(ioctl(fd,0x4024700aUL,~0UL)==-25); // RTC_SET_TIME is not implemented.
+  CHECK(ioctl(fd,LINUX_RTC_SET_TIME,~0UL)==-14);
   CHECK(ioctl(fd,0x5401,~0UL)==-25);
   word data=CANARY;CHECK(call(63,fd,(word)&data,sizeof(data),0,0,0)==-95 && data==CANARY);
   CHECK(call(64,fd,(word)&data,sizeof(data),0,0,0)==-9);

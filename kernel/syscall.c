@@ -9,6 +9,7 @@
 #include "linux_eventfd.h"
 #include "linux_inotify.h"
 #include "syscall.h"
+#include "linux_aio.h"
 #include "linux_perf.h"
 #include "defs.h"
 #include "futex.h"
@@ -16,6 +17,7 @@
 #include "linux_itimer.h"
 #include "linux_timerfd.h"
 #include "linux_posix_timer.h"
+#include "linux_mqueue.h"
 
 extern uint64 sys_linux_set_robust_list(void);
 extern uint64 sys_linux_get_robust_list(void);
@@ -135,7 +137,10 @@ extern uint64 sys_linux_pipe2(void);
 extern uint64 sys_linux_openat(void);
 extern uint64 sys_linux_openat2(void);
 extern uint64 sys_linux_open_tree(void);
+extern uint64 sys_linux_fsopen(void);
 extern uint64 sys_linux_fsconfig(void);
+extern uint64 sys_linux_fsmount(void);
+extern uint64 sys_linux_move_mount(void);
 extern uint64 sys_linux_fspick(void);
 extern uint64 sys_linux_chdir(void);
 extern uint64 sys_linux_fchdir(void);
@@ -179,7 +184,9 @@ extern uint64 sys_linux_sched_yield(void);
 extern uint64 sys_linux_sched_setparam(void);
 extern uint64 sys_linux_sched_setscheduler(void);
 extern uint64 sys_linux_sched_getscheduler(void);
+extern uint64 sys_linux_kcmp(void);
 extern uint64 sys_linux_pidfd_open(void);
+extern uint64 sys_linux_pidfd_getfd(void);
 extern uint64 sys_linux_sched_getparam(void);
 extern uint64 sys_linux_sched_setaffinity(void);
 extern uint64 sys_linux_sched_getaffinity(void);
@@ -202,6 +209,7 @@ extern uint64 sys_linux_msync(void);
 extern uint64 sys_linux_clone(void);
 extern uint64 sys_linux_wait4(void);
 extern uint64 sys_linux_waitid(void);
+extern uint64 sys_linux_membarrier(void);
 extern uint64 sys_linux_getrusage(void);
 extern uint64 sys_linux_set_tid_address(void);
 extern uint64 sys_linux_futex(void);
@@ -245,6 +253,7 @@ extern uint64 sys_linux_fallocate(void);
 extern uint64 sys_linux_fsync(void);
 extern uint64 sys_linux_sync_file_range(void);
 extern uint64 sys_linux_sync(void);
+extern uint64 sys_linux_syncfs(void);
 extern uint64 sys_linux_gettimeofday(void);
 extern uint64 sys_linux_clock_gettime(void);
 extern uint64 sys_linux_clock_getres(void);
@@ -321,6 +330,11 @@ static uint64 (*syscalls[])(void) = {
 };
 
 static uint64 (*linux_syscalls[])(void) = {
+  [LINUX_SYS_io_setup] = sys_linux_io_setup,
+  [LINUX_SYS_io_destroy] = sys_linux_io_destroy,
+  [LINUX_SYS_io_submit] = sys_linux_io_submit,
+  [LINUX_SYS_io_cancel] = sys_linux_io_cancel,
+  [LINUX_SYS_io_getevents] = sys_linux_io_getevents,
   [LINUX_SYS_socket] = sys_linux_socket,
   [LINUX_SYS_socketpair] = sys_linux_socketpair,
   [LINUX_SYS_bind] = sys_linux_bind,
@@ -397,7 +411,10 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_openat] = sys_linux_openat,
   [LINUX_SYS_openat2] = sys_linux_openat2,
   [LINUX_SYS_open_tree] = sys_linux_open_tree,
+  [LINUX_SYS_fsopen] = sys_linux_fsopen,
   [LINUX_SYS_fsconfig] = sys_linux_fsconfig,
+  [LINUX_SYS_fsmount] = sys_linux_fsmount,
+  [LINUX_SYS_move_mount] = sys_linux_move_mount,
   [LINUX_SYS_fspick] = sys_linux_fspick,
   [LINUX_SYS_close] = sys_linux_close,
   [LINUX_SYS_close_range] = sys_linux_close_range,
@@ -418,7 +435,9 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_epoll_pwait] = sys_linux_epoll_pwait,
   [LINUX_SYS_epoll_pwait2] = sys_linux_epoll_pwait2,
   [LINUX_SYS_pidfd_send_signal] = sys_linux_pidfd_send_signal,
+  [LINUX_SYS_kcmp] = sys_linux_kcmp,
   [LINUX_SYS_pidfd_open] = sys_linux_pidfd_open,
+  [LINUX_SYS_pidfd_getfd] = sys_linux_pidfd_getfd,
   [LINUX_SYS_pselect6] = sys_linux_pselect6,
   [LINUX_SYS_fstat] = sys_linux_fstat,
   [LINUX_SYS_statx] = sys_linux_statx,
@@ -498,6 +517,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_truncate] = sys_linux_truncate,
   [LINUX_SYS_ftruncate] = sys_linux_ftruncate,
   [LINUX_SYS_sync] = sys_linux_sync,
+  [LINUX_SYS_syncfs] = sys_linux_syncfs,
   [LINUX_SYS_fsync] = sys_linux_fsync,
   [LINUX_SYS_fdatasync] = sys_linux_fsync,
   [LINUX_SYS_sync_file_range] = sys_linux_sync_file_range,
@@ -520,6 +540,11 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_getgroups] = sys_linux_getgroups,
   [LINUX_SYS_setgroups] = sys_linux_setgroups,
   [LINUX_SYS_msgget] = sys_linux_msgget,
+  [LINUX_SYS_mq_open] = sys_linux_mq_open,
+  [LINUX_SYS_mq_unlink] = sys_linux_mq_unlink,
+  [LINUX_SYS_mq_timedsend] = sys_linux_mq_timedsend,
+  [LINUX_SYS_mq_timedreceive] = sys_linux_mq_timedreceive,
+  [LINUX_SYS_mq_getsetattr] = sys_linux_mq_getsetattr,
   [LINUX_SYS_msgctl] = sys_linux_msgctl,
   [LINUX_SYS_msgrcv] = sys_linux_msgrcv,
   [LINUX_SYS_msgsnd] = sys_linux_msgsnd,
@@ -544,6 +569,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_clone] = sys_linux_clone,
   [LINUX_SYS_execve] = sys_linux_execve,
   [LINUX_SYS_execveat] = sys_linux_execveat,
+  [LINUX_SYS_membarrier] = sys_linux_membarrier,
   [LINUX_SYS_wait4] = sys_linux_wait4,
   [LINUX_SYS_waitid] = sys_linux_waitid,
   // clang-format on

@@ -44,6 +44,55 @@ struct linux_rt_pending {
 };
 _Static_assert(sizeof(struct linux_rt_pending) <= PGSIZE, "realtime pending fits one page");
 
+static struct spinlock signal_charge_lock;
+static struct signal_charge {
+  uint uid, count;
+} signal_charges[NPROC];
+
+static int
+charge_rt_signal(struct proc *target, struct linux_signal_info *info)
+{
+  uint uid = target->uids.real;
+  uint64 limit = __atomic_load_n(&target->group->limits.sigpending.current, __ATOMIC_RELAXED);
+  int bypass = info->code >= 0;
+  if (!limit && !bypass) return -11;
+  acquire(&signal_charge_lock);
+  int slot = -1;
+  for (uint i = 0; i < NPROC; i++) {
+    uint index = (uid + i) % NPROC;
+    struct signal_charge *entry = &signal_charges[index];
+    if (entry->count && entry->uid == uid) {
+      slot = index;
+      break;
+    }
+    if (slot < 0 && !entry->count) slot = index;
+  }
+  int result = -11;
+  if (slot >= 0) {
+    struct signal_charge *entry = &signal_charges[slot];
+    if (entry->count < limit || bypass) {
+      entry->uid = uid;
+      entry->count++;
+      info->charge_slot = slot + 1;
+      result = 0;
+    }
+  }
+  release(&signal_charge_lock);
+  return result;
+}
+
+static void
+release_signal_charge(struct linux_signal_info *info)
+{
+  if (!info->charge_slot) return;
+  struct signal_charge *entry = &signal_charges[info->charge_slot - 1];
+  acquire(&signal_charge_lock);
+  if (!entry->count) panic("realtime signal charge");
+  entry->count--;
+  info->charge_slot = 0;
+  release(&signal_charge_lock);
+}
+
 static struct linux_rt_pending *
 signal_queue(struct linux_rt_pending **extra)
 {
@@ -94,10 +143,15 @@ linux_signal_timer_slots_release_locked(struct task_group *group, uint count)
 
 static int
 post_signal(uint64 *pending, struct linux_signal_info *heads,
-            struct linux_rt_pending **extra, int sig, struct linux_signal_info info)
+            struct linux_rt_pending **extra, int sig, struct linux_signal_info info,
+            struct proc *target)
 {
   uint64 bit = SIGNAL_BIT(sig);
   if (!(*pending & bit)) {
+    if (target && sig >= LINUX_RT_SIGNAL_MIN) {
+      int error = charge_rt_signal(target, &info);
+      if (error && info.code < 0) return error;
+    }
     heads[sig - 1] = info;
     *pending |= bit;
     return 0;
@@ -114,15 +168,23 @@ post_signal(uint64 *pending, struct linux_signal_info *heads,
   uint reserve = queue && info.code != LINUX_SI_TIMER ? queue->timer_slots : 0;
   if (!queue || queue->count + reserve >= RT_EXTRA_CAPACITY)
     return info.code == 0 ? 0 : -11;
+  if (target && sig >= LINUX_RT_SIGNAL_MIN) {
+    int error = charge_rt_signal(target, &info);
+    if (error) {
+      drop_empty_queue(extra);
+      return info.code == 0 ? 0 : error;
+    }
+  }
   queue->entries[queue->count++] = (struct linux_rt_entry){sig, info};
   return 0;
 }
 
 static struct linux_signal_info
 take_signal(uint64 *pending, struct linux_signal_info *heads,
-            struct linux_rt_pending **extra, int sig)
+            struct linux_rt_pending **extra, int sig, int consume)
 {
   struct linux_signal_info result = heads[sig - 1];
+  if (consume) release_signal_charge(&result);
   struct linux_rt_pending *queue = *extra;
   if (queue) {
     for (uint i = 0; i < queue->count; i++) {
@@ -142,15 +204,25 @@ take_signal(uint64 *pending, struct linux_signal_info *heads,
 }
 
 void
-linux_signal_discard_realtime(struct linux_rt_pending **extra, uint64 mask)
+linux_signal_discard_pending(uint64 *pending, struct linux_signal_info *heads,
+                             struct linux_rt_pending **extra, uint64 mask)
 {
+  uint64 discarded = *pending & mask;
+  *pending &= ~mask;
+  for (int sig = LINUX_RT_SIGNAL_MIN; discarded >> (sig - 1); sig++) {
+    if (discarded & SIGNAL_BIT(sig)) release_signal_charge(&heads[sig - 1]);
+    if (sig == LINUX_NSIG) break;
+  }
   struct linux_rt_pending *queue = *extra;
   if (!queue)
     return;
   uint left = 0;
-  for (uint i = 0; i < queue->count; i++)
-    if (!(mask & SIGNAL_BIT(queue->entries[i].sig)))
+  for (uint i = 0; i < queue->count; i++) {
+    if (mask & SIGNAL_BIT(queue->entries[i].sig))
+      release_signal_charge(&queue->entries[i].info);
+    else
       queue->entries[left++] = queue->entries[i];
+  }
   queue->count = left;
   drop_empty_queue(extra);
 }
@@ -260,6 +332,7 @@ static void *signal_page;
 void
 linux_signal_init(void)
 {
+  initlock(&signal_charge_lock, "signal charges");
   if (signal_page)
     return;
   signal_page = kalloc();
@@ -357,7 +430,7 @@ claim_pending_locked(struct proc *p, uint64 wanted, int *rearm, int peek_alarm)
     if (!(p->signals.pending & bit)) {
       p->signals.pending |= bit;
       p->signals.info[sig - 1] = take_signal(&p->group->pending, p->group->info,
-                                             &p->group->rt_pending, sig);
+                                             &p->group->rt_pending, sig, 0);
       group_alarm = sig == LINUX_SIGALRM && p->signals.info[sig - 1].code != LINUX_SI_TIMER;
     }
     release(&p->group->sig_lock);
@@ -386,7 +459,8 @@ linux_signal_proc_init(struct proc *p)
 void
 linux_signal_proc_destroy(struct proc *p)
 {
-  linux_signal_discard_realtime(&p->signals.rt_pending, ~0UL);
+  linux_signal_discard_pending(&p->signals.pending, p->signals.info,
+                               &p->signals.rt_pending, ~0UL);
   struct linux_sighand *h = p->signals.sighand;
   if (!h) return;
   p->signals.sighand = 0;
@@ -521,7 +595,7 @@ linux_signal_thread_post_locked(struct proc *p, int sig, const struct linux_sign
   // 被屏蔽的信号仍可成为 pending；解除屏蔽时再按当前处置丢弃。
   if (!(s->blocked & bit) && ignored(s, sig))
     return 0;
-  error = post_signal(&s->pending, s->info, &s->rt_pending, sig, *info);
+  error = post_signal(&s->pending, s->info, &s->rt_pending, sig, *info, p);
   if (error) return error;
   wake_signal_locked(p);
   return 0;
@@ -544,7 +618,7 @@ linux_signal_group_post_locked(struct proc *p, int sig, const struct linux_signa
   // A blocked ignored signal still has a real sigpending/sigtimedwait consumer.
   if (!(p->signals.blocked & bit) && ignored(&p->signals, sig)) return 0;
   acquire(&p->group->sig_lock);
-  error = post_signal(&p->group->pending, p->group->info, &p->group->rt_pending, sig, *info);
+  error = post_signal(&p->group->pending, p->group->info, &p->group->rt_pending, sig, *info, p);
   release(&p->group->sig_lock);
   if (error) return error;
   wake_signal_locked(p);
@@ -579,7 +653,7 @@ linux_signal_group_timer_queue_locked(struct proc *p, int sig, struct linux_sign
   for (uint i = 0; !merged && queue && i < queue->count; i++)
     if (queue->entries[i].sig == sig)
       merged = timer_pending_update(&queue->entries[i].info, &info);
-  if (!merged) error = post_signal(&g->pending, g->info, &g->rt_pending, sig, info);
+  if (!merged) error = post_signal(&g->pending, g->info, &g->rt_pending, sig, info, 0);
   release(&g->sig_lock);
   if (!error) wake_signal_locked(p);
   return error ? error : 1 + merged;
@@ -601,7 +675,7 @@ discard_timer_signals(uint64 *pending, struct linux_signal_info *heads,
   uint64 remaining = *pending;
   for (int sig = 1; remaining; sig++, remaining >>= 1)
     if ((remaining & 1) && heads[sig - 1].code == LINUX_SI_TIMER)
-      take_signal(pending, heads, extra, sig);
+      take_signal(pending, heads, extra, sig, 1);
 }
 
 void
@@ -936,7 +1010,7 @@ dequeue_wanted_locked(struct proc *p, uint64 wanted, int *rearm,
   if (!ready) return 0;
   for (int sig = 1; sig <= LINUX_NSIG; sig++) {
     if (ready & SIGNAL_BIT(sig)) {
-      *info = take_signal(&p->signals.pending, p->signals.info, &p->signals.rt_pending, sig);
+      *info = take_signal(&p->signals.pending, p->signals.info, &p->signals.rt_pending, sig, 1);
       return sig;
     }
   }
@@ -1234,7 +1308,7 @@ linux_signal_futex_stop(struct proc *p)
     }
     struct linux_sigaction action = linux_signal_disposition(p, sig);
     if (ignored(s, sig)) {
-      take_signal(&s->pending, s->info, &s->rt_pending, sig);
+      take_signal(&s->pending, s->info, &s->rt_pending, sig, 1);
       release(&p->lock);
       proc_signal_unlock();
       if (rearm) boot_clock_rearm();
@@ -1351,7 +1425,7 @@ linux_signal_deliver(struct proc *p)
     }
     struct linux_sigaction action = linux_signal_disposition(p, sig);
     if (ignored(s, sig)) {
-      take_signal(&s->pending, s->info, &s->rt_pending, sig);
+      take_signal(&s->pending, s->info, &s->rt_pending, sig, 1);
       release(&p->lock);
       proc_signal_unlock();
       if (rearm) boot_clock_rearm();
@@ -1364,7 +1438,7 @@ linux_signal_deliver(struct proc *p)
       linux_proc_stop(p, sig);
       continue;
     }
-    struct linux_signal_info info = take_signal(&s->pending, s->info, &s->rt_pending, sig);
+    struct linux_signal_info info = take_signal(&s->pending, s->info, &s->rt_pending, sig, 1);
     if (action.handler == LINUX_SIG_DFL) {
       release(&p->lock);
       proc_signal_unlock();

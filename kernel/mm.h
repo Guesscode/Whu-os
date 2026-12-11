@@ -26,9 +26,11 @@ struct mm_context {
   uint used_p3_shared; // Sticky for this mm. Ordinary user I/O skips file preparation.
   uint dumpable; // Shared policy observed by task inspection.
   int sysv_vmas; // The published table owns SysV attachment accounting.
+  uint membarrier_registrations; // Expedited registration is shared by this address space.
   struct linux_mlock_chunk *mlock; // VM transaction owns locked virtual pages.
   uint64 locked_pages; // Process snapshots read the VM transaction's count atomically.
   struct linux_vma_table vma;
+  uint aio_used; // Set when an AIO context is attached.
 };
 _Static_assert(sizeof(struct mm_context) <= PGSIZE, "mm context fits one page");
 struct tlb_gather {

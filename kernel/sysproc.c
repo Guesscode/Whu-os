@@ -244,6 +244,10 @@ enum {
   LINUX_CLOCK_TAI = 11,
 };
 
+// Coarse Linux clocks quantize the hardware counter in 10 ms steps.
+// Keep this granularity independent of the scheduler and accounting tick.
+#define LINUX_COARSE_CLOCK_NS 10000000UL
+
 uint64
 sys_linux_gettimeofday(void)
 {
@@ -321,7 +325,7 @@ linux_clock_read(int clock, struct linux_time *ts)
     ts->subsec = clock_ticks_to_ns(ticks_now % hz);
   }
   if (clock == LINUX_CLOCK_REALTIME_COARSE || clock == LINUX_CLOCK_MONOTONIC_COARSE)
-    ts->subsec -= ts->subsec % clock_ticks_to_ns(clock_tick_interval());
+    ts->subsec -= ts->subsec % LINUX_COARSE_CLOCK_NS;
   return 0;
 }
 
@@ -372,7 +376,7 @@ sys_linux_clock_getres(void)
     hz /= clock_tick_interval();
     ns = (1000000000UL + hz - 1) / hz;
   } else if (clock == LINUX_CLOCK_REALTIME_COARSE || clock == LINUX_CLOCK_MONOTONIC_COARSE) {
-    ns = clock_ticks_to_ns(clock_tick_interval());
+    ns = LINUX_COARSE_CLOCK_NS;
   }
   struct linux_time resolution = {0, ns};
   struct proc *p = myproc();
@@ -542,6 +546,43 @@ uint64 sys_linux_sethostname(void) { return linux_set_uts_name(uts.nodename); }
 uint64 sys_linux_setdomainname(void) { return linux_set_uts_name(uts.domainname); }
 
 uint64
+sys_linux_membarrier(void)
+{
+  enum {
+    QUERY = 0, GLOBAL = 1, GLOBAL_EXPEDITED = 2, REGISTER_GLOBAL = 4,
+    PRIVATE_EXPEDITED = 8, REGISTER_PRIVATE = 16,
+  };
+  int command, flags;
+  argint(0, &command);
+  argint(1, &flags);
+  if (flags) return -22;
+  // A single CPU needs a local fence; a multi-CPU run needs remote fences.
+  int supported = boot_info.cpu_count == 1 ?
+      GLOBAL | GLOBAL_EXPEDITED | REGISTER_GLOBAL | PRIVATE_EXPEDITED | REGISTER_PRIVATE : 0;
+  if (command == QUERY) return supported;
+  if (!supported) return -22;
+
+  struct mm_context *mm = myproc()->mm;
+  switch (command) {
+  case REGISTER_GLOBAL:
+  case REGISTER_PRIVATE:
+    __atomic_fetch_or(&mm->membarrier_registrations, command, __ATOMIC_SEQ_CST);
+    return 0;
+  case PRIVATE_EXPEDITED:
+    if (!(__atomic_load_n(&mm->membarrier_registrations, __ATOMIC_ACQUIRE) & REGISTER_PRIVATE))
+      return -1;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return 0;
+  case GLOBAL:
+  case GLOBAL_EXPEDITED:
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return 0;
+  default:
+    return -22;
+  }
+}
+
+uint64
 sys_linux_personality(void)
 {
   int flags;
@@ -561,9 +602,10 @@ linux_sched_set(int tid, int policy, int reset_on_fork, uint64 address)
   struct proc *p=myproc();
   if (copyin(p->mm->root,p->mm->sz,(char *)&priority,address,sizeof(priority)) < 0)
     return -14;
-  if ((policy == SCHED_OTHER && priority) ||
-      ((policy == SCHED_FIFO || policy == SCHED_RR) && (priority < 1 || priority > 99)))
-    return -22;
+  if (policy != KEEP_SCHED_POLICY) {
+    int realtime = policy == SCHED_FIFO || policy == SCHED_RR;
+    if (realtime ? priority < 1 || priority > 99 : priority != 0) return -22;
+  }
   return proc_sched_set_priority(tid, priority, policy, reset_on_fork);
 }
 
@@ -587,7 +629,8 @@ sys_linux_sched_setscheduler(void)
   argaddr(2, &address);
   int reset_on_fork = !!(policy & SCHED_RESET_ON_FORK);
   policy &= ~SCHED_RESET_ON_FORK;
-  if (policy != SCHED_OTHER && policy != SCHED_FIFO && policy != SCHED_RR) return -22;
+  if (policy != SCHED_OTHER && policy != SCHED_FIFO && policy != SCHED_RR &&
+      policy != SCHED_BATCH && policy != SCHED_IDLE) return -22;
   return linux_sched_set(tid, policy, reset_on_fork, address);
 }
 
@@ -814,6 +857,8 @@ commit_uids_locked(struct proc *p, struct linux_uids ids, int fsuid_only)
 {
   struct linux_caps caps = p->caps;
   linux_caps_fix_uid(&caps, &p->uids, &ids, fsuid_only);
+  if (p->uids.effective != ids.effective || p->uids.filesystem != ids.filesystem)
+    p->parent_death_signal = 0;
   if (p->uids.effective != ids.effective || p->uids.filesystem != ids.filesystem ||
       (p->caps.permitted & ~caps.permitted))
     mm_set_dumpable(p->mm, 0);
@@ -905,8 +950,10 @@ static void
 commit_gids(struct proc *p, struct linux_gids ids)
 {
   acquire(&p->lock);
-  if (p->gids.effective != ids.effective || p->gids.filesystem != ids.filesystem)
+  if (p->gids.effective != ids.effective || p->gids.filesystem != ids.filesystem) {
     mm_set_dumpable(p->mm, 0);
+    p->parent_death_signal = 0;
+  }
   p->gids = ids;
   release(&p->lock);
 }

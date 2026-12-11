@@ -164,9 +164,59 @@ poll_scan(struct proc *p, struct linux_pollfd *fds, uint nfds)
   return ready;
 }
 
+// Large sets of ordinary descriptors are often entirely ready. Installed
+// slots pin these files while the table is locked, so constant readiness
+// needs no extra file reference. Dynamic probes keep the ordinary scan.
+static int
+select_static_scan(struct proc *p, struct select_bits *sets, uint nfds)
+{
+  struct files_context *files = p->files;
+  uint64 output[3][SELECT_WORDS] = {0};
+  int ready = 0;
+
+  acquire(&files->lock);
+  for (uint base = 0; base < nfds; base += 64) {
+    uint slot = base / 64;
+    uint64 reads = sets->input[0][slot], writes = sets->input[1][slot];
+    uint64 excepts = sets->input[2][slot], pending = reads | writes | excepts;
+    for (uint fd = base; pending && fd < nfds; fd++, pending >>= 1) {
+      if (!(pending & 1)) continue;
+      struct file *f = files->ofile[fd];
+      if (!f || (!f->path_only && f->type != FD_INODE && f->type != FD_EXT4 &&
+                 f->type != FD_PROC && f->type != FD_FAT && f->type != FD_EXT4_RW)) {
+        release(&files->lock);
+        return -1;
+      }
+      uint64 bit = 1UL << (fd - base);
+      if (reads & bit) {
+        output[0][slot] |= bit;
+        ready++;
+      }
+      if (writes & bit) {
+        output[1][slot] |= bit;
+        ready++;
+      }
+      if ((excepts & bit) && f->path_only) {
+        output[2][slot] |= bit;
+        ready++;
+      }
+    }
+  }
+  release(&files->lock);
+
+  uint bytes = ((nfds + 63) / 64) * sizeof(uint64);
+  for (int set = 0; set < 3; set++)
+    memmove(sets->output[set], output[set], bytes);
+  return ready;
+}
+
 static int
 select_scan(struct proc *p, struct select_bits *sets, uint nfds, int sockets_irqoff)
 {
+  if (!sockets_irqoff && nfds > 64) {
+    int ready = select_static_scan(p, sets, nfds);
+    if (ready >= 0) return ready;
+  }
   int ready = 0;
   for (uint base = 0; base < nfds; base += 64) {
     uint slot = base / 64;

@@ -2,6 +2,7 @@
 #define WHU_LWEXT4_NAMESPACE_H
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include "volume.h"
 
@@ -17,6 +18,7 @@ struct whu_lwext4_dir;
 struct whu_lwext4_rename_result {
   int moved;
   uint32_t removed_dir;
+  uint32_t replaced_open_inode;
 };
 
 #define WHU_LWEXT4_RENAME_NOREPLACE 1U
@@ -43,7 +45,7 @@ struct whu_lwext4_stat {
   uint64_t size;
   uint64_t blocks;
   uint32_t mode, uid, gid;
-  uint32_t nlink;
+  uint32_t nlink, flags;
   int64_t atime, mtime, ctime;
   uint32_t atime_nsec, mtime_nsec, ctime_nsec;
   uint32_t valid;
@@ -60,6 +62,8 @@ struct whu_lwext4_statfs {
 int whu_lwext4_change_user_xattr(struct whu_lwext4_volume *, uint32_t, const char *,
                                  const void *, size_t, int flags, int remove, uint64_t now_ns);
 int whu_lwext4_unlink(struct whu_lwext4_volume *volume, const char *path);
+int whu_lwext4_unlink_open(struct whu_lwext4_volume *volume, const char *path,
+                          int *open_handles);
 int whu_lwext4_create_file(struct whu_lwext4_volume *volume, const char *path,
                            uint32_t mode);
 int whu_lwext4_create_fifo(struct whu_lwext4_volume *volume, const char *path,
@@ -84,7 +88,7 @@ int whu_lwext4_readlink(struct whu_lwext4_volume *volume, const char *path,
 /* Read user.* metadata from a pinned inode; capacity zero queries the size. */
 int whu_lwext4_get_user_xattr(struct whu_lwext4_volume *volume, uint32_t inode,
                               const char *name, void *buffer, size_t capacity);
-int whu_lwext4_list_xattr(struct whu_lwext4_volume *, uint32_t, char *, size_t);
+int whu_lwext4_list_xattr(struct whu_lwext4_volume *, uint32_t, char *, size_t, bool show_trusted);
 /* cookie is the next lwext4 directory byte offset; returns 1 entry, 0 EOF. */
 int whu_lwext4_readdir(struct whu_lwext4_volume *volume, const char *path,
                        uint64_t *cookie, struct whu_lwext4_dirent *entry);
@@ -98,6 +102,9 @@ int whu_lwext4_dir_stat_removed(struct whu_lwext4_dir *directory,
                                 struct whu_lwext4_stat *stat);
 int whu_lwext4_stat_path(struct whu_lwext4_volume *volume, const char *path,
                          struct whu_lwext4_stat *stat);
+/* The caller holds a live inode or ensures its name cannot change. */
+int whu_lwext4_stat_inode(struct whu_lwext4_volume *volume, uint32_t ino,
+                          uint32_t type, struct whu_lwext4_stat *stat);
 int whu_lwext4_statfs(struct whu_lwext4_volume *volume,
                       struct whu_lwext4_statfs *statfs);
 int whu_lwext4_chmod(struct whu_lwext4_volume *volume, const char *path,

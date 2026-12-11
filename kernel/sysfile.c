@@ -1215,6 +1215,9 @@ linux_metadata_at_dac(int dirfd, const char *input, int flags, struct file *meta
         // Snapshot immutable inode under an OFD pin. No endpoint alias
         // survives this metadata handle; off is not an IO position here.
         metadata->off = linux_socket_inode(f->socket);
+      } else if (f->type == FD_MOUNT) {
+        metadata->mount_object = f->mount_object;
+        ext4_rw_mount_get(metadata->mount_object);
       } else if (f->type != FD_PIPE && f->type != FD_EVENTFD) { fileclose(f); return -9; }
       fileclose(f);
       return 0;
@@ -1267,12 +1270,14 @@ linux_metadata_at_user(int dirfd, const char *input, int flags, struct file *met
 static int
 linux_metadata_path(const char *path, int flags, struct file *metadata)
 {
-  if (!strncmp(path,"/proc",5) && (!path[5] || path[5]=='/')) {
+  if (linux_virtual_path(path)) {
     int kind, pid;
     int e = linux_proc_lookup(path,&kind,&pid);
     if (e) return e;
     if (kind == PROC_EXE && !(flags & LINUX_AT_SYMLINK_NOFOLLOW))
       return linux_proc_exe_copy(metadata, pid);
+    if (linux_proc_namespace(kind) && !(flags & LINUX_AT_SYMLINK_NOFOLLOW))
+      pid = 0;
     metadata->type = FD_PROC;metadata->special_kind=kind;metadata->special_pid=pid;
     return 0;
   }
@@ -1303,6 +1308,7 @@ linux_metadata_put(struct file *metadata)
 {
   if(metadata->type==FD_MEMFD)linux_memfd_put(metadata->memfd);
   if(metadata->type==FD_EXT4_RW)ext4_rw_put(metadata);
+  if(metadata->type==FD_MOUNT)ext4_rw_mount_put(metadata->mount_object);
   if(metadata->type==FD_FAT)linux_mount_put(metadata->mount);
   if (metadata->type == FD_INODE || metadata->type == FD_DEVICE) {
     begin_op();
@@ -1378,7 +1384,7 @@ linux_fat_mode(const struct fat16_node *node)
   return mode;
 }
 
-static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid)
+static int linux_file_stat_details(struct file *f, struct linux_stat *st, uint *time_valid, uint *inode_flags)
 {
   memset(st,0,sizeof(*st));
   if (time_valid) *time_valid = 0;
@@ -1405,6 +1411,7 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
     st->dev=ext4_rw_file_dev(f);st->ino=s.ino;st->mode=s.mode;st->nlink=s.nlink;st->uid=s.uid;st->gid=s.gid;
     st->size=s.size;st->blocks=s.blocks;st->blksize=ext4_rw_file_block_size(f);
     st->rdev=s.rdev;
+    if (inode_flags) *inode_flags = s.flags;
     st->atime=s.atime;st->mtime=s.mtime;st->ctime=s.ctime;
     st->atime_ns=s.atime_ns;st->mtime_ns=s.mtime_ns;st->ctime_ns=s.ctime_ns;
     if(time_valid)*time_valid=INODE_TIME_ATIME|INODE_TIME_MTIME|INODE_TIME_CTIME;
@@ -1427,7 +1434,16 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
   } else if (f->type == FD_PROC) {
     int e = linux_proc_stat(f,&st->ino,&st->mode,(uint64 *)&st->size);
     if (e) return e;
-    st->dev=3;st->nlink=1;st->blksize=PGSIZE;
+    st->dev=linux_sysfs_kind(f->special_kind) ? 8 :
+            linux_proc_namespace(f->special_kind) && !f->special_pid ? 9 : 3;st->nlink=1;st->blksize=PGSIZE;
+    if (f->special_kind == PROC_FDINFO || f->special_kind == PROC_FDINFO_DIR) {
+      int pid = f->special_kind == PROC_FDINFO ? f->special_pid / NOFILE : f->special_pid;
+      struct linux_process_info info;
+      if (!linux_process_info(pid, &info)) {
+        st->uid = info.uids.effective;
+        st->gid = info.gids.effective;
+      }
+    }
   } else if (f->type == FD_EXT4) {
     struct ext4_ro_inode *in = &f->ext4_inode;
     st->dev = 2; st->ino = in->number; st->mode = in->mode; st->nlink = in->links;
@@ -1468,8 +1484,25 @@ static int linux_file_stat(struct file *f,struct linux_stat *st,uint *time_valid
     st->ino = f->socket ? linux_socket_inode(f->socket) : f->off;
     st->mode = 0140000 | 0777; st->nlink = 1; st->blksize = PGSIZE;
     st->gid = f->synthetic_gid;
+  } else if (f->type == FD_MOUNT) {
+    struct ext4_rw_stat s;
+    uint dev, block_size;
+    int rc = ext4_rw_mount_stat(f->mount_object, &s, &dev, &block_size);
+    if (rc) return rc;
+    st->dev = dev; st->ino = s.ino; st->mode = s.mode; st->nlink = s.nlink;
+    st->uid = s.uid; st->gid = s.gid; st->size = s.size; st->blocks = s.blocks;
+    st->blksize = block_size;
+    st->atime = s.atime; st->mtime = s.mtime; st->ctime = s.ctime;
+    st->atime_ns = s.atime_ns; st->mtime_ns = s.mtime_ns; st->ctime_ns = s.ctime_ns;
+    if (time_valid) *time_valid = INODE_TIME_ATIME | INODE_TIME_MTIME | INODE_TIME_CTIME;
   } else return -9;
   return 0;
+}
+
+static int
+linux_file_stat(struct file *f, struct linux_stat *st, uint *time_valid)
+{
+  return linux_file_stat_details(f, st, time_valid, 0);
 }
 
 static int
@@ -1563,8 +1596,9 @@ uint64 sys_linux_statx(void)
   int rc=linux_metadata_at_user(dirfd,input.name,flags,&metadata);
   linux_free_path(&input);
   if(rc)return rc;
-  struct linux_stat st;uint valid;
-  rc=linux_file_stat(&metadata,&st,&valid);
+  struct linux_stat st;uint valid, inode_flags = 0;
+  int ext_attributes = ext4_rw_file_inode_flags(&metadata);
+  rc=linux_file_stat_details(&metadata,&st,&valid,&inode_flags);
   int mount_root = !rc && linux_statx_mount_root(&metadata, &st);
   linux_metadata_put(&metadata);
   if(rc)return rc;
@@ -1572,6 +1606,12 @@ uint64 sys_linux_statx(void)
   struct linux_statx sx;memset(&sx,0,sizeof(sx));
   sx.attributes_mask = mount_root_flag;
   if (mount_root) sx.attributes |= mount_root_flag;
+  if (ext_attributes) {
+    // These statx attributes use the corresponding ext inode flag bits.
+    const uint64 inode_mask = 0x4 | 0x10 | 0x20 | 0x40;
+    sx.attributes_mask |= inode_mask;
+    sx.attributes |= inode_flags & inode_mask;
+  }
   sx.mask=0x71f | ((valid&INODE_TIME_ATIME)?0x20:0) |
           ((valid&INODE_TIME_MTIME)?0x40:0) | ((valid&INODE_TIME_CTIME)?0x80:0);
   sx.blksize=st.blksize;
@@ -2088,7 +2128,7 @@ static int native_path_hidden(const char *input)
   if(virtual_cwd && input[0]!='/')return 1;
   char path[MAXPATH];
   if(linux_abspath(input,path)<0)return 0; // native lookup checks its own errors
-  if(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/'))return 1;
+  if(linux_virtual_path(path))return 1;
   if(ext4_rw_covered(path))return 1;
   struct linux_mount *m;struct fat16_node node;
   int rc=linux_fat_lookup(path,&m,&node);
@@ -2271,7 +2311,7 @@ linux_unlinkat_impl(const char *input, int flags)
   if (dot) return !(flags & 0x200) ? -21 : dot == 1 ? -22 : -39;
   if (!strncmp(path, "/", 2)) return -16;
   if(linux_mount_protected(path))return -16;
-  if(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/'))return -30;
+  if(linux_virtual_path(path))return -30;
   if (!linux_mutation_privileged(&cred)) {
     struct linux_stat victim, parent;
     rc = linux_mutation_stat(path, &victim, 0);
@@ -2591,7 +2631,7 @@ linux_chdir_impl(void)
     if(fat)return fat;
     if(!(node.attr&FAT16_ATTR_DIRECTORY)){linux_mount_put(mount);return -20;}
     backend=CWD_FAT;
-  } else if(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/')) {
+  } else if(linux_virtual_path(path)) {
     int kind,pid;rc=linux_proc_lookup(path,&kind,&pid);if(rc)return rc;
     if(!linux_proc_is_dir(kind))return -20;
     backend=CWD_PROC;
@@ -2645,7 +2685,7 @@ linux_mkdirat_impl(const char *input)
   int fat=linux_fat_create(path,1,1,&mount,&node);
   if(fat!=1){if(!fat)linux_mount_put(mount);return fat;}
   if (!linux_overlay_compatible(path)) return -36;
-  if(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/'))return -30;
+  if(linux_virtual_path(path))return -30;
   int lower = linux_ext4_open(path, &volume, &inode);
   if (!lower) return -17;
   if (lower != EXT4_RO_NOT_FOUND && lower != EXT4_RO_NOT_DIR)
@@ -2683,7 +2723,7 @@ linux_mknodat_impl(void)
   if (rc) return rc;
   uint length = strlen(path);
   if (length > 1 && path[length - 1] == '/') return -2;
-  if (!strncmp(path, "/proc", 5) && (!path[5] || path[5] == '/')) return -30;
+  if (linux_virtual_path(path)) return -30;
   rc = linux_check_new_entry(path, &cred);
   if (rc) return rc;
   // Linux reserves CAP_MKNOD for block and character devices except whiteout.
@@ -2792,7 +2832,7 @@ linux_fat_open_path(char *path, int flags, const struct linux_dac_cred *cred)
   return fd;
 }
 
-#define LINUX_OPENAT_FLAGS (0x302c3 | LINUX_O_CLOEXEC | LINUX_OPEN_STATUS_FLAGS)
+#define LINUX_OPENAT_FLAGS (0x302c3 | LINUX_O_CLOEXEC | LINUX_OPEN_STATUS_FLAGS | LINUX_O_DIRECT)
 
 static uint64
 linux_open_pathfd(int dirfd, const char *input, int flags, uint resolve,
@@ -2871,12 +2911,21 @@ sys_linux_open_tree(void)
       ((flags & RECURSIVE) && !(flags & CLONE)))
     return -22;
   struct linux_dac_cred cred = linux_fs_dac_cred(myproc());
-  if (flags & CLONE)
-    return (cred.caps & LINUX_CAP_SYS_ADMIN) ? -95 : -1;
+  if ((flags & CLONE) && !(cred.caps & LINUX_CAP_SYS_ADMIN)) return -1;
 
   struct linux_path_input path;
   int error = linux_copy_path(1, &path, flags & LINUX_AT_EMPTY_PATH);
   if (error) return error;
+  if (flags & CLONE) {
+    // Resolve the supplied directory reference before rejecting the remaining
+    // detached bind operation. This preserves lookup errors and permissions.
+    struct file metadata = {0};
+    int lookup = flags & (LINUX_AT_EMPTY_PATH | LINUX_AT_SYMLINK_NOFOLLOW);
+    error = linux_metadata_at_user(dirfd, path.name, lookup, &metadata);
+    if (!error) linux_metadata_put(&metadata);
+    linux_free_path(&path);
+    return error ? error : -95;
+  }
   if (!path.name[0] && dirfd != LINUX_AT_FDCWD) {
     // An empty-path reopen needs a new description pinned to the same
     // object even after unlink. A pathname replay would target the wrong inode.
@@ -2895,11 +2944,15 @@ sys_linux_open_tree(void)
   return error;
 }
 
-// A reconfiguration context pins a filesystem root, independent of the
-// pathname or descriptor used to find it. dup/fork share its pending changes.
+enum linux_fscontext_kind { FS_CONTEXT_RECONFIGURE, FS_CONTEXT_EXT2, FS_CONTEXT_EXT4 };
+
+// A reconfiguration context pins a filesystem root. A creation context
+// holds the requested filesystem type and source. dup/fork share its changes.
 struct linux_fscontext {
   struct file root;
   struct ext4_rw_mount *volume;
+  char source[MAXPATH];
+  int kind;
   int readonly; // -1 preserves the current setting.
   int failed;
 };
@@ -2912,6 +2965,43 @@ linux_fscontext_close(struct linux_fscontext *context)
   int rc = context->volume ? ext4_rw_context_put(context->volume) : 0;
   kfree(context);
   return rc;
+}
+
+static int
+linux_fscontext_fd(struct linux_fscontext *context, int cloexec)
+{
+  struct file *file = filealloc();
+  if (!file) { linux_fscontext_close(context); return -23; }
+  file->type = FD_FSCONTEXT;
+  file->fscontext = context;
+  file->readable = file->writable = 1;
+  file->status_flags = 2;
+  int fd = fdalloc_from(file, 0, cloexec);
+  if (fd < 0) fileclose(file);
+  return fd < 0 ? -24 : fd;
+}
+
+uint64
+sys_linux_fsopen(void)
+{
+  char type[16];
+  int flags, kind;
+  uint64 address;
+  argaddr(0, &address);
+  argint(1, &flags);
+  if (flags & ~1) return -22; // FSOPEN_CLOEXEC
+  if (!(myproc()->caps.effective & LINUX_CAP_SYS_ADMIN)) return -1;
+  int rc = copy_user_string(address, type, sizeof(type), -36);
+  if (rc) return rc;
+  if (!strncmp(type, "ext2", sizeof("ext2"))) kind = FS_CONTEXT_EXT2;
+  else if (!strncmp(type, "ext4", sizeof("ext4"))) kind = FS_CONTEXT_EXT4;
+  else return -19;
+  struct linux_fscontext *context = kalloc();
+  if (!context) return -12;
+  memset(context, 0, sizeof(*context));
+  context->kind = kind;
+  context->readonly = -1;
+  return linux_fscontext_fd(context, flags & 1);
 }
 
 uint64
@@ -2949,15 +3039,7 @@ sys_linux_fspick(void)
   else rc = -95;
   linux_namespace_unlock();
   if (rc) { linux_fscontext_close(context); return rc; }
-  struct file *file = filealloc();
-  if (!file) { linux_fscontext_close(context); return -23; }
-  file->type = FD_FSCONTEXT;
-  file->fscontext = context;
-  file->readable = file->writable = 1;
-  file->status_flags = 2;
-  int fd = fdalloc_from(file, 0, flags & 1);
-  if (fd < 0) fileclose(file);
-  return fd < 0 ? -24 : fd;
+  return linux_fscontext_fd(context, flags & 1);
 }
 
 // The namespace lock serializes parameter changes across duplicated handles
@@ -2967,7 +3049,17 @@ linux_fscontext_command(struct linux_fscontext *context, int cmd, const char *na
                         const char *setting)
 {
   if (context->failed) return -16;
+  if (cmd == 6 || cmd == 8) {
+    if (context->kind == FS_CONTEXT_RECONFIGURE || context->volume) return -16;
+    if (!(myproc()->caps.effective & LINUX_CAP_SYS_ADMIN)) return -1;
+    int rc = context->source[0] ?
+      ext4_rw_create_context(context->source, context->kind == FS_CONTEXT_EXT2,
+                             context->readonly == 1, &context->volume) : -22;
+    if (rc) context->failed = 1;
+    return rc;
+  }
   if (cmd == 7) { // FSCONFIG_CMD_RECONFIGURE
+    if (context->kind != FS_CONTEXT_RECONFIGURE) return -16;
     if (!(myproc()->caps.effective & LINUX_CAP_SYS_ADMIN)) return -1;
     int rc = 0;
     if (context->volume && context->readonly >= 0)
@@ -2978,12 +3070,17 @@ linux_fscontext_command(struct linux_fscontext *context, int cmd, const char *na
     else context->readonly = -1;
     return rc;
   }
-  if (cmd == 6 || cmd == 8) return -16;
+  if (context->kind != FS_CONTEXT_RECONFIGURE && context->volume) return -16;
   if (cmd != 0 && cmd != 1) return -95;
   if (cmd == 0) {
     if (!strncmp(name, "ro", 3)) context->readonly = 1;
     else if (!strncmp(name, "rw", 3)) context->readonly = 0;
     else return -22;
+    return 0;
+  }
+  if (context->kind != FS_CONTEXT_RECONFIGURE && !strncmp(name, "source", 7)) {
+    if (!setting[0] || context->source[0]) return -22;
+    safestrcpy(context->source, setting, sizeof(context->source));
     return 0;
   }
   // These backends always use the default asynchronous superblock mode.
@@ -3007,6 +3104,12 @@ sys_linux_fsconfig(void)
         rc = copy_user_string(key, name, sizeof(name), -36);
         if (!rc && cmd == 1) rc = copy_user_string(value, setting, sizeof(setting), -36);
       }
+    } else if (cmd == 2) { // FSCONFIG_SET_BINARY
+      if (key && value && aux > 0 && aux <= 1048576) rc = -95;
+    } else if (cmd == 3 || cmd == 4) { // FSCONFIG_SET_PATH[_EMPTY]
+      if (key && value && (aux >= 0 || aux == LINUX_AT_FDCWD)) rc = -95;
+    } else if (cmd == 5) { // FSCONFIG_SET_FD
+      if (key && !value && aux >= 0) rc = -95;
     } else if (cmd == 6 || cmd == 7 || cmd == 8) {
       if (!key && !value && !aux) rc = 0;
     } else rc = -95;
@@ -3017,6 +3120,98 @@ sys_linux_fsconfig(void)
     }
   }
   fileclose(file);
+  return rc;
+}
+
+uint64
+sys_linux_fsmount(void)
+{
+  enum { ATTR_RDONLY = 1, ATTR_NODEV = 4, ATTR_ATIME = 0x70, ATTR_STRICTATIME = 0x20,
+         ATTR_NOSYMFOLLOW = 0x200000 };
+  int fd, flags, attributes;
+  argint(0, &fd);
+  argint(1, &flags);
+  argint(2, &attributes);
+  if (!(myproc()->caps.effective & LINUX_CAP_SYS_ADMIN)) return -1;
+  if ((flags & ~1U) || (attributes & ~(0xffU | ATTR_NOSYMFOLLOW)) ||
+      (attributes & ATTR_ATIME) > ATTR_STRICTATIME)
+    return -22;
+  struct file *fsfd = proc_fdget(myproc(), fd);
+  if (!fsfd) return -9;
+
+  struct files_context *files = myproc()->files;
+  int rc = -22;
+  int newfd = -1;
+  struct file *mountfd = 0;
+  if (fsfd->type != FD_FSCONTEXT) goto done;
+  linux_namespace_lock();
+  struct linux_fscontext *context = fsfd->fscontext;
+  if (!context->volume) goto unlock;
+  if (context->failed || context->kind == FS_CONTEXT_RECONFIGURE) { rc = -16; goto unlock; }
+  if (attributes & ~(ATTR_RDONLY | ATTR_NODEV)) { rc = -95; goto unlock; }
+  newfd = fdreserve_one(files);
+  if (newfd < 0) { rc = -24; goto unlock; }
+  mountfd = filealloc();
+  if (!mountfd) { rc = -23; goto unlock; }
+  rc = ext4_rw_stage_mount(context->volume, attributes & ATTR_RDONLY, attributes & ATTR_NODEV);
+  if (!rc) {
+    mountfd->type = FD_MOUNT;
+    mountfd->mount_object = context->volume;
+    mountfd->path_only = 1;
+    mountfd->status_flags = LINUX_O_PATH;
+    context->kind = FS_CONTEXT_RECONFIGURE;
+    context->readonly = -1;
+  }
+unlock:
+  linux_namespace_unlock();
+  if (newfd >= 0) fdfinish_reserved(files, newfd, rc ? 0 : mountfd, flags & 1);
+  if (rc && mountfd) fileclose(mountfd);
+done:
+  fileclose(fsfd);
+  return rc ? rc : newfd;
+}
+
+uint64
+sys_linux_move_mount(void)
+{
+  enum { FROM_EMPTY = 4, TO_SYMLINKS = 0x10, TO_EMPTY = 0x40, PATH_FLAGS = 0x77,
+         SET_GROUP = 0x100, BENEATH = 0x200 };
+  int fromfd, tofd, flags;
+  argint(0, &fromfd);
+  argint(2, &tofd);
+  argint(4, &flags);
+  struct linux_dac_cred cred = linux_fs_dac_cred(myproc());
+  if (!(cred.caps & LINUX_CAP_SYS_ADMIN)) return -1;
+  if ((flags & ~(PATH_FLAGS | SET_GROUP | BENEATH)) ||
+      (flags & (SET_GROUP | BENEATH)) == (SET_GROUP | BENEATH))
+    return -22;
+  if (flags & (SET_GROUP | BENEATH)) return -95;
+
+  struct linux_path_input from, to;
+  int rc = linux_copy_path(1, &from, flags & FROM_EMPTY);
+  if (rc) return rc;
+  struct file *mountfd = 0;
+  if (from.name[0] == '/' || fromfd == LINUX_AT_FDCWD) { rc = -95; goto free_from; }
+  mountfd = proc_fdget_any(myproc(), fromfd);
+  if (!mountfd) { rc = -9; goto free_from; }
+  if (mountfd->type != FD_MOUNT) { rc = -95; goto free_from; }
+  if (from.name[0]) {
+    rc = ext4_rw_mount_member(mountfd->mount_object, from.name);
+    if (!rc) rc = -22;
+    goto free_from;
+  }
+  rc = linux_copy_path(3, &to, flags & TO_EMPTY);
+  if (rc) goto free_from;
+  char path[MAXPATH];
+  linux_namespace_lock();
+  rc = linux_resolve_at_dac(tofd, to.name[0] ? to.name : ".", path,
+                            !!(flags & TO_SYMLINKS), 0, &cred);
+  if (!rc) rc = ext4_rw_attach_mount(mountfd->mount_object, path);
+  linux_namespace_unlock();
+  linux_free_path(&to);
+free_from:
+  if (mountfd) fileclose(mountfd);
+  linux_free_path(&from);
   return rc;
 }
 
@@ -3088,15 +3283,17 @@ linux_openat_impl(int dirfd, int flags, int permissions, uint resolve,
                                  !(exclusive || (flags & 0x20000)), resolve, &cred, &fdref);
   if (rc) return rc;
   if (fdref.file) {
-    rc = linux_open_proc_fd(fdref.file, flags, &cred);
+    rc = flags & LINUX_O_DIRECT ? -22 : linux_open_proc_fd(fdref.file, flags, &cred);
     fileclose(fdref.file);
     return rc;
   }
-  if (!strncmp(path,"/proc",5) && (!path[5] || path[5]=='/')) {
+  if (linux_virtual_path(path)) {
     int kind,pid;
     rc = linux_proc_lookup(path,&kind,&pid);
     if (rc) return rc;
     if (exclusive) return -17;
+    if (flags & LINUX_O_DIRECT) return -22;
+    if (linux_proc_namespace(kind) && (flags & 0x20000)) return -40;
     if (kind == PROC_EXE || kind == PROC_SELF) {
       if (flags & 0x20000) return -40; // O_NOFOLLOW rejects the link itself.
       if (kind != PROC_EXE) return -20; // SELF normally resolved to its PID dir.
@@ -3147,7 +3344,7 @@ linux_openat_impl(int dirfd, int flags, int permissions, uint resolve,
     f = filealloc();
     rc = f ? ext4_rw_open_access(path, flags, permissions, f, &cred) : -23;
     if (!rc) {
-      f->status_flags = mode | (flags & (LINUX_OPEN_STATUS_FLAGS | 0x10000));
+      f->status_flags = mode | (flags & (LINUX_OPEN_STATUS_FLAGS | LINUX_O_DIRECT | 0x10000));
       if ((f->rw_stat.mode & 0170000) == 0010000) {
         *fifo = f;
         *fifo_fd = fd;
@@ -3160,6 +3357,7 @@ linux_openat_impl(int dirfd, int flags, int permissions, uint resolve,
     if (f) fileclose(f);
     if (rc != 1) return rc;
   }
+  if (flags & LINUX_O_DIRECT) return -22;
   long fat=linux_fat_open_path(path,flags,&cred);
   if(fat!=NOFILE)return fat;
   int overlay_ok = linux_overlay_compatible(path);
@@ -3316,6 +3514,8 @@ static int
 linux_xattr_permission(struct file *f, const char *name, uint access,
                        const struct linux_dac_cred *cred)
 {
+  if (!strncmp(name, "trusted.", 8) && !(cred->caps & LINUX_CAP_SYS_ADMIN))
+    return access == LINUX_DAC_WRITE ? -1 : -61;
   if (!strncmp(name, "security.", 9) && access == LINUX_DAC_WRITE)
     return (cred->caps & LINUX_CAP_SYS_ADMIN) ? 0 : -1;
   if (strncmp(name, "user.", 5) ||
@@ -3345,8 +3545,10 @@ linux_xattr_read_file(struct file *f, struct linux_xattr_read *read,
     read->buffer = read->capacity > PGSIZE ? ext4_user_malloc(read->capacity) : kalloc();
     if (!read->buffer) return -12;
   }
-  return read->listing ? ext4_rw_list_xattr(f, read->buffer, read->capacity) :
-                         ext4_rw_get_user_xattr(f, name, read->buffer, read->capacity);
+  if (read->listing)
+    return ext4_rw_list_xattr(f, read->buffer, read->capacity,
+                              !!(cred->caps & LINUX_CAP_SYS_ADMIN));
+  return ext4_rw_get_user_xattr(f, name, read->buffer, read->capacity);
 }
 
 static uint64
@@ -3694,7 +3896,7 @@ linux_symlinkat_impl(void)
   struct linux_mount *m;struct fat16_node node;
   int fat=linux_fat_lookup(path,&m,&node);
   if(fat!=1){if(!fat)linux_mount_put(m);return fat==-2?-95:!fat?-17:fat;}
-  if(!strncmp(path,"/proc",5)&&(!path[5]||path[5]=='/'))return -30;
+  if(linux_virtual_path(path))return -30;
   if (!linux_overlay_compatible(path)) return -36;
   struct ext4_ro_volume volume;
   struct ext4_ro_inode inode;
@@ -3846,8 +4048,7 @@ rename_path(char *old, char *new, int flags, const struct linux_dac_cred *cred)
   if(!a)linux_mount_put(om);
   if(!b)linux_mount_put(nm);
   if(a!=1||b!=1)return (a==1||b==1)?-18:-95;
-  if((!strncmp(old,"/proc",5)&&(!old[5]||old[5]=='/'))||
-     (!strncmp(new,"/proc",5)&&(!new[5]||new[5]=='/')))return -30;
+  if (linux_virtual_path(old) || linux_virtual_path(new)) return -30;
   if (!linux_overlay_compatible(old) || !linux_overlay_compatible(new)) return -36;
   struct ext4_ro_volume volume;
   struct ext4_ro_inode lower;
@@ -4547,9 +4748,42 @@ sys_linux_unlinkat(void)
   return rc;
 }
 
+static int
+linux_namespace_ioctl(int kind, uint request, uint64 address)
+{
+  enum { NS_GET_USERNS = 0xb701, NS_GET_PARENT, NS_GET_NSTYPE, NS_GET_OWNER_UID };
+  enum { CLONE_NEWUTS = 0x04000000, CLONE_NEWUSER = 0x10000000, CLONE_NEWPID = 0x20000000 };
+  switch (request) {
+  case NS_GET_USERNS: {
+    if (kind == PROC_NS_USER) return -1; // The initial user namespace has no owner above it.
+    struct file *owner = filealloc();
+    if (!owner) return -23;
+    int result = linux_proc_open(owner, PROC_NS_USER, 0);
+    if (!result) {
+      int fd = fdalloc_from(owner, 0, 1);
+      if (fd >= 0) return fd;
+      result = -24;
+    }
+    fileclose(owner);
+    return result;
+  }
+  case NS_GET_PARENT:
+    return kind == PROC_NS_UTS ? -22 : -1;
+  case NS_GET_NSTYPE:
+    return kind == PROC_NS_USER ? CLONE_NEWUSER : kind == PROC_NS_PID ? CLONE_NEWPID : CLONE_NEWUTS;
+  case NS_GET_OWNER_UID: {
+    if (kind != PROC_NS_USER) return -22;
+    uint uid = 0;
+    return either_copyout(1, address, &uid, sizeof(uid)) < 0 ? -14 : 0;
+  }
+  default:
+    return -25;
+  }
+}
+
 uint64 sys_linux_ioctl(void)
 {
-  enum { LINUX_FIONREAD = 0x541b };
+  enum { LINUX_FIONREAD = 0x541b, LINUX_FS_IOC_GETFLAGS = 0x80086601U };
   struct proc *p = myproc();
   struct file *f;
   int fd, request;
@@ -4561,10 +4795,22 @@ uint64 sys_linux_ioctl(void)
     int minor = file_device_minor(f);
     if (f->major == LINUX_BLOCK_MAJOR) rc = linux_block_ioctl(minor, (uint)request, address);
     else rc = linux_device_ioctl(f->major, minor, (uint)request, address);
+  } else if ((uint)request == LINUX_FS_IOC_GETFLAGS && ext4_rw_file_inode_flags(f)) {
+    struct ext4_rw_stat stat;
+    rc = ext4_rw_stat(f, &stat);
+    if (!rc) {
+      // Internal extent and index flags may be read using the Linux mask.
+      uint flags = stat.flags & 0x000bdfffU;
+      linux_mmap_prepare_user(p, address, sizeof(flags), 2);
+      if (copyout(p->mm->root, p->mm->sz, address, (char *)&flags, sizeof(flags)))
+        rc = -14;
+    }
   } else if (f->type == FD_PERF) {
     rc = linux_perf_ioctl(f->perf, (uint)request, address);
   } else if (f->type == FD_SOCKET) {
     rc = linux_socket_ioctl((uint)request, address);
+  } else if (f->type == FD_PROC && linux_proc_namespace(f->special_kind)) {
+    rc = linux_namespace_ioctl(f->special_kind, (uint)request, address);
   } else if ((f->type == FD_PIPE || f->type == FD_INOTIFY) && request == LINUX_FIONREAD) {
     int count = f->type == FD_PIPE ? pipe_unread_bytes(f->pipe) : linux_inotify_unread(f->inotify);
     rc = copyout(p->mm->root, p->mm->sz, address, (char *)&count, sizeof(count)) < 0 ? -14 : 0;
@@ -4585,8 +4831,16 @@ static int linux_file_statfs(struct file *f,struct linux_statfs *out)
 {
   memset(out,0,sizeof(*out));out->flags=32;
   if(f->type==FD_PROC) {
-    out->type=0x9fa0;out->bsize=out->frsize=PGSIZE;out->namelen=255;out->flags|=1;
-    out->fsid[0]=3;return 0;
+    if (linux_proc_namespace(f->special_kind) && !f->special_pid) {
+      out->type = 0x6e736673; // NSFS_MAGIC
+      out->bsize = out->frsize = PGSIZE;
+      out->fsid[0] = 9;
+      return 0;
+    }
+    int sysfs = linux_sysfs_kind(f->special_kind);
+    out->type=sysfs ? 0x62656572 : 0x9fa0;
+    out->bsize=out->frsize=PGSIZE;out->namelen=255;out->flags|=1;
+    out->fsid[0]=sysfs ? 8 : 3;return 0;
   }
   if (f->type == FD_PIPE && !f->ip && !f->rw_handle) {
     out->type = 0x50495045; // PIPEFS_MAGIC

@@ -395,7 +395,7 @@
       "source": "testcases/kernel/syscalls/getppid/getppid01.c"
     }
   ],
-  "submission_runtests": {"net.ipv6_lib": ["in6_01", "in6_02"]},
+  "submission_runtests": {"net.ipv6_lib": ["in6_01", "in6_02"], "kernel_misc": ["rtc02"]},
   "submission_followup": [
     "gethostid01",
     "getrusage03",
@@ -418,7 +418,19 @@
     "sigtimedwait01",
     "sigwaitinfo01",
     "statvfs01",
-    "mount02", "execl01"
+    "mount02", "execl01",
+    "umount2_02", "syslog12", "ioctl07", "fsopen01", "fsopen02", "fsconfig01", "fsconfig02", "fsmount02", "move_mount01", "move_mount02", "membarrier01", "mmap12", "preadv03", "preadv03_64", "pwritev03", "pwritev03_64", "io_setup02", "io_destroy02", "io_submit02", "io_cancel01", "io_getevents01", "sched_setscheduler03",
+    "prctl08", "mlock05", "mincore03",
+    "setitimer01", "syslog11",
+    "tgkill02", "io_submit03", "kcmp01", "kcmp02", "pidfd_getfd01", "pidfd_getfd02", "setrlimit06", "lremovexattr01",
+    "statx04",
+    "open_tree02", "fallocate04",
+    "fork11",
+    "copy_file_range01", "fdatasync03", "fsync04", "inotify12", "ioctl_ns02",
+    "ioctl_ns03", "ioctl_ns04", "madvise05", "mq_open01", "mq_timedreceive01",
+    "mq_timedsend01", "mq_unlink01", "msgget04", "msgget05", "msgrcv03",
+    "prctl01", "shmget05", "shmget06", "sync01", "sync_file_range02",
+    "syncfs01"
   ],
   "submission_syscalls": [
     "access01", "access02", "access03", "alarm02", "alarm03",
@@ -563,7 +575,10 @@
     "fstatfs01_64", "link08", "mkdir03", "mkdir09", "mkdirat02", "rmdir02", "statfs01_64",
     "fstatfs01", "fgetxattr01", "fremovexattr01", "fremovexattr02", "fsetxattr01", "fsync01", "getxattr03", "ioctl05", "mount01", "rename01", "rename03", "rename04", "rename05", "rename06", "rename07", "rename08", "rename10", "rename13", "setxattr01", "statfs01", "statx12", "umount01", "umount02", "utime01", "utime04", "utimensat01",
     "ioctl04", "ioctl06",
-    "mount02"
+    "mount02",
+    "umount2_02", "fsopen01", "fsopen02", "fsconfig01", "fsconfig02", "fsmount02", "move_mount01", "move_mount02", "preadv03", "preadv03_64", "pwritev03", "pwritev03_64",
+    "lremovexattr01",
+    "open_tree02"
   ],
   "deferred": [
     {
@@ -589,5 +604,7 @@
       "reason": "The source first probes invalid pointers and current-task lookup, then SAFE_SETUID(cleanup, 1) before checking cross-task EPERM. WHU-OS has no setuid syscall dispatch/credential transition, so this source will stop during setup and cannot earn a valid PASS; the narrower set_robust_list01 remains selected."
     }
   ],
-  "result_tokens": ["TPASS", "TFAIL", "TBROK", "TCONF", "TWARN"]
+  "result_tokens": ["TPASS", "TFAIL", "TBROK", "TCONF", "TWARN"],
+  "ext4_test_volume": ["fallocate04", "statx04", "copy_file_range01", "fdatasync03", "fsync04", "sync01", "sync_file_range02", "syncfs01"],
+  "submission_followup_argv": {"fork11": ["fork_procs", "-n", "100"]}
 }

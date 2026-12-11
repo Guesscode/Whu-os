@@ -9,6 +9,7 @@
 #define LINUX_DEVICE_ZERO 5
 #define LINUX_DEVICE_URANDOM 6
 #define LINUX_RTC_RD_TIME 0x80247009U
+#define LINUX_RTC_SET_TIME 0x4024700aU
 
 // Call once during device initialization, before publishing device nodes.
 void linux_device_init(void);
@@ -23,7 +24,7 @@ int linux_device_poll(int major, int minor);
 
 // Linux ioctl cmd is 32 bits, including when RV sign-extends its raw register.
 // A validated fd is required. Unknown requests return ENOTTY without touching
-// user_address; RTC_RD_TIME copies exactly the nine-int Linux rtc_time layout.
+// user_address. RTC requests use the nine-int Linux rtc_time layout.
 int linux_device_ioctl(int major, int minor, uint request, uint64 user_address);
 
 #endif

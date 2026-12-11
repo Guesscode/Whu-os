@@ -29,8 +29,14 @@ int linux_inotify_unread(struct linux_inotify *);
 long linux_inotify_read(struct file *, uint64, int);
 
 int linux_inotify_active(void);
-int linux_inotify_watch(struct linux_inotify *, uint64, uint, uint);
+int linux_inotify_watch(struct linux_inotify *, uint64, uint, uint, uint);
+struct linux_inotify_watch_info {
+  uint wd, inode, device, mask;
+};
+// Copy the currently installed watches to a caller-owned page.
+uint linux_inotify_snapshot(struct linux_inotify *, struct linux_inotify_watch_info *);
 void linux_inotify_event(uint64, uint, uint, uint, const char *);
+void linux_inotify_unlinked_event(uint64, uint, uint, const char *);
 void linux_inotify_forget(uint64, uint, uint);
 uint linux_inotify_cookie(void);
 #endif

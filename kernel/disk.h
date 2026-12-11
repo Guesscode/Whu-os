@@ -17,6 +17,10 @@
 // p1 native, p2 FAT16, optional p3 ext4 and optional p4 test volume.
 int disk_partitions_init(void);
 int disk_capacity(uint minor, uint64 *bytes);
+struct disk_io_stats {
+  uint64 requests, sectors, ticks;
+};
+int disk_test_stats(struct disk_io_stats *reads, struct disk_io_stats *writes);
 // Returns 0/1 for a valid disk slice, or a negative errno.
 int disk_readonly(uint minor);
 int disk_set_readonly(uint minor, int readonly);

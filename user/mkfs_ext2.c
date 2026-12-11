@@ -21,6 +21,11 @@ enum {
 
 #define BLKGETSIZE64 _IOR(0x12, 114, uint64_t)
 
+// lwext4 retains the caller's feature fields when no preset is selected.
+enum { MKFS_EXPLICIT_FEATURES = 0 };
+
+static const char *program = "mkfs.ext2";
+
 void *ext4_user_malloc(size_t size) { return malloc(size); }
 void *ext4_user_calloc(size_t count, size_t size) { return calloc(count, size); }
 void *ext4_user_realloc(void *ptr, size_t size) { return realloc(ptr, size); }
@@ -29,7 +34,7 @@ void ext4_user_free(void *ptr) { free(ptr); }
 _Noreturn void
 whu_lwext4_assert_fail(const char *expr, const char *file, unsigned line)
 {
-  fprintf(stderr, "mkfs.ext2: %s:%u: %s\n", file, line, expr);
+  fprintf(stderr, "%s: %s:%u: %s\n", program, file, line, expr);
   _exit(1);
 }
 
@@ -82,7 +87,7 @@ get_capacity(int fd, uint64_t *capacity)
 }
 
 static int
-format(int fd, uint64_t capacity)
+format(int fd, uint64_t capacity, int ext4)
 {
   static const struct whu_lwext4_sector_ops ops = {
     .read = sector_read, .write = sector_write, .flush = sector_flush,
@@ -101,6 +106,12 @@ format(int fd, uint64_t capacity)
     .inode_size = 256,
     .feat_compat = EXT4_FCOM_EXT_ATTR,
   };
+  if (ext4) {
+    // Match the writable backend's feature set. The stock ext4 preset
+    // enables indexed directories, which this backend does not admit.
+    info.feat_incompat = EXT4_FINCOM_FILETYPE | EXT4_FINCOM_EXTENTS;
+    info.feat_ro_compat = EXT4_FRO_COM_SPARSE_SUPER | EXT4_FRO_COM_LARGE_FILE;
+  }
   for (size_t done = 0; done < sizeof(info.uuid);) {
     ssize_t size = getrandom(info.uuid + done, sizeof(info.uuid) - done, 0);
     if (size < 0 && errno == EINTR) continue;
@@ -115,27 +126,34 @@ format(int fd, uint64_t capacity)
   int result = whu_lwext4_blockdev_init(&adapter, &ops, &fd,
                                         capacity / WHU_LWEXT4_SECTOR_SIZE);
   if (result) return result;
-  result = ext4_mkfs(&fs, &adapter.device, &info, F_SET_EXT2);
+  result = ext4_mkfs(&fs, &adapter.device, &info,
+                    ext4 ? MKFS_EXPLICIT_FEATURES : F_SET_EXT2);
   return result ? result : whu_lwext4_blockdev_flush(&adapter);
 }
 
 int
 main(int argc, char **argv)
 {
-  if (argc != 2 || argv[1][0] == '-') {
-    fputs("usage: mkfs.ext2 DEVICE\n", stderr);
+  const char *slash = strrchr(argv[0], '/');
+  program = slash ? slash + 1 : argv[0];
+  int ext4 = !strcmp(program, "mkfs.ext4");
+  const char *device = argc == 2 ? argv[1] : NULL;
+  if (argc == 4 && !strcmp(argv[1], "-I") && !strcmp(argv[2], "256"))
+    device = argv[3];
+  if (!device || device[0] == '-') {
+    fprintf(stderr, "usage: %s [-I 256] DEVICE\n", program);
     return 2;
   }
-  int fd = open(argv[1], O_RDWR | O_EXCL | O_CLOEXEC);
+  int fd = open(device, O_RDWR | O_EXCL | O_CLOEXEC);
   if (fd < 0) {
-    perror(argv[1]);
+    perror(device);
     return 1;
   }
   uint64_t capacity;
-  int result = get_capacity(fd, &capacity) ? errno : format(fd, capacity);
+  int result = get_capacity(fd, &capacity) ? errno : format(fd, capacity, ext4);
   if (close(fd) && !result) result = errno;
   if (result) {
-    fprintf(stderr, "mkfs.ext2: %s: %s\n", argv[1], strerror(result));
+    fprintf(stderr, "%s: %s: %s\n", program, device, strerror(result));
     return 1;
   }
   return 0;

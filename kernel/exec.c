@@ -825,6 +825,8 @@ exec_image(char *path, char **argv, char **envp, char *execfn, struct exec_at *a
   } else {
     ids.saved = ids.filesystem = ids.effective;
   }
+  if (p->uids.filesystem != ids.filesystem || p->gids.filesystem != p->gids.effective)
+    p->parent_death_signal = 0;
   p->mm=newmm;
   // Publish the ABI, credentials and new address space together.
   p->syscall_abi=new_abi;

@@ -5,6 +5,7 @@
 #include "sleeplock.h"
 #include "fs.h"
 #include "file.h"
+#include "proc.h"
 #include "defs.h"
 #include "fcntl.h"
 #include "linux_poll.h"
@@ -44,7 +45,7 @@ rtc_read(int user, uint64 address, int count)
 {
   (void)user;
   (void)address;
-  // The supported RTC operation is RTC_RD_TIME, not an interrupt/event stream.
+  // Clock access uses ioctls. The device has no interrupt/event stream.
   return count < 0 ? -22 : count == 0 ? 0 : -95;
 }
 
@@ -158,7 +159,7 @@ rtc_from_seconds(uint64 seconds, struct linux_rtc_time *time)
   time->hour = within_day / 3600;
   time->wday = (days + 4) % 7; // 1970-01-01 was Thursday; Sunday is zero.
   uint year = 1970;
-  // boot_realtime_ns is a uint64 nanosecond clock, so this loops at most 584
+  // The RTC value is a uint64 nanosecond clock, so this loops at most 584
   // years. Keep the Gregorian rules explicit, including century exceptions.
   while (days >= (uint)(365 + leap_year(year))) {
     days -= 365 + leap_year(year);
@@ -179,15 +180,31 @@ rtc_from_seconds(uint64 seconds, struct linux_rtc_time *time)
 int
 linux_device_ioctl(int major, int minor, uint request, uint64 user_address)
 {
+  // RNDGETENTCNT has an int payload on both LP64 architectures.
+  const uint rndgetentcnt = 0x80045200U;
+  if (major == LINUX_DEVICE_URANDOM && minor == 0 && request == rndgetentcnt) {
+    int bits = user_random_entropy_bits();
+    return either_copyout(1, user_address, &bits, sizeof(bits)) < 0 ? -14 : 0;
+  }
   // /dev/tty is the existing console stream, without a termios/winsize model.
   // Never turn failed isatty probing into fabricated terminal capabilities.
-  if (major != LINUX_DEVICE_RTC || minor != 0 || request != LINUX_RTC_RD_TIME)
+  if (major != LINUX_DEVICE_RTC || minor != 0 ||
+      (request != LINUX_RTC_RD_TIME && request != LINUX_RTC_SET_TIME))
     return -25;
+  struct linux_rtc_time time;
+  if (request == LINUX_RTC_SET_TIME) {
+    if (!(myproc()->caps.effective & LINUX_CAP_SYS_TIME)) return -1;
+    if (either_copyin(&time, 1, user_address, sizeof(time)) < 0) return -14;
+    if (time.year < 70 || time.year > 654 || time.mon < 0 || time.mon > 11) return -22;
+    struct boot_rtc_time date = {
+      time.year + 1900, time.mon + 1, time.mday, time.hour, time.min, time.sec,
+    };
+    return boot_rtc_set(&date);
+  }
   uint64 ns;
-  int error = boot_realtime_ns(&ns);
+  int error = boot_rtc_read(&ns);
   if (error)
     return error;
-  struct linux_rtc_time time;
   rtc_from_seconds(ns / 1000000000UL, &time);
   return either_copyout(1, user_address, &time, sizeof(time)) < 0 ? -14 : 0;
 }

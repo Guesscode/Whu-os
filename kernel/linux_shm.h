@@ -17,6 +17,8 @@ struct linux_shm_proc_info {
 void linux_shm_init(void);
 uint64 linux_shm_max_bytes(void);
 int linux_shm_set_max_bytes(uint64);
+int linux_shm_next_id(void);
+void linux_shm_set_next_id(int);
 int linux_shm_proc_info(uint slot, struct linux_shm_proc_info *);
 struct linux_shm_attachment *linux_shm_anon(uint64);
 void linux_shm_get(struct linux_shm_attachment *);
