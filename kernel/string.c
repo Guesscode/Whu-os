@@ -41,6 +41,10 @@ memcmp(const void *v1, const void *v2, uint n)
   return 0;
 }
 
+// Keep both copy directions in one instruction page on RV and LA.
+// The LA implementation also has a backward byte loop past byte 512.
+// Share one implementation with memcpy as other kernel text moves.
+__attribute__((aligned(1024), noipa))
 void *
 memmove(void *dst, const void *src, uint n)
 {
