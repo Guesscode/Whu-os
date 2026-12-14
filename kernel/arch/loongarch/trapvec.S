@@ -255,20 +255,26 @@ kernelvec:
 .globl handle_tlbr
 handle_tlbr:
         csrwr $t0, 0x8b
+        // Refill runs in direct-address mode. Match arch_vm_activate's
+        // three 9-bit directory indexes above the 4 KiB leaf table.
+        // SAVE0 belongs to uservec. Keep the other scratch in SAVE1.
+        csrwr $t1, 0x31
         csrrd $t0, 0x1b
-        lddir $t0, $t0, 3
+        // walk() publishes only zero or PA | PTE_V at directory levels.
+        .macro load_directory high, low
+        csrrd $t1, 0x89
+        bstrpick.d $t1, $t1, \high, \low
+        alsl.d $t0, $t1, $t0, 3
+        ld.d $t0, $t0, 0
         beqz $t0, refill_invalid
         addi.d $t0, $t0, -1
-        lddir $t0, $t0, 2
-        beqz $t0, refill_invalid
-        addi.d $t0, $t0, -1
-        lddir $t0, $t0, 1
-        beqz $t0, refill_invalid
-        addi.d $t0, $t0, -1
+        .endm
+        load_directory 47, 39
+        load_directory 38, 30
+        load_directory 29, 21
+        .purgem load_directory
         // QEMU 9.2/10.0 LDPTE masks leaf entries to 48 bits, losing NR/NX.
         // Load the complete even/odd pair; arch_vm_activate fixes PS at 12.
-        // SAVE1 is reserved for refill scratch; SAVE0 belongs to uservec.
-        csrwr $t1, 0x31
         csrrd $t1, 0x89
         bstrpick.d $t1, $t1, 20, 13
         slli.d $t1, $t1, 4
@@ -284,7 +290,8 @@ handle_tlbr:
 
 refill_invalid:
         // 填入无效 leaf，将缺目录访问转换为普通 PIF/PIL/PIS。
-        // 不得对零目录减一后继续 LDDIR，导致读取非法物理地址。
+        // Stop before subtracting PTE_V from an absent directory.
+        csrrd $t1, 0x31
         csrwr $zero, 0x8c
         csrwr $zero, 0x8d
         tlbfill
