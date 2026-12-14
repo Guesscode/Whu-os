@@ -380,10 +380,10 @@ disk_set_readahead(uint minor, uint64 sectors)
 
 // The two writeback windows share the DMA buffer and disk.io_lock.
 // Blocks are indexed relative to their slice's MBR start.
-#define WRITEBACK_P3_SLOTS 256U
+#define WRITEBACK_P3_SLOTS 320U
 #define WRITEBACK_P4_SLOTS 64U
-_Static_assert(WRITEBACK_P3_SLOTS <= 256U && WRITEBACK_P4_SLOTS <= 256U,
-               "writeback slot index fits in an unsigned byte");
+_Static_assert(WRITEBACK_P3_SLOTS <= 65536U && WRITEBACK_P4_SLOTS <= 65536U,
+               "writeback slot index fits in 16 bits");
 #define WRITEBACK_SECTORS (PGSIZE / DISK_SECTOR_SIZE)
 _Static_assert(WRITEBACK_SECTORS == 8, "writeback dirty mask represents one 4 KiB block");
 
@@ -399,11 +399,17 @@ struct writeback_cache {
   int enabled;
   uint used;
   uint slots;
-  uchar *order;
+  ushort *order;
   struct writeback_page *pages;
 };
-static uchar order_p3[WRITEBACK_P3_SLOTS], order_p4[WRITEBACK_P4_SLOTS];
+static ushort order_p3[WRITEBACK_P3_SLOTS], order_p4[WRITEBACK_P4_SLOTS];
 static struct writeback_page pages_p3[WRITEBACK_P3_SLOTS], pages_p4[WRITEBACK_P4_SLOTS];
+
+// While the drain buffer is idle it can hold copies of completed p3 writes.
+// io_lock covers both uses. These are not dirty pages or a source for reads.
+static uint64 completed_sector[sizeof(disk_write_bounce) / PGSIZE];
+static uint completed_valid;
+_Static_assert(NELEM(completed_sector) <= 32, "completed page mask");
 static struct writeback_cache writeback_p3 = {
   .slots = WRITEBACK_P3_SLOTS, .order = order_p3, .pages = pages_p3,
 };
@@ -431,6 +437,11 @@ static uint
 writeback_position(const struct writeback_cache *cache, uint64 block)
 {
   uint lo = 0, hi = cache->used;
+  // Sequential streams commonly update the last block or append one.
+  if (hi) {
+    uint64 last = cache->pages[cache->order[hi - 1]].block;
+    if (block >= last) return block == last ? hi - 1 : hi;
+  }
   while (lo < hi) {
     uint mid = (lo + hi) / 2;
     if (cache->pages[cache->order[mid]].block < block)
@@ -455,6 +466,7 @@ writeback_drain(uint minor, struct writeback_cache *cache)
 {
   if (!cache->used)
     return 0;
+  completed_valid = 0; // Both p3 and p4 drains overwrite disk_write_bounce.
 
   uint64 base = disk.slice[minor].start / DISK_SECTOR_SIZE;
   uint64 first = 0;
@@ -474,9 +486,16 @@ writeback_drain(uint minor, struct writeback_cache *cache)
       }
       if (!bytes)
         first = sector;
+      // Copy a run of adjacent dirty sectors without crossing an
+      // unmodified sector or the end of the existing DMA buffer.
+      uint run = 1;
+      while (j + run < WRITEBACK_SECTORS && (page->mask & (1U << (j + run))) &&
+             bytes + run * DISK_SECTOR_SIZE < sizeof(disk_write_bounce))
+        run++;
       memmove(disk_write_bounce + bytes, page->data + j * DISK_SECTOR_SIZE,
-              DISK_SECTOR_SIZE);
-      bytes += DISK_SECTOR_SIZE;
+              run * DISK_SECTOR_SIZE);
+      bytes += run * DISK_SECTOR_SIZE;
+      j += run - 1;
     }
   }
   // A failed DMA may have changed a prefix. Keep every source sector until
@@ -492,13 +511,15 @@ writeback_record(uint minor, struct writeback_cache *cache, uint64 offset,
                  const uchar *data, uint length)
 {
   uint64 first = offset / PGSIZE, last = (offset + length - 1) / PGSIZE;
-  uint needed = 0;
-  for (uint64 block = first; block <= last; ++block)
+  uint first_pos = writeback_position(cache, first);
+  uint needed = writeback_lookup(cache, first, first_pos) == 0;
+  for (uint64 block = first + 1; block <= last; ++block)
     needed += writeback_lookup(cache, block, writeback_position(cache, block)) == 0;
   if (needed > cache->slots - cache->used) {
     int rc = writeback_drain(minor, cache);
     if (rc)
       return rc;
+    first_pos = 0; // The old ordering no longer exists.
   }
 
   // Reserve space for this complete adapter request before changing its
@@ -510,11 +531,11 @@ writeback_record(uint minor, struct writeback_cache *cache, uint64 offset,
     if (copied > length)
       copied = length;
 
-    uint pos = writeback_position(cache, block);
+    uint pos = block == first ? first_pos : writeback_position(cache, block);
     struct writeback_page *page = writeback_lookup(cache, block, pos);
     if (!page) {
       memmove(cache->order + pos + 1, cache->order + pos,
-              cache->used - pos);
+              (cache->used - pos) * sizeof(*cache->order));
       cache->order[pos] = cache->used;
       page = &cache->pages[cache->used++];
       page->block = block;
@@ -628,9 +649,46 @@ disk_read_hint(uint minor, uint64 sector, uchar *data, uint length, int prefetch
   return rc;
 }
 
+// Both buffers are page aligned. Equality needs no byte ordering.
+static int
+same_disk_page(const uchar *saved)
+{
+  typedef uint64 word __attribute__((__may_alias__));
+  const word *left = (const word *)saved;
+  const word *right = (const word *)disk_bounce;
+  _Static_assert(PGSIZE % sizeof(word) == 0, "whole DMA words");
+  for (uint i = 0; i < PGSIZE / sizeof(word); i++)
+    if (left[i] != right[i]) return 0;
+  return 1;
+}
+
+// Compare the exact DMA snapshot, never the original mutable user page.
+// A new or changed page always waits for the normal completion and status.
+static int
+disk_write_mapped_page(uint64 sector)
+{
+  uint slot = (sector / WRITEBACK_SECTORS) % NELEM(completed_sector);
+  uint bit = 1U << slot;
+  uchar *saved = disk_write_bounce + slot * PGSIZE;
+  if ((completed_valid & bit) && completed_sector[slot] == sector &&
+      same_disk_page(saved))
+    return 0;
+  int rc = disk_request(sector, disk_bounce, PGSIZE, 1);
+  if (rc) {
+    completed_valid = 0;
+    return rc;
+  }
+  memmove(saved, disk_bounce, PGSIZE);
+  completed_sector[slot] = sector;
+  completed_valid |= bit;
+  return 0;
+}
+
+enum disk_hint { DISK_NORMAL, DISK_PREFETCH, DISK_MAPPED };
+
 // io_lock is held throughout the operation, including read-modify-write.
 static int
-disk_bytes(uint minor, uint64 offset, void *data, uint length, int write, int prefetch)
+disk_bytes(uint minor, uint64 offset, void *data, uint length, int write, enum disk_hint hint)
 {
   int rc = slice_valid(minor);
   if (rc) return rc;
@@ -639,6 +697,11 @@ disk_bytes(uint minor, uint64 offset, void *data, uint length, int write, int pr
     return -22;
   if (!length) return 0;
   if (write && slice_readonly(minor)) return -30;
+  int combine = write && hint == DISK_MAPPED && minor == DISK_EXT4 &&
+                (disk.claimed & (1U << minor)) && writeback_p3.enabled &&
+                !writeback_p3.used && offset >= PGSIZE && !(offset % PGSIZE) &&
+                !(disk.slice[minor].start % PGSIZE) && length == PGSIZE;
+  if (write && !combine) completed_valid = 0;
   if (write && (minor == DISK_EXT4 || minor == DISK_TEST)) read_hint_valid = 0;
   struct writeback_cache *cache = write ? writeback_for(minor) : 0;
   if (cache) {
@@ -662,13 +725,16 @@ disk_bytes(uint minor, uint64 offset, void *data, uint length, int write, int pr
     }
     uint64 sector = offset / DISK_SECTOR_SIZE;
     if (!write || inside || n != transfer) {
-      rc = disk_read_hint(minor, sector, disk_bounce, transfer, prefetch);
+      rc = disk_read_hint(minor, sector, disk_bounce, transfer, hint == DISK_PREFETCH);
       if (rc) return rc;
     }
     if (write) {
       memmove(disk_bounce + inside, bytes, n);
-      rc = minor == DISK_TEST ? disk_test_request(sector, disk_bounce, transfer, 1)
-                             : disk_request(sector, disk_bounce, transfer, 1);
+      if (combine)
+        rc = disk_write_mapped_page(sector);
+      else
+        rc = minor == DISK_TEST ? disk_test_request(sector, disk_bounce, transfer, 1)
+                                : disk_request(sector, disk_bounce, transfer, 1);
       if (rc) return rc;
     } else memmove(bytes, disk_bounce + inside, n);
     bytes += n;
@@ -704,7 +770,7 @@ int
 disk_read(uint minor, uint64 offset, void *data, uint length)
 {
   acquiresleep(&disk.io_lock);
-  int rc = disk_bytes(minor, offset, data, length, 0, 0);
+  int rc = disk_bytes(minor, offset, data, length, 0, DISK_NORMAL);
   if (!rc && disk.readahead_pages) disk_readahead(minor, offset, length);
   releasesleep(&disk.io_lock);
   return rc;
@@ -714,7 +780,7 @@ int
 disk_prefetch_read(uint minor, uint64 offset, void *data, uint length)
 {
   acquiresleep(&disk.io_lock);
-  int rc = disk_bytes(minor, offset, data, length, 0, 1);
+  int rc = disk_bytes(minor, offset, data, length, 0, DISK_PREFETCH);
   releasesleep(&disk.io_lock);
   return rc;
 }
@@ -723,7 +789,16 @@ int
 disk_write(uint minor, uint64 offset, const void *data, uint length)
 {
   acquiresleep(&disk.io_lock);
-  int rc = disk_bytes(minor, offset, (void *)data, length, 1, 0);
+  int rc = disk_bytes(minor, offset, (void *)data, length, 1, DISK_NORMAL);
+  releasesleep(&disk.io_lock);
+  return rc;
+}
+
+int
+disk_mapped_write(uint minor, uint64 offset, const void *data, uint length)
+{
+  acquiresleep(&disk.io_lock);
+  int rc = disk_bytes(minor, offset, (void *)data, length, 1, DISK_MAPPED);
   releasesleep(&disk.io_lock);
   return rc;
 }
@@ -733,6 +808,7 @@ void
 disk_enable_writeback(uint minor)
 {
   acquiresleep(&disk.io_lock);
+  completed_valid = 0;
   struct writeback_cache *cache = writeback_for(minor);
   if (cache && (disk.claimed & (1U << minor)) && !slice_readonly(minor) &&
       !cache->enabled && disk_flush_request() == 0)
@@ -744,6 +820,7 @@ int
 disk_buffered_write(uint minor, uint64 offset, const void *data, uint length)
 {
   acquiresleep(&disk.io_lock);
+  completed_valid = 0;
   int rc;
   struct writeback_cache *cache = writeback_for(minor);
   if (cache && !slice_readonly(minor) && cache->enabled && data &&
@@ -753,7 +830,7 @@ disk_buffered_write(uint minor, uint64 offset, const void *data, uint length)
     read_hint_valid = 0;
     rc = writeback_record(minor, cache, offset, data, length);
   } else
-    rc = disk_bytes(minor, offset, (void *)data, length, 1, 0);
+    rc = disk_bytes(minor, offset, (void *)data, length, 1, DISK_NORMAL);
   releasesleep(&disk.io_lock);
   return rc;
 }
@@ -771,6 +848,7 @@ int disk_claim(uint minor, int writable)
 void disk_release(uint minor)
 {
   acquiresleep(&disk.io_lock);
+  completed_valid = 0;
   if (minor < DISK_FAT || minor > DISK_TEST || !(disk.claimed & (1U << minor)))
     panic("disk lease");
   struct writeback_cache *cache = writeback_for(minor);
@@ -788,7 +866,7 @@ int disk_raw_write(uint minor,uint64 offset,const void *data,uint length)
   acquiresleep(&disk.io_lock);
   int rc=slice_valid(minor);
   if(!rc && (minor==DISK_WHOLE || minor==DISK_NATIVE || (disk.claimed&(1U<<minor))))rc=-16;
-  if(!rc)rc=disk_bytes(minor,offset,(void *)data,length,1,0);
+  if(!rc)rc=disk_bytes(minor,offset,(void *)data,length,1,DISK_NORMAL);
   releasesleep(&disk.io_lock);return rc;
 }
 
@@ -796,6 +874,7 @@ int
 disk_flush(uint minor)
 {
   acquiresleep(&disk.io_lock);
+  completed_valid = 0;
   int rc = slice_valid(minor);
   struct writeback_cache *cache = writeback_for(minor);
   if (!rc && cache) rc = writeback_drain(minor, cache);

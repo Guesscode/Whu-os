@@ -34,6 +34,9 @@ int disk_read(uint minor, uint64 offset, void *data, uint length);
 // Mounted ext4 callers may retain aligned page reads for a later demand read.
 int disk_prefetch_read(uint minor, uint64 offset, void *data, uint length);
 int disk_write(uint minor, uint64 offset, const void *data, uint length);
+// A mapped page may match a completed write before the next sync.
+// Changed bytes retain synchronous submission.
+int disk_mapped_write(uint minor, uint64 offset, const void *data, uint length);
 // Optional buffered writes on a mounted p3. Media errors may arrive during
 // pressure drain or sync. Other write callers retain synchronous submission.
 void disk_enable_writeback(uint minor);
