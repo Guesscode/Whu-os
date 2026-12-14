@@ -200,6 +200,7 @@ static int expired(struct futex_waiter *waiter, uint64 now,
 
 void futex_clock_tick(uint64 now)
 {
+  if (boot_info.cpu_count == 1 && !intr_get() && !waiters) return;
   uint64 realtime_ns = 0;
   int valid = boot_realtime_ns(&realtime_ns) == 0;
   acquire(&futex_lock);
@@ -223,6 +224,7 @@ void futex_clock_tick(uint64 now)
 
 uint64 futex_next_deadline(void)
 {
+  if (boot_info.cpu_count == 1 && !intr_get() && !waiters) return 0;
   uint64 now = r_time(), realtime_ns = 0, earliest = 0;
   int valid = boot_realtime_ns(&realtime_ns) == 0;
   acquire(&futex_lock);
