@@ -14,6 +14,7 @@ SECTIONS {
   .text : { *(.text .text.*) } :image
   .rodata : { *(.rodata .rodata.*) }
   . = ALIGN(8);
-  .clock_data : { HIDDEN(vdso_frequency = .); QUAD(0); } :image
+  /* struct boot_clock_base, written before any user mapping is installed. */
+  .clock_data : { HIDDEN(vdso_frequency = .); QUAD(0); QUAD(0); QUAD(0); QUAD(0); } :image
   /DISCARD/ : { *(.comment .note* .eh_frame* .riscv.attributes .gnu.attributes) }
 }

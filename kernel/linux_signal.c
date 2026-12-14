@@ -340,10 +340,10 @@ linux_signal_init(void)
     panic("signal return page");
   memset(signal_page, 0, PGSIZE);
   uint image_size = vdso_end - vdso_start;
-  if (image_size > RESTORER_OFFSET || VDSO_FREQUENCY_OFFSET + sizeof(uint64) > image_size ||
+  if (image_size > RESTORER_OFFSET || VDSO_FREQUENCY_OFFSET + sizeof(struct boot_clock_base) > image_size ||
       linux_sigreturn_end - linux_sigreturn_start > 16) panic("vDSO layout");
   memmove(signal_page, vdso_start, image_size);
-  *(uint64 *)((char *)signal_page + VDSO_FREQUENCY_OFFSET) = clock_frequency();
+  boot_clock_base((struct boot_clock_base *)((char *)signal_page + VDSO_FREQUENCY_OFFSET));
   memmove((char *)signal_page + RESTORER_OFFSET, linux_sigreturn_start,
           linux_sigreturn_end - linux_sigreturn_start);
 }

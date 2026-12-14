@@ -376,7 +376,6 @@ procinit(void)
   linux_load_init();
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
-  linux_signal_init();
   futex_init();
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");

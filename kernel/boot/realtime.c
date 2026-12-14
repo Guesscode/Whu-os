@@ -125,6 +125,15 @@ void boot_realtime_init(void)
   tai_offset_ns=tai_offset_at_boot(epoch_ns/1000000000UL);
   available=1;
 }
+void boot_clock_base(struct boot_clock_base *base)
+{
+  base->hz = clock_frequency();
+  base->ns_per_tick = base->hz && 1000000000UL % base->hz == 0 ?
+                      1000000000UL / base->hz : 0;
+  base->epoch_ticks = epoch_ticks;
+  base->epoch_ns = available ? epoch_ns : 0;
+}
+
 int boot_realtime_ns(uint64 *out)
 {
   if(!available)return -38;

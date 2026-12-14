@@ -6,6 +6,7 @@
 #include "irq.h"
 #include "boot/boot.h"
 #include "virtio_ro.h"
+#include "linux_signal.h"
 #include "linux_device.h"
 #ifdef PLATFORM_SUBMISSION
 #include "ltp_runtest.h"
@@ -26,6 +27,8 @@ void kernel_main(void)
 #endif
     kinit();kvminit();procinit();trapinit();irq_init();
     kvminithart();trapinithart();platform_irq_init_cpu();boot_realtime_init();
+    // The shared signal/vDSO page needs the actual boot clock epoch.
+    linux_signal_init();
     binit();iinit();fileinit();linux_device_init();virtio_disk_init();virtio_ro_init();userinit();
     boot_cpu_online();
     printk("cpu %d hwid=%lu online timer=%s\n",cpuid(),boot_hartid,

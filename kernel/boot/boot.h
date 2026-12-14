@@ -81,6 +81,10 @@ uint64 clock_ticks_to_ns(uint64);
 uint64 clock_ns_to_ticks(uint64);
 uint64 clock_tick_interval(void);
 void boot_realtime_init(void);
+// Immutable after boot. A zero epoch selects syscall fallback for wall time.
+struct boot_clock_base { uint64 hz, epoch_ticks, epoch_ns, ns_per_tick; };
+_Static_assert(sizeof(struct boot_clock_base) == 32, "vDSO clock data");
+void boot_clock_base(struct boot_clock_base *);
 struct boot_rtc_time { uint year, month, day, hour, minute, second; };
 int boot_rtc_read(uint64 *);
 int boot_rtc_set(const struct boot_rtc_time *);
