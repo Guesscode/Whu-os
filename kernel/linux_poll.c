@@ -44,13 +44,28 @@ linux_poll_init(void)
 void
 linux_poll_notify(void)
 {
+  // When this is the only CPU and the caller has masked interrupts,
+  // no other task can add a waiter or publish another event here.
+  // A suspended scanner still needs the generation change on resumption.
+  if (boot_info.cpu_count == 1 && !intr_get() && !poll_events.sleepers) {
+    uint64 seq = __atomic_load_n(&poll_events.generation, __ATOMIC_RELAXED);
+    __atomic_store_n(&poll_events.generation, seq + 1, __ATOMIC_RELEASE);
+    return;
+  }
   acquire(&poll_events.lock);
-  // All writers hold this lock. A scanner may sample the generation without
-  // taking it, then recheck under the lock before registering for a wakeup.
+  // Scanners sample the generation before their locked registration.
   uint64 generation = __atomic_load_n(&poll_events.generation, __ATOMIC_RELAXED);
   __atomic_store_n(&poll_events.generation, generation + 1, __ATOMIC_RELEASE);
-  for (struct poll_sleeper *waiter = poll_events.sleepers; waiter; waiter = waiter->next)
+  // A registered wait ends at the first broadcast. A woken scanner
+  // rechecks all descriptors and takes a fresh generation before it
+  // can register again. Do not traverse the same runnable tasks on
+  // every event while they are waiting to be dispatched.
+  while (poll_events.sleepers) {
+    struct poll_sleeper *waiter = poll_events.sleepers;
+    poll_events.sleepers = waiter->next;
     proc_wake_on(waiter->proc, &poll_events);
+    waiter->proc = 0; // Detached under the lock, before the stack can unwind.
+  }
   release(&poll_events.lock);
 }
 
@@ -81,18 +96,25 @@ linux_poll_wait(struct proc *p, struct poll_generation before, uint64 deadline)
     release(&poll_events.lock);
     return error < 0 ? error : 0;
   }
+  // With IRQs masked, sample the periodic deadline on the only CPU.
+  // Its timer interrupt will process registered waiters and rearm for
+  // the next deadline. A later poll timeout cannot advance that interrupt.
+  int rearm = deadline && (boot_info.cpu_count != 1 || deadline < timer_next_deadline());
   waiter.next = poll_events.sleepers;
   poll_events.sleepers = &waiter;
   release(&poll_events.lock);
   if (before.signals != __atomic_load_n(&p->group->signal_generation, __ATOMIC_ACQUIRE))
     proc_wake_on(p, &poll_events);
-  if (deadline) boot_clock_rearm();
+  if (rearm) boot_clock_rearm();
   sleep();
   if (deadline) boot_clock_wait_cancel(&clock);
   acquire(&poll_events.lock);
-  struct poll_sleeper **link = &poll_events.sleepers;
-  while (*link != &waiter) link = &(*link)->next;
-  *link = waiter.next;
+  if (waiter.proc) {
+    // A signal, timeout or internal interruption won the race.
+    struct poll_sleeper **link = &poll_events.sleepers;
+    while (*link != &waiter) link = &(*link)->next;
+    *link = waiter.next;
+  }
   release(&poll_events.lock);
   return 0;
 }
@@ -250,6 +272,17 @@ select_scan(struct proc *p, struct select_bits *sets, uint nfds, int sockets_irq
   return ready;
 }
 
+// A nonzero relative timeout has one deadline across readiness rescans
+// and internal syscall restarts. Zero is reserved for untimed sleeps.
+static uint64
+poll_deadline(uint64 start, const struct poll_time *requested)
+{
+  uint64 ticks = clock_ns_to_ticks(requested->nsec);
+  uint64 room = ~0UL - start, hz = clock_frequency();
+  if (ticks > room || (uint64)requested->sec > (room - ticks) / hz) return ~0UL;
+  return start + requested->sec * hz + ticks;
+}
+
 static uint64
 poll_wait(uint64 address,uint64 count,uint64 timeaddr,uint64 maskaddr,uint64 masksize,
           const uint64 *setaddr)
@@ -316,6 +349,8 @@ poll_wait(uint64 address,uint64 count,uint64 timeaddr,uint64 maskaddr,uint64 mas
   start = saved->start;
   requested = (struct poll_time){saved->sec, saved->nsec};
   fds = buffer;
+  uint64 deadline = timeaddr && (requested.sec || requested.nsec) ?
+                    poll_deadline(start, &requested) : 0;
   for (;;) {
     struct poll_generation before = linux_poll_sample(p);
     result = setaddr ? select_scan(p, buffer, (uint)count, 0) :
@@ -350,7 +385,7 @@ poll_wait(uint64 address,uint64 count,uint64 timeaddr,uint64 maskaddr,uint64 mas
     }
 
     if (timeaddr && !poll_time_left(start, &requested, &left)) break;
-    int error = linux_poll_wait(p, before, 0);
+    int error = linux_poll_wait(p, before, deadline);
     if (error < 0) {
       result = error;
       if(result==-4 && p->trapframe->a7==LINUX_SYS_pselect6 && linux_signal_futex_stop(p))continue;
