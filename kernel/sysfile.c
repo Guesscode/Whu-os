@@ -386,11 +386,12 @@ linux_scalar_io(int writing)
   if (fd < 0 || fd >= NOFILE) return -9;
   // Only an owner can close a descriptor or publish a CLONE_FILES reference.
   // A sole owner cannot do either until this syscall returns, including while
-  // a socket read sleeps. Shared tables keep the independent OFD pin.
+  // a socket or regular file operation sleeps. Shared tables still
+  // take an independent reference for the full transfer.
   if (boot_info.cpu_count == 1 && __atomic_load_n(&p->files->ref, __ATOMIC_ACQUIRE) == 1) {
-    struct file *socket = p->files->ofile[fd];
-    if (socket && socket->type == FD_SOCKET && !socket->path_only)
-      return linux_scalar_transfer(p, socket, args->a1, args->a2, writing);
+    struct file *f = p->files->ofile[fd];
+    if (f && !f->path_only && (f->type == FD_SOCKET || f->type == FD_EXT4_RW))
+      return linux_scalar_transfer(p, f, args->a1, args->a2, writing);
   }
   struct file *f = proc_fdget(p, fd);
   if (!f) return -9;
@@ -904,6 +905,10 @@ linux_vector_io(int writing, long position, int flags, int vmsplice)
   }
   count = count_arg;
   if (count == 0) goto out;
+  // Short vectors are private to this syscall. The page count below
+  // tracks only dynamic storage, so errors do not free the stack.
+  struct file_iovec local[4];
+  if ((uint)count <= NELEM(local)) pages[0] = local;
   if (addr > ~(uint64)0 - (uint64)count * sizeof(struct file_iovec)) {
     result = -14; goto out;
   }

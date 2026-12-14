@@ -408,6 +408,11 @@ static int file_rw_io(struct file *f,uint64 address,int length,int writing,uint6
   if ((status & LINUX_O_DIRECT) &&
       ((address | (uint)length | (append ? 0 : f->off)) & (DISK_SECTOR_SIZE - 1)))
     return -22;
+  if (!writing && !(status & LINUX_O_DIRECT) &&
+      ext4_rw_read_cached_user(f, f->off, address, length)) {
+    f->off += length;
+    return length;
+  }
   char *buffer=kalloc();if(!buffer)return -12;
   int done=0,error=0;
   while(done<length) {
