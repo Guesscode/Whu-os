@@ -43,7 +43,7 @@ struct epoll_watch {
 struct linux_epoll {
   struct linux_epoll *next;
   uint64 walk;
-  uint cursor, result;
+  uint cursor, result, limit;
   struct epoll_watch watches[EP_WATCH_LIMIT];
 };
 
@@ -146,6 +146,8 @@ update_watch(struct linux_epoll *ep, struct file *target, int fd, int op,
         .mask = event->events, .data = event->data, .enabled = 1,
         .delivered = ~0UL,
       };
+      uint end = (uint)(match - ep->watches) + 1;
+      if (end > ep->limit) ep->limit = end;
       if (op == EP_CTL_ADD && match->nested) {
         error = validate_graph_locked();
         if (error) match->file = 0;
@@ -236,8 +238,11 @@ deliver_events(struct proc *p, struct linux_epoll *ep, uint64 address, int maxev
   acquire(&graph_lock);
   uint64 walk = ++graph_walk;
   uint first = ep->cursor;
-  for (uint i = 0; i < EP_WATCH_LIMIT && done < maxevents; i++) {
-    uint index = (first + i) % EP_WATCH_LIMIT;
+  // Unused tail slots never contain registrations. Keep the original
+  // rotation order even after a registration extends this prefix.
+  for (uint i = 0; i < ep->limit && done < maxevents; i++) {
+    uint index = first + i;
+    if (index >= ep->limit) index -= ep->limit;
     struct epoll_watch *watch = &ep->watches[index];
     uint64 sequence = 0;
     uint ready = watch_ready(watch, &sequence, walk);
@@ -357,7 +362,7 @@ wait_for_events(int precise)
     if (error) return error;
     saved->active = 1;
     saved->nr = p->trapframe->a7;
-    saved->start = r_time();
+    saved->start = timed && (time.sec || time.nsec) ? r_time() : 0;
     saved->sec = time.sec;
     saved->nsec = time.nsec;
     saved->timed = timed;
@@ -379,9 +384,15 @@ wait_for_events(int precise)
   if (!file) { result = -9; goto out; }
   if (file->type != FD_EPOLL) { result = -22; goto out; }
 
-  uint64 end = saved->timed ? wait_limit(saved) : 0;
   if (bytes > EP_WATCH_LIMIT * sizeof(struct epoll_event))
     bytes = EP_WATCH_LIMIT * sizeof(struct epoll_event);
+  if (saved->timed && !saved->sec && !saved->nsec) {
+    // Nonblocking queries still deliver ready events, including edge/oneshot.
+    linux_mmap_prepare_user(p, addr, bytes, 2);
+    result = deliver_events(p, file->epoll, addr, maxevents);
+    goto out;
+  }
+  uint64 end = saved->timed ? wait_limit(saved) : 0;
   for (;;) {
     struct poll_generation before = linux_poll_sample(p);
     linux_mmap_prepare_user(p, addr, bytes, 2);
