@@ -63,7 +63,7 @@ void usertrap(void)
                     (ecode == 3 && (*pte & PTE_X)) ||
                     ((ecode == 2 || ecode == 4) && (*pte & PTE_W) && (*pte & PTE_D));
       if (allowed && !(*pte & PTE_NONE)) {
-        uint64 pair=va&~8191UL,asid=LA_USER_ASID;
+        uint64 pair=va&~8191UL,asid=mm_user_asid(p->mm);
         asm volatile("invtlb 0x6, %0, %1"::"r"(asid),"r"(pair):"memory");
         handled=1;
       }
@@ -122,13 +122,13 @@ void prepare_return(void)
   struct proc *p=myproc();
   linux_prepare_user_return(p);
   mm_user_enter(p->mm);
-  // Scheduler entry (including exec) already flushes when installing an mm.
+  // An existing ASID can retain entries across scheduler dispatch.
   // A mapping update may have skipped this hart while it was in the kernel.
   // Admission above makes later updates include us in their shootdown.
   struct trapframe *tf = p->trapframe;
   uint64 gen = __atomic_load_n(&p->mm->generation, __ATOMIC_ACQUIRE);
   if (tf->user_tlb_generation != gen) {
-    uint64 asid = LA_USER_ASID;
+    uint64 asid = mm_user_asid(p->mm);
     asm volatile("invtlb 0x4, %0, $zero" :: "r"(asid) : "memory");
     tf->user_tlb_generation = gen;
   }

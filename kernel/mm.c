@@ -8,6 +8,14 @@
 #include "memlayout.h"
 #include "linux_aio.h"
 
+extern pagetable_t kernel_pagetable;
+
+#if defined(__loongarch__)
+// Only used on UP with IRQs masked. The final put disconnects this
+// borrowed root before any part of its page table can be reclaimed.
+static struct mm_context *la_resident_mm;
+#endif
+
 void aspace_init(struct mm_context *mm,pagetable_t root)
 {
   struct linux_vma_table table=mm->vma;
@@ -145,6 +153,16 @@ void mm_put(struct mm_context *mm)
   for(int i=0;i<mm->vma.count;i++)
     if(linux_vma_at(&mm->vma,i)->end || linux_vma_at(&mm->vma,i)->file ||
        linux_vma_at(&mm->vma,i)->shm || linux_vma_at(&mm->vma,i)->rw_mapping)panic("free mapped mm");
+#if defined(__loongarch__)
+  if (boot_info.cpu_count == 1) {
+    push_off();
+    if (la_resident_mm == mm) {
+      la_set_user_root(kva_to_pa((uint64)kernel_pagetable), 0);
+      la_resident_mm = 0;
+    }
+    pop_off();
+  }
+#endif
   if(mm->root)uvmfree_final(mm->root,mm->sz);
   linux_mlock_clear(mm);
   linux_vma_table_free(&mm->vma);
@@ -160,6 +178,36 @@ int mm_live_put(struct mm_context *mm)
     linux_aio_release_mm(mm);
   return previous==1;
 }
+#if defined(__loongarch__)
+// The sole CPU allocates under IRQ exclusion. Epoch zero marks unassigned
+// contexts. Tag zero is reserved for the kernel root.
+static uint64 la_asid_cursor = LA_ASID_MASK + 1;
+
+static int
+la_up_asids(void)
+{
+  static int supported = -1;
+  if (supported < 0)
+    supported = ((la_asid() >> 16) & 0xff) == LA_ASID_BITS;
+  return supported;
+}
+
+static uint64
+la_assign_asid(struct mm_context *mm)
+{
+  if ((mm->la_asid_token ^ la_asid_cursor) & ~LA_ASID_MASK) {
+    if ((la_asid_cursor & LA_ASID_MASK) == LA_ASID_MASK) {
+      if (la_asid_cursor == ~0UL) panic("LoongArch ASID epoch exhausted");
+      // A freed mm's tag stays reserved until this full local flush.
+      arch_tlb_flush_local_all();
+      la_asid_cursor++;
+    }
+    mm->la_asid_token = ++la_asid_cursor;
+  }
+  return mm_user_asid(mm);
+}
+#endif
+
 void aspace_enter(struct mm_context *mm,struct proc *p)
 {
   (void)p;
@@ -169,22 +217,32 @@ void aspace_enter(struct mm_context *mm,struct proc *p)
 #if defined(__riscv)
   arch_vm_activate(mm->root);
 #else
-  // PGDH keeps supervisor stacks mapped. Reusing the user ASID for a
-  // different PGDL root requires a local TLB flush.
-  la_set_pgdl(kva_to_pa((uint64)mm->root));
-  la_set_asid(LA_USER_ASID);
-  arch_tlb_flush_local_all();
+  uint64 root = kva_to_pa((uint64)mm->root);
+  // PGDH keeps supervisor stacks mapped throughout the paired CSR writes.
+  if (boot_info.cpu_count == 1 && la_up_asids()) {
+    if (la_resident_mm != mm) {
+      la_set_user_root(root, la_assign_asid(mm));
+      la_resident_mm = mm;
+    }
+  } else {
+    la_set_pgdl(root);
+    la_set_asid(LA_USER_ASID);
+    arch_tlb_flush_local_all();
+  }
 #endif
 }
 void aspace_leave(struct mm_context *mm)
 {
   uint64 bit=1UL<<cpuid();
-  extern pagetable_t kernel_pagetable;
 #if defined(__riscv)
   arch_vm_activate(kernel_pagetable);
 #else
-  la_set_pgdl(kva_to_pa((uint64)kernel_pagetable));
-  la_set_asid(0);
+  // Kernel stacks use PGDH and kernel data use the direct map. Keep
+  // the single-CPU root until another dispatch or its last reference.
+  if (boot_info.cpu_count != 1 || !la_up_asids()) {
+    la_set_pgdl(kva_to_pa((uint64)kernel_pagetable));
+    la_set_asid(0);
+  }
 #endif
   if(!(__atomic_fetch_and(&mm->active,~bit,__ATOMIC_RELEASE)&bit))
     panic("mm leave without entry");

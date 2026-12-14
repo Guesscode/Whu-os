@@ -2,6 +2,8 @@
 #define WHU_LOONGARCH_CPU_H
 #define PTLEVELS 4
 #define LA_USER_ASID 1
+#define LA_ASID_BITS 10
+#define LA_ASID_MASK ((1UL << LA_ASID_BITS) - 1)
 #define MAXVA (1UL << 46)
 // R/X 使用架构允许的软件位；pte_leaf 显式生成硬件 NR/NX 权限。
 #define PTE_V (1UL << 0)
@@ -34,10 +36,15 @@ LA_WRITE(la_set_eentry, 0xc) LA_WRITE(la_set_tlbrentry, 0x88)
 LA_WRITE(la_set_merrentry, 0x93)
 LA_WRITE(la_set_pwcl, 0x1c) LA_WRITE(la_set_pwch, 0x1d)
 LA_WRITE(la_set_stlbps, 0x1e) LA_WRITE(la_set_tlbrehi, 0x8e)
-LA_WRITE(la_set_asid, 0x18) LA_WRITE(la_set_tcfg, 0x41)
+LA_READ(la_asid, 0x18) LA_WRITE(la_set_asid, 0x18) LA_WRITE(la_set_tcfg, 0x41)
 LA_WRITE(la_set_ticlr, 0x44) LA_WRITE(la_set_euen, 0x2)
 #undef LA_READ
 #undef LA_WRITE
+static inline void la_set_user_root(uint64 root, uint64 asid)
+{
+  asm volatile("csrwr %0, 0x19\n\tcsrwr %1, 0x18"
+               : "+&r"(root), "+r"(asid) :: "memory");
+}
 static inline uint64 la_cpucfg(uint64 n) { uint64 v; asm volatile("cpucfg %0, %1" : "=r"(v) : "r"(n)); return v; }
 static inline uint64 r_time(void) { uint64 v; asm volatile("rdtime.d %0, $zero" : "=r"(v)); return v; }
 // Exchange only CRMD.IE, preserving all other mode bits in hardware.

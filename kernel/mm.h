@@ -31,8 +31,19 @@ struct mm_context {
   uint64 locked_pages; // Process snapshots read the VM transaction's count atomically.
   struct linux_vma_table vma;
   uint aio_used; // Set when an AIO context is attached.
+#if defined(__loongarch__)
+  uint64 la_asid_token; // UP allocation epoch and hardware tag, assigned at dispatch.
+#endif
 };
 _Static_assert(sizeof(struct mm_context) <= PGSIZE, "mm context fits one page");
+#if defined(__loongarch__)
+// Called for the installed mm, with interrupts disabled. A token of zero
+// selects the original fixed tag on SMP or hardware with a different width.
+static inline uint64 mm_user_asid(const struct mm_context *mm)
+{
+  return mm->la_asid_token ? mm->la_asid_token & LA_ASID_MASK : LA_USER_ASID;
+}
+#endif
 struct tlb_gather {
   pagetable_t root;
   uint64 first,end;

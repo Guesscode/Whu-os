@@ -790,7 +790,7 @@ linux_mmap_fault_locked(struct proc *p, uint64 address, uint access, int user_fa
   if (user_fault && boot_info.cpu_count == 1 &&
       !__atomic_load_n(&p->mm->user_active, __ATOMIC_RELAXED)) {
     uint64 pair = va & ~(2UL * PGSIZE - 1);
-    uint64 asid = LA_USER_ASID;
+    uint64 asid = mm_user_asid(p->mm);
     io_fence();
     asm volatile("invtlb 0x5, %0, %1" :: "r"(asid), "r"(pair) : "memory");
   } else if (boot_info.cpu_count == 1) {
