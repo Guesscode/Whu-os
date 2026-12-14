@@ -127,6 +127,7 @@
 #define LINUX_SYS_get_robust_list 100
 #define LINUX_SYS_nanosleep   101
 #define LINUX_SYS_getitimer   102
+#define LINUX_SYS_unshare     97
 #define LINUX_SYS_setitimer   103
 #define LINUX_SYS_timer_create 107
 #define LINUX_SYS_timer_gettime 108

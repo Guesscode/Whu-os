@@ -166,6 +166,7 @@ extern uint64 sys_linux_fchmodat(void);
 extern uint64 sys_linux_fchownat(void);
 extern uint64 sys_linux_fchown(void);
 extern uint64 sys_linux_umask(void);
+extern uint64 sys_linux_unshare(void);
 extern uint64 sys_linux_unlinkat(void);
 extern uint64 sys_linux_fstat(void);
 extern uint64 sys_linux_statx(void);
@@ -405,6 +406,7 @@ static uint64 (*linux_syscalls[])(void) = {
   [LINUX_SYS_fchown] = sys_linux_fchown,
   [LINUX_SYS_fallocate] = sys_linux_fallocate,
   [LINUX_SYS_umask] = sys_linux_umask,
+  [LINUX_SYS_unshare] = sys_linux_unshare,
   [LINUX_SYS_unlinkat] = sys_linux_unlinkat,
   [LINUX_SYS_chdir] = sys_linux_chdir,
   [LINUX_SYS_fchdir] = sys_linux_fchdir,

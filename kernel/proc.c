@@ -1255,6 +1255,74 @@ fs_put(struct fs_context *fs)
   kfree(fs);
 }
 
+// The namespace lock stabilizes directory identity across the copy and publication.
+static void
+fs_copy_locked(struct fs_context *destination, const struct fs_context *source)
+{
+  destination->umask = source->umask;
+  safestrcpy(destination->linux_cwd, source->linux_cwd, sizeof(destination->linux_cwd));
+  destination->linux_cwd_valid = source->linux_cwd_valid;
+  destination->linux_cwd_backend = source->linux_cwd_backend;
+  destination->cwd_ext4_ino = source->cwd_ext4_ino;
+  destination->cwd_rw_mount = source->cwd_rw_mount;
+  destination->cwd_mount = source->cwd_mount;
+  destination->cwd_fat_entry = source->cwd_fat_entry;
+  if (destination->cwd_mount) linux_mount_get(destination->cwd_mount);
+  destination->cwd = source->cwd ? idup(source->cwd) : 0;
+}
+
+uint64
+sys_linux_unshare(void)
+{
+  const uint64 new_mount_namespace = 0x00020000;
+  const uint64 supported = LINUX_CLONE_FILES | LINUX_CLONE_FS | LINUX_CLONE_SYSVSEM;
+  uint64 flags;
+  argaddr(0, &flags);
+  if (flags & ~(supported | new_mount_namespace)) return -22;
+  struct proc *p = myproc();
+  if (flags & new_mount_namespace)
+    return p->caps.effective & LINUX_CAP_SYS_ADMIN ? -95 : -1;
+
+  struct files_context *files = 0;
+  if (flags & LINUX_CLONE_FILES) {
+    int error = proc_files_exec_prepare(p, &files);
+    if (error) return error;
+  }
+
+  struct fs_context *old_fs = p->fs, *fs = 0;
+  if (flags & LINUX_CLONE_FS) {
+    acquire(&old_fs->lock);
+    int shared = old_fs->ref > 1;
+    release(&old_fs->lock);
+    if (shared) {
+      fs = (struct fs_context *)kalloc();
+      if (!fs) {
+        proc_files_exec_discard(files);
+        return -12;
+      }
+      memset(fs, 0, sizeof(*fs));
+      initlock(&fs->lock, "fs");
+      fs->ref = 1;
+      linux_namespace_lock();
+      acquire(&old_fs->lock);
+      fs_copy_locked(fs, old_fs);
+      release(&old_fs->lock);
+    }
+  }
+  struct files_context *old_files = p->files;
+  acquire(&p->lock);
+  if (fs) p->fs = fs;
+  if (files) p->files = files;
+  release(&p->lock);
+  if (fs) {
+    linux_namespace_unlock();
+    fs_put(old_fs);
+  }
+  if (files) files_put(old_files);
+  if (flags & LINUX_CLONE_SYSVSEM) linux_sem_exit(p);
+  return 0;
+}
+
 static int
 alloc_identity(struct proc *p)
 {
@@ -1660,15 +1728,7 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
     acquire(&np->lock);kfree(np->fs);np->fs=p->fs;release(&np->lock);
   } else {
     acquire(&p->fs->lock);acquire(&np->fs->lock);
-    np->fs->umask = p->fs->umask;
-    safestrcpy(np->fs->linux_cwd,p->fs->linux_cwd,sizeof(np->fs->linux_cwd));
-    np->fs->linux_cwd_valid=p->fs->linux_cwd_valid;
-    np->fs->linux_cwd_backend=p->fs->linux_cwd_backend;
-    np->fs->cwd_ext4_ino=p->fs->cwd_ext4_ino;
-    np->fs->cwd_rw_mount=p->fs->cwd_rw_mount;
-    np->fs->cwd_mount=p->fs->cwd_mount;np->fs->cwd_fat_entry=p->fs->cwd_fat_entry;
-    if(np->fs->cwd_mount)linux_mount_get(np->fs->cwd_mount);
-    np->fs->cwd=idup(p->fs->cwd);
+    fs_copy_locked(np->fs, p->fs);
     release(&np->fs->lock);release(&p->fs->lock);
   }
   linux_namespace_unlock();
