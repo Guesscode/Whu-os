@@ -13,9 +13,7 @@
 #include "file.h"
 #include "stat.h"
 #include "page.h"
-#if defined(__loongarch__)
 #include "boot/boot.h"
-#endif
 
 #define SHARED_PAGES 128
 
@@ -1315,10 +1313,16 @@ madvise_dontneed(struct proc *p, uint64 start, uint64 len)
   if (!len) return 0;
   uint64 end = start + PGROUNDUP(len);
   if (end > SIGTRAMP) return -22;
-  int own = vm_begin(p), result = 0;
+  // In a one-CPU guest, PT covers every change with interrupts masked.
+  // A user gate outside that section would block sibling threads even if
+  // the current task was preempted after completing all PTE changes.
+  int pause = boot_info.cpu_count != 1;
+  int own = !mm_vm_holding(p->mm), result = 0;
+  if (own) mm_vm_lock(p->mm);
+  if (pause) mm_user_pause(p->mm);
   if (linux_mlock_overlap(p->mm, start, end)) {
-    vm_end(p, own);
-    return -22;
+    result = -22;
+    goto out;
   }
   mm_pt_lock(p->mm);
   // Preflight the entire range before changing any VMA, PTE or data page.
@@ -1341,11 +1345,17 @@ madvise_dontneed(struct proc *p, uint64 start, uint64 len)
       if (v->end && v->start < end && v->end > start) v->discarded = 1;
     }
     // uvmunmap completes remote TLB acknowledgement before returning pages.
-    uvmunmap(p->mm->root, start, (end - start) / PGSIZE, 1);
+    // The VMA remains mapped. Only leaves actually removed stop counting
+    // as resident; holes and repeated DONTNEED do not change virtual size.
+    uint64 removed = uvmunmap(p->mm->root, start, (end - start) / PGSIZE, 1);
+    if (p->mm->published_resident_pages < removed)
+      panic("madvise resident count");
+    p->mm->published_resident_pages -= removed;
   }
   mm_pt_unlock(p->mm);
-  if (!result) mm_publish_vm(p->mm, 1);
-  vm_end(p, own);
+out:
+  if (pause) mm_user_resume(p->mm);
+  if (own) mm_vm_unlock(p->mm);
   return result;
 }
 _Static_assert(LINUX_VMAS % LINUX_VMA_CHUNK == 0 &&
