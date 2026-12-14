@@ -2197,6 +2197,42 @@ fork_memfd_page(struct mm_context *src, struct mm_context *dst,
   return result;
 }
 
+// The child is not runnable, but earlier memfd registrations can already
+// invalidate its mappings. Use the same lock order as fork_memfd_page.
+// Each group stays in one leaf table and takes at most 32 references.
+// The child VMA end always describes the installed prefix for rollback.
+static int
+fork_readonly_run(struct mm_context *src, struct mm_context *dst,
+                  struct linux_vma *child, uint64 end)
+{
+  uint64 va = child->end;
+  uint64 limit = va + (32 - (va / PGSIZE) % 32) * PGSIZE;
+  if (limit > end) limit = end;
+  int result = 0;
+  mm_pt_lock(dst);
+  mm_pt_lock(src);
+  pte_t *from = walk(src->root, va, 0);
+  if (from && (*from & PTE_V) && !pte_can_write(*from)) {
+    pte_t *to = walk(dst->root, va, 1);
+    if (!to) {
+      result = -12;
+    } else {
+      for (; va < limit; va += PGSIZE, from++, to++) {
+        pte_t entry = *from;
+        if (!(entry & PTE_V) || pte_can_write(entry)) break;
+        if (*to) panic("private file child remap");
+        page_get((void *)pa_to_kva(PTE2PA(entry)));
+        *to = pte_leaf(PTE2PA(entry), PTE_FLAGS(entry));
+      }
+      child->end = va;
+      result = 1;
+    }
+  }
+  mm_pt_unlock(src);
+  mm_pt_unlock(dst);
+  return result;
+}
+
 int
 linux_mmap_fork(struct proc *src,struct proc *dst)
 {
@@ -2234,11 +2270,22 @@ linux_mmap_fork(struct proc *src,struct proc *dst)
     }
     child->end=child->start;
     if(p3_shared(v))dst->mm->used_p3_shared=1;
-    for(uint64 va=v->start;va<v->end;va+=PGSIZE) {
+    // A private file page with no write permission can keep its current
+    // frame. A later writable mprotect uses the frame count to install COW.
+    int inherit = v->file && private_mapping(v) && !(v->prot & 2) &&
+                  __atomic_load_n(&src->mm->live, __ATOMIC_ACQUIRE) == 1;
+    while (child->end < v->end) {
+      if (inherit) {
+        int copied = fork_readonly_run(src->mm, dst->mm, child, v->end);
+        if (copied < 0) goto fail;
+        if (copied) continue;
+      }
+      uint64 va = child->end;
       mm_pt_lock(src->mm);
       pte_t *pte=walk(src->mm->root,va,0);
       int present=pte && (*pte&PTE_V);
       uint flags=present?PTE_FLAGS(*pte):0;
+      char *page = 0;
       mm_pt_unlock(src->mm);
       if(!present) {
         if(!file_eof_page(v,va) && !anonymous_discarded(v) && !p3_shared(v))
@@ -2246,7 +2293,6 @@ linux_mmap_fork(struct proc *src,struct proc *dst)
         child->end+=PGSIZE;continue;
       }
       int share=v->shm || (v->file && v->flags==LINUX_MAP_SHARED);
-      char *page;
       if(v->shm)page=linux_shm_page(v->shm,v->offset+va-v->start);
       else if(share) {
         int error=-12;
