@@ -6,6 +6,37 @@
 #include "kernel/arch/riscv/sbi.h"
 #endif
 
+#ifndef PLATFORM_SUBMISSION
+// services runs before any secondary CPU enters the scheduler.
+static void
+check_page_block(void)
+{
+  enum { order = 2, pages = 1 << order };
+  struct page_stats before, held, after;
+  page_get_stats(&before);
+  void *base;
+  if (page_alloc(order, PAGE_ZERO, &base)) panic("block allocation");
+  page_get_stats(&held);
+  uint64 pa = kva_to_pa((uint64)base);
+  if ((pa & (pages * PGSIZE - 1)) || held.free_pages + pages != before.free_pages)
+    panic("block alignment or accounting");
+  for (uint i = 0; i < pages; i++) {
+    uint64 address = pa + i * PGSIZE;
+    if (!boot_page_usable(&boot_info.resources, address) ||
+        pa_to_kva(address) != (uint64)base + i * PGSIZE)
+      panic("block spans reserved memory");
+  }
+  for (uint i = 0; i < pages * PGSIZE / sizeof(uint64); i++)
+    if (((uint64 *)base)[i]) panic("block zeroing");
+  if (page_free((char *)base + PGSIZE, 0) != -22 ||
+      page_free(base, order - 1) != -22 || page_free(base, order) ||
+      page_free(base, order) != -22)
+    panic("block ownership");
+  page_get_stats(&after);
+  if (after.free_pages != before.free_pages) panic("block recovery");
+}
+#endif
+
 void boot_selftest(void)
 {
   int test=boot_info.selftest;
@@ -15,6 +46,9 @@ void boot_selftest(void)
     platform_shutdown(test==4);
   }
   if(test==1) {
+#ifndef PLATFORM_SUBMISSION
+    check_page_block();
+#endif
 #if defined(__loongarch__)
     extern void loongarch_trap_selftest(void);
     loongarch_trap_selftest();
