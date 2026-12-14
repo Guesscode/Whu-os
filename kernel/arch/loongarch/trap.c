@@ -114,7 +114,7 @@ void usertrap(void)
   }
   if(killed(p))kexit(-1);
   if (device == 2) proc_sched_timer_yield();
-  else if (proc_sched_preempt()) yield();
+  else proc_sched_user_preempt();
   prepare_return();
 }
 void prepare_return(void)

@@ -128,8 +128,8 @@ usertrap(void)
   // give up the CPU if this is a timer interrupt.
   if (which_dev == 2)
     proc_sched_timer_yield();
-  else if (proc_sched_preempt())
-    yield();
+  else
+    proc_sched_user_preempt();
 
   prepare_return();
 

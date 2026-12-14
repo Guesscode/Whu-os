@@ -122,36 +122,11 @@ publish_cpu_active(struct task_group *g)
 }
 
 static uint64
-cpu_ticks(struct linux_cpu_usage usage)
-{
-  uint64 count = add_ticks(usage.user, usage.system), interval = clock_tick_interval();
-  return count > ~0UL / interval ? ~0UL : count * interval;
-}
-
-static uint64
-thread_now(struct proc *thread)
-{
-  struct linux_cpu_usage usage = {
-    __atomic_load_n(&thread->user_ticks, __ATOMIC_RELAXED),
-    __atomic_load_n(&thread->system_ticks, __ATOMIC_RELAXED),
-  };
-  return cpu_ticks(usage);
-}
-
-static uint64
-group_now(struct task_group *group)
-{
-  struct linux_cpu_usage usage;
-  proc_group_cpu_ticks_locked(group, &usage);
-  return cpu_ticks(usage);
-}
-
-static uint64
 timer_now(struct linux_posix_timer *timer)
 {
   if (timer->clock == CLOCK_THREAD_CPU)
-    return timer->thread ? thread_now(timer->thread) : 0;
-  if (timer->clock == CLOCK_PROCESS_CPU) return group_now(timer->group);
+    return timer->thread ? proc_sched_runtime(timer->thread) : 0;
+  if (timer->clock == CLOCK_PROCESS_CPU) return proc_group_sched_runtime_locked(timer->group);
   return r_time();
 }
 
@@ -210,8 +185,8 @@ linux_posix_timer_cpu_tick(struct proc *p)
 {
   struct task_group *g = p->group;
   if (!__atomic_load_n(&g->posix_cpu_active, __ATOMIC_ACQUIRE)) return;
-  int wake = 0, sampled_group = 0;
-  uint64 process_time = 0, thread_time = thread_now(p);
+  int wake = 0, sampled_group = 0, sampled_thread = 0;
+  uint64 process_time = 0, thread_time = 0;
   proc_signal_lock();
   for (uint i = 0; g->posix_timers && i < POSIX_TIMER_CAPACITY; i++) {
     struct linux_posix_timer *timer = &g->posix_timers->slots[i];
@@ -219,8 +194,11 @@ linux_posix_timer_cpu_tick(struct proc *p)
         !cpu_clock(timer->clock) || (timer->clock == CLOCK_THREAD_CPU && timer->thread != p))
       continue;
     if (timer->clock == CLOCK_PROCESS_CPU && !sampled_group) {
-      process_time = group_now(g);
+      process_time = proc_group_sched_runtime_locked(g);
       sampled_group = 1;
+    } else if (timer->clock == CLOCK_THREAD_CPU && !sampled_thread) {
+      thread_time = proc_sched_runtime(p);
+      sampled_thread = 1;
     }
     uint64 now = timer->clock == CLOCK_PROCESS_CPU ? process_time : thread_time;
     if (timer->deadline <= now) wake |= timer_expire_locked(timer, now);

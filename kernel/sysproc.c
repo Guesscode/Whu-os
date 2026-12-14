@@ -267,25 +267,39 @@ sys_linux_gettimeofday(void)
   return 0;
 }
 
+enum { CPUCLOCK_KIND_MASK = 3, CPUCLOCK_VIRT = 1, CPUCLOCK_SCHED = 2,
+       CPUCLOCK_PERTHREAD = 4, CPUCLOCK_SHIFT = 3 };
+
+static int
+linux_thread_cpu_time(int tid, int kind, struct linux_time *ts)
+{
+  struct linux_cpu_usage usage;
+  uint64 elapsed;
+  int sched = kind == CPUCLOCK_SCHED;
+  int error = proc_thread_cpu_time(tid, ts && !sched ? &usage : 0, ts && sched ? &elapsed : 0);
+  if (error || !ts) return error;
+
+  uint64 hz = clock_frequency();
+  if (sched) {
+    ts->sec = elapsed / hz;
+    ts->subsec = clock_ticks_to_ns(elapsed % hz);
+  } else {
+    elapsed = usage.user;
+    if (kind != CPUCLOCK_VIRT) elapsed += usage.system;
+    hz /= clock_tick_interval();
+    ts->sec = elapsed / hz;
+    ts->subsec = (elapsed % hz) * (1000000000UL / hz);
+  }
+  return 0;
+}
+
 static int
 linux_thread_clock_read(int clock, struct linux_time *ts)
 {
-  enum { CPUCLOCK_KIND_MASK = 3, CPUCLOCK_VIRT = 1, CPUCLOCK_SCHED = 2,
-         CPUCLOCK_PERTHREAD = 4, CPUCLOCK_SHIFT = 3 };
   int kind = clock & CPUCLOCK_KIND_MASK;
   if (clock >= 0 || !(clock & CPUCLOCK_PERTHREAD) || kind > CPUCLOCK_SCHED)
     return -22;
-  int tid = (~(uint)clock) >> CPUCLOCK_SHIFT;
-  struct linux_cpu_usage usage;
-  int error = proc_thread_cpu_ticks(tid, ts ? &usage : 0);
-  if (error || !ts) return error;
-
-  uint64 elapsed = usage.user;
-  if (kind != CPUCLOCK_VIRT) elapsed += usage.system;
-  uint64 hz = clock_frequency() / clock_tick_interval();
-  ts->sec = elapsed / hz;
-  ts->subsec = (elapsed % hz) * (1000000000UL / hz);
-  return 0;
+  return linux_thread_cpu_time((~(uint)clock) >> CPUCLOCK_SHIFT, kind, ts);
 }
 
 static int
@@ -293,20 +307,16 @@ linux_clock_read(int clock, struct linux_time *ts)
 {
   if ((uint)clock > LINUX_CLOCK_BOOTTIME_ALARM && clock != LINUX_CLOCK_TAI)
     return linux_thread_clock_read(clock, ts);
-  if (clock == LINUX_CLOCK_PROCESS_CPUTIME || clock == LINUX_CLOCK_THREAD_CPUTIME) {
-    struct proc *p = myproc();
-    uint64 elapsed;
-    if (clock == LINUX_CLOCK_PROCESS_CPUTIME) {
-      struct linux_process_info info;
-      if (linux_process_info(proc_tgid(p), &info)) return -3;
-      elapsed = info.user_ticks + info.system_ticks;
-    } else {
-      elapsed = __atomic_load_n(&p->user_ticks, __ATOMIC_RELAXED) +
-                __atomic_load_n(&p->system_ticks, __ATOMIC_RELAXED);
-    }
-    uint64 hz = clock_frequency() / clock_tick_interval();
+  if (clock == LINUX_CLOCK_THREAD_CPUTIME)
+    return linux_thread_cpu_time(0, CPUCLOCK_SCHED, ts);
+  if (clock == LINUX_CLOCK_PROCESS_CPUTIME) {
+    struct task_group *group = myproc()->group;
+    proc_signal_lock();
+    uint64 elapsed = proc_group_sched_runtime_locked(group);
+    proc_signal_unlock();
+    uint64 hz = clock_frequency();
     ts->sec = elapsed / hz;
-    ts->subsec = (elapsed % hz) * (1000000000UL / hz);
+    ts->subsec = clock_ticks_to_ns(elapsed % hz);
   } else if (clock == LINUX_CLOCK_REALTIME || clock == LINUX_CLOCK_REALTIME_COARSE ||
              clock == LINUX_CLOCK_REALTIME_ALARM || clock == LINUX_CLOCK_TAI) {
     uint64 ns;
@@ -363,16 +373,17 @@ sys_linux_clock_getres(void)
     int error = boot_tai_ns(&now);
     if (error) return error;
   }
+  int uses_tick = 0;
   if ((uint)clock > LINUX_CLOCK_BOOTTIME_ALARM && clock != LINUX_CLOCK_TAI) {
     int error = linux_thread_clock_read(clock, 0);
     if (error) return error;
-    clock = LINUX_CLOCK_THREAD_CPUTIME;
+    uses_tick = (clock & CPUCLOCK_KIND_MASK) != CPUCLOCK_SCHED;
   }
   if (!addr) return 0;
 
   uint64 hz = clock_frequency();
   uint64 ns = (1000000000UL + hz - 1) / hz;
-  if (clock == LINUX_CLOCK_PROCESS_CPUTIME || clock == LINUX_CLOCK_THREAD_CPUTIME) {
+  if (uses_tick) {
     hz /= clock_tick_interval();
     ns = (1000000000UL + hz - 1) / hz;
   } else if (clock == LINUX_CLOCK_REALTIME_COARSE || clock == LINUX_CLOCK_MONOTONIC_COARSE) {
@@ -487,13 +498,12 @@ sys_linux_times(void)
   uint64 addr;
   argaddr(0, &addr);
   struct proc *p = myproc();
-  // Include retired members and children reaped by any task in this group.
-  struct linux_process_info info;
-  if(linux_process_info(proc_tgid(p),&info))return -3;
-  long tms[4]={info.user_ticks*10,info.system_ticks*10,
-               info.child_user_ticks*10,info.child_system_ticks*10};
-  if (addr && copyout(p->mm->root, p->mm->sz, addr, (char *)tms, sizeof(tms)) < 0)
-    return -14;
+  if (addr) {
+    long tms[4];
+    proc_times(tms);
+    if (copyout(p->mm->root, p->mm->sz, addr, (char *)tms, sizeof(tms)) < 0)
+      return -14;
+  }
   return r_time() / (clock_frequency()/100);
 }
 

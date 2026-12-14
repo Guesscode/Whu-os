@@ -47,6 +47,8 @@
 #define TF_CLOCK_BASE 592
 #define TF_CLOCK_SECONDS 600
 #define TF_CLOCK_NS_SCALE 608
+#define TF_USER_START 616
+#define TF_USER_RUNTIME 624
 #ifndef __ASSEMBLER__
 struct context {
   uint64 ra, sp;
@@ -96,7 +98,10 @@ struct trapframe {
   uint64 clock_page, clock_hz, clock_writes, clock_alias_delta;
   uint64 ready_syscall;
   uint64 clock_base, clock_seconds, clock_ns_scale;
+  uint64 user_start, user_runtime;
 };
+_Static_assert(__builtin_offsetof(struct trapframe,user_start) == TF_USER_START, "user entry timestamp");
+_Static_assert(__builtin_offsetof(struct trapframe,user_runtime) == TF_USER_RUNTIME, "user time counter");
 _Static_assert(__builtin_offsetof(struct trapframe,user_tlb_generation) == TF_TLB_GENERATION, "trapframe user_tlb_generation");
 _Static_assert(__builtin_offsetof(struct trapframe,kernel_sp) == TF_KERNEL_SP, "trapframe kernel_sp");
 _Static_assert(__builtin_offsetof(struct trapframe,kernel_trap) == TF_KERNEL_TRAP, "trapframe kernel_trap");

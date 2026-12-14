@@ -29,10 +29,21 @@ uservec:
         # Swap user a0 into sscratch while obtaining the slot address.
         csrrw a0, sscratch, a0
 
+        # Charge the completed user interval before any shortcut can return.
+        sd t0, TF_T0(a0)
+        sd t1, TF_T1(a0)
+        ld t1, TF_USER_START(a0)
+        beqz t1, 1f
+        rdtime t0
+        sub t0, t0, t1
+        ld t1, TF_USER_RUNTIME(a0)
+        add t0, t0, t1
+        sd t0, TF_USER_RUNTIME(a0)
+1:
+
         # Fast CLOCK_MONOTONIC when the current result fits a writable user
         # page certified at the last full return. Other calls, interrupts and
         # faults take the normal entry with all registers intact.
-        sd t0, TF_T0(a0)
         li t0, LINUX_SYS_clock_gettime
         bne a7, t0, .Lclock_miss
         ld t0, TF_CLOCK_HZ(a0)
@@ -45,11 +56,10 @@ uservec:
         bnez t0, .Lclock_miss
         andi t0, a1, 7
         bnez t0, .Lclock_miss
-        sd t1, TF_T1(a0)
         ld t0, TF_CLOCK_PAGE(a0)
         sub t0, a1, t0
         li t1, 4096 - 16
-        bgtu t0, t1, .Lclock_range_miss
+        bgtu t0, t1, .Lclock_miss
 
         sd t2, TF_T2(a0)
         # Read a fresh tick on every call. Reuse the exact quotient only
@@ -93,23 +103,23 @@ uservec:
         addi t0, t0, 4
         csrw sepc, t0
         csrw sscratch, a0
+        ld t0, TF_USER_START(a0)
+        beqz t0, 1f
+        rdtime t0
+        sd t0, TF_USER_START(a0)
+1:
         ld t0, TF_T0(a0)
         ld t1, TF_T1(a0)
         ld t2, TF_T2(a0)
         li a0, 0
         sret
 
-.Lclock_range_miss:
-        ld t1, TF_T1(a0)
 .Lclock_miss:
-        ld t0, TF_T0(a0)
-        # save the user registers in TRAPFRAME
+        # t0 and t1 are already saved at entry.
         sd ra, 40(a0)
         sd sp, 48(a0)
         sd gp, 56(a0)
         sd tp, 64(a0)
-        sd t0, 72(a0)
-        sd t1, 80(a0)
         sd t2, 88(a0)
         sd s0, 96(a0)
         sd a1, 120(a0)
@@ -279,7 +289,6 @@ userret:
         ld sp, 48(a0)
         ld gp, 56(a0)
         ld tp, 64(a0)
-        ld t0, 72(a0)
         ld t1, 80(a0)
         ld t2, 88(a0)
         ld s0, 96(a0)
@@ -295,6 +304,12 @@ userret:
         ld t5, 272(a0)
         ld t6, 280(a0)
 
+        ld t0, TF_USER_START(a0)
+        beqz t0, 1f
+        rdtime t0
+        sd t0, TF_USER_START(a0)
+1:
+        ld t0, TF_T0(a0)
 	# restore user a0
         ld a0, 112(a0)
         

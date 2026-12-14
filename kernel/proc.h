@@ -30,6 +30,7 @@ struct cpu {
   struct context context; // swtch() here to enter scheduler().
   int noff;               // Depth of push_off() nesting.
   int intena;             // Were interrupts enabled before push_off()?
+  int rt_preempted;       // This switch was caused by an RT timer wakeup.
 };
 
 extern struct cpu cpus[NCPU];
@@ -67,6 +68,8 @@ struct task_group {
   int pidfd_events; // Published atomically for poll without wait_lock.
   int stop_signum, stop_pending, continued_pending, stop_requested, stop_notified;
   uint64 start_clock, user_ticks, system_ticks, child_user_ticks, child_system_ticks;
+  uint64 retired_runtime; // Dispatched hardware ticks of retired members.
+  uint64 stat_user, stat_system, stat_child_user, stat_child_system; // Hardware ticks.
   struct group_limits limits; // Shared by threads, protected by wait_lock.
   // ITIMER_REAL uses wait_lock. An expired periodic timer keeps its phase
   // until the process dequeues SIGALRM and the timer can be queued again.
@@ -148,6 +151,10 @@ struct proc {
   int nice_value;       // Linux per-task CPU priority, including for sibling threads.
   uint64 fifo_order;    // Queue order within a priority; also retained on preemption.
   uint64 sched_vruntime;
+  uint64 sched_runtime, sched_started; // Hardware ticks spent in dispatched slices.
+  // A self observer switches from periodic samples to user boundary times.
+  // These published counters cover the prefix ending at stat.base.
+  struct { uint64 user, system, base; int active; } stat;
   uint sched_weight;
   uint64 timer_slack_ns, default_timer_slack_ns;
   struct linux_perf_event *perf_events; // Task lock protects attached counting events.
@@ -227,7 +234,11 @@ void linux_pidfd_close(struct task_group *);
 int proc_group_timer_locked(struct task_group *, int);
 int proc_group_timer_event_locked(struct task_group *, int, struct linux_signal_info, int *);
 void proc_group_cpu_ticks_locked(struct task_group *, struct linux_cpu_usage *);
-int proc_thread_cpu_ticks(int, struct linux_cpu_usage *);
+int proc_thread_cpu_time(int, struct linux_cpu_usage *, uint64 *);
+uint64 proc_sched_runtime(struct proc *);
+void proc_times(long [4]);
+void proc_stat_track(void);
+uint64 proc_group_sched_runtime_locked(struct task_group *);
 void proc_group_kick(void);
 void proc_signal_lock(void);
 void proc_signal_unlock(void);
@@ -257,6 +268,7 @@ int proc_sched_policy_flags(int tid);
 int proc_sched_set_priority(int tid, int priority, int policy, int reset_on_fork);
 uint64 proc_sched_quantum_ns(void);
 void proc_sched_timer_yield(void);
+void proc_sched_user_preempt(void);
 void proc_sched_rotate(void);
 int proc_sched_preempt(void);
 void proc_make_runnable_locked(struct proc *);

@@ -815,19 +815,22 @@ proc_stat_text(char *data, const struct linux_process_info *p)
   fields[0] = p->ppid;
   fields[1] = p->pgid;
   fields[2] = p->sid;
-  fields[10] = p->user_ticks * 10; // native 10 Hz ticks -> Linux USER_HZ 100
-  fields[11] = p->system_ticks * 10;
-  fields[12] = p->child_user_ticks * 10;
-  fields[13] = p->child_system_ticks * 10;
   fields[16] = p->num_threads;
   uint64 hz = clock_frequency();
   if (!hz) return -5;
-  uint64 fraction = clock_ticks_to_ns(p->start_clock % hz) / 10000000;
-  if (p->start_clock / hz > (~(uint64)0 - fraction) / 100 ||
-      p->user_ticks > ~(uint64)0 / 10 || p->system_ticks > ~(uint64)0 / 10 ||
-      p->child_user_ticks > ~(uint64)0 / 10 ||
-      p->child_system_ticks > ~(uint64)0 / 10) return -75;
-  fields[18] = p->start_clock / hz * 100 + fraction;
+  // Linux USER_HZ is 100. Convert only after summing the hardware intervals.
+  fields[10] = p->stat_user;
+  fields[11] = p->stat_system;
+  fields[12] = p->stat_child_user;
+  fields[13] = p->stat_child_system;
+  fields[18] = p->start_clock;
+  const uint indices[] = {10, 11, 12, 13, 18};
+  for (uint i = 0; i < NELEM(indices); i++) {
+    uint64 time = fields[indices[i]];
+    uint64 fraction = clock_ticks_to_ns(time % hz) / 10000000;
+    if (time / hz > (~(uint64)0 - fraction) / 100) return -75;
+    fields[indices[i]] = time / hz * 100 + fraction;
+  }
   fields[19] = p->vm_bytes;
   fields[20] = p->resident_pages;
   for (int i = 0; i < 21; i++) {
@@ -1322,6 +1325,9 @@ linux_proc_open(struct file *f, int kind, int pid)
     f->readable = 1;
     return 0;
   }
+  if ((kind == PROC_STAT && pid == proc_tgid(myproc())) ||
+      (kind == PROC_TASK_STAT && pid == proc_tid(myproc())))
+    proc_stat_track();
   struct linux_process_info info;
   if ((kind == PROC_STAT || kind == PROC_STATUS || kind == PROC_COMM) &&
       linux_process_info(pid, &info) < 0) return -2;

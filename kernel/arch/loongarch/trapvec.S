@@ -5,6 +5,16 @@
 trampoline:
 uservec:
         csrwr $t0, 0x30
+        st.d $t1, $t0, TF_T1
+        st.d $t2, $t0, TF_T2
+        ld.d $t2, $t0, TF_USER_START
+        beqz $t2, 1f
+        rdtime.d $t1, $zero
+        sub.d $t1, $t1, $t2
+        ld.d $t2, $t0, TF_USER_RUNTIME
+        add.d $t1, $t1, $t2
+        st.d $t1, $t0, TF_USER_RUNTIME
+1:
         st.d $ra, $t0, TF_RA
         st.d $tp, $t0, TF_TP
         st.d $sp, $t0, TF_SP
@@ -16,8 +26,6 @@ uservec:
         st.d $a5, $t0, TF_A5
         st.d $a6, $t0, TF_A6
         st.d $a7, $t0, TF_A7
-        st.d $t1, $t0, TF_T1
-        st.d $t2, $t0, TF_T2
         st.d $t3, $t0, TF_T3
         st.d $t4, $t0, TF_T4
         st.d $t5, $t0, TF_T5
@@ -160,7 +168,6 @@ userret:
         ld.d $a5, $t0, TF_A5
         ld.d $a6, $t0, TF_A6
         ld.d $a7, $t0, TF_A7
-        ld.d $t1, $t0, TF_T1
         ld.d $t2, $t0, TF_T2
         ld.d $t3, $t0, TF_T3
         ld.d $t4, $t0, TF_T4
@@ -179,6 +186,12 @@ userret:
         ld.d $s6, $t0, TF_S6
         ld.d $s7, $t0, TF_S7
         ld.d $s8, $t0, TF_S8
+        ld.d $t1, $t0, TF_USER_START
+        beqz $t1, 1f
+        rdtime.d $t1, $zero
+        st.d $t1, $t0, TF_USER_START
+1:
+        ld.d $t1, $t0, TF_T1
         ld.d $t0, $t0, TF_T0
         ertn
 .section .text.kernelvec,"ax"

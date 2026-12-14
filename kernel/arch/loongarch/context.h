@@ -39,6 +39,8 @@
 #define TF_S8 280
 #define TF_FREGS 288
 #define TF_FCSR 544
+#define TF_USER_START 560
+#define TF_USER_RUNTIME 568
 #ifndef __ASSEMBLER__
 struct context {
   uint64 ra, sp;
@@ -85,7 +87,10 @@ struct trapframe {
   uint64 fregs[32];
   uint64 fcsr;
   uint64 fcc;
+  uint64 user_start, user_runtime;
 };
+_Static_assert(__builtin_offsetof(struct trapframe,user_start) == TF_USER_START, "user entry timestamp");
+_Static_assert(__builtin_offsetof(struct trapframe,user_runtime) == TF_USER_RUNTIME, "user time counter");
 _Static_assert(__builtin_offsetof(struct trapframe,user_tlb_generation) == TF_TLB_GENERATION, "trapframe user_tlb_generation");
 _Static_assert(__builtin_offsetof(struct trapframe,kernel_sp) == TF_KERNEL_SP, "trapframe kernel_sp");
 _Static_assert(__builtin_offsetof(struct trapframe,kernel_trap) == TF_KERNEL_TRAP, "trapframe kernel_trap");

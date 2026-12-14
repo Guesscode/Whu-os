@@ -1434,6 +1434,8 @@ found:
   p->fs->linux_cwd_valid = 1;
   p->fs->linux_cwd_backend = 0;p->fs->cwd_mount = 0;p->fs->cwd_fat_entry=0;
   p->user_ticks = p->system_ticks = 0;
+  p->sched_runtime = p->sched_started = 0;
+  memset(&p->stat, 0, sizeof(p->stat));
   p->child_user_ticks = p->child_system_ticks = 0;
   p->state = USED;
 
@@ -1443,7 +1445,9 @@ found:
     release(&p->lock);
     return 0;
   }
-  memset(p->trapframe,0,sizeof(*p->trapframe));
+  // This page is private. Initialize it completely before trap entry
+  // repeatedly updates a small prefix of a possibly recycled code page.
+  memset(p->trapframe, 0, PGSIZE);
 
   p->mm = mm_alloc();
   if (p->mm == 0) {
@@ -1750,6 +1754,10 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
   np->set_child_tid=(flags&LINUX_CLONE_CHILD_SETTID)?child_tid:0;
   np->clear_child_tid=(flags&LINUX_CLONE_CHILD_CLEARTID)?child_tid:0;
   *np->trapframe=*p->trapframe;np->trapframe->a0=0;
+  // Inherit the accounting mode, never the parent's time or open interval.
+  np->stat.active = p->stat.active;
+  np->trapframe->user_start = np->stat.active;
+  np->trapframe->user_runtime = 0;
   if(child_stack)np->trapframe->sp=child_stack;
   if(flags&LINUX_CLONE_SETTLS)np->trapframe->tp=tls;
   if(flags&LINUX_CLONE_FILES) {
@@ -2365,6 +2373,40 @@ kexit(int status)
   sched_set_state_locked(p, ZOMBIE);
   release(&wait_lock);sched();panic("zombie exit");
 }
+// The sampling interrupt may arrive immediately after a dispatch. A
+// 100 ms sample cannot add more time than the task has actually run.
+// Bound new charge only, so observers never lose already reported time.
+static uint64 sched_runtime_locked(const struct proc *);
+
+static void
+stat_prefix_locked(struct proc *p)
+{
+  uint64 tick = clock_tick_interval();
+  uint64 u = __atomic_load_n(&p->user_ticks, __ATOMIC_RELAXED) * tick;
+  uint64 s = __atomic_load_n(&p->system_ticks, __ATOMIC_RELAXED) * tick;
+  if (u == p->stat.user && s == p->stat.system) return;
+  uint64 available = sched_runtime_locked(p) - p->stat.user - p->stat.system;
+  u -= p->stat.user;
+  s -= p->stat.system;
+  if (u > available || s > available - u) {
+    // Keep both partial totals monotonic and within their sampled limits.
+    // A hardware tick pair fits in one machine word for ordinary runtimes.
+    // Use a bounded approximation for the rare very long-running task.
+    uint64 user = u, sys = s;
+    while (user > ~0UL - sys || (user && available > ~0UL / user)) {
+      user >>= 1;
+      sys >>= 1;
+    }
+    uint64 share = user + sys ? available * user / (user + sys) : 0;
+    if (share > u) share = u;
+    if (available - share > s) share = available - s;
+    u = share;
+    s = available - share;
+  }
+  p->stat.user += u;
+  p->stat.system += s;
+}
+
 // Scheduler alone calls this after swtch and mm CPU reservation release.
 // No task lock is carried backwards into wait_lock.
 static void
@@ -2377,15 +2419,42 @@ task_retire(struct proc *p,uint64 cookie)
   task_release_context(p);p->retired=1;
   if(!g->draining)panic("task draining underflow");
   g->draining--;g->user_ticks+=p->user_ticks;g->system_ticks+=p->system_ticks;
+  g->retired_runtime += p->sched_runtime;
+  if (!p->stat.active) stat_prefix_locked(p);
+  g->stat_user += p->stat.user;
+  g->stat_system += p->stat.system;
   if(g->anchor!=p)freeproc(p);
   release(&p->lock);
   vfork_complete_locked(g, cookie);
   wakeup(g);group_finalize_locked(g);release(&wait_lock);
 }
-// wait_lock serializes group retirement and already-reaped child accounting.
-void
-proc_group_cpu_ticks_locked(struct task_group *g, struct linux_cpu_usage *usage)
+// The task lock pins the last switch-out pair. Only the current task may
+// read its live trapframe and include the unfinished dispatch.
+static void
+add_stat_runtime(struct linux_process_info *info, struct proc *p)
 {
+  if (!p->stat.active) stat_prefix_locked(p);
+  info->stat_user += p->stat.user;
+  info->stat_system += p->stat.system;
+  if (p->stat.active && p == myproc() && p->sched_started) {
+    uint64 delta = p->sched_runtime + (r_time() - p->sched_started) - p->stat.base;
+    uint64 user = p->trapframe->user_runtime;
+    info->stat_user += user;
+    info->stat_system += delta - user;
+  }
+}
+
+// wait_lock serializes group retirement and already-reaped child accounting.
+static void
+group_cpu_usage_locked(struct task_group *g, struct linux_cpu_usage *usage,
+                       struct linux_process_info *info)
+{
+  if (info) {
+    info->stat_user = g->stat_user;
+    info->stat_system = g->stat_system;
+    info->stat_child_user = g->stat_child_user;
+    info->stat_child_system = g->stat_child_system;
+  }
   usage->user = g->user_ticks;
   usage->system = g->system_ticks;
   if (g->zombie) return;
@@ -2396,13 +2465,87 @@ proc_group_cpu_ticks_locked(struct task_group *g, struct linux_cpu_usage *usage)
     if (q->group == g && q->state != UNUSED && q->state != USED && !q->retired) {
       usage->user += __atomic_load_n(&q->user_ticks, __ATOMIC_RELAXED);
       usage->system += __atomic_load_n(&q->system_ticks, __ATOMIC_RELAXED);
+      if (info) add_stat_runtime(info, q);
     }
     release(&q->lock);
   }
 }
 
+void
+proc_group_cpu_ticks_locked(struct task_group *g, struct linux_cpu_usage *usage)
+{
+  group_cpu_usage_locked(g, usage, 0);
+}
+
+// The task lock serializes the snapshot with switch-in and switch-out.
+static uint64
+sched_runtime_locked(const struct proc *p)
+{
+  return p->sched_runtime + (p->sched_started ? r_time() - p->sched_started : 0);
+}
+
+// Preserve previously published USER_HZ samples. From this point on,
+// uservec charges intervals between user returns and the next trap.
+void
+proc_stat_track(void)
+{
+  struct proc *p = myproc();
+  if (p->stat.active) return;
+  acquire(&p->lock);
+  stat_prefix_locked(p);
+  p->stat.base = sched_runtime_locked(p);
+  p->stat.active = 1;
+  p->trapframe->user_start = 1; // The next user return replaces this marker.
+  release(&p->lock);
+}
+
+// times(2) needs CPU accounting only. Avoid sampling VM, credentials
+// and process names, and use the same user/system split as proc stat.
+void
+proc_times(long tms[4])
+{
+  struct proc *p = myproc();
+  struct task_group *g = p->group;
+  struct linux_process_info snapshot;
+  struct linux_cpu_usage ticks;
+  proc_stat_track();
+  acquire(&wait_lock);
+  group_cpu_usage_locked(g, &ticks, &snapshot);
+  release(&wait_lock);
+
+  uint64 hz = clock_frequency();
+  uint64 values[] = {snapshot.stat_user, snapshot.stat_system,
+                     snapshot.stat_child_user, snapshot.stat_child_system};
+  for (uint i = 0; i < 4; i++)
+    tms[i] = (values[i] / hz) * 100 + (values[i] % hz) * 100 / hz;
+}
+
+uint64
+proc_sched_runtime(struct proc *p)
+{
+  acquire(&p->lock);
+  uint64 runtime = sched_runtime_locked(p);
+  release(&p->lock);
+  return runtime;
+}
+
+// wait_lock serializes retirement with the sum of all still-live slices.
+uint64
+proc_group_sched_runtime_locked(struct task_group *group)
+{
+  uint64 total = group->retired_runtime;
+  struct proc *end = proc + __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE);
+  for (struct proc *p = proc; p < end; p++) {
+    acquire(&p->lock);
+    if (p->group == group && p->state != UNUSED && p->state != USED && !p->retired)
+      total += sched_runtime_locked(p);
+    release(&p->lock);
+  }
+  return total;
+}
+
 int
-proc_thread_cpu_ticks(int tid, struct linux_cpu_usage *usage)
+proc_thread_cpu_time(int tid, struct linux_cpu_usage *usage, uint64 *runtime)
 {
   struct proc *caller = myproc();
   struct proc *target = lock_task_by_tid(tid);
@@ -2412,6 +2555,7 @@ proc_thread_cpu_ticks(int tid, struct linux_cpu_usage *usage)
     usage->user = __atomic_load_n(&target->user_ticks, __ATOMIC_RELAXED);
     usage->system = __atomic_load_n(&target->system_ticks, __ATOMIC_RELAXED);
   }
+  if (!error && runtime) *runtime = sched_runtime_locked(target);
   release(&target->lock);
   return error;
 }
@@ -2490,6 +2634,8 @@ wait_common(uint64 addr,int target,int pgid,int options,int linux_status,struct 
         if (usage) *usage = (struct linux_cpu_usage){user, system};
         if (!(options & WAIT_KEEP)) {
           parent->child_user_ticks+=user;parent->child_system_ticks+=system;
+          parent->stat_child_user += g->stat_user + g->stat_child_user;
+          parent->stat_child_system += g->stat_system + g->stat_child_system;
           p->child_user_ticks+=user;p->child_system_ticks+=system;
           g->parent=0;freeproc(q);
         }
@@ -2879,20 +3025,39 @@ scheduler(void)
     int found = 0;
     uint limit = boot_info.cpu_count == 1 ?
       __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE) : NPROC;
+    uint64 resume_before = 0;
     for (uint slot = 0;;) {
       p = next_fifo_task();
       uint64 fair_start = 0;
       int weighted = !p && __atomic_load_n(&runnable_weighted_tasks, __ATOMIC_ACQUIRE);
+      // A real-time wakeup within a tick need not cost an ordinary task
+      // a full pass over the run queue. Let RT work run first. Resume
+      // the interrupted slot only within the same periodic tick.
+      if (resume_before) {
+        if (p == &proc[slot - 1]) {
+          // The interrupted task was promoted and is already selected.
+          resume_before = 0;
+        } else if (!p) {
+          if (!weighted && r_time() < resume_before) slot--;
+          resume_before = 0;
+        }
+      }
       if (weighted) {
         p = next_weighted_task(&fair_start);
         if (!p) break;
       }
-      if (!p) {
+      int scanned = !p;
+      if (scanned) {
+        // With IRQs off on the only CPU, neither RT nor weighted work
+        // can appear while we skip an uninterrupted run of idle slots.
+        if (boot_info.cpu_count == 1)
+          while (slot < limit && proc[slot].state != RUNNABLE) slot++;
         if (slot >= limit) {
           if (limit == NPROC) break;
           // A task that ran during this pass can publish or release slots.
           limit = __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE);
           if (slot >= limit) break;
+          continue;
         }
         p=&proc[slot++];
       }
@@ -2906,22 +3071,42 @@ scheduler(void)
         p->state = RUNNING;
         c->proc = p;
         aspace_enter(p->mm,p);
-        uint64 started = 0;
         uint weight = 0;
         if (weighted) {
           if (fair_start < p->sched_vruntime) fair_start = p->sched_vruntime;
           advance_sched_floor(fair_start);
           weight = p->sched_weight;
-          started = r_time();
         }
-        if (p->perf_events) p->perf_start = r_time();
+        // Capture the existing tick boundary even if the pending IRQ is
+        // delivered only after switching to the next task.
+        uint64 slice_end = scanned && boot_info.cpu_count == 1 && fifo_tasks
+                         ? timer_next_deadline() : 0;
+        uint64 started = r_time();
+        p->sched_started = started;
+        if (p->perf_events) p->perf_start = started;
         swtch(&c->context, &p->context);
+        uint64 ended = r_time(), elapsed = ended - started;
+        if (c->rt_preempted) {
+          c->rt_preempted = 0;
+          if (ended < slice_end) resume_before = slice_end;
+        }
+        p->sched_runtime += elapsed;
+        p->sched_started = 0;
         if (p->perf_events) {
-          p->perf_runtime += r_time() - p->perf_start;
+          p->perf_runtime += ended - p->perf_start;
           p->perf_start = 0;
         }
+        if (p->stat.active) {
+          uint64 user = p->trapframe->user_runtime;
+          uint64 total = p->sched_runtime - p->stat.base;
+          if (user > total) panic("user interval exceeds dispatch");
+          p->stat.user += user;
+          p->stat.system += total - user;
+          p->stat.base = p->sched_runtime;
+          p->trapframe->user_runtime = 0;
+        }
         if (weighted) {
-          uint64 runtime = (r_time() - started) * 1024 / weight;
+          uint64 runtime = elapsed * 1024 / weight;
           p->sched_vruntime = fair_start + (runtime ? runtime : 1);
         }
 
@@ -2943,7 +3128,8 @@ scheduler(void)
       release(&p->lock);
     }
     if (found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
+      if (boot_info.cpu_count == 1 && fifo_tasks && boot_clock_poll_rt(1))
+        continue;
       arch_idle();
     }
   }
@@ -2997,13 +3183,37 @@ proc_sched_rotate(void)
   release(&p->lock);
 }
 
+// Called with a complete trapframe, before returning to user mode.
+// An ordinary task may finish a syscall after a real-time deadline
+// but before timer delivery. Keep the normal same-tick resume rule.
+// The trampoline's partial-save readiness check must never switch.
+void
+proc_sched_user_preempt(void)
+{
+  if (!__atomic_load_n(&fifo_tasks, __ATOMIC_ACQUIRE)) return;
+  int enabled = arch_irq_save();
+  struct cpu *c = mycpu();
+  if (boot_info.cpu_count == 1 && !c->noff && !c->proc->fifo_priority &&
+      boot_clock_poll_rt(0) && next_fifo_task())
+    proc_sched_timer_yield();
+  else if (proc_sched_preempt())
+    yield();
+  if (enabled) intr_on();
+}
+
 void
 proc_sched_timer_yield(void)
 {
   struct proc *p = myproc();
+  // FIFO keeps its place on a timer interrupt. If it would be selected
+  // again immediately, no context or address-space switch is needed.
+  if (boot_info.cpu_count == 1 && p->sched_policy == SCHED_FIFO &&
+      !proc_sched_preempt()) return;
   acquire(&p->lock);
+  if (boot_info.cpu_count == 1 && !p->fifo_priority && next_fifo_task())
+    mycpu()->rt_preempted = 1;
   // The timer exhausts one RR tick. Higher-priority preemption uses yield
-  // and preserves position. FIFO and ordinary timer yields are unchanged.
+  // and preserves position. FIFO keeps its existing queue position.
   if (p->sched_policy == SCHED_RR)
     proc_make_runnable_locked(p);
   else
@@ -3284,7 +3494,7 @@ linux_process_info(int pid,struct linux_process_info *out)
       release(&g->anchor->lock);
     }
     struct linux_cpu_usage usage;
-    proc_group_cpu_ticks_locked(g, &usage);
+    group_cpu_usage_locked(g, &usage, out);
     out->user_ticks=usage.user;out->system_ticks=usage.system;
     out->child_user_ticks=g->child_user_ticks;out->child_system_ticks=g->child_system_ticks;
     found=1;
@@ -3351,6 +3561,14 @@ linux_task_info(int tgid, int tid, struct linux_process_info *out)
   out->priority = p->fifo_priority ? -p->fifo_priority - 1 : 20 + p->nice_value;
   out->user_ticks=__atomic_load_n(&p->user_ticks,__ATOMIC_RELAXED);
   out->system_ticks=__atomic_load_n(&p->system_ticks,__ATOMIC_RELAXED);
+  if (g->zombie) {
+    out->stat_user = g->stat_user;
+    out->stat_system = g->stat_system;
+  } else {
+    add_stat_runtime(out, p);
+  }
+  out->stat_child_user = g->stat_child_user;
+  out->stat_child_system = g->stat_child_system;
   out->child_user_ticks=g->child_user_ticks;out->child_system_ticks=g->child_system_ticks;
   struct mm_context *mm=p->mm;
   if (mm) mm_get(mm);

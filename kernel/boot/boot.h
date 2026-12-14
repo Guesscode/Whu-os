@@ -92,6 +92,7 @@ int boot_realtime_ns(uint64 *);
 int boot_tai_ns(uint64 *);
 void boot_clock_init(void);
 void boot_clock_rearm(void);
+int boot_clock_poll_rt(int idle);
 int boot_clock_sleep_until(uint64 deadline);
 struct clock_waiter {
   struct clock_waiter *next;
