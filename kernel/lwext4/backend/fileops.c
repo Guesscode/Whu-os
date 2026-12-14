@@ -508,7 +508,14 @@ whu_lwext4_mapping_page_writeback(struct whu_lwext4_object *object,
   error = whu_lwext4_object_mapping_check(object, offset,
                                           page_size, 1);
   saved_position = page_file.fpos;
-  if (!error) error = refresh_size(&page_file);
+  if (!error) {
+    // Clip the write to live EOF without reading an unrelated data block.
+    // The volume lock keeps this inode size stable through ext4_fwrite.
+    struct ext4_inode inode;
+    error = ext4_raw_inode_fill_file(&page_file, &inode);
+    if (error == EOK)
+      page_file.fsize = ext4_inode_get_size(&volume->blockdev.device.fs->sb, &inode);
+  }
   file_size = page_file.fsize;
   if (!error && offset >= file_size) error = -6;
   valid = !error && file_size - offset < page_size ?

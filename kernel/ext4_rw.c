@@ -12,6 +12,7 @@
 #include "stat.h"
 #include "boot/boot.h"
 #include "disk.h"
+#include "page.h"
 #include "fcntl.h"
 #include "linux_dac.h"
 #include "linux_mount.h"
@@ -44,7 +45,12 @@ struct ext4_rw_mapping {
   uint refs;
   int shared_writable;
 };
-#define EXT4_RW_SHARED_PAGES 1024
+// Bound speculative occupancy without taking any of the original demand
+// capacity. The extra slots are metadata, not preallocated frames.
+#define EXT4_RW_DEMAND_PAGES 1024U
+#define P3_EXTRA_PAGES (EXT4_RW_DEMAND_PAGES / 8)
+#define EXT4_RW_SHARED_PAGES (EXT4_RW_DEMAND_PAGES + P3_EXTRA_PAGES)
+#define P3_FREE_RESERVE 1024U
 struct ext4_rw_shared_page {
   struct whu_lwext4_object *object;
   uint64 offset;
@@ -67,6 +73,9 @@ struct ext4_rw_mount {
   struct spinlock shared_lock;
   struct ext4_rw_shared_page shared[EXT4_RW_SHARED_PAGES];
   uint shared_pages;
+  // One past the last occupied slot, including unreferenced writer pins.
+  // Only inspect or change this bound while holding shared_lock.
+  uint shared_end;
 };
 
 static struct ext4_rw_mount mounts[] = {
@@ -99,6 +108,9 @@ struct ext4_rw_read_page {
 
 // Cache mutations hold the mount gate and close the disk read window.
 static struct ext4_rw_read_page read_cache[EXT4_RW_READ_SLOTS];
+// Under the mount gate, a full inode invalidation stays valid until the
+// next cache fill. A zero inode never qualifies for this shortcut.
+static struct whu_lwext4_object_key read_cache_empty_key;
 
 static struct ext4_rw_read_page *
 read_cache_slot(uint32_t inode, uint64 index)
@@ -118,12 +130,17 @@ static void
 read_cache_invalidate_inode(const struct ext4_rw_mount *owner, uint32_t inode)
 {
   if (owner->minor != DISK_EXT4) return;
+  if (inode && read_cache_empty_key.inode == inode &&
+      read_cache_empty_key.mount_generation == owner->volume.generation)
+    return;
   for (uint i = 0; i < EXT4_RW_READ_SLOTS; i++) {
     struct ext4_rw_read_page *slot = &read_cache[i];
     if (!inode || (slot->key.mount_generation == owner->volume.generation &&
                    slot->key.inode == inode))
       slot->valid_sectors = 0;
   }
+  read_cache_empty_key.mount_generation = owner->volume.generation;
+  read_cache_empty_key.inode = inode;
 }
 
 static void
@@ -168,12 +185,16 @@ read_cache_mapped(const struct ext4_rw_mount *owner,
 }
 
 static int
+read_cache_ready(const struct ext4_rw_mount *owner)
+{
+  return owner->minor == DISK_EXT4 && owner->active && owner->volume.block_size == PGSIZE &&
+         !owner->volume.blockdev.write_error_sticky;
+}
+
+static int
 read_cache_allowed(const struct ext4_rw_mount *owner, const struct whu_lwext4_object *object)
 {
-  if (owner->minor != DISK_EXT4 || !owner->active || owner->volume.block_size != PGSIZE ||
-      owner->volume.blockdev.write_error_sticky)
-    return 0;
-  return !read_cache_mapped(owner, object, 1);
+  return read_cache_ready(owner) && !read_cache_mapped(owner, object, 1);
 }
 
 static void
@@ -190,6 +211,7 @@ read_cache_fill(struct ext4_rw_read_page *slot, const struct whu_lwext4_object_k
   }
   uint start = first * DISK_SECTOR_SIZE;
   memmove(slot->data + start, data + (start - inside), (end - first) * DISK_SECTOR_SIZE);
+  read_cache_empty_key.inode = 0;
   slot->valid_sectors |= (1U << end) - (1U << first);
 }
 
@@ -231,6 +253,55 @@ read_cache_covers(const struct ext4_rw_read_page *slot, uint inside, uint n)
   uint end = (inside + n + DISK_SECTOR_SIZE - 1) / DISK_SECTOR_SIZE;
   uint mask = (1U << end) - (1U << first);
   return (slot->valid_sectors & mask) == mask;
+}
+
+// Called under the OFD offset lock. On one CPU an idle mount gate
+// cannot acquire a new owner while IRQs are masked. Do not fault, wait,
+// or publish a partial copy here. The usual path handles every miss.
+int
+ext4_rw_read_cached_user(struct file *f, uint64 pos, uint64 address, uint n)
+{
+  if (boot_info.cpu_count != 1 || !f->rw_handle || !f->rw_handle->file ||
+      n > PGSIZE - address % PGSIZE || pos > ~0UL - n)
+    return 0;
+
+  int enabled = arch_irq_save();
+  int hit = 0;
+  struct ext4_rw_mount *owner = f->rw_mount;
+  // Shared-page overlays and access notifications require the full path.
+  struct proc *p = myproc();
+  if (mount_gate.locked || owner->mappings ||
+      __atomic_load_n(&owner->shared_pages, __ATOMIC_ACQUIRE) ||
+      !read_cache_ready(owner) || linux_inotify_active() || killed(p))
+    goto out;
+
+  struct mm_context *mm = p->mm;
+  char *dst = vm_resident_span_irqoff(mm->root, address, n, 1);
+  struct whu_lwext4_object_key key;
+  uint64 index = pos / PGSIZE;
+  uint inside = pos % PGSIZE;
+  uint head = n < PGSIZE - inside ? n : PGSIZE - inside;
+  if (!read_cache_request(f, pos, dst, head) ||
+      whu_lwext4_object_key(whu_lwext4_open_object(f->rw_handle->file), &key))
+    goto out;
+  struct ext4_rw_read_page *slot = read_cache_slot(key.inode, index);
+  if (!read_cache_matches(slot, &key, index) || !read_cache_covers(slot, inside, head))
+    goto out;
+  // A single user page may straddle two file pages. Validate both
+  // cached fragments before making any part visible to the user.
+  struct ext4_rw_read_page *next = 0;
+  if (head < n) {
+    next = read_cache_slot(key.inode, index + 1);
+    if (!read_cache_matches(next, &key, index + 1) || !read_cache_covers(next, 0, n - head))
+      goto out;
+  }
+  memmove(dst, slot->data + inside, head);
+  if (next) memmove(dst + head, next->data, n - head);
+  mm->copy_seq++;
+  hit = 1;
+out:
+  if (enabled) intr_on();
+  return hit;
 }
 
 // While the current owner is in device read, it cannot change a published
@@ -320,6 +391,7 @@ read_cache_read(struct file *f, struct whu_lwext4_open *open, uint64 pos, void *
       if (!owner->volume.blockdev.write_error_sticky) {
         slot->key = key;
         slot->index = index;
+        read_cache_empty_key.inode = 0;
         slot->valid_sectors = (1U << (filled / DISK_SECTOR_SIZE)) - 1U;
       }
       memmove(buffer, slot->data, n);
@@ -976,16 +1048,58 @@ void ext4_rw_mapping_put(struct ext4_rw_mapping *m)
 static void shared_bytes(struct ext4_rw_mount *owner,struct whu_lwext4_object *,uint64,const char *,char *,uint);
 static int sync_shared(struct ext4_rw_mount *owner,struct whu_lwext4_object *,uint64,uint64,int);
 static int finish_unmount(struct ext4_rw_mount *);
-int ext4_rw_mapping_read(struct ext4_rw_mapping *m,uint64 offset,void *page)
+// The volume gate orders cache lookups with writes and invalidation.
+// The mapping pins the inode and blocks truncation into its range.
+static struct ext4_rw_read_page *
+mapping_cache_slot(struct ext4_rw_mapping *m, uint64 offset, struct whu_lwext4_object_key *key,
+                   int shared_lookup)
+{
+  // Shared lookups always prefer the live frame at this offset. A writer
+  // on a different page need not prevent caching a read-only shared fill.
+  // Private mappings and ordinary reads still bypass the cache for writers.
+  int frame_first = shared_lookup && !m->shared_writable;
+  if (offset % PGSIZE || offset < m->offset || m->length < PGSIZE ||
+      offset - m->offset > m->length - PGSIZE || m->size < PGSIZE ||
+      offset > m->size - PGSIZE || !read_cache_ready(m->owner) ||
+      (!frame_first && read_cache_mapped(m->owner, m->object, 1)) ||
+      whu_lwext4_object_key(m->object, key))
+    return 0;
+  return read_cache_slot(key->inode, offset / PGSIZE);
+}
+
+static int
+mapping_read(struct ext4_rw_mapping *m, uint64 offset, void *page, int shared_lookup)
 {
   struct ext4_rw_mount *owner = m->owner;
   lock(0);
+  struct whu_lwext4_object_key key;
+  struct ext4_rw_read_page *slot = mapping_cache_slot(m, offset, &key, shared_lookup);
+  uint64 index = offset / PGSIZE;
+  if (slot) {
+    if (read_cache_matches(slot, &key, index) && read_cache_covers(slot, 0, PGSIZE)) {
+      memmove(page, slot->data, PGSIZE);
+      unlock(0);
+      return 0;
+    }
+  }
+
   size_t valid;
-  int rc=whu_lwext4_mapping_page_read(m->object,offset,page,PGSIZE,&valid);
-  if(!rc)shared_bytes(owner,m->object,offset,0,page,valid);
+  int rc = whu_lwext4_mapping_page_read(m->object, offset, page, PGSIZE, &valid);
+  if (!rc) {
+    shared_bytes(owner, m->object, offset, 0, page, valid);
+    if (slot && valid == PGSIZE && !owner->volume.blockdev.write_error_sticky)
+      read_cache_fill(slot, &key, index, 0, page, PGSIZE);
+  }
   unlock(0);
   return rc;
 }
+
+int
+ext4_rw_mapping_read(struct ext4_rw_mapping *m, uint64 offset, void *page)
+{
+  return mapping_read(m, offset, page, 0);
+}
+
 void
 ext4_rw_mapping_prefetch(struct ext4_rw_mapping *m, uint64 offset, uint64 length)
 {
@@ -1036,17 +1150,18 @@ ext4_rw_shared_mark_writable(struct ext4_rw_mapping *m,uint64 offset)
 // The range pin keeps the object key live. Each prepared or installed PTE
 // takes one page reference. The recursive volume lock orders source reads,
 // ordinary file writes, and publication of the shared frame.
-char *
-ext4_rw_shared_get(struct ext4_rw_mapping *m, uint64 offset, int *error)
+static char *
+shared_get_page(struct ext4_rw_mapping *m, uint64 offset, int *error, const char *cached)
 {
   struct ext4_rw_mount *owner = m->owner;
   struct ext4_rw_shared_page *empty = 0;
   char *data = 0;
   int reclaimed = 0;
   lock(0);
+  uint limit = owner->minor == DISK_EXT4 ? EXT4_RW_SHARED_PAGES : EXT4_RW_DEMAND_PAGES;
 find:
   acquire(&owner->shared_lock);
-  for (uint i = 0; i < EXT4_RW_SHARED_PAGES; i++) {
+  for (uint i = 0; i < owner->shared_end; i++) {
     struct ext4_rw_shared_page *page = &owner->shared[i];
     if (page->object == m->object && page->offset == offset) {
       if ((!page->refs && !page->writer) || !page->data) panic("ext4 shared reference");
@@ -1057,18 +1172,30 @@ find:
     }
     if (!page->object && !empty) empty = page;
   }
+  if (!empty && owner->shared_end < limit)
+    empty = &owner->shared[owner->shared_end];
   release(&owner->shared_lock);
-  if(!empty && !reclaimed) {
+  if (!empty && !reclaimed && !cached) {
     reclaimed=1;
     *error=sync_shared(owner,0,0,~0UL,1);
     if(*error)goto done;
     goto find;
   }
-  if (!empty || !(data = kalloc())) {
+  if (empty && cached) {
+    void *frame;
+    if (page_batch_alloc_above(&frame, 1, 0, P3_FREE_RESERVE))
+      data = frame;
+  } else if (empty)
+    data = kalloc();
+  if (!data) {
     *error = -12;
     goto done;
   }
-  *error = ext4_rw_mapping_read(m, offset, data);
+  if (cached) {
+    memmove(data, cached, PGSIZE);
+    *error = 0;
+  } else
+    *error = mapping_read(m, offset, data, 1);
   if (*error) {
     kfree(data);
     data = 0;
@@ -1078,11 +1205,59 @@ find:
   // another slot but cannot claim the slot chosen above.
   acquire(&owner->shared_lock);
   *empty = (struct ext4_rw_shared_page){.object=m->object,.offset=offset,.data=data,.refs=1};
+  // A concurrent put may have shortened the occupied range during I/O.
+  uint end = (uint)(empty - owner->shared) + 1;
+  if (owner->shared_end < end) owner->shared_end = end;
   __atomic_add_fetch(&owner->shared_pages, 1, __ATOMIC_RELEASE);
   release(&owner->shared_lock);
 done:
   unlock(0);
   return data;
+}
+
+char *
+ext4_rw_shared_get(struct ext4_rw_mapping *m, uint64 offset, int *error)
+{
+  return shared_get_page(m, offset, error, 0);
+}
+
+int
+ext4_rw_mapping_is_p3(const struct ext4_rw_mapping *m)
+{
+  return m->owner->minor == DISK_EXT4;
+}
+
+// Speculation only uses a complete cached page and never evicts a dirty
+// shared frame. The mount gate pins the cache bytes until the copy ends.
+char *
+ext4_rw_shared_get_cached(struct ext4_rw_mapping *m, uint64 offset)
+{
+  struct ext4_rw_mount *owner = m->owner;
+  struct whu_lwext4_object_key key;
+  char *data = 0;
+  lock(0);
+  // Under the volume gate only puts can race this count, and those can
+  // only lower it. Include hits so aliases cannot retain extra speculation.
+  if (__atomic_load_n(&owner->shared_pages, __ATOMIC_ACQUIRE) < P3_EXTRA_PAGES) {
+    struct ext4_rw_read_page *slot = mapping_cache_slot(m, offset, &key, 1);
+    if (slot && read_cache_matches(slot, &key, offset / PGSIZE) &&
+        read_cache_covers(slot, 0, PGSIZE)) {
+      int ignored;
+      data = shared_get_page(m, offset, &ignored, slot->data);
+    }
+  }
+  unlock(0);
+  return data;
+}
+
+// The caller has detached the last PTE and any retained writer.
+static void
+clear_shared_page(struct ext4_rw_mount *owner, struct ext4_rw_shared_page *page)
+{
+  memset(page, 0, sizeof(*page));
+  while (owner->shared_end && !owner->shared[owner->shared_end - 1].object)
+    owner->shared_end--;
+  __atomic_sub_fetch(&owner->shared_pages, 1, __ATOMIC_RELEASE);
 }
 
 void
@@ -1097,8 +1272,7 @@ ext4_rw_shared_put(struct ext4_rw_mapping *m, uint64 offset)
     if (!page->refs || !page->data) panic("ext4 shared reference");
     if (!--page->refs && !page->writer) {
       data = page->data;
-      memset(page, 0, sizeof(*page));
-      __atomic_sub_fetch(&owner->shared_pages, 1, __ATOMIC_RELEASE);
+      clear_shared_page(owner, page);
     }
     release(&owner->shared_lock);
     if (data) kfree(data);
@@ -1136,6 +1310,18 @@ shared_bytes(struct ext4_rw_mount *owner,struct whu_lwext4_object *object, uint6
   release(&owner->shared_lock);
 }
 
+// The volume gate stabilizes the source through the direct block callback.
+// Metadata, partial transfers and retries always use ordinary disk_write.
+static const void *mapped_source;
+static int
+write_mapped_data(uint minor, uint64 offset, const void *data, uint length)
+{
+  if (data != mapped_source || length != PGSIZE)
+    return disk_write(minor, offset, data, length);
+  mapped_source = 0;
+  return disk_mapped_write(minor, offset, data, length);
+}
+
 // A writer pin prevents puts from removing a frame while the volume lock is
 // held across I/O. Only untouched orphans can be reclaimed after durability.
 static int
@@ -1144,6 +1330,10 @@ write_shared(struct ext4_rw_mount *owner,struct whu_lwext4_object *object,uint64
   for(uint i=0;i<EXT4_RW_SHARED_PAGES;i++) {
     struct ext4_rw_shared_page *page=&owner->shared[i];
     acquire(&owner->shared_lock);
+    if (i >= owner->shared_end) {
+      release(&owner->shared_lock);
+      break;
+    }
     struct ext4_rw_mapping *writer=page->writer;
     if(!writer || (object && page->object!=object) || page->offset<start ||
        page->offset>=end || (orphans && page->refs)) {
@@ -1156,7 +1346,22 @@ write_shared(struct ext4_rw_mount *owner,struct whu_lwext4_object *object,uint64
     release(&owner->shared_lock);
     uint64 n=writer->size-offset;
     if(n>PGSIZE)n=PGSIZE;
+    // A read-only alias may have filled this slot before the first store.
+    // Retire the cached copy before the writer frame can be synced and reaped.
+    read_cache_invalidate_write(owner, writer->object, offset, PGSIZE, 0);
+    // Sync and reclamation always submit the final contents unconditionally.
+    struct whu_lwext4_disk_bridge *bridge = &owner->volume.disk_bridge;
+    int combine = !reap && n == PGSIZE && read_cache_ready(owner) &&
+                  !bridge->buffered_write;
+    if (combine) {
+      mapped_source = data;
+      bridge->buffered_write = write_mapped_data;
+    }
     long rc=whu_lwext4_mapping_page_writeback(writer->object,offset,data,PGSIZE);
+    if (combine) {
+      bridge->buffered_write = 0;
+      mapped_source = 0;
+    }
     if(rc!=(long)n)return rc<0?rc:-5;
   }
   return 0;
@@ -1183,13 +1388,16 @@ sync_shared(struct ext4_rw_mount *owner,struct whu_lwext4_object *object,uint64 
     struct ext4_rw_mapping *writer=0;
     char *data=0;
     acquire(&owner->shared_lock);
+    if (i >= owner->shared_end) {
+      release(&owner->shared_lock);
+      break;
+    }
     if(page->synced_orphan) {
       page->synced_orphan=0;
       if(!rc && !page->refs) {
         writer=page->writer;
         data=page->data;
-        memset(page,0,sizeof(*page));
-        __atomic_sub_fetch(&owner->shared_pages,1,__ATOMIC_RELEASE);
+        clear_shared_page(owner, page);
       }
     }
     release(&owner->shared_lock);
@@ -1231,7 +1439,23 @@ long ext4_rw_read_at(struct file *f,uint64 pos,void *buffer,uint n)
   struct whu_lwext4_open *open=f->rw_handle->file;
   if (read_cache_resident(f, open, pos, buffer, n)) return n;
   lock(0);
-  long rc = read_cache_read(f, open, pos, buffer, n);
+  // A buffered read may begin in the final sector of a page. Keep the
+  // mount gate across both pieces so the next page can use the ordinary
+  // page-aligned fill. A short first read ends the request, even at EOF.
+  uint head = PGSIZE - pos % PGSIZE;
+  long rc;
+  if (n > head && n <= PGSIZE && pos <= ~0UL - n &&
+      read_cache_request(f, pos, buffer, head) && read_cache_ready(owner) &&
+      !(filegetflags(f) & LINUX_O_DIRECT) && !linux_inotify_active() &&
+      !read_cache_mapped(owner, whu_lwext4_open_object(open), 0)) {
+    rc = read_cache_read(f, open, pos, buffer, head);
+    if (rc == head) {
+      long tail = read_cache_read(f, open, pos + head, (char *)buffer + head, n - head);
+      if (tail > 0) rc += tail;
+    }
+  } else {
+    rc = read_cache_read(f, open, pos, buffer, n);
+  }
   if (rc > 0) {
     shared_bytes(owner, whu_lwext4_open_object(open), pos, 0, buffer, (uint)rc);
     inotify_file(f, LINUX_IN_ACCESS);
