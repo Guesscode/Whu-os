@@ -48,7 +48,7 @@
     },
     {
       "path": "src/ext4_extent.c",
-      "reason": "Reserve unwritten extents and preserve extent-tree and block-cache consistency on conversion; Scan initialized extents and zero new blocks before partial writes"
+      "reason": "Reserve unwritten extents and preserve extent-tree and block-cache consistency on conversion; Scan initialized extents and zero new blocks before partial writes. Resolve initialized extents in the inode root without allocating a traversal path"
     },
     {
       "path": "src/ext4_mkfs.c",
@@ -101,7 +101,7 @@
     "src/ext4_debug.c": "c3a1dfb96b26c11af56e96e18c5f2f33372447e6c278606aac975af512ec701a",
     "src/ext4_dir.c": "c364e75c8ccea195267ad6e4dbb24bb328ec42af8303144e967c399bad989e8d",
     "src/ext4_dir_idx.c": "26d2a2bda6a713fbeea348819947f5a8f7303a9334d737849ceb76430a66020a",
-    "src/ext4_extent.c": "7a1b718a192cb8f3bfbdbb1b46a39fae3b3b548fee79b3e7f1688b12cf8092ac",
+    "src/ext4_extent.c": "60a342ceb530f83caa706b0cbb74c1fbb17339a69a6a2f841c2663604a4a77a6",
     "src/ext4_fs.c": "7ac2de5a9582d95bf2bb24ce57ea4b998408dea67bbcf01a00a15803ee601da8",
     "src/ext4_hash.c": "c4997d3b979b200a1f06e7400618dd5067b7f67f10549ce0356be51ab0248304",
     "src/ext4_ialloc.c": "4a7873fd55f21ae1454effc2daa6ee8477e1b2754a6cd11106c39988827f612a",

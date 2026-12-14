@@ -825,9 +825,9 @@ static void ext4_ext_binsearch_idx(struct ext4_extent_path *path,
  * binary search for closest extent of the given block
  * the header must be checked before calling this
  */
-static void ext4_ext_binsearch(struct ext4_extent_path *path, ext4_lblk_t block)
+static struct ext4_extent *ext4_ext_binsearch(struct ext4_extent_header *eh,
+					      ext4_lblk_t block)
 {
-	struct ext4_extent_header *eh = path->header;
 	struct ext4_extent *r, *l, *m;
 
 	if (eh->entries_count == 0) {
@@ -835,7 +835,7 @@ static void ext4_ext_binsearch(struct ext4_extent_path *path, ext4_lblk_t block)
 		 * this leaf is empty:
 		 * we get such a leaf in split/add case
 		 */
-		return;
+		return NULL;
 	}
 
 	l = EXT_FIRST_EXTENT(eh) + 1;
@@ -849,7 +849,7 @@ static void ext4_ext_binsearch(struct ext4_extent_path *path, ext4_lblk_t block)
 			l = m + 1;
 	}
 
-	path->extent = l - 1;
+	return l - 1;
 }
 
 static int ext4_find_extent(struct ext4_inode_ref *inode_ref, ext4_lblk_t block,
@@ -920,7 +920,7 @@ static int ext4_find_extent(struct ext4_inode_ref *inode_ref, ext4_lblk_t block,
 	path[ppos].index = NULL;
 
 	/* find extent */
-	ext4_ext_binsearch(path + ppos, block);
+	path[ppos].extent = ext4_ext_binsearch(path[ppos].header, block);
 	/* if not an empty leaf */
 	if (path[ppos].extent)
 		path[ppos].p_block = ext4_ext_pblock(path[ppos].extent);
@@ -2058,6 +2058,29 @@ static int ext4_extent_range(struct ext4_inode_ref *inode_ref, ext4_lblk_t ibloc
 
 	if (blocks_count)
 		*blocks_count = 0;
+
+	/*
+	 * The caller already holds the live inode. A mapped, initialized
+	 * extent in its root leaf needs neither a path allocation nor any
+	 * block references. Keep the normal path for holes, conversions
+	 * and trees with external nodes.
+	 */
+	struct ext4_extent_header *root = ext_inode_hdr(inode_ref->inode);
+	if (!ext_depth(inode_ref->inode) &&
+	    to_le16(root->magic) == EXT4_EXTENT_MAGIC &&
+	    to_le16(root->entries_count) <= to_le16(root->max_entries_count) &&
+	    to_le16(root->max_entries_count) <= ext4_ext_space_root(inode_ref)) {
+		ex = ext4_ext_binsearch(root, iblock);
+		if (ex && !ext4_ext_is_unwritten(ex)) {
+			ext4_lblk_t first = to_le32(ex->first_block);
+			uint16_t len = ext4_ext_get_actual_len(ex);
+			if (len && IN_RANGE(iblock, first, len)) {
+				allocated = len - (iblock - first);
+				newblock = ext4_ext_pblock(ex) + (iblock - first);
+				goto out;
+			}
+		}
+	}
 
 	/* find extent for this block */
 	err = ext4_find_extent(inode_ref, iblock, &path, 0);
