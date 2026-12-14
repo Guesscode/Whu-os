@@ -535,7 +535,18 @@ static int parent_tgid_locked(struct proc *p)
 { return p->group->parent?p->group->parent->tgid:0; }
 int proc_parent_tgid(struct proc *p)
 {
-  acquire(&wait_lock);int id=parent_tgid_locked(p);release(&wait_lock);return id;
+  // Reparenting and reaping run in task context. With a single online
+  // CPU, masking interrupts pins both borrowed groups for this read.
+  if (boot_info.cpu_count == 1) {
+    int enabled = arch_irq_save();
+    int id = parent_tgid_locked(p);
+    if (enabled) intr_on();
+    return id;
+  }
+  acquire(&wait_lock);
+  int id = parent_tgid_locked(p);
+  release(&wait_lock);
+  return id;
 }
 // Published groups retain their identity until reaped. The caller holds
 // wait_lock; a proc lock also excludes slots still being allocated.
@@ -1349,6 +1360,10 @@ allocproc(int *error)
   *error = -11; // No task slot or numeric identity remains.
 
   for (p = proc; p < &proc[NPROC]; p++) {
+    // The lock still decides who claims a free slot. A busy slot may
+    // be passed over just as it could be freed after a locked check.
+    if (boot_info.cpu_count == 1 &&
+        __atomic_load_n(&p->state, __ATOMIC_RELAXED) != UNUSED) continue;
     acquire(&p->lock);
     if (p->state == UNUSED) {
       goto found;
@@ -3086,7 +3101,12 @@ void
 wakeup(void *chan)
 {
   uint limit = __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE);
-  for (struct proc *p = proc; p < proc + limit; p++) proc_wake_on(p, chan);
+  // A single CPU with interrupts off cannot change a different
+  // registration as we pass it. Include matches still preparing to sleep.
+  int stable = boot_info.cpu_count == 1 && !intr_get();
+  for (struct proc *p = proc; p < proc + limit; p++)
+    if (!stable || p->chan == chan)
+      proc_wake_on(p, chan);
 }
 
 // Kill the process with the given pid.
@@ -3539,10 +3559,13 @@ linux_load_tick(uint tick)
   if ((uint)(tick-linux_load.last_tick)<50) return; // current tick is 100ms
   linux_load.last_tick=tick;
   uint active = 0;
-  for (struct proc *p = proc; p < proc + NPROC; p++) {
-    acquire(&p->lock);
+  // The primary timer interrupt excludes all state transitions on UP.
+  int stable = boot_info.cpu_count == 1 && !intr_get();
+  uint limit = stable ? __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE) : NPROC;
+  for (struct proc *p = proc; p < proc + limit; p++) {
+    if (!stable) acquire(&p->lock);
     if (p->state == RUNNABLE || p->state == RUNNING) active++;
-    release(&p->lock);
+    if (!stable) release(&p->lock);
   }
   const uint factors[3] = {1884, 2014, 2037};
   acquire(&linux_load.lock);
