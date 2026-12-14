@@ -69,6 +69,7 @@ int linux_mlock_overlap(struct mm_context *, uint64, uint64);
 void linux_mlock_remove(struct mm_context *, uint64, uint64);
 void linux_mlock_clear(struct mm_context *);
 int linux_mmap_file_fault(struct proc *, uint64, uint);
+int linux_mmap_user_file_fault(struct proc *, uint64, uint);
 void linux_mmap_prepare_user(struct proc *, uint64, uint64, uint);
 // Flush only; retains every mapping/reference on both success and failure.
 int linux_mmap_flush(struct proc *);

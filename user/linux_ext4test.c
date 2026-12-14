@@ -35,6 +35,18 @@ static void expect(long got,long wanted,int line)
 #define EXPECT(got,wanted) expect((got),(wanted),__LINE__)
 static long openfile(const char *s,int flags){return call(56,-100,(word)s,flags,0666,0,0);}
 static void closefile(long fd){CHECK(call(57,fd,0,0,0,0,0)==0);}
+// PROT_READ | PROT_EXEC has been supported on p3 since 22c429e.
+// Read the actual first byte, including after a private COW write.
+static void check_shared_rx(long fd)
+{
+  unsigned char expected;
+  EXPECT(call(LINUX_SYS_pread64, fd, (word)&expected, 1, 0, 0, 0), 1);
+  word mapped = call(LINUX_SYS_mmap, 0, PAGE, 5, 1, fd, 0);
+  CHECK(mapped < (word)-4095 && mapped % PAGE == 0);
+  CHECK(*(volatile unsigned char *)mapped == expected);
+  EXPECT(call(LINUX_SYS_munmap, mapped, PAGE, 0, 0, 0, 0), 0);
+  print("linux_ext4test: p3 shared RX map, read and unmap PASS\n");
+}
 static long seek(long fd,word p,int whence){return call(62,fd,p,whence,0,0,0);}
 static long unmount(void){return call(39,(word)POINT,0,0,0,0,0);}
 static long mount(void){return call(40,(word)"/dev/vda3",(word)POINT,(word)"ext4",0,0,0);}
@@ -359,7 +371,7 @@ static void temporary_file(void)
   word map=call(222,0,PAGE,3,2,fd,0);CHECK(map<(word)-4095);
   CHECK(*(volatile unsigned char*)map==pattern(0));*(volatile char*)map=99;
   verify(fd,0,1);CHECK(call(46,fd,0,0,0,0,0)==-16);
-  CHECK(call(222,0,PAGE,5,1,fd,0)==(word)-95);
+  check_shared_rx(fd);
   CHECK(call(215,map,PAGE,0,0,0,0)==0);
   CHECK(call(46,fd,2*PAGE+37,0,0,0,0)==0 && seek(fd,0,1)==5000000);
   CHECK(call(46,fd,3*PAGE,0,0,0,0)==0);
@@ -721,7 +733,8 @@ static void mapping_tests(void)
   CHECK(call(64,append,(word)"x",1,0,0,0)==-16);closefile(append);
   CHECK(call(215,tail,3*PAGE,0,0,0,0)==0 && call(46,fd,3*PAGE,0,0,0,0)==0);
   CHECK(call(46,fd,2*PAGE,0,0,0,0)==0);
-  CHECK(call(46,fd,0,0,0,0,0)==-16 && call(222,0,PAGE,5,1,fd,0)==(word)-95);
+  EXPECT(call(LINUX_SYS_ftruncate,fd,0,0,0,0,0),-16);
+  check_shared_rx(fd);
   CHECK(*(volatile unsigned char*)p==pattern(0));*(volatile char*)p=31;verify(fd,0,1);
   CHECK(call(226,p+PAGE,PAGE,1,0,0,0)==0);
   closefile(fd);CHECK(removefile(path,0)==0 && unmount()==-16);
@@ -751,10 +764,13 @@ static void shared_read_tests(void)
   EXPECT(call(227,first,PAGE,5,0,0,0),-22);
   EXPECT(call(227,first,PAGE,8,0,0,0),-22);
   EXPECT(call(226,second,PAGE,1,0,0,0),0);
-  EXPECT(call(226,second,PAGE,5,0,0,0),-95);
+  EXPECT(call(LINUX_SYS_mprotect, second, PAGE, 5, 0, 0, 0), 0);
+  EXPECT(call(LINUX_SYS_mprotect, second, PAGE, 1, 0, 0, 0), 0);
+  print("linux_ext4test: p3 shared RX mprotect and restore PASS\n");
   EXPECT(call(226,first,PAGE,3,0,0,0),-13);
   EXPECT(call(222,second,PAGE,1,0x11,-1,0),-9);
   EXPECT(call(68,writer,second,1,8,0,0),1); // Kernel copy from a cold mapping.
+  CHECK(*(volatile unsigned char *)second == 0);
   EXPECT(call(68,writer,(word)path,length(path)+1,2*PAGE,0,0),length(path)+1);
   long via_map=call(56,-100,first+2*PAGE,0,0,0,0);CHECK(via_map>=0);
   closefile(via_map);

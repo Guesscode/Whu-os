@@ -816,9 +816,13 @@ file_eof_page(struct linux_vma *v, uint64 va)
     v->offset + va - v->start >= PGROUNDUP(v->file->ext4_inode.size);
 }
 
+// The 64 KiB window follows the file fault-around bound. Supplying only
+// cached neighbours leaves demand errors and the backing I/O unchanged.
+#define P3_FAULT_AROUND_PAGES 16U
+
 // The VM transaction pins the VMA and its file range while the volume sleeps.
 static int
-p3_file_fault(struct proc *p, uint64 va, uint access)
+p3_file_fault(struct proc *p, uint64 va, uint access, int user_fault)
 {
   struct mm_context *mm = p->mm;
   mm_pt_lock(mm);
@@ -832,15 +836,40 @@ p3_file_fault(struct proc *p, uint64 va, uint access)
     goto unlock;
   }
   uint64 off = v->offset + va - v->start;
+  uint count = 1;
+  uint neighbours = 0;
+  if (user_fault && access == 1 && v->prot == 1 && !v->file->writable &&
+      ext4_rw_mapping_is_p3(v->rw_mapping)) {
+    count = P3_FAULT_AROUND_PAGES - (va / PGSIZE) % P3_FAULT_AROUND_PAGES;
+    uint64 vma_pages = (v->end - va) / PGSIZE;
+    if (count > vma_pages) count = vma_pages;
+    if (count > PXMASK + 1 - PX(0, va)) count = PXMASK + 1 - PX(0, va);
+    for (uint i = 1; i < count; i++) {
+      if (file_eof_page(v, va + (uint64)i * PGSIZE)) {
+        count = i;
+        break;
+      }
+      if (!pte || !pte[i]) neighbours |= 1U << i;
+    }
+  }
   mm_pt_unlock(mm);
   int error = -12;
   char *page = ext4_rw_shared_get(v->rw_mapping, off, &error);
   if (!page) return error;
+  char *adjacent[P3_FAULT_AROUND_PAGES];
+  uint acquired = 0;
+  for (uint i = 1; i < count; i++) {
+    if (!(neighbours & (1U << i))) continue;
+    adjacent[i] = ext4_rw_shared_get_cached(v->rw_mapping, off + (uint64)i * PGSIZE);
+    if (adjacent[i]) acquired |= 1U << i;
+  }
   mm_pt_lock(mm);
   // All file faults and VMA changes serialize on this VM transaction.
   pte = walk(mm->root, va, 1);
   if (!pte) {
     ext4_rw_shared_put(v->rw_mapping, off);
+    for (uint i = 1; i < count; i++)
+      if (acquired & (1U << i)) ext4_rw_shared_put(v->rw_mapping, off + (uint64)i * PGSIZE);
     result = -12;
     goto unlock;
   }
@@ -852,8 +881,20 @@ p3_file_fault(struct proc *p, uint64 va, uint access)
   // visible to instruction fetch on every CPU.
   if (perm & PTE_X) arch_icache_sync();
   __atomic_store_n(pte, pte_leaf(kva_to_pa((uint64)page), perm), __ATOMIC_RELEASE);
-  tlb_flush_mm_range(mm, va, PGSIZE);
-  mm->published_resident_pages++;
+  uint installed = 1;
+  uint range = 1;
+  for (uint i = 1; i < count; i++) {
+    if (!(acquired & (1U << i))) continue;
+    if (pte[i]) {
+      ext4_rw_shared_put(v->rw_mapping, off + (uint64)i * PGSIZE);
+      continue;
+    }
+    __atomic_store_n(pte + i, pte_leaf(kva_to_pa((uint64)adjacent[i]), perm), __ATOMIC_RELEASE);
+    installed++;
+    range = i + 1;
+  }
+  tlb_flush_mm_range(mm, va, (uint64)range * PGSIZE);
+  mm->published_resident_pages += installed;
   result = 1;
 unlock:
   mm_pt_unlock(mm);
@@ -861,8 +902,8 @@ unlock:
 }
 
 // Call only from a sleepable user-fault or user-copy preparation point.
-int
-linux_mmap_file_fault(struct proc *p, uint64 address, uint access)
+static int
+mmap_file_fault(struct proc *p, uint64 address, uint access, int user_fault)
 {
   if (!p || p->syscall_abi != ABI_LINUX || address >= SIGTRAMP ||
       !__atomic_load_n(&p->mm->used_p3_shared,__ATOMIC_ACQUIRE) ||
@@ -874,9 +915,21 @@ linux_mmap_file_fault(struct proc *p, uint64 address, uint access)
   mm_pt_unlock(mm);
   if (!candidate) return 0;
   mm_vm_lock(mm);
-  int result = p3_file_fault(p, va, access);
+  int result = p3_file_fault(p, va, access, user_fault);
   mm_vm_unlock(mm);
   return result;
+}
+
+int
+linux_mmap_file_fault(struct proc *p, uint64 address, uint access)
+{
+  return mmap_file_fault(p, address, access, 0);
+}
+
+int
+linux_mmap_user_file_fault(struct proc *p, uint64 address, uint access)
+{
+  return mmap_file_fault(p, address, access, 1);
 }
 
 // Prepare file-backed fragments before file/pipe/wait locks. Leave actual
@@ -1209,7 +1262,7 @@ mlock_populate_page(struct proc *p, uint64 va)
   if (!access) return -12;
   if (present && (access != 2 || !pte_is_cow(entry))) return 0;
   if (shared_file) {
-    int result = p3_file_fault(p, va, access);
+    int result = p3_file_fault(p, va, access, 0);
     if (result > 0) return 0;
     if (!result) return -12;
     return result == -12 ? -11 : result;
@@ -1710,12 +1763,17 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
     if(error) {result=error;goto done;}
     v.file=filedup(f);
   }
-  pagetable_t staged=uvmcreate();
-  uint64 prepared=base;
-  if(!staged) {drop_vma(&v);result=-12;goto done;}
-  result=populate(staged,&v,&prepared);
-  if(result)goto fail;
-  uint64 populated_end = anonymous_discarded(&v) ? base : v.end;
+  pagetable_t staged = 0;
+  uint64 prepared = base, populated_end = base;
+  // Shared writable-volume mappings publish leaves only after VMA commit.
+  // MAP_POPULATE still uses the normal fault path after the transaction.
+  if (!p3_shared(&v)) {
+    staged = uvmcreate();
+    if (!staged) {drop_vma(&v);result=-12;goto done;}
+    result = populate(staged,&v,&prepared);
+    if (result) goto fail;
+    if (!anonymous_discarded(&v)) populated_end = v.end;
+  }
   for(uint64 a=base;a<populated_end;a+=PGSIZE) {
     pte_t *src=walk(staged,a,0);
     if(src && (*src&PTE_V)) {
@@ -1755,13 +1813,18 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
     if(o->end && o->start<v.end && o->end>base)
       release_shared(o,o->start>base?o->start:base,o->end<v.end?o->end:v.end);
   }
-  put_vmas(&old);uvmfree(staged);drop_vma(&v);
+  put_vmas(&old);
+  if (staged) uvmfree(staged);
+  drop_vma(&v);
   if(prot&4)arch_icache_sync();
   linux_vma_table_free(&old);linux_vma_table_free(&next);
   return base;
 fail:
   if(held)put_vmas(&next);
-  remove_pages(staged,&v,base,prepared);uvmfree(staged);
+  if (staged) {
+    remove_pages(staged,&v,base,prepared);
+    uvmfree(staged);
+  }
   uvmprune(p->mm->root);drop_vma(&v);
 done:
   linux_vma_table_free(&old);linux_vma_table_free(&next);return result;

@@ -945,7 +945,7 @@ vmfault_user(struct proc *p, uint64 address, uint access)
   if (page) return 1;
   if (p->syscall_abi != ABI_LINUX) return 0;
   intr_on();
-  return linux_mmap_file_fault(p, address, access);
+  return linux_mmap_user_file_fault(p, address, access);
 }
 
 int
