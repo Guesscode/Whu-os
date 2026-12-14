@@ -36,6 +36,9 @@ enum {
   UDP_DEFAULT_RCVBUF = 2 * 1024 * 1024,
   UNIX_DGRAM_OVERHEAD = 32,
   STREAM_LIMIT = 64 * 1024, IPV4_TCP_DEFAULT_WINDOW = 1024 * 1024,
+  STREAM_INLINE = 256,
+  STREAM_ORDER = 2, STREAM_PAGES = 1 << STREAM_ORDER,
+  STREAM_BLOCK = STREAM_PAGES * PGSIZE,
   LOOPBACK_MSS = 32768,
   BACKLOG_LIMIT = 32, EPHEMERAL_FIRST = 32768, EPHEMERAL_LAST = 60999,
   UNIX_PATH_MAX = 108, SOCKADDR_STORAGE_SIZE = 128,
@@ -120,6 +123,8 @@ struct linux_socket {
   struct unix_address unix_local, unix_remote;
   struct unix_credentials unix_peer;
   uint pending_count, backlog;
+  // Bit i owns all four pages in ring block i as a single allocation.
+  uint64 stream_blocks;
   char *stream[STREAM_LIMIT / PGSIZE];
   uint stream_start, stream_count;
   uint stream_extra_slots;
@@ -137,7 +142,7 @@ struct socket_sleeper {
 static struct {
   struct spinlock lock;
   struct linux_socket *sockets;
-  struct socket_sleeper *sleepers;
+  struct socket_sleeper *sleepers[64];
   // One partially occupied page may serve the next short datagram.
   struct udp_pack_page *pack_page;
   uint next_port;
@@ -159,8 +164,12 @@ _Static_assert(sizeof(struct unix_credentials) == 12, "Linux socket peer credent
 _Static_assert(IPV4_TCP_DEFAULT_WINDOW >= STREAM_LIMIT, "IPv4 stream capacity");
 _Static_assert(!(IPV4_TCP_DEFAULT_WINDOW & (IPV4_TCP_DEFAULT_WINDOW - 1)) &&
                !(STREAM_LIMIT & (STREAM_LIMIT - 1)), "stream rings need power-of-two capacity");
+_Static_assert(STREAM_LIMIT % STREAM_BLOCK == 0 &&
+               IPV4_TCP_DEFAULT_WINDOW % STREAM_BLOCK == 0 &&
+               IPV4_TCP_DEFAULT_WINDOW / STREAM_BLOCK <= 64, "stream block bitmap");
 _Static_assert(sizeof(struct linux_socket) +
-               (IPV4_TCP_DEFAULT_WINDOW - STREAM_LIMIT) / PGSIZE * sizeof(char *) <= PGSIZE,
+               (IPV4_TCP_DEFAULT_WINDOW - STREAM_LIMIT) / PGSIZE * sizeof(char *) +
+               STREAM_INLINE <= PGSIZE,
                "socket allocation");
 
 static uint
@@ -178,6 +187,38 @@ stream_slot(struct linux_socket *s, uint offset)
   while (s->stream_extra_slots <= index)
     s->stream_extra[s->stream_extra_slots++] = 0;
   return &s->stream_extra[index];
+}
+
+// Leave the two first-page allocations out of connect for short exchanges.
+// The last bytes of this endpoint's page never overlap a lazy slot pointer.
+// Before promotion the queue is linear. Draining it resets stream_start.
+static char *
+stream_inline(struct linux_socket *s)
+{
+  return (char *)s + PGSIZE - STREAM_INLINE;
+}
+
+// Called with the endpoint lock held and the current slot still empty.
+// Never replace a populated slot. A block may start at the first slot.
+// Each aligned block lies entirely in stream[] or entirely in stream_extra[].
+static char *
+stream_grow(struct linux_socket *s, uint end, uint count, char **slot)
+{
+  if (s->domain == AF_INET && count >= STREAM_BLOCK && end % STREAM_BLOCK == 0) {
+    // Initialize the lazy tail before inspecting any later page pointers.
+    stream_slot(s, end + STREAM_BLOCK - PGSIZE);
+    uint i = 1;
+    while (i < STREAM_PAGES && !slot[i]) i++;
+    void *base;
+    if (i == STREAM_PAGES && page_alloc(STREAM_ORDER, 0, &base) == 0) {
+      for (i = 0; i < STREAM_PAGES; i++)
+        slot[i] = (char *)base + i * PGSIZE;
+      s->stream_blocks |= 1UL << (end / STREAM_BLOCK);
+      return slot[0];
+    }
+  }
+  *slot = kalloc();
+  return *slot;
 }
 
 void
@@ -476,10 +517,19 @@ unlink_connect_waiter(struct linux_socket *s)
   s->connect_next = s->connecting_to = 0;
 }
 
+// Channels are page-allocated socket addresses. A waiter borrows the
+// address, never the lifetime of the object. Keep the lists in the
+// registry, not in endpoints which can disappear before cancellation.
+static struct socket_sleeper **
+socket_wait_bucket(struct linux_socket *channel)
+{
+  return &loopback.sleepers[((uint64)channel / PGSIZE) % NELEM(loopback.sleepers)];
+}
+
 static void
 socket_notify(struct linux_socket *s)
 {
-  for (struct socket_sleeper *waiter = loopback.sleepers; waiter; waiter = waiter->next)
+  for (struct socket_sleeper *waiter = *socket_wait_bucket(s); waiter; waiter = waiter->next)
     if (waiter->channel == s) proc_wake_on(waiter->proc, s);
   linux_poll_notify();
 }
@@ -512,9 +562,15 @@ close_endpoint(struct linux_socket *s)
   }
   discard_packets(s);
   uint slots = NELEM(s->stream) + s->stream_extra_slots;
-  for (uint index = 0; index < slots; index++) {
+  for (uint index = 0; index < slots; ) {
     char *page = *stream_slot(s, index * PGSIZE);
-    if (page) kfree(page);
+    if (s->stream_blocks & (1UL << (index / STREAM_PAGES))) {
+      if (page_free(page, STREAM_ORDER)) panic("socket stream block");
+      index += STREAM_PAGES;
+    } else {
+      if (page) kfree(page);
+      index++;
+    }
   }
   socket_notify(s);
   kfree(s);
@@ -848,8 +904,9 @@ socket_wait(struct linux_socket *channel, int nonblock, struct socket_time time,
                          sleep_prepare_interruptible(channel);
   if (error > 0) return expired;
   if (error < 0) return error == -4 && !deadline ? -LINUX_ERESTARTSYS : error;
-  struct socket_sleeper waiter = {.proc = p, .channel = channel, .next = loopback.sleepers};
-  loopback.sleepers = &waiter;
+  struct socket_sleeper **bucket = socket_wait_bucket(channel);
+  struct socket_sleeper waiter = {.proc = p, .channel = channel, .next = *bucket};
+  *bucket = &waiter;
   release(&loopback.lock);
   if (deadline) boot_clock_rearm();
   sleep();
@@ -858,7 +915,7 @@ socket_wait(struct linux_socket *channel, int nonblock, struct socket_time time,
 
   // The registration owns no endpoint reference. Its channel is only
   // compared as an address, so listener teardown can finish before we do.
-  struct socket_sleeper **link = &loopback.sleepers;
+  struct socket_sleeper **link = bucket;
   while (*link != &waiter) link = &(*link)->next;
   *link = waiter.next;
   return 0;
@@ -892,21 +949,8 @@ static int
 establish_stream(struct linux_socket *s, struct linux_socket *listener,
                  struct inet_address remote, const struct unix_credentials *connector)
 {
-  char *incoming = 0, *outgoing = 0;
-  if (s->domain == AF_INET) {
-    incoming = kalloc();
-    outgoing = incoming ? kalloc() : 0;
-    if (!outgoing) {
-      if (incoming) kfree(incoming);
-      return -12;
-    }
-  }
   struct linux_socket *peer = new_socket(s->domain, SOCK_STREAM);
-  if (!peer) {
-    if (incoming) kfree(incoming);
-    if (outgoing) kfree(outgoing);
-    return -12;
-  }
+  if (!peer) return -12;
   if (connector) {
     s->unix_remote = peer->unix_local = listener->unix_local;
     peer->unix_remote = s->unix_local;
@@ -914,8 +958,6 @@ establish_stream(struct linux_socket *s, struct linux_socket *listener,
     peer->unix_peer = *connector;
   } else {
     if (!s->local.ip) s->local.ip = LOCAL_ADDRESS;
-    s->stream[0] = incoming;
-    peer->stream[0] = outgoing;
     s->remote = peer->local = remote;
     peer->remote = s->local;
   }
@@ -1476,6 +1518,73 @@ linux_socket_user_ready(struct proc *p, int writing)
   return result;
 }
 
+// Under the loopback lock on one CPU, resident aliases remain stable until
+// interrupts resume. Validate the complete range before changing user memory
+// or the iov cursor. On any miss the caller keeps its original page boundary.
+static int
+stream_copy(struct linux_socket *s, uint pos, struct socket_iov *iov,
+            char *buffer, uint *length, int to_user)
+{
+  uint n = *length;
+  uint room = PGSIZE - pos % PGSIZE;
+  if (room > n) room = n;
+  *length = room;
+  if (boot_info.cpu_count != 1 || iov->kernel_source || s->domain != AF_INET)
+    return socket_copy(iov, buffer, room, to_user);
+  if (n > room) {
+    uint rest = (s->stream_blocks & (1UL << (pos / STREAM_BLOCK)))
+                  ? STREAM_BLOCK - pos % STREAM_BLOCK : room;
+    if (n > rest) n = rest;
+  }
+
+  if (iov->next >= iov->count) panic("short socket iov");
+  struct file_iovec *v = file_iov_at(iov->pages, iov->next);
+  uint64 addr = v->base + iov->used;
+  if (v->len - iov->used < n || addr < v->base || addr >= MAXVA || n > MAXVA - addr)
+    return socket_copy(iov, buffer, room, to_user);
+
+  struct mm_context *mm = myproc()->mm;
+  uint first = PGSIZE - addr % PGSIZE;
+  if (n <= first) {
+    char *user = vm_resident_span_irqoff(mm->root, addr, n, to_user);
+    if (!user) return socket_copy(iov, buffer, room, to_user);
+    if (to_user) {
+      memmove(user, buffer, n);
+      mm->copy_seq++;
+    } else {
+      memmove(buffer, user, n);
+    }
+    goto copied;
+  }
+  char *span[STREAM_PAGES + 1];
+  uint parts = 0;
+  for (uint done = 0; done < n; ) {
+    uint chunk = done ? PGSIZE : first;
+    if (chunk > n - done) chunk = n - done;
+    char *user = vm_resident_span_irqoff(mm->root, addr + done, chunk, to_user);
+    if (!user) return socket_copy(iov, buffer, room, to_user);
+    span[parts++] = user;
+    done += chunk;
+  }
+  uint done = 0;
+  for (uint i = 0; i < parts; i++) {
+    uint chunk = i ? PGSIZE : first;
+    if (chunk > n - done) chunk = n - done;
+    if (to_user) memmove(span[i], buffer + done, chunk);
+    else memmove(buffer + done, span[i], chunk);
+    done += chunk;
+  }
+  if (to_user) mm->copy_seq += parts;
+copied:
+  iov->used += n;
+  if (iov->used == v->len) {
+    iov->next++;
+    iov->used = 0;
+  }
+  *length = n;
+  return 0;
+}
+
 static long
 send_stream(struct linux_socket *s, struct socket_iov *iov, uint len, int nonblock)
 {
@@ -1501,11 +1610,30 @@ send_stream(struct linux_socket *s, struct socket_iov *iov, uint len, int nonblo
     uint end = (peer->stream_start + peer->stream_count) & (stream_capacity(peer) - 1);
     uint offset = end % PGSIZE;
     char **page = stream_slot(peer, end);
-    if (!*page && !(*page = kalloc())) return done ? (long)done : -12;
     uint n = window - peer->stream_count;
-    if (n > PGSIZE - offset) n = PGSIZE - offset;
     if (n > len - done) n = len - done;
-    int error = socket_copy(iov, *page + offset, n, 0);
+    char *data = *page;
+    if (!data) {
+      // An empty first slot means the IPv4 queue is still linear and
+      // stream_start + stream_count fits in the inline area.
+      int small = peer->domain == AF_INET && end < PGSIZE;
+      if (small && n <= STREAM_INLINE - peer->stream_count) {
+        data = stream_inline(peer);
+        if (end + n > STREAM_INLINE) {
+          memmove(data, data + peer->stream_start, peer->stream_count);
+          peer->stream_start = 0;
+          offset = end = peer->stream_count;
+        }
+      } else {
+        data = stream_grow(peer, end, n, page);
+        if (!data) return done ? (long)done : -12;
+        if (small && peer->stream_count) {
+          uint start = peer->stream_start;
+          memmove(data + start, stream_inline(peer) + start, peer->stream_count);
+        }
+      }
+    }
+    int error = stream_copy(peer, end, iov, data + offset, &n, 0);
     if (error) return done ? (long)done : error;
     int was_empty = !peer->stream_count;
     peer->stream_count += n;
@@ -1547,10 +1675,14 @@ receive_stream(struct linux_socket *s, struct socket_iov *iov, uint len,
     uint capacity = stream_capacity(s);
     uint start = (s->stream_start + skipped) & (capacity - 1);
     uint offset = start % PGSIZE;
-    uint n = PGSIZE - offset;
-    if (n > ready) n = ready;
-    if (n > len - done) n = len - done;
-    int error = socket_copy(iov, *stream_slot(s, start) + offset, n, 1);
+    uint n = ready < len - done ? ready : len - done;
+    char *data = *stream_slot(s, start);
+    if (!data) {
+      if (s->domain != AF_INET || start >= STREAM_INLINE || n > STREAM_INLINE - start)
+        panic("stream: missing data");
+      data = stream_inline(s);
+    }
+    int error = stream_copy(s, start, iov, data + offset, &n, 1);
     if (error) return done ? (long)done : error;
     if (!(flags & MSG_PEEK)) {
       uint previous_count = s->stream_count;

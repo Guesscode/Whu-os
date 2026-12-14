@@ -978,10 +978,300 @@ static void memory_pressure(void)
   print("linux_socktest: real memory exhaustion and recovery PASS\n");
 }
 
+// Exercise inline storage, contiguous blocks and single-page fallback.
+enum { T_PAGE = 4096, T_BLOCK = 4*T_PAGE, T_RING = 1024*1024 };
+struct tcp_vec { unsigned char *base; word len; };
+
+static word
+tcp_free_pages(void)
+{
+  struct {
+    long uptime;
+    word load[3], totalram, freeram, sharedram, bufferram, totalswap, freeswap;
+    unsigned short procs, pad;
+    unsigned int pad2;
+    word totalhigh, freehigh;
+    unsigned int mem_unit, tail_pad;
+  } info;
+  _Static_assert(sizeof(info)==112, "Linux sysinfo");
+  CHECK(SYS(sysinfo,&info,0,0,0,0,0)==0 && info.mem_unit==T_PAGE);
+  return info.freeram;
+}
+
+static void
+tcp_pair(int *tx, int *rx)
+{
+  int listener=SYS(socket,2,1|0x800,6,0,0,0);
+  *tx=SYS(socket,2,1|0x800,6,0,0,0);
+  CHECK(listener>=0 && *tx>=0);
+  struct sockaddr_in addr=bound_address(listener);
+  CHECK(SYS(listen,listener,1,0,0,0,0)==0);
+  CHECK(SYS(connect,*tx,&addr,sizeof(addr),0,0,0)==0);
+  *rx=SYS(accept4,listener,0,0,0x800,0,0);
+  CHECK(*rx>=0);
+  close_fd(listener);
+}
+
+static void
+tcp_check(const unsigned char *dst, const unsigned char *src, word bytes)
+{
+  for(word i=0;i<bytes;i++) CHECK(dst[i]==src[i]);
+}
+
+static void
+tcp_ring(unsigned char *src, unsigned char *dst)
+{
+  word available=tcp_free_pages();
+  int tx,rx;
+  tcp_pair(&tx,&rx);
+  int used=T_BLOCK+117;
+  int prefix=T_RING-137;
+  CHECK(SYS(write,tx,src,prefix,0,0,0)==prefix);
+  CHECK(SYS(read,rx,dst,used,0,0,0)==used);
+  tcp_check(dst,src,used);
+  // 137 bytes at the end of the ring are followed by the released prefix.
+  struct tcp_vec vec[]={{src+prefix,131},{0,0},{src+prefix+131,used+37}};
+  CHECK(SYS(writev,tx,vec,3,0,0,0)==used+137);
+  CHECK(SYS(write,tx,src,1,0,0,0)==-11 && poll_mask(tx,4)==0);
+  CHECK(SYS(recvfrom,rx,dst,T_RING,2,0,0)==T_RING);
+  tcp_check(dst,src+used,T_RING);
+  CHECK(poll_mask(tx,4)==0);
+  CHECK(SYS(shutdown,tx,1,0,0,0,0)==0);
+  struct tcp_vec out[]={{dst+1,19},{dst+20,T_RING-19}};
+  CHECK(SYS(readv,rx,out,2,0,0,0)==T_RING);
+  tcp_check(dst+1,src+used,T_RING);
+  CHECK(SYS(read,rx,dst,1,0,0,0)==0);
+  CHECK(SYS(sendto,tx,src,1,0x4000,0,0)==-32);
+  close_fd(tx);close_fd(rx);
+  CHECK(tcp_free_pages()==available);
+  print("linux_socktest: tcp ring wrap peek and half-close PASS\n");
+}
+
+static void
+tcp_faults(unsigned char *src, unsigned char *dst)
+{
+  int tx,rx;
+  const int part=T_BLOCK+T_PAGE, span=2*T_BLOCK;
+  word available=tcp_free_pages();
+  tcp_pair(&tx,&rx);
+  // Make the second 16 KiB interval resident first. Test faults with the
+  // same storage, without relying on fresh socket allocation failures.
+  CHECK(SYS(write,tx,src,span,0,0,0)==span);
+  CHECK(SYS(read,rx,dst,span,0,0,0)==span);
+  tcp_check(dst,src,span);
+  unsigned char *bad=src+3*T_BLOCK;
+  CHECK(SYS(mprotect,bad,T_PAGE,0,0,0,0)==0);
+  CHECK(SYS(write,tx,bad,17,0,0,0)==-14);
+  CHECK(SYS(read,rx,dst,1,0,0,0)==-11);
+  // A valid but non-page-sized first vector, then an inaccessible page.
+  // The existing ABI commits only complete 4 KiB socket fragments on fault.
+  struct tcp_vec vec[]={{src,part+17},{bad,T_BLOCK}};
+  CHECK(SYS(writev,tx,vec,2,0,0,0)==part);
+  CHECK(SYS(read,rx,dst,span,0,0,0)==part);
+  tcp_check(dst,src,part);
+  CHECK(SYS(read,rx,dst,1,0,0,0)==-11);
+  // First aligned, then unaligned with the fault in the middle of the
+  // next fragment. Bytes in that fragment must not advance the ring.
+  for(int skew=0;skew<=1;skew++) {
+    unsigned char *from=bad-part-(skew?23:0);
+    CHECK(SYS(write,tx,from,span,0,0,0)==part);
+    CHECK(SYS(read,rx,dst,span,0,0,0)==part);
+    tcp_check(dst,from,part);
+    CHECK(SYS(read,rx,dst,1,0,0,0)==-11);
+  }
+  CHECK(SYS(write,tx,src,span,0,0,0)==span);
+  CHECK(SYS(read,rx,bad,1,0,0,0)==-14);
+  struct tcp_vec out[]={{dst,part+17},{bad,T_BLOCK}};
+  CHECK(SYS(readv,rx,out,2,0,0,0)==part);
+  tcp_check(dst,src,part);
+  CHECK(SYS(read,rx,dst,span,0,0,0)==span-part);
+  tcp_check(dst,src+part,span-part);
+  CHECK(SYS(mprotect,bad,T_PAGE,3,0,0,0)==0);
+  for(int skew=0;skew<=1;skew++) {
+    unsigned char *limit=dst+3*T_BLOCK;
+    unsigned char *to=limit-part-(skew?23:0);
+    CHECK(SYS(write,tx,src,span,0,0,0)==span);
+    CHECK(SYS(mprotect,limit,T_PAGE,1,0,0,0)==0);
+    CHECK(SYS(read,rx,to,span,0,0,0)==part);
+    tcp_check(to,src,part);
+    CHECK(SYS(mprotect,limit,T_PAGE,3,0,0,0)==0);
+    CHECK(SYS(read,rx,dst,span,0,0,0)==span-part);
+    tcp_check(dst,src+part,span-part);
+  }
+  CHECK(SYS(write,tx,src,span,0,0,0)==span);
+  CHECK(SYS(shutdown,rx,0,0,0,0,0)==0);
+  CHECK(SYS(sendto,tx,src,1,0x4000,0,0)==-32);
+  close_fd(rx);close_fd(tx);
+  CHECK(tcp_free_pages()==available);
+  print("linux_socktest: tcp vector and scalar EFAULT prefixes PASS\n");
+}
+
+static void
+tcp_pressure(unsigned char *src,unsigned char *dst)
+{
+  int tx,rx;
+  word before=tcp_free_pages();
+  tcp_pair(&tx,&rx);
+  CHECK(SYS(write,tx,src,T_BLOCK,0,0,0)==T_BLOCK);
+  word held=tcp_free_pages();
+  // Ordinary munmap leaves empty intermediate page tables owned by the mm.
+  // Use a pressure child and test the global page delta after its final exit.
+  long child=SYS(clone,17,0,0,0,0,0);
+  CHECK(child>=0);
+  if (!child) {
+    word maps[16],sizes[16],nr=0;
+    word base=SYS(brk,0,0,0,0,0,0),end=base,left;
+    while((left=tcp_free_pages())>512) {
+      word pages=left-256;
+      if(pages>8192)pages=8192;
+      CHECK(nr<16);
+      word address=SYS(mmap,0,pages*T_PAGE,3,0x8022,-1,0);
+      CHECK(address<(word)-4095);
+      maps[nr]=address;sizes[nr++]=pages*T_PAGE;
+    }
+    while((left=tcp_free_pages())>2) {
+      CHECK(SYS(brk,end+T_PAGE,0,0,0,0,0)==end+T_PAGE);
+      end+=T_PAGE;
+    }
+    CHECK(left==1 || left==2);
+    // Fewer than four physical pages exist. The 16 KiB request must still
+    // queue the available prefix from independent pages, then fail normally.
+    word accepted=left*T_PAGE;
+    CHECK(SYS(write,tx,src+T_BLOCK,T_BLOCK,0,0,0)==(long)accepted);
+    CHECK(tcp_free_pages()==0);
+    CHECK(SYS(write,tx,src,1,0,0,0)==-12);
+    CHECK(SYS(brk,base,0,0,0,0,0)==base);
+    while(nr){nr--;CHECK(SYS(munmap,maps[nr],sizes[nr],0,0,0,0)==0);}
+    exit_test(60+(int)left);
+  }
+  int status=-1;
+  CHECK(SYS(wait4,child,&status,0,0,0,0)==child);
+  CHECK(status==(61<<8) || status==(62<<8));
+  word left=(status>>8)-60;
+  word accepted=left*T_PAGE;
+  CHECK(tcp_free_pages()+left==held);
+  word suffix=T_BLOCK-accepted;
+  CHECK(SYS(write,tx,src+T_BLOCK+accepted,suffix,0,0,0)==(long)suffix);
+  CHECK(SYS(read,rx,dst,2*T_BLOCK,0,0,0)==2*T_BLOCK);
+  tcp_check(dst,src,2*T_BLOCK);
+  close_fd(rx);close_fd(tx);
+  CHECK(tcp_free_pages()==before);
+  print(left==1 ? "linux_socktest: tcp fallback 1 page PASS\n" :
+                  "linux_socktest: tcp fallback 2 pages PASS\n");
+}
+
+static void
+tcp_promote(unsigned char *src, unsigned char *dst)
+{
+  enum { FIRST=200, USED=73, LIMIT=256, TOTAL=2*T_BLOCK+23 };
+  word before=tcp_free_pages();
+  int tx,rx;
+  tcp_pair(&tx,&rx);
+  word after_connect=tcp_free_pages();
+
+  CHECK(SYS(write,tx,src,FIRST,0,0,0)==FIRST);
+  CHECK(SYS(read,rx,dst,USED,0,0,0)==USED);
+  tcp_check(dst,src,USED);
+  CHECK(SYS(recvfrom,rx,dst,TOTAL,2,0,0)==FIRST-USED);
+  tcp_check(dst,src+USED,FIRST-USED);
+  // Fill to the exact boundary and check that the two sockets have not
+  // allocated any separate receive pages in either direction.
+  CHECK(SYS(write,tx,src+FIRST,LIMIT-FIRST,0,0,0)==LIMIT-FIRST);
+  CHECK(SYS(write,rx,src+LIMIT,LIMIT,0,0,0)==LIMIT);
+  CHECK(SYS(read,tx,dst,TOTAL,0,0,0)==LIMIT);
+  tcp_check(dst,src+LIMIT,LIMIT);
+  CHECK(tcp_free_pages()==after_connect);
+  // Promoting a partially read inline queue must preserve the start offset,
+  // every unread byte of the prefix and all subsequent appended data.
+  CHECK(SYS(write,tx,src+LIMIT,USED+1,0,0,0)==USED+1);
+  CHECK(tcp_free_pages()+1==after_connect);
+  CHECK(SYS(recvfrom,rx,dst,TOTAL,2,0,0)==LIMIT+1);
+  tcp_check(dst,src+USED,LIMIT+1);
+  CHECK(SYS(write,tx,src+LIMIT+USED+1,TOTAL-LIMIT-USED-1,0,0,0)==TOTAL-LIMIT-USED-1);
+  CHECK(SYS(recvfrom,rx,dst,TOTAL,2,0,0)==TOTAL-USED);
+  tcp_check(dst,src+USED,TOTAL-USED);
+  CHECK(SYS(read,rx,dst+3,TOTAL,0,0,0)==TOTAL-USED);
+  tcp_check(dst+3,src+USED,TOTAL-USED);
+  CHECK(SYS(read,rx,dst,1,0,0,0)==-11);
+  close_fd(tx);close_fd(rx);
+  CHECK(tcp_free_pages()==before);
+  print("linux_socktest: tcp 200 partial read inline promotion peek PASS\n");
+}
+
+static void
+tcp_inline_fault(unsigned char *src,unsigned char *dst)
+{
+  int tx,rx;
+  unsigned char *bad=src+3*T_BLOCK;
+  CHECK(SYS(mprotect,bad,T_PAGE,0,0,0,0)==0);
+  word before=tcp_free_pages();
+  tcp_pair(&tx,&rx);
+  CHECK(SYS(write,tx,src,200,0,0,0)==200);
+  CHECK(SYS(read,rx,dst,180,0,0,0)==180);
+  tcp_check(dst,src,180);
+  CHECK(SYS(write,tx,bad,300,0,0,0)==-14);
+  CHECK(SYS(recvfrom,rx,dst,320,2,0,0)==20);
+  tcp_check(dst,src+180,20);
+  CHECK(SYS(write,tx,src+200,300,0,0,0)==300);
+  CHECK(SYS(read,rx,dst,321,0,0,0)==320);
+  tcp_check(dst,src+180,320);
+  CHECK(SYS(read,rx,dst,1,0,0,0)==-11);
+  close_fd(tx);close_fd(rx);
+  CHECK(tcp_free_pages()==before);
+  CHECK(SYS(mprotect,bad,T_PAGE,3,0,0,0)==0);
+  print("linux_socktest: tcp inline failed append keeps 20 retry PASS\n");
+}
+
+static void
+tcp_inline_short_append(unsigned char *src,unsigned char *dst)
+{
+  int tx,rx;
+  word before=tcp_free_pages();
+  tcp_pair(&tx,&rx);
+  word connected=tcp_free_pages();
+  CHECK(SYS(write,tx,src,200,0,0,0)==200);
+  CHECK(SYS(read,rx,dst,180,0,0,0)==180);
+  tcp_check(dst,src,180);
+  CHECK(SYS(write,tx,src+200,80,0,0,0)==80);
+  CHECK(SYS(recvfrom,rx,dst,101,2,0,0)==100);
+  tcp_check(dst,src+180,100);
+  CHECK(tcp_free_pages()==connected);
+  CHECK(SYS(write,tx,src+280,156,0,0,0)==156);
+  CHECK(tcp_free_pages()==connected);
+  CHECK(SYS(recvfrom,rx,dst,257,2,0,0)==256);
+  tcp_check(dst,src+180,256);
+  CHECK(SYS(read,rx,dst,257,0,0,0)==256);
+  tcp_check(dst,src+180,256);
+  CHECK(SYS(read,rx,dst,1,0,0,0)==-11);
+  close_fd(tx);close_fd(rx);
+  CHECK(tcp_free_pages()==before);
+  print("linux_socktest: tcp inline partial then 256 PASS\n");
+}
+
+static void
+tcp_blocks(void)
+{
+  const word size=T_RING+2*T_BLOCK;
+  unsigned char *src=(void *)SYS(mmap,0,size,3,0x8022,-1,0);
+  unsigned char *dst=(void *)SYS(mmap,0,size,3,0x8022,-1,0);
+  CHECK((word)src<(word)-4095 && (word)dst<(word)-4095);
+  for(word i=0;i<size;i++)src[i]=(unsigned char)(i*13+i/73+i/T_PAGE);
+  tcp_promote(src,dst);
+  tcp_inline_fault(src,dst);
+  tcp_inline_short_append(src,dst);
+  tcp_ring(src,dst);
+  tcp_faults(src,dst);
+  tcp_pressure(src,dst);
+  CHECK(SYS(munmap,src,size,0,0,0,0)==0);
+  CHECK(SYS(munmap,dst,size,0,0,0,0)==0);
+  print("linux_socktest: TCP blocks and page recovery PASS\n");
+}
+
 void __attribute__((noreturn))
 socktest_main(word *stack)
 {
   char **argv=(void *)(stack+1);
+  if (stack[0]==2 && same(argv[1],"tcp-blocks")) { tcp_blocks(); exit_test(0); }
   if(stack[0]==5 && same(argv[1],"after-exec")){
     struct stat64 st;CHECK(SYS(fstat,parse(argv[2]),&st,0,0,0,0)==-9);
     CHECK(SYS(fstat,parse(argv[3]),&st,0,0,0,0)==0 && st.ino==parse(argv[4]));
