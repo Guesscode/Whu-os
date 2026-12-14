@@ -38,28 +38,46 @@ whu_lwext4_assert_fail(const char *expr, const char *file, unsigned line)
   _exit(1);
 }
 
+// Keep formatter buffers page-aligned when a transfer would straddle a page.
+// The kernel's raw block path submits each user-page fragment separately.
+static _Alignas(BLOCK_SIZE) unsigned char sector_buffer[BLOCK_SIZE];
+
 static int
-sector_read(void *context, uint64_t sector, void *buffer, uint32_t count)
+sector_transfer(int fd, uint64_t sector, void *buffer, uint32_t count, int writing)
 {
   size_t bytes = (size_t)count * WHU_LWEXT4_SECTOR_SIZE;
   off_t offset = (off_t)(sector * WHU_LWEXT4_SECTOR_SIZE);
-  ssize_t result;
-  do {
-    result = pread(*(int *)context, buffer, bytes, offset);
-  } while (result < 0 && errno == EINTR);
-  return result == (ssize_t)bytes ? 0 : -1;
+  unsigned char *next = buffer;
+  size_t offset_in_page = (uintptr_t)buffer % BLOCK_SIZE;
+  int bounce = offset_in_page && bytes > BLOCK_SIZE - offset_in_page;
+
+  while (bytes) {
+    size_t length = bounce && bytes > BLOCK_SIZE ? BLOCK_SIZE : bytes;
+    void *data = bounce ? sector_buffer : next;
+    if (writing && bounce) memcpy(data, next, length);
+    ssize_t result;
+    do {
+      result = writing ? pwrite(fd, data, length, offset) : pread(fd, data, length, offset);
+    } while (result < 0 && errno == EINTR);
+    if (result != (ssize_t)length) return -1;
+    if (!writing && bounce) memcpy(next, data, length);
+    next += length;
+    offset += length;
+    bytes -= length;
+  }
+  return 0;
+}
+
+static int
+sector_read(void *context, uint64_t sector, void *buffer, uint32_t count)
+{
+  return sector_transfer(*(int *)context, sector, buffer, count, 0);
 }
 
 static int
 sector_write(void *context, uint64_t sector, const void *buffer, uint32_t count)
 {
-  size_t bytes = (size_t)count * WHU_LWEXT4_SECTOR_SIZE;
-  off_t offset = (off_t)(sector * WHU_LWEXT4_SECTOR_SIZE);
-  ssize_t result;
-  do {
-    result = pwrite(*(int *)context, buffer, bytes, offset);
-  } while (result < 0 && errno == EINTR);
-  return result == (ssize_t)bytes ? 0 : -1;
+  return sector_transfer(*(int *)context, sector, (void *)buffer, count, 1);
 }
 
 static int
