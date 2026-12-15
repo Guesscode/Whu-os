@@ -408,18 +408,25 @@ static int file_rw_io(struct file *f,uint64 address,int length,int writing,uint6
   if ((status & LINUX_O_DIRECT) &&
       ((address | (uint)length | (append ? 0 : f->off)) & (DISK_SECTOR_SIZE - 1)))
     return -22;
-  if (!writing && !(status & LINUX_O_DIRECT) &&
-      ext4_rw_read_cached_user(f, f->off, address, length)) {
-    f->off += length;
-    return length;
-  }
-  char *buffer=kalloc();if(!buffer)return -12;
+  char *buffer = 0;
   int done=0,error=0;
   while(done<length) {
     // The completed prefix and shared offset survive a fatal signal.
     if (killed(myproc())) { error = -4; break; }
     uint n=writing?PGSIZE:PGSIZE-(address+done)%PGSIZE;
     if(n>(uint)(length-done))n=length-done;
+    // Validate the current fragment before publishing it. A later miss,
+    // fault or allocation failure still returns the completed prefix.
+    if (!writing && !(status & LINUX_O_DIRECT) &&
+        ext4_rw_read_cached_user(f, f->off, address + done, n)) {
+      f->off += n;
+      done += n;
+      continue;
+    }
+    if (!buffer && !(buffer = kalloc())) {
+      error = -12;
+      break;
+    }
     append = writing && (filegetflags(f) & LINUX_O_APPEND);
     int clipped = 0;
     if (writing && !append) {
@@ -454,7 +461,8 @@ static int file_rw_io(struct file *f,uint64 address,int length,int writing,uint6
     if (bad_tail) { error = -14; break; }
     if (clipped || actual < n) break;
   }
-  kfree(buffer);return done?done:error;
+  if (buffer) kfree(buffer);
+  return done ? done : error;
 }
 
 // Inode/ext4 callers hold the open-file offset lock across the whole operation.
