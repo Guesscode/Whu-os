@@ -140,6 +140,12 @@ uservec:
 
         # The C helper preserves s1-s11 by the calling convention and uses no
         # floating point. s0 is saved above because it holds the trapframe here.
+        li t0, LINUX_SYS_getpid
+        beq a7, t0, .Ltry_ready
+        li t0, LINUX_SYS_getppid
+        beq a7, t0, .Ltry_ready
+        li t0, LINUX_SYS_gettid
+        beq a7, t0, .Ltry_ready
         li t0, LINUX_SYS_pselect6
         beq a7, t0, .Ltry_ready
         li t0, LINUX_SYS_read

@@ -386,11 +386,12 @@ linux_scalar_io(int writing)
   if (fd < 0 || fd >= NOFILE) return -9;
   // Only an owner can close a descriptor or publish a CLONE_FILES reference.
   // A sole owner cannot do either until this syscall returns, including while
-  // a socket or regular file operation sleeps. Shared tables still
+  // a file, device, pipe or socket operation sleeps. Shared tables still
   // take an independent reference for the full transfer.
   if (boot_info.cpu_count == 1 && __atomic_load_n(&p->files->ref, __ATOMIC_ACQUIRE) == 1) {
     struct file *f = p->files->ofile[fd];
-    if (f && !f->path_only && (f->type == FD_SOCKET || f->type == FD_EXT4_RW))
+    if (f && !f->path_only && (f->type == FD_SOCKET || f->type == FD_EXT4_RW ||
+                               f->type == FD_PIPE || f->type == FD_DEVICE))
       return linux_scalar_transfer(p, f, args->a1, args->a2, writing);
   }
   struct file *f = proc_fdget(p, fd);

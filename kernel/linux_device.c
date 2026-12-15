@@ -70,6 +70,32 @@ zero_read(int user, uint64 address, int count)
   return done;
 }
 
+// Only the single-hart trap entry calls this with IRQs masked and no
+// pending return work. A miss leaves all state for the full syscall.
+int
+linux_device_user_ready(struct proc *p, int writing)
+{
+  struct trapframe *tf = p->trapframe;
+  int fd = (int)tf->a0;
+  uint64 addr = tf->a1, n = tf->a2;
+  if ((uint)fd >= NOFILE || n > PGSIZE || addr > ~0UL - n ||
+      p->wait_restart.active || p->wait_restart.buffer)
+    return -1;
+  struct file *f = p->files->ofile[fd];
+  if (!f || f->type != FD_DEVICE || f->path_only || f->off ||
+      (writing ? !f->writable : !f->readable) ||
+      (f->major != LINUX_DEVICE_NULL && f->major != LINUX_DEVICE_ZERO) ||
+      p->mm->used_p3_shared)
+    return -1;
+  if (writing) return null_write(1, addr, n);
+  if (!n || f->major == LINUX_DEVICE_NULL) return 0;
+  char *dst = vm_resident_span_irqoff(p->mm->root, addr, n, 1);
+  if (!dst) return -1;
+  memset(dst, 0, n);
+  p->mm->copy_seq++;
+  return n;
+}
+
 static int
 rtc_write(int user, uint64 address, int count)
 {

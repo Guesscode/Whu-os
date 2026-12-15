@@ -13,6 +13,8 @@
 
 // Call once during device initialization, before publishing device nodes.
 void linux_device_init(void);
+struct proc;
+int linux_device_user_ready(struct proc *, int);
 
 // Convert a Linux-encoded character rdev to a supported native slot or errno.
 int linux_device_from_rdev(uint rdev);

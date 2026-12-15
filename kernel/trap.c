@@ -4,6 +4,7 @@
 #include "arch.h"
 #include "irq.h"
 #include "linux_poll.h"
+#include "linux_device.h"
 #include "linux_socket.h"
 #include "syscall.h"
 #include "spinlock.h"
@@ -36,8 +37,13 @@ ready_syscall_entry(void)
   int ready = -1;
   if (!proc_sched_preempt()) {
     uint64 nr = p->trapframe->a7;
-    ready = nr == LINUX_SYS_pselect6 ? linux_pselect_user_ready(p) :
-            linux_socket_user_ready(p, nr == LINUX_SYS_write);
+    if (nr == LINUX_SYS_getpid) ready = proc_tgid(p);
+    else if (nr == LINUX_SYS_getppid) ready = proc_parent_tgid(p);
+    else if (nr == LINUX_SYS_gettid) ready = proc_tid(p);
+    else if (nr == LINUX_SYS_pselect6) ready = linux_pselect_user_ready(p);
+    else if (p->trapframe->a2 <= PGSIZE)
+      ready = linux_device_user_ready(p, nr == LINUX_SYS_write);
+    else ready = linux_socket_user_ready(p, nr == LINUX_SYS_write);
   }
   if (ready >= 0)
     w_stvec(TRAMPOLINE + (uservec - trampoline));
