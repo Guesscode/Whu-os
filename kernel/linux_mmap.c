@@ -1012,14 +1012,23 @@ linux_mmap_base(struct proc *p)
 static uint64
 find_hole(struct proc *p, uint64 length)
 {
+  struct linux_vma_table *t = &p->mm->vma;
   uint64 base = linux_mmap_base(p);
-  for(uint i=0;i<p->mm->vma.count;i++) {
-    struct linux_vma *v=linux_vma_at(&p->mm->vma,i);
-    if(base>=SIGTRAMP || length>SIGTRAMP-base)return 0;
-    if(v->start>=base+length)return base;
-    if(v->end>base)base=v->end;
+  if (t->count && t->dense) {
+    base = linux_vma_at(t, t->count - 1)->end;
+  } else {
+    int dense = 1;
+    for (uint i = 0; i < t->count; ++i) {
+      struct linux_vma *v = linux_vma_at(t, i);
+      if (base >= SIGTRAMP || length > SIGTRAMP - base) return 0;
+      if (v->start >= base + length) return base;
+      // Even a gap too small for this request could fit a later one.
+      if (v->start != base) dense = 0;
+      if (v->end > base) base = v->end;
+    }
+    t->dense = dense;
   }
-  return base<SIGTRAMP && length<=SIGTRAMP-base?base:0;
+  return base < SIGTRAMP && length <= SIGTRAMP - base ? base : 0;
 }
 
 static int
@@ -1380,7 +1389,7 @@ _Static_assert(LINUX_VMAS % LINUX_VMA_CHUNK == 0 &&
                LINUX_VMA_CHUNK * sizeof(struct linux_vma) <= PGSIZE,
                "VMA table chunks fit order-0 pages");
 void linux_vma_table_zero(struct linux_vma_table *v)
-{ for(uint i=0;i<v->pages;i++)memset(v->page[i],0,LINUX_VMA_CHUNK*sizeof(struct linux_vma));v->count=0; }
+{ for(uint i=0;i<v->pages;i++)memset(v->page[i],0,LINUX_VMA_CHUNK*sizeof(struct linux_vma));v->count=0;v->dense=0; }
 void linux_vma_table_free(struct linux_vma_table *v)
 { for(uint i=0;i<v->pages;i++)kfree(v->page[i]);memset(v,0,sizeof(*v)); }
 int linux_vma_table_alloc(struct linux_vma_table *v,uint slots)
@@ -1521,7 +1530,7 @@ release_all_vmas(struct proc *p)
       drop_vma(&old);
     }
   }
-  mm_pt_lock(p->mm);p->mm->vma.count=0;mm_pt_unlock(p->mm);
+  mm_pt_lock(p->mm);p->mm->vma.count=0;p->mm->vma.dense=0;mm_pt_unlock(p->mm);
 }
 // Success returns with PT held. EIO has changed no VMA/PTE. Kernel copies
 // never wait for the user gate, so reflush when one wrote during disk I/O.
@@ -1772,7 +1781,9 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
     mm->published_vm_bytes += size;
     if (!at_end) merge_anonymous(p);
     if (mm->sz < v.end) mm->sz = v.end;
-    tlb_flush_mm_range(mm, base, size);
+    // First fit allocated metadata only. A future fault publishes
+    // the actual leaf and performs its own invalidation.
+    if (boot_info.cpu_count != 1) tlb_flush_mm_range(mm, base, size);
     mm_pt_unlock(mm);
     if (prot & 4) arch_icache_sync();
     return base;
@@ -1929,6 +1940,7 @@ unmap_anonymous_edge(struct proc *p, uint64 start, uint64 end)
 
   mm_pt_lock(mm);
   unmap_overlaps(mm, start, end);
+  t->dense = 0;
   if (start > v->start) {
     v->end = start;
   } else if (end < v->end) {
@@ -2007,7 +2019,8 @@ protect_lazy_tail(struct mm_context *mm, uint64 start, uint64 end, uint prot)
   v->end = start;
   *linux_vma_at(t, t->count) = tail;
   t->count++;
-  tlb_flush_mm_range(mm, start, end - start);
+  // The locked scan above verified that no translation changed.
+  if (boot_info.cpu_count != 1) tlb_flush_mm_range(mm, start, end - start);
   mm_pt_unlock(mm);
   return 1;
 }

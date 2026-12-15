@@ -39,6 +39,7 @@ _Static_assert(sizeof(struct linux_vma) == 64, "VMA layout stays bounded");
 struct linux_vma_table {
   struct linux_vma *page[LINUX_VMA_PAGES];
   uint count, pages; // Sorted, compact intervals; unused capacity owns no references.
+  uint dense; // Known to cover [mmap base, last end) without gaps until removal.
 };
 static inline struct linux_vma *
 linux_vma_at(const struct linux_vma_table *table, int slot)
