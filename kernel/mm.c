@@ -153,7 +153,16 @@ void mm_put(struct mm_context *mm)
   for(int i=0;i<mm->vma.count;i++)
     if(linux_vma_at(&mm->vma,i)->end || linux_vma_at(&mm->vma,i)->file ||
        linux_vma_at(&mm->vma,i)->shm || linux_vma_at(&mm->vma,i)->rw_mapping)panic("free mapped mm");
-#if defined(__loongarch__)
+#if defined(__riscv)
+  // A UP scheduler may still be using the shared kernel half of this
+  // root. Disconnect it before reclaiming any page-table pages.
+  if (boot_info.cpu_count == 1 && mm->root) {
+    push_off();
+    if (r_satp() == MAKE_SATP(mm->root))
+      arch_vm_activate(kernel_pagetable);
+    pop_off();
+  }
+#else
   if (boot_info.cpu_count == 1) {
     push_off();
     if (la_resident_mm == mm) {
@@ -235,7 +244,11 @@ void aspace_leave(struct mm_context *mm)
 {
   uint64 bit=1UL<<cpuid();
 #if defined(__riscv)
-  arch_vm_activate(kernel_pagetable);
+  // On UP, active tracks dispatch, not the root borrowed by the
+  // scheduler. Every root shares the immutable kernel half. The next
+  // aspace_enter still installs and flushes the incoming root.
+  if (boot_info.cpu_count != 1)
+    arch_vm_activate(kernel_pagetable);
 #else
   // Kernel stacks use PGDH and kernel data use the direct map. Keep
   // the single-CPU root until another dispatch or its last reference.
