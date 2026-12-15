@@ -820,6 +820,26 @@ proc_parent_anchor_locked(struct proc *p)
        q->state!=ZOMBIE && !q->exiting)return q;
   return 0;
 }
+// wait_common and the exec owner use the group pointer as their exact
+// channel. Registration and the last possible early wake share wait_lock.
+// Count even a waiter already made runnable until it has reacquired the lock.
+static void
+group_sleep_locked(struct task_group *g)
+{
+  g->channel_waiters++;
+  release(&wait_lock);
+  sleep();
+  acquire(&wait_lock);
+  g->channel_waiters--;
+}
+
+static void
+group_progress_locked(struct task_group *g)
+{
+  if (g->channel_waiters) wakeup(g);
+}
+
+// Signals still wake group members on any channel.
 void proc_group_wake_locked(struct task_group *g)
 {
   if(!g)return;
@@ -878,7 +898,7 @@ group_exit_request_locked(struct task_group *g,int status,int fatal)
     }
     release(&q->lock);
   }
-  wakeup(g);
+  group_progress_locked(g);
 }
 void
 proc_exit_group(int status,int fatal)
@@ -904,7 +924,7 @@ proc_user_checkpoint(void)
        g->exec_owner_cookie!=p->task_cookie) {
       p->exec_parked=1;p->chan=&g->exec_owner_cookie;
       release(&p->lock);
-      wakeup(g); // Owner progress and peer parking use different channels.
+      group_progress_locked(g); // Owner progress and peer parking use different channels.
       release(&wait_lock);sleep();continue;
     }
     p->exec_parked=0;p->exec_interrupt=0;
@@ -951,7 +971,8 @@ proc_group_exec_prepare(struct proc *p)
       release(&q->lock);
     }
     if(ready) {release(&wait_lock);return 0;}
-    sleep_prepare(g);release(&wait_lock);sleep();acquire(&wait_lock);
+    sleep_prepare(g);
+    group_sleep_locked(g);
   }
 }
 void
@@ -972,7 +993,7 @@ proc_group_exec_abort(struct proc *p)
       }
       release(&q->lock);
     }
-    wakeup(g);
+    group_progress_locked(g);
   }
   release(&wait_lock);
 }
@@ -1000,7 +1021,8 @@ proc_group_exec_commit(struct proc *p)
   }
   proc_group_kick();
   while(g->live!=1 || g->preparing || g->draining) {
-    sleep_prepare(g);release(&wait_lock);sleep();acquire(&wait_lock);
+    sleep_prepare(g);
+    group_sleep_locked(g);
   }
   struct proc *old=g->anchor;
   if(old!=p) {
@@ -1025,7 +1047,7 @@ proc_group_exec_finish(struct proc *p)
   g->exec_owner_cookie=0;g->phase=g->exit_kind?GROUP_EXITING:GROUP_RUNNING;g->epoch++;
   p->exec_interrupt=p->exec_parked=p->exec_restore_stopped=p->group_stopped=0;
   g->stopped=g->stop_pending=g->continued_pending=0;
-  wakeup(g);release(&wait_lock);
+  group_progress_locked(g);release(&wait_lock);
 }
 
 static struct file *
@@ -1694,7 +1716,7 @@ clone_abort(struct proc *np,uint64 flags)
   struct task_group *src=np->clone_source;
   if(np->constructing)clone_unregister_locked(np);
   freeproc(np);release(&np->lock);
-  if(src) {wakeup(src);group_finalize_locked(src);group_put(src);}
+  if(src) {group_progress_locked(src);group_finalize_locked(src);group_put(src);}
   release(&wait_lock);
 }
 int
@@ -1827,8 +1849,8 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
   np->io_priority = p->io_priority;
   proc_make_runnable_locked(np);
   release(&np->lock);
-  if (parent != src) wakeup(parent);
-  wakeup(src);group_put(src);release(&wait_lock);
+  if (parent != src) group_progress_locked(parent);
+  group_progress_locked(src);group_put(src);release(&wait_lock);
   if (vfork_child)
     vfork_wait(p, vfork_child);
   // Normal trap-return preemption still runs higher-priority runnable tasks.
@@ -2261,7 +2283,7 @@ group_finalize_locked(struct task_group *g)
                                         g->fatal_signum?g->fatal_signum:g->exit_status&255);
   if(autoreap)g->parent=initproc->group;
   proc_group_wake_locked(g->parent);
-  wakeup(g);
+  group_progress_locked(g);
 }
 // Linux mm_release clears only while another live mm owner exists. Call
 // before dropping that live attachment, while the old mappings still exist.
@@ -2372,7 +2394,7 @@ kexit(int status)
   release(&p->lock);
   parent_death_unwatch_locked(p);
   int parent_death_kick = parent_death_notify_locked(p);
-  wakeup(g);release(&wait_lock);
+  group_progress_locked(g);release(&wait_lock);
   if (parent_death_kick) proc_group_kick();
   if (perf_wake) linux_poll_notify();
 
@@ -2449,7 +2471,7 @@ task_retire(struct proc *p,uint64 cookie)
   if(g->anchor!=p)freeproc(p);
   release(&p->lock);
   vfork_complete_locked(g, cookie);
-  wakeup(g);group_finalize_locked(g);release(&wait_lock);
+  group_progress_locked(g);group_finalize_locked(g);release(&wait_lock);
 }
 // The task lock pins the last switch-out pair. Only the current task may
 // read its live trapframe and include the unfinished dispatch.
@@ -2688,7 +2710,7 @@ wait_common(uint64 addr,int target,int pgid,int options,int linux_status,struct 
     if(sleep_prepare_interruptible(parent)<0) {
       release(&wait_lock);return linux_status?-LINUX_ERESTARTSYS:-1;
     }
-    release(&wait_lock);sleep();acquire(&wait_lock);
+    group_sleep_locked(parent);
   }
 }
 int kwait(uint64 addr) {return wait_common(addr,-1,0,WAIT_EXITED,0,0,0,0);}

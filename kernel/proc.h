@@ -64,6 +64,7 @@ struct task_group {
   struct task_group *parent; // borrowed; reparent before the parent is reaped
   uint64 parent_creator; // Cookie of the parent thread at fork.
   uint live, preparing, draining, stopped;
+  uint channel_waiters; // wait_lock, sleepers on this exact group pointer
   int exit_kind, exit_status, fatal_signum, zombie, notified;
   int pidfd_events; // Published atomically for poll without wait_lock.
   int stop_signum, stop_pending, continued_pending, stop_requested, stop_notified;
