@@ -469,13 +469,30 @@ free_packet(struct udp_packet *packet)
   }
 }
 
+// A datagram socket never uses the reserved stream storage. Only
+// its first queued packet can live here, until consumption or close.
+_Static_assert(STREAM_INLINE >= sizeof(struct udp_packet) &&
+               (PGSIZE - STREAM_INLINE) % _Alignof(struct udp_packet) == 0,
+               "inline datagram alignment");
+static struct udp_packet *
+endpoint_packet(struct linux_socket *s)
+{
+  return (void *)stream_inline(s);
+}
+
+static void
+release_queued_packet(struct linux_socket *s, struct udp_packet *packet)
+{
+  if (packet != endpoint_packet(s)) free_packet(packet);
+}
+
 static void
 discard_packets(struct linux_socket *s)
 {
   while (s->head) {
     struct udp_packet *packet = s->head;
     s->head = packet->next;
-    free_packet(packet);
+    release_queued_packet(s, packet);
   }
   s->tail = 0;
   s->packets = s->bytes = 0;
@@ -1403,6 +1420,17 @@ send_datagram(struct linux_socket *s, struct socket_iov *iov, uint len,
   // ordinary entry, which can yield before retrying delivery.
   if (iov->same_only && (!dest || !dest->tail || !dest->tail->tail_owner ||
                          dest->read_closed || udp_queue_full(dest, len))) return -11;
+  // Keep the endpoint pinned by the loopback lock through the copy
+  // and publication. No inline packet may cross an unlocked retry.
+  if (dest && !dest->head && !dest->read_closed && !udp_queue_full(dest, len) &&
+      len <= STREAM_INLINE - sizeof(struct udp_packet)) {
+    struct udp_packet *packet = endpoint_packet(dest);
+    *packet = (struct udp_packet){.from = from, .len = len};
+    int error = socket_copy(iov, (char *)packet->payload, len, 0);
+    if (error) return error;
+    enqueue_datagram(dest, packet);
+    return len;
+  }
   struct udp_packet *packet;
   int error = copy_datagram(iov, len, from, dest ? dest->tail : 0, &packet);
   if (error) return error;
@@ -1480,7 +1508,7 @@ receive_datagram(struct linux_socket *s, struct socket_iov *iov, uint len,
     s->packets--;
     s->bytes -= packet->len;
     s->udp_retry_after = 0;
-    free_packet(packet);
+    release_queued_packet(s, packet);
     if (s->domain == AF_UNIX && s->peer) socket_notify(s->peer);
   }
   return result;
@@ -1767,6 +1795,24 @@ linux_socket_file_vector(struct file *file, struct file_iovec **pages, int count
   return socket_io(file, &iov, total, 1, 0, 0, 0, 0);
 }
 
+// As in linux_scalar_io, a sole table owner cannot close or share a
+// slot while blocked in this syscall. Shared tables and SMP need a pin.
+static struct file *
+io_socket(int fd, int *error, int *pinned)
+{
+  struct proc *p = myproc();
+  if (boot_info.cpu_count == 1 && (uint)fd < NOFILE &&
+      __atomic_load_n(&p->files->ref, __ATOMIC_ACQUIRE) == 1) {
+    struct file *f = p->files->ofile[fd];
+    if (f && !f->path_only && f->type == FD_SOCKET) {
+      *pinned = 0;
+      return f;
+    }
+  }
+  *pinned = 1;
+  return get_socket(fd, error);
+}
+
 uint64
 sys_linux_sendto(void)
 {
@@ -1775,21 +1821,27 @@ sys_linux_sendto(void)
   argint(0, &fd); argaddr(1, &buffer); argaddr(2, &len);
   argint(3, &flags); argaddr(4, &address); argint(5, &addrlen);
   if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL)) return -95;
-  struct file *file = get_socket(fd, &result);
+  int pinned;
+  struct file *file = io_socket(fd, &result, &pinned);
   if (!file) return result;
   struct inet_address remote, *dest = 0;
   if (address && file->socket->type == SOCK_DGRAM) {
-    if (file->socket->domain == AF_UNIX) { fileclose(file); return -95; }
-    result = addrlen < 0 ? -22 : read_address(address, addrlen, &remote, &family);
-    if (!result && family != AF_INET) result = -97;
-    if (result) { fileclose(file); return result; }
+    if (file->socket->domain == AF_UNIX) result = -95;
+    else {
+      result = addrlen < 0 ? -22 : read_address(address, addrlen, &remote, &family);
+      if (!result && family != AF_INET) result = -97;
+    }
+    if (result) {
+      if (pinned) fileclose(file);
+      return result;
+    }
     dest = &remote;
   }
   if (len > 0x7ffff000UL) len = 0x7ffff000UL;
   struct file_iovec vector = {buffer, len}, *pages[] = {&vector};
   struct socket_iov iov = {.pages = pages, .count = 1};
   long n = socket_io(file, &iov, len, 1, flags, dest, 0, 0);
-  fileclose(file);
+  if (pinned) fileclose(file);
   return n;
 }
 
@@ -1801,13 +1853,14 @@ sys_linux_recvfrom(void)
   argint(0, &fd); argaddr(1, &buffer); argaddr(2, &len);
   argint(3, &flags); argaddr(4, &address); argaddr(5, &addrlen);
   if (flags & ~(MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT | MSG_WAITALL)) return -95;
-  struct file *file = get_socket(fd, &result);
+  int pinned;
+  struct file *file = io_socket(fd, &result, &pinned);
   if (!file) return result;
   if (len > 0x7ffff000UL) len = 0x7ffff000UL;
   struct file_iovec vector = {buffer, len}, *pages[] = {&vector};
   struct socket_iov iov = {.pages = pages, .count = 1};
   long n = socket_io(file, &iov, len, 0, flags, 0, address, addrlen);
-  fileclose(file);
+  if (pinned) fileclose(file);
   return n;
 }
 
