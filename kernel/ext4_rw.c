@@ -102,6 +102,7 @@ static int read_window_open;
 struct ext4_rw_read_page {
   struct whu_lwext4_object_key key;
   uint64 index;
+  uint64 stamp;
   uint valid_sectors;
   uint written; // Contiguous bytes from the page start, never a read grant.
   _Alignas(uint64) char data[PGSIZE];
@@ -109,9 +110,10 @@ struct ext4_rw_read_page {
 
 // Cache mutations hold the mount gate and close the disk read window.
 static struct ext4_rw_read_page read_cache[EXT4_RW_READ_SLOTS];
-// Under the mount gate, a full inode invalidation stays valid until the
-// next cache fill. A zero inode never qualifies for this shortcut.
-static struct whu_lwext4_object_key read_cache_empty_key;
+// A bucket collision can only turn a hit into a miss. Every match
+// still requires the complete mount, inode and page identity.
+#define READ_INODE_BUCKETS 256U
+static uint64 read_stamp, read_reset, read_drop[READ_INODE_BUCKETS];
 
 static struct ext4_rw_read_page *
 read_cache_slot(uint32_t inode, uint64 index)
@@ -133,24 +135,23 @@ read_cache_matches(const struct ext4_rw_read_page *slot,
                    const struct whu_lwext4_object_key *key, uint64 index)
 {
   return (slot->valid_sectors || slot->written) && slot->key.inode == key->inode &&
-         slot->key.mount_generation == key->mount_generation && slot->index == index;
+         slot->key.mount_generation == key->mount_generation && slot->index == index &&
+         slot->stamp >= read_reset && slot->stamp >= read_drop[key->inode % READ_INODE_BUCKETS];
 }
 
 static void
 read_cache_invalidate_inode(const struct ext4_rw_mount *owner, uint32_t inode)
 {
   if (owner->minor != DISK_EXT4) return;
-  if (inode && read_cache_empty_key.inode == inode &&
-      read_cache_empty_key.mount_generation == owner->volume.generation)
-    return;
-  for (uint i = 0; i < EXT4_RW_READ_SLOTS; i++) {
-    struct ext4_rw_read_page *slot = &read_cache[i];
-    if (!inode || (slot->key.mount_generation == owner->volume.generation &&
-                   slot->key.inode == inode))
-      slot->valid_sectors = slot->written = 0;
+  // A volume or inode invalidation does not walk every cache page.
+  if (++read_stamp == 0) {
+    for (uint i = 0; i < EXT4_RW_READ_SLOTS; ++i)
+      read_cache[i].valid_sectors = read_cache[i].written = 0;
+    memset(read_drop, 0, sizeof(read_drop));
+    read_reset = 0;
   }
-  read_cache_empty_key.mount_generation = owner->volume.generation;
-  read_cache_empty_key.inode = inode;
+  if (inode) read_drop[inode % READ_INODE_BUCKETS] = read_stamp;
+  else read_reset = read_stamp;
 }
 
 static void
@@ -223,7 +224,7 @@ read_cache_fill(struct ext4_rw_read_page *slot, const struct whu_lwext4_object_k
   }
   uint start = first * DISK_SECTOR_SIZE;
   memmove(slot->data + start, data + (start - inside), (end - first) * DISK_SECTOR_SIZE);
-  read_cache_empty_key.inode = 0;
+  slot->stamp = read_stamp;
   slot->valid_sectors |= (1U << end) - (1U << first);
 }
 
@@ -250,7 +251,7 @@ read_cache_commit(const struct whu_lwext4_object_key *key, uint64 index,
   }
   memmove(slot->data + inside, data, n);
   slot->written += n;
-  read_cache_empty_key.inode = 0;
+  slot->stamp = read_stamp;
   slot->valid_sectors |= (1U << (slot->written / DISK_SECTOR_SIZE)) - 1U;
 }
 
@@ -430,7 +431,7 @@ read_cache_read(struct file *f, struct whu_lwext4_open *open, uint64 pos, void *
       if (!owner->volume.blockdev.write_error_sticky) {
         slot->key = key;
         slot->index = index;
-        read_cache_empty_key.inode = 0;
+        slot->stamp = read_stamp;
         slot->valid_sectors = (1U << (filled / DISK_SECTOR_SIZE)) - 1U;
       }
       memmove(buffer, slot->data + inside, n);
