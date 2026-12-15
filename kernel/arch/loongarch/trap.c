@@ -6,6 +6,10 @@
 #include "kernel/defs.h"
 #include "kernel/boot/boot.h"
 #include "kernel/irq.h"
+#include "kernel/syscall.h"
+#include "kernel/linux_device.h"
+#include "kernel/linux_poll.h"
+#include "kernel/linux_socket.h"
 
 extern char uservec[],kernelvec[],handle_tlbr[];
 void trapinithart(void)
@@ -36,14 +40,49 @@ void loongarch_trap_selftest(void)
     panic("LoongArch interrupt classification selftest");
   printk("BOOT-SELFTEST: spurious IRQ classification PASS\n");
 }
+// uservec has saved all registers and entered with interrupts masked.
+// The current ASID and mm admission stay valid until we let another
+// context run. An unsuccessful operation must leave no visible changes.
+static int
+user_ready(struct proc *p)
+{
+  struct trapframe *tf = p->trapframe;
+  uint64 nr = tf->a7;
+  if (nr != LINUX_SYS_getpid && nr != LINUX_SYS_getppid && nr != LINUX_SYS_gettid &&
+      nr != LINUX_SYS_read && nr != LINUX_SYS_write && nr != LINUX_SYS_pselect6)
+    return -1;
+  if (p->syscall_abi != ABI_LINUX || p->group->phase != GROUP_RUNNING ||
+      p->group->stop_requested || p->killed || p->exec_die || p->exec_interrupt ||
+      p->exec_parked || p->exec_restore_stopped || p->signals.syscall_active ||
+      p->signals.restore_mask || ((p->signals.pending | p->group->pending) &
+                                  ~p->signals.blocked) || proc_sched_preempt())
+    return -1;
+  if (nr == LINUX_SYS_getpid) return proc_tgid(p);
+  if (nr == LINUX_SYS_getppid) return proc_parent_tgid(p);
+  if (nr == LINUX_SYS_gettid) return proc_tid(p);
+  if (nr == LINUX_SYS_pselect6) return linux_pselect_user_ready(p);
+  if (tf->a2 <= PGSIZE) return linux_device_user_ready(p, nr == LINUX_SYS_write);
+  return linux_socket_user_ready(p, nr == LINUX_SYS_write);
+}
+
 void usertrap(void)
 {
   if((la_prmd()&3)!=3)panic("usertrap: previous PLV is not user");
   la_set_eentry((uint64)kernelvec);
   struct proc *p=myproc();
-  mm_user_leave(p->mm);
   uint64 status=la_estat();
   uint ecode=(status>>16)&0x3f;
+  if (ecode == 0xb && boot_info.cpu_count == 1) {
+    int value = user_ready(p);
+    if (value >= 0) {
+      p->trapframe->a0 = value;
+      p->trapframe->epc += 4;
+      la_set_era(p->trapframe->epc);
+      la_set_eentry((uint64)uservec);
+      return;
+    }
+  }
+  mm_user_leave(p->mm);
   uint64 address=la_badv();
   p->trapframe->epc=la_era();
   int device=0,handled=0,fault_result=0;
