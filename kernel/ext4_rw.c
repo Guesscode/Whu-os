@@ -103,6 +103,7 @@ struct ext4_rw_read_page {
   struct whu_lwext4_object_key key;
   uint64 index;
   uint valid_sectors;
+  uint written; // Contiguous bytes from the page start, never a read grant.
   _Alignas(uint64) char data[PGSIZE];
 };
 
@@ -131,7 +132,7 @@ static int
 read_cache_matches(const struct ext4_rw_read_page *slot,
                    const struct whu_lwext4_object_key *key, uint64 index)
 {
-  return slot->valid_sectors && slot->key.inode == key->inode &&
+  return (slot->valid_sectors || slot->written) && slot->key.inode == key->inode &&
          slot->key.mount_generation == key->mount_generation && slot->index == index;
 }
 
@@ -146,7 +147,7 @@ read_cache_invalidate_inode(const struct ext4_rw_mount *owner, uint32_t inode)
     struct ext4_rw_read_page *slot = &read_cache[i];
     if (!inode || (slot->key.mount_generation == owner->volume.generation &&
                    slot->key.inode == inode))
-      slot->valid_sectors = 0;
+      slot->valid_sectors = slot->written = 0;
   }
   read_cache_empty_key.mount_generation = owner->volume.generation;
   read_cache_empty_key.inode = inode;
@@ -174,7 +175,9 @@ read_cache_invalidate_write(const struct ext4_rw_mount *owner, struct whu_lwext4
   for (uint64 i = 0; i < pages; i++) {
     struct ext4_rw_read_page *slot = read_cache_slot(key.inode, first + i);
     if (!read_cache_matches(slot, &key, first + i)) continue;
-    uint begin = i == 0 ? (offset % PGSIZE) / DISK_SECTOR_SIZE : 0;
+    uint start = i == 0 ? offset % PGSIZE : 0;
+    if (slot->written > start) slot->written = start;
+    uint begin = start / DISK_SECTOR_SIZE;
     uint end = i == pages - 1 ? ((offset % PGSIZE + n - 1U) % PGSIZE) / DISK_SECTOR_SIZE + 1
                              : PGSIZE / DISK_SECTOR_SIZE;
     slot->valid_sectors &= ~((1U << end) - (1U << begin));
@@ -216,12 +219,39 @@ read_cache_fill(struct ext4_rw_read_page *slot, const struct whu_lwext4_object_k
   if (!read_cache_matches(slot, key, index)) {
     slot->key = *key;
     slot->index = index;
-    slot->valid_sectors = 0;
+    slot->valid_sectors = slot->written = 0;
   }
   uint start = first * DISK_SECTOR_SIZE;
   memmove(slot->data + start, data + (start - inside), (end - first) * DISK_SECTOR_SIZE);
   read_cache_empty_key.inode = 0;
   slot->valid_sectors |= (1U << end) - (1U << first);
+}
+
+// A short write can complete a sector started by a previous write.
+// Invalidation already cut the prefix at the first possibly changed byte.
+// Only committed bytes extend it. Gaps never make a sector readable.
+static void
+read_cache_commit(const struct whu_lwext4_object_key *key, uint64 index,
+                  uint inside, const char *data, uint n)
+{
+  struct ext4_rw_read_page *slot = read_cache_slot(key->inode, index);
+  if (!read_cache_matches(slot, key, index)) {
+    if (inside) {
+      read_cache_fill(slot, key, index, inside, data, n);
+      return;
+    }
+    slot->key = *key;
+    slot->index = index;
+    slot->valid_sectors = slot->written = 0;
+  }
+  if (inside != slot->written) {
+    read_cache_fill(slot, key, index, inside, data, n);
+    return;
+  }
+  memmove(slot->data + inside, data, n);
+  slot->written += n;
+  read_cache_empty_key.inode = 0;
+  slot->valid_sectors |= (1U << (slot->written / DISK_SECTOR_SIZE)) - 1U;
 }
 
 static void
@@ -235,17 +265,16 @@ read_cache_after_write(const struct ext4_rw_mount *owner, struct whu_lwext4_obje
   }
 
   struct whu_lwext4_object_key key;
-  if (append || count < DISK_SECTOR_SIZE || count > PGSIZE || result != count ||
+  if (append || !count || count > PGSIZE || result != count ||
       !buffer || pos > ~0UL - count || !read_cache_allowed(owner, object) ||
       whu_lwext4_object_key(object, &key))
     return;
   uint64 index = pos / PGSIZE;
   uint inside = pos % PGSIZE;
   uint head = count < PGSIZE - inside ? count : PGSIZE - inside;
-  read_cache_fill(read_cache_slot(key.inode, index), &key, index, inside, buffer, head);
+  read_cache_commit(&key, index, inside, buffer, head);
   if (head != count)
-    read_cache_fill(read_cache_slot(key.inode, index + 1), &key, index + 1, 0,
-                    buffer + head, count - head);
+    read_cache_commit(&key, index + 1, 0, buffer + head, count - head);
 }
 
 static int
@@ -395,7 +424,7 @@ read_cache_read(struct file *f, struct whu_lwext4_open *open, uint64 pos, void *
   // successful read. Otherwise retry exactly the original demand.
   if ((!inside || inside + n == PGSIZE) && n >= DISK_SECTOR_SIZE &&
       n < PGSIZE && pos - inside <= ~0UL - PGSIZE && !(filegetflags(f) & LINUX_O_DIRECT)) {
-    slot->valid_sectors = 0;
+    slot->valid_sectors = slot->written = 0;
     long filled = read_cache_backend_read(owner, open, pos - inside, slot->data, PGSIZE);
     if (filled >= inside + n && filled <= PGSIZE) {
       if (!owner->volume.blockdev.write_error_sticky) {
