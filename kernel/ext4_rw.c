@@ -98,7 +98,7 @@ static uint lock_depth;
 static struct spinlock read_window_lock;
 static int read_window_open;
 
-#define EXT4_RW_READ_SLOTS 1024U
+#define EXT4_RW_READ_SLOTS 2048U
 struct ext4_rw_read_page {
   struct whu_lwext4_object_key key;
   uint64 index;
@@ -119,14 +119,14 @@ static struct ext4_rw_read_page *
 read_cache_slot(uint32_t inode, uint64 index)
 {
   // Adjacent inodes tend to use the same low file offsets. Reverse the
-  // ten slot bits so their first pages spread across the cache. XOR keeps
+  // low inode bits so their first pages spread across the cache. XOR keeps
   // aligned power-of-two ranges within a single block of slots.
   static const unsigned char reverse5[32] = {
      0, 16,  8, 24,  4, 20, 12, 28,  2, 18, 10, 26,  6, 22, 14, 30,
      1, 17,  9, 25,  5, 21, 13, 29,  3, 19, 11, 27,  7, 23, 15, 31,
   };
-  _Static_assert(EXT4_RW_READ_SLOTS == 1024, "ten cache index bits");
-  uint color = (reverse5[inode & 31] << 5) | reverse5[(inode >> 5) & 31];
+  _Static_assert(EXT4_RW_READ_SLOTS == 2048, "eleven cache index bits");
+  uint color = (reverse5[inode & 31] << 6) | (reverse5[(inode >> 5) & 31] << 1);
   return &read_cache[((uint)index ^ color) % EXT4_RW_READ_SLOTS];
 }
 
