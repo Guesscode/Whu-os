@@ -75,16 +75,32 @@ sys_linux_brk(void)
   int refresh = 0;
   if(requested==old || requested<p->mm->linux_brk_min || requested>=SIGTRAMP ||
      requested-p->mm->linux_brk_min>LINUX_BRK_LIMIT)goto done;
-  refresh = PGROUNDUP(requested) != PGROUNDUP(old);
+  uint64 first = PGROUNDUP(old), last = PGROUNDUP(requested);
+  refresh = first != last;
+  uint64 added = 0;
   if(requested>old) {
+    // Sample before changing any PTE. A peer leaving a shared mm during
+    // growth must not turn a partially published mapping into a delta.
+    if (refresh && boot_info.cpu_count == 1 &&
+        __atomic_load_n(&p->mm->live, __ATOMIC_ACQUIRE) == 1)
+      added = last - first;
     if(!uvmalloc(p->mm->root,old,requested,PTE_W))goto done;
   } else if(requested<old) {
     uvmdealloc(p->mm->root,old,requested);
     linux_mlock_remove(p->mm, PGROUNDUP(requested), PGROUNDUP(old));
   }
-  mm_pt_lock(p->mm);p->mm->linux_brk=requested;
-  if(p->mm->sz<requested)p->mm->sz=requested;
-  mm_pt_unlock(p->mm);result=requested;
+  mm_pt_lock(p->mm);
+  p->mm->linux_brk = requested;
+  if (p->mm->sz < requested) p->mm->sz = requested;
+  // uvmalloc installs every new heap page eagerly. mmap starts above
+  // the reserved heap, so neither stack reservations nor VMA holes change.
+  if (added) {
+    p->mm->published_vm_bytes += added;
+    p->mm->published_resident_pages += added / PGSIZE;
+    refresh = 0;
+  }
+  mm_pt_unlock(p->mm);
+  result = requested;
 done:
   // A concurrent observer could have sampled a partial growth before an
   // allocation failure rolled it back. Refresh even on that failure path.
