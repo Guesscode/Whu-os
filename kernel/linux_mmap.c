@@ -779,25 +779,38 @@ linux_mmap_fault_locked(struct proc *p, uint64 address, uint access, int user_fa
   // Clear stale instructions before another CPU can observe the new X PTE.
   // The existing fence mailbox/SBI path never takes VM, task or FS locks.
   if (v->prot & 4) arch_icache_sync();
-  if (mappages(p->mm->root, va, PGSIZE, (uint64)page, perm)) {
-    kfree(page);
-    return 0;
+  int local = user_fault && boot_info.cpu_count == 1 &&
+              !__atomic_load_n(&p->mm->user_active, __ATOMIC_RELAXED);
+  // Only a pre-existing leaf table permits a single-VA fence on RV.
+  // The PT lock pins the slot from the first lookup until publication.
+  if (local && pte && !*pte) {
+    __atomic_store_n(pte, pte_leaf(kva_to_pa((uint64)page), perm), __ATOMIC_RELEASE);
+  } else {
+    if (mappages(p->mm->root, va, PGSIZE, (uint64)page, perm)) {
+      kfree(page);
+      return 0;
+    }
+#if defined(__riscv)
+    local = 0;
+#endif
   }
-#if defined(__loongarch__)
-  // A user fault owns the current PGDL and holds PT with IRQs off. The newly
-  // published leaf is non-global; invalidate its even/odd pair on this CPU.
-  // Keep any outstanding generation change for prepare_return().
-  if (user_fault && boot_info.cpu_count == 1 &&
-      !__atomic_load_n(&p->mm->user_active, __ATOMIC_RELAXED)) {
+  if (local) {
+    // Do not acknowledge any unrelated pending generation change here.
+#if defined(__riscv)
+    asm volatile("sfence.vma %0, zero" :: "r"(va) : "memory");
+#else
     uint64 pair = va & ~(2UL * PGSIZE - 1);
     uint64 asid = mm_user_asid(p->mm);
     io_fence();
     asm volatile("invtlb 0x5, %0, %1" :: "r"(asid), "r"(pair) : "memory");
+#endif
+#if defined(__loongarch__)
   } else if (boot_info.cpu_count == 1) {
     tlb_flush_mm_users_locked(p->mm, va, PGSIZE);
-  } else
 #endif
+  } else {
     tlb_flush_mm_range(p->mm, va, PGSIZE);
+  }
   p->mm->published_resident_pages++;
   return (uint64)page;
 }
