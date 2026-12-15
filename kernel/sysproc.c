@@ -9,6 +9,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "vm.h"
+#include "page.h"
 
 // Internal quiescence unwinds resource-owning syscall frames before parking.
 // This task-owned state survives only that internal retry, never a user return.
@@ -57,6 +58,44 @@ sys_linux_exit_group(void)
   int status;argint(0,&status);proc_exit_group(status&255,0);return 0;
 }
 
+// One hart can publish a single new heap leaf under PT alone if no VM
+// transaction is in flight. Keep directory allocation and every shared
+// address space on the general path. No lock is dropped across publication.
+static int
+brk_extend_leaf(struct mm_context *mm, uint64 requested)
+{
+  if (boot_info.cpu_count != 1) return 0;
+  int grew = 0;
+  mm_pt_lock(mm);
+  uint64 first = PGROUNDUP(mm->linux_brk);
+  if (requested > first && requested - first <= PGSIZE && requested < SIGTRAMP &&
+      requested - mm->linux_brk_min <= LINUX_BRK_LIMIT && !mm->vm_busy &&
+      !mm->user_gate && !mm->user_active &&
+      __atomic_load_n(&mm->live, __ATOMIC_ACQUIRE) == 1) {
+    pte_t *pte = walk(mm->root, first, 0);
+    void *page;
+    if (pte && !*pte && !page_alloc(0, PAGE_ZERO, &page)) {
+      uint64 leaf = pte_leaf(kva_to_pa((uint64)page), PTE_R | PTE_W | PTE_U);
+      __atomic_store_n(pte, leaf, __ATOMIC_RELEASE);
+#if defined(__riscv)
+      asm volatile("sfence.vma %0, zero" :: "r"(first) : "memory");
+#else
+      uint64 pair = first & ~(2UL * PGSIZE - 1);
+      uint64 asid = mm_user_asid(mm);
+      io_fence();
+      asm volatile("invtlb 0x5, %0, %1" :: "r"(asid), "r"(pair) : "memory");
+#endif
+      mm->linux_brk = requested;
+      if (mm->sz < requested) mm->sz = requested;
+      mm->published_vm_bytes += PGSIZE;
+      mm->published_resident_pages++;
+      grew = 1;
+    }
+  }
+  mm_pt_unlock(mm);
+  return grew;
+}
+
 // Linux brk 的失败结果是原 break，不是 -errno。
 // 临时布局将堆放在解释器及栈之后；限制堆大小以防耗尽整个内核。
 uint64
@@ -70,6 +109,7 @@ sys_linux_brk(void)
     mm_pt_unlock(p->mm);
     return current;
   }
+  if (brk_extend_leaf(p->mm, requested)) return requested;
   mm_vm_lock(p->mm);mm_user_pause(p->mm);
   uint64 old=p->mm->linux_brk,result=old;
   int refresh = 0;
