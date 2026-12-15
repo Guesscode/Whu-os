@@ -274,27 +274,27 @@ handle_tlbr:
         csrwr $t1, 0x31
         csrrd $t0, 0x1b
         // walk() publishes only zero or PA | PTE_V at directory levels.
-        .macro load_directory high, low
+        // PGD is aligned. Subsequent bases retain the valid bit, so
+        // subtract it in the load displacement to keep each read aligned.
+        .macro load_directory high, low, offset
         csrrd $t1, 0x89
         bstrpick.d $t1, $t1, \high, \low
         alsl.d $t0, $t1, $t0, 3
-        ld.d $t0, $t0, 0
+        ld.d $t0, $t0, \offset
         beqz $t0, refill_invalid
-        addi.d $t0, $t0, -1
         .endm
-        load_directory 47, 39
-        load_directory 38, 30
-        load_directory 29, 21
+        load_directory 47, 39, 0
+        load_directory 38, 30, -1
+        load_directory 29, 21, -1
         .purgem load_directory
         // QEMU 9.2/10.0 LDPTE masks leaf entries to 48 bits, losing NR/NX.
         // Load the complete even/odd pair; arch_vm_activate fixes PS at 12.
         csrrd $t1, 0x89
         bstrpick.d $t1, $t1, 20, 13
-        slli.d $t1, $t1, 4
-        add.d $t0, $t0, $t1
-        ld.d $t1, $t0, 0
+        alsl.d $t0, $t1, $t0, 4
+        ld.d $t1, $t0, -1
         csrwr $t1, 0x8c
-        ld.d $t1, $t0, 8
+        ld.d $t1, $t0, 7
         csrwr $t1, 0x8d
         csrrd $t1, 0x31
         tlbfill
@@ -303,7 +303,7 @@ handle_tlbr:
 
 refill_invalid:
         // 填入无效 leaf，将缺目录访问转换为普通 PIF/PIL/PIS。
-        // Stop before subtracting PTE_V from an absent directory.
+        // Never follow a missing directory.
         csrrd $t1, 0x31
         csrwr $zero, 0x8c
         csrwr $zero, 0x8d
