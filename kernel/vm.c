@@ -285,6 +285,52 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
   return removed;
 }
 
+// Populate a private heap in bounded runs. Break each run at the end
+// of a leaf table. Preparing zero pages outside PT keeps the IRQ-off
+// window independent of the cost of clearing the pages.
+static uint64
+grow_heap(struct mm_context *mm, uint64 first, uint64 end)
+{
+  void *pages[32];
+  uint64 va = first;
+  while (va < end) {
+    uint room = PXMASK + 1 - PX(0, va);
+    uint count = (PGROUNDUP(end) - va) / PGSIZE;
+    if (count > NELEM(pages)) count = NELEM(pages);
+    if (count > room) count = room;
+    uint got = page_batch_alloc(pages, count, PAGE_ZERO);
+    if (got != count) {
+      if (got) page_batch_free(pages, got);
+      goto rollback;
+    }
+    mm_pt_lock(mm);
+    pte_t *pte = walk(mm->root, va, 1);
+    if (!pte) {
+      mm_pt_unlock(mm);
+      page_batch_free(pages, count);
+      goto rollback;
+    }
+    for (uint i = 0; i < count; ++i) {
+      if ((pte[i] & PTE_V) || pte_is_stack_reservation(pte[i]))
+        panic("heap remap");
+      uint64 pa = kva_to_pa((uint64)pages[i]);
+      __atomic_store_n(&pte[i], pte_leaf(pa, PTE_R | PTE_U | PTE_W), __ATOMIC_RELEASE);
+    }
+#if defined(__riscv)
+    // The existing admission check invalidates failed translations,
+    // including those that predate a newly allocated directory.
+    tlb_flush_mm_users_locked(mm, va, count * PGSIZE);
+#endif
+    mm_pt_unlock(mm);
+    va += count * PGSIZE;
+  }
+  return end;
+
+rollback:
+  uvmdealloc(mm->root, va, first);
+  return 0;
+}
+
 // Allocate PTEs and physical memory to grow a process from oldsz to
 // newsz, which need not be page aligned.  Returns new size or 0 on error.
 uint64
@@ -297,6 +343,14 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
     return oldsz;
 
   oldsz = PGROUNDUP(oldsz);
+  if (boot_info.cpu_count == 1 && xperm == PTE_W && newsz > oldsz + PGSIZE) {
+    struct mm_context *mm = current_mm(pagetable);
+    if (mm && mm->linux_brk_min && oldsz == PGROUNDUP(mm->linux_brk) &&
+        newsz < SIGTRAMP && newsz - mm->linux_brk_min <= LINUX_BRK_LIMIT &&
+        mm_vm_holding(mm) && mm->user_gate &&
+        __atomic_load_n(&mm->live, __ATOMIC_ACQUIRE) == 1)
+      return grow_heap(mm, oldsz, newsz);
+  }
   for (a = oldsz; a < newsz; a += PGSIZE) {
     if (page_alloc(0,PAGE_ZERO,(void **)&mem)) {
       uvmdealloc(pagetable, a, oldsz);
