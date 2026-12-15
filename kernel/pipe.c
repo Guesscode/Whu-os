@@ -9,6 +9,7 @@
 #include "file.h"
 #include "fcntl.h"
 #include "linux_poll.h"
+#include "boot/boot.h"
 
 #define PIPESIZE 512
 #define PIPE_STREAM_DEFAULT (16 * PGSIZE)
@@ -55,8 +56,12 @@ struct pipe {
   uint64 fifo_key;
   uint64 readers_opened, writers_opened;
   struct pipe_waiter *open_waiters;
+  // Owned by one registered waiter, even after a signal has cleared
+  // its channel. pipe_new zeros this field with the rest of the header.
+  struct pipe_waiter first_waiter;
   char data[PIPESIZE];
 };
+_Static_assert(sizeof(struct pipe) <= PGSIZE, "pipe header and data fit one page");
 
 static struct spinlock fifo_lock;
 static struct pipe *fifo_pipes;
@@ -332,16 +337,22 @@ pipe_set_capacity(struct pipe *pi, uint requested)
   return result;
 }
 
-// The pipe lock protects the stack entry until the waiter unlinks it.
+// Keep the first UP registration on the pipe's own page, so a waker
+// need not touch another task's stack. A waiting operation retains its
+// endpoint. Only the owner unlinks its node, always under the pipe lock.
 static int
 pipe_wait(struct pipe *pi, struct pipe_waiter **waiters, void *channel)
 {
-  struct pipe_waiter waiter = { .proc = myproc(), .next = *waiters };
-  *waiters = &waiter;
+  struct pipe_waiter local, *waiter = &local;
+  if (boot_info.cpu_count == 1 && !pi->first_waiter.proc)
+    waiter = &pi->first_waiter;
+  *waiter = (struct pipe_waiter){ .proc = myproc(), .next = *waiters };
+  *waiters = waiter;
   int rc = sleep_interruptible_on(channel, &pi->lock);
   struct pipe_waiter **link = waiters;
-  while (*link != &waiter) link = &(*link)->next;
-  *link = waiter.next;
+  while (*link != waiter) link = &(*link)->next;
+  *link = waiter->next;
+  if (waiter != &local) *waiter = (struct pipe_waiter){0};
   return rc;
 }
 
@@ -867,6 +878,29 @@ pipe_slot_vector(struct pipe *pi, struct file_iovec **pages, int count, int tota
       if (nonblock) { error = -11; break; }
       if (killed(pr)) { error = -1; break; }
       error = pipe_wait(pi, &pi->readers_waiting, &pi->nread);
+      // No bytes have been read yet. A wake may leave one ordinary
+      // inline slot for this reader. Recheck all state after sleeping,
+      // including capacity, since a concurrent resize can replace the ring.
+      if (!error && boot_info.cpu_count == 1 && count == 1 &&
+          !pi->packet_mode && !pi->splice_reading && !pi->buffer &&
+          !pi->stream_page && !pi->head_offset && pi->nwrite - pi->nread == 1) {
+        // An encoded splice offset or NOMERGE flag also exceeds PIPESIZE.
+        uint n = pi->stream_end;
+        struct file_iovec *v = file_iov_at(pages, 0);
+        if (n && n <= PIPESIZE && n <= (uint)total && n <= v->len) {
+          char *dst = vm_resident_span_irqoff(pr->mm->root, v->base, n, 1);
+          if (dst) {
+            memmove(dst, pi->data, n);
+            pr->mm->copy_seq++;
+            pi->nread++;
+            if (pipe_queue_capacity(pi, pipe_capacity_locked(pi)) == 1)
+              pi->write_events++;
+            return pipe_complete(pi, pr, 0, n, 0);
+          }
+        }
+      }
+      // A miss has committed nothing. The loop retains page faults,
+      // short reads, EOF, signal rechecks and another reader winning.
     }
     if (error < 0) {
       error = pr->syscall_abi == ABI_LINUX ? -LINUX_ERESTARTSYS : -1;
