@@ -1558,13 +1558,20 @@ stream_copy(struct linux_socket *s, uint pos, struct socket_iov *iov,
   }
   char *span[STREAM_PAGES + 1];
   uint parts = 0;
-  for (uint done = 0; done < n; ) {
-    uint chunk = done ? PGSIZE : first;
-    if (chunk > n - done) chunk = n - done;
-    char *user = vm_resident_span_irqoff(mm->root, addr + done, chunk, to_user);
-    if (!user) return socket_copy(iov, buffer, room, to_user);
-    span[parts++] = user;
-    done += chunk;
+  if (n == STREAM_BLOCK && first == PGSIZE &&
+      PX(0, addr) <= PXMASK + 1 - STREAM_PAGES) {
+    if (!vm_resident_pages_irqoff(mm->root, addr, STREAM_PAGES, to_user, span))
+      return socket_copy(iov, buffer, room, to_user);
+    parts = STREAM_PAGES;
+  } else {
+    for (uint done = 0; done < n; ) {
+      uint chunk = done ? PGSIZE : first;
+      if (chunk > n - done) chunk = n - done;
+      char *user = vm_resident_span_irqoff(mm->root, addr + done, chunk, to_user);
+      if (!user) return socket_copy(iov, buffer, room, to_user);
+      span[parts++] = user;
+      done += chunk;
+    }
   }
   uint done = 0;
   for (uint i = 0; i < parts; i++) {

@@ -164,6 +164,13 @@ static pte_t *walk_span(pagetable_t root,uint64 va,uint64 *next)
   *next=va+PGSIZE;return &root[PX(0,va)];
 }
 
+static inline int
+user_readable_pte(pte_t pte)
+{
+  return (pte & PTE_V) && pte_is_user(pte) && pte_is_leaf(pte) &&
+         (pte & PTE_R) && !(pte & PTE_NONE);
+}
+
 static pte_t
 readable_user_leaf(pagetable_t root, uint64 va)
 {
@@ -171,10 +178,7 @@ readable_user_leaf(pagetable_t root, uint64 va)
     return 0;
   pte_t *slot = walk(root, va, 0);
   pte_t pte = slot ? *slot : 0;
-  if (!(pte & PTE_V) || !pte_is_user(pte) || !pte_is_leaf(pte) ||
-      !(pte & PTE_R) || (pte & PTE_NONE))
-    return 0;
-  return pte;
+  return user_readable_pte(pte) ? pte : 0;
 }
 
 // Return the kernel alias of a user page, or zero if it is not readable.
@@ -742,6 +746,27 @@ vm_resident_span_irqoff(pagetable_t root, uint64 address, uint64 len, int writin
   pte_t pte = readable_user_leaf(root, address);
   if (!pte || (writing && (!(pte & PTE_W) || pte_is_cow(pte)))) return 0;
   return (char *)(pa_to_kva(PTE2PA(pte)) + offset);
+}
+
+// Same UP and IRQ-off contract as vm_resident_span_irqoff. Walk once
+// within a leaf table. Consecutive virtual pages need not be physically
+// adjacent. The caller must discard the entire array on any failure.
+int
+vm_resident_pages_irqoff(pagetable_t root, uint64 address, uint pages,
+                          int writing, char **span)
+{
+  if (!pages || address >= MAXVA || address % PGSIZE ||
+      pages > (MAXVA - address) / PGSIZE || pages > PXMASK + 1 - PX(0, address))
+    return 0;
+  pte_t *first = walk(root, address, 0);
+  if (!first) return 0;
+  for (uint i = 0; i < pages; i++) {
+    pte_t pte = first[i];
+    if (!user_readable_pte(pte) || (writing && (!(pte & PTE_W) || pte_is_cow(pte))))
+      return 0;
+    span[i] = (char *)pa_to_kva(PTE2PA(pte));
+  }
+  return 1;
 }
 
 static int
