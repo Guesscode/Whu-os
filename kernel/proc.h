@@ -284,7 +284,7 @@ struct file *proc_fdget(struct proc *, int);
 struct file *proc_fdget_any(struct proc *, int);
 struct file *proc_fdget_cloexec(struct proc *, int, int *);
 struct file *proc_fdtake(struct proc *, int);
-struct file *proc_fdtake_cloexec(struct proc *, int);
+int proc_fdtake_cloexec(struct proc *, struct file **);
 int proc_fdreserve_pair(struct proc *, int[2]);
 void proc_fdrelease_pair(struct proc *, const int[2]);
 void proc_fdpublish_pair(struct proc *, const int[2], struct file *, struct file *, int);

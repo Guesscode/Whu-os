@@ -607,15 +607,18 @@ syscall(void)
 #endif
       p->trapframe->a0 = -38; // Linux ENOSYS
     }
-    if (num == LINUX_SYS_execve || num == LINUX_SYS_execveat ||
-        num == LINUX_SYS_shmat || num == LINUX_SYS_shmdt) proc_publish_vm(p);
+    // Successful exec publishes the final snapshot before installing the root.
+    if (num == LINUX_SYS_shmat || num == LINUX_SYS_shmdt ||
+        ((num == LINUX_SYS_execve || num == LINUX_SYS_execveat) &&
+         (long)p->trapframe->a0 < 0)) proc_publish_vm(p);
     return;
   }
   if (num > 0 && num < NELEM(syscalls) && syscalls[num]) {
     // Use num to lookup the system call function for num, call it,
     // and store its return value in p->trapframe->a0
     p->trapframe->a0 = syscalls[num]();
-    if (num == SYS_exec || num == SYS_execve) proc_publish_vm(p);
+    if ((num == SYS_exec || num == SYS_execve) && (long)p->trapframe->a0 < 0)
+      proc_publish_vm(p);
   } else {
     printk("%d %s: unknown sys call %d\n", proc_tid(p), p->name, (int)num);
     p->trapframe->a0 = -1;

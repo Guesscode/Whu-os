@@ -1083,22 +1083,25 @@ proc_fdtake(struct proc *p, int fd)
   return f;
 }
 
-struct file *
-proc_fdtake_cloexec(struct proc *p, int fd)
+// After exec has installed its private table, detach in fd order.
+// The caller closes these files after switching the image.
+int
+proc_fdtake_cloexec(struct proc *p, struct file **closing)
 {
-  if (fd < 0 || fd >= NOFILE) return 0;
-  acquire(&p->files->lock);
-  struct file *f = 0;
-  int records_released = 0;
-  if (p->files->cloexec[fd] && p->files->ofile[fd]) {
-    f = p->files->ofile[fd];
-    records_released = record_close(p->files, f);
-    p->files->ofile[fd] = 0;
-    p->files->cloexec[fd] = 0;
+  struct files_context *files = p->files;
+  int count = 0, wake = 0;
+  acquire(&files->lock);
+  for (int fd = 0; fd < NOFILE; fd++) {
+    if (!files->cloexec[fd] || !files->ofile[fd]) continue;
+    struct file *f = files->ofile[fd];
+    wake |= record_close(files, f);
+    files->ofile[fd] = 0;
+    files->cloexec[fd] = 0;
+    closing[count++] = f;
   }
-  release(&p->files->lock);
-  if (records_released) record_wake();
-  return f;
+  release(&files->lock);
+  if (wake) record_wake();
+  return count;
 }
 
 // Reserve both slots before exposing either file. A failed user copy releases

@@ -785,10 +785,7 @@ exec_image(char *path, char **argv, char **envp, char *execfn, struct exec_at *a
 
   // No fallible image work remains. Only detach slots here: last OFD release
   // may sleep, so defer it until the mm switch and live-count update finish.
-  for (i = 0; i < NOFILE; i++) {
-    struct file *f = proc_fdtake_cloexec(p, i);
-    if (f) closing[nclosing++] = f;
-  }
+  nclosing = proc_fdtake_cloexec(p, closing);
 
   // Save program name for debugging.
   for (last = s = execfn; *s; s++)
@@ -857,7 +854,7 @@ exec_image(char *path, char **argv, char **envp, char *execfn, struct exec_at *a
   // syscall() writes this into the new image's a0. Standard ELF takes argc
   // from its stack; a0 is the optional rtld finalizer and must start null.
   // Native xv6 and old private Linux probes still pass argc/argv in a0/a1.
-  proc_publish_vm(p);
+  // The new root already carried its final VM snapshot at publication.
   if (scripts) kfree(scripts);
   return linux_stack ? 0 : argc;
 
