@@ -1013,6 +1013,18 @@ find_hole(struct proc *p, uint64 length)
   return base<SIGTRAMP && length<=SIGTRAMP-base?base:0;
 }
 
+static int
+extend_anonymous(struct linux_vma *left, const struct linux_vma *right)
+{
+  if (!left || left->file || right->file || left->shm || right->shm ||
+      left->end != right->start || left->prot != right->prot ||
+      left->flags != right->flags || left->fork_flags != right->fork_flags)
+    return 0;
+  left->end = right->end;
+  left->discarded |= right->discarded;
+  return 1;
+}
+
 static void
 merge_anonymous(struct proc *p)
 {
@@ -1021,10 +1033,7 @@ merge_anonymous(struct proc *p)
   for(uint i=0;i<previous;i++) {
     struct linux_vma v=*linux_vma_at(t,i);
     struct linux_vma *a=count?linux_vma_at(t,count-1):0;
-    if(a && !a->file && !v.file && !a->shm && !v.shm && a->end==v.start &&
-       a->prot==v.prot && a->flags==v.flags && a->fork_flags==v.fork_flags) {
-      a->end=v.end;a->discarded|=v.discarded;
-    } else *linux_vma_at(t,count++)=v;
+    if (!extend_anonymous(a, &v)) *linux_vma_at(t,count++)=v;
   }
   for(uint i=count;i<previous;i++)memset(linux_vma_at(t,i),0,sizeof(struct linux_vma));
   t->count=count;
@@ -1736,19 +1745,23 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
     .discarded=anonymous && type==LINUX_MAP_PRIVATE && (!prot || !(flags & LINUX_MAP_POPULATE))};
   // First fit has already proved the interval empty. For a lazy private
   // mapping, neither a replacement table nor a staged root is needed when
-  // the current table has room. Keep the locked move to one VMA chunk.
+  // the current table has room. For larger tables only append at the
+  // end, where no other references need to move.
   struct mm_context *mm = p->mm;
+  struct linux_vma_table *table = &mm->vma;
+  int count = table->count;
+  struct linux_vma *last = count ? linux_vma_at(table, count - 1) : 0;
+  int at_end = !last || last->end <= base;
   if (!(flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)) &&
       !mm->sysv_vmas && anonymous_discarded(&v) &&
-      mm->vma.pages == 1 && mm->vma.count < LINUX_VMA_CHUNK) {
-    int count = mm->vma.count;
+      (at_end || table->pages == 1) && table->count < table->pages * LINUX_VMA_CHUNK) {
     mm_pt_lock(mm);
-    if (append_vma(&mm->vma, &count, v)) {
+    if (!(at_end && extend_anonymous(last, &v)) && append_vma(table, &count, v)) {
       mm_pt_unlock(mm);
       return -12;
     }
     mm->published_vm_bytes += size;
-    merge_anonymous(p);
+    if (!at_end) merge_anonymous(p);
     if (mm->sz < v.end) mm->sz = v.end;
     tlb_flush_mm_range(mm, base, size);
     mm_pt_unlock(mm);
@@ -1956,6 +1969,40 @@ done:
   linux_vma_table_free(&old);linux_vma_table_free(&next);
   vm_end(p,own);return result;
 }
+// Splitting a suffix of the last private anonymous mapping leaves the
+// prefix in place. With no resident leaves the only change is the VMA.
+// Caller holds the VM transaction. Bound the PT scan to one leaf table.
+static int
+protect_lazy_tail(struct mm_context *mm, uint64 start, uint64 end, uint prot)
+{
+  struct linux_vma_table *t = &mm->vma;
+  if (!t->count || mm->sysv_vmas || t->count >= t->pages * LINUX_VMA_CHUNK ||
+      (start >> (PGSHIFT + 9)) != ((end - 1) >> (PGSHIFT + 9))) return 0;
+  struct linux_vma *v = linux_vma_at(t, t->count - 1);
+  if (v->start >= start || v->end != end || !anonymous_discarded(v) ||
+      v->shm || v->prot == prot) return 0;
+  mm_pt_lock(mm);
+  pte_t *pte = walk(mm->root, start, 0);
+  if (pte) {
+    for (uint64 i = 0; i < (end - start) / PGSIZE; i++) {
+      if (pte[i]) {
+        mm_pt_unlock(mm);
+        return 0;
+      }
+    }
+  }
+  struct linux_vma tail = *v;
+  tail.offset += start - tail.start;
+  tail.start = start;
+  tail.prot = prot;
+  v->end = start;
+  *linux_vma_at(t, t->count) = tail;
+  t->count++;
+  tlb_flush_mm_range(mm, start, end - start);
+  mm_pt_unlock(mm);
+  return 1;
+}
+
 int
 linux_mprotect(struct proc *p,uint64 start,uint64 len,uint64 prot)
 {
@@ -1964,6 +2011,10 @@ linux_mprotect(struct proc *p,uint64 start,uint64 len,uint64 prot)
   uint64 end=start+PGROUNDUP(len);if(end>SIGTRAMP)return -22;
   struct linux_vma_table next,old;
   int own=vm_begin(p),executable=0;
+  if (protect_lazy_tail(p->mm, start, end, prot)) {
+    vm_end(p, own);
+    return 0;
+  }
   int result=alloc_vma_snapshots(p,&next,&old);
   if(result) {vm_end(p,own);return result;}
   mm_pt_lock(p->mm);
