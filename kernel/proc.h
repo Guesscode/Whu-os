@@ -272,6 +272,7 @@ void proc_sched_user_preempt(void);
 void proc_sched_rotate(void);
 int proc_sched_preempt(void);
 void proc_make_runnable_locked(struct proc *);
+int sleep_interruptible_on(void *, struct spinlock *);
 void proc_wake_on(struct proc *, void *);
 
 // A descriptor lookup pins the open file while the caller may sleep.

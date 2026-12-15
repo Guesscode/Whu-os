@@ -917,25 +917,28 @@ socket_wait(struct linux_socket *channel, int nonblock, struct socket_time time,
     }
   }
   struct clock_waiter clock;
-  int error = deadline ? boot_clock_wait_prepare(&clock, deadline, channel) :
-                         sleep_prepare_interruptible(channel);
+  int error = deadline ? boot_clock_wait_prepare(&clock, deadline, channel) : 0;
   if (error > 0) return expired;
-  if (error < 0) return error == -4 && !deadline ? -LINUX_ERESTARTSYS : error;
+  if (error < 0) return error;
   struct socket_sleeper **bucket = socket_wait_bucket(channel);
   struct socket_sleeper waiter = {.proc = p, .channel = channel, .next = *bucket};
   *bucket = &waiter;
-  release(&loopback.lock);
-  if (deadline) boot_clock_rearm();
-  sleep();
-  if (deadline) boot_clock_wait_cancel(&clock);
-  acquire(&loopback.lock);
+  if (deadline) {
+    release(&loopback.lock);
+    boot_clock_rearm();
+    sleep();
+    boot_clock_wait_cancel(&clock);
+    acquire(&loopback.lock);
+  } else {
+    error = sleep_interruptible_on(channel, &loopback.lock);
+  }
 
   // The registration owns no endpoint reference. Its channel is only
   // compared as an address, so listener teardown can finish before we do.
   struct socket_sleeper **link = bucket;
   while (*link != &waiter) link = &(*link)->next;
   *link = waiter.next;
-  return 0;
+  return error == -4 ? -LINUX_ERESTARTSYS : error;
 }
 
 uint64

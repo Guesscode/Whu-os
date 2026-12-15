@@ -3316,6 +3316,37 @@ sleep(void)
   release(&p->lock);
 }
 
+// The caller links its queue entry with lk held and unlinks it on return.
+// On UP, lk already masks interrupts. If no signal or exec work is pending,
+// publish the channel and switch under one uninterrupted task lock.
+int
+sleep_interruptible_on(void *chan, struct spinlock *lk)
+{
+  struct proc *p = myproc();
+  if (boot_info.cpu_count == 1 && chan && !p->killed && !p->exec_interrupt &&
+      !((p->signals.pending | p->group->pending) & ~p->signals.blocked)) {
+    acquire(&p->lock);
+    p->chan = chan;
+    release(lk);
+    sched_set_state_locked(p, SLEEPING);
+    sched();
+    // Restore the original lock order without briefly enabling IRQs.
+    push_off();
+    release(&p->lock);
+    acquire(lk);
+    pop_off();
+    return 0;
+  }
+  // Keep signal classification, checkpoint retry and SMP registration
+  // identical to the two-phase wait.
+  int rc = sleep_prepare_interruptible(chan);
+  if (rc < 0) return rc;
+  release(lk);
+  sleep();
+  acquire(lk);
+  return 0;
+}
+
 // Wake a registered channel witness without scanning unrelated tasks.
 void
 proc_wake_on(struct proc *p, void *chan)

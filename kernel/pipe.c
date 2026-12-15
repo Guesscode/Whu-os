@@ -336,18 +336,13 @@ pipe_set_capacity(struct pipe *pi, uint requested)
 static int
 pipe_wait(struct pipe *pi, struct pipe_waiter **waiters, void *channel)
 {
-  int rc = sleep_prepare_interruptible(channel);
-  if (rc < 0)
-    return rc;
   struct pipe_waiter waiter = { .proc = myproc(), .next = *waiters };
   *waiters = &waiter;
-  release(&pi->lock);
-  sleep();
-  acquire(&pi->lock);
+  int rc = sleep_interruptible_on(channel, &pi->lock);
   struct pipe_waiter **link = waiters;
   while (*link != &waiter) link = &(*link)->next;
   *link = waiter.next;
-  return 0;
+  return rc;
 }
 
 int
