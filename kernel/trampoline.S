@@ -148,6 +148,8 @@ uservec:
         beq a7, t0, .Ltry_ready
         li t0, LINUX_SYS_pselect6
         beq a7, t0, .Ltry_ready
+        li t0, LINUX_SYS_pread64
+        beq a7, t0, .Ltry_ready
         li t0, LINUX_SYS_read
         beq a7, t0, .Ltry_ready
         li t0, LINUX_SYS_write

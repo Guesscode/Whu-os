@@ -356,6 +356,30 @@ sys_linux_getdents64(void)
   return rc;
 }
 
+// The UP entry path runs with IRQs off and has not left the active mm.
+// An idle OFD lock excludes an unfinished position update. No fault,
+// sleep, shared overlay, notification or partial result is allowed here.
+int
+linux_read_cached_ready(struct proc *p, int positioned)
+{
+  struct trapframe *tf = p->trapframe;
+  int fd = (int)tf->a0;
+  uint64 n = tf->a2;
+  if ((uint)fd >= NOFILE || !n || n > PGSIZE || p->mm->used_p3_shared ||
+      p->wait_restart.active || p->wait_restart.buffer)
+    return -1;
+  struct file *f = p->files->ofile[fd];
+  if (!f || f->type != FD_EXT4_RW || !f->readable || f->path_only ||
+      f->ext4_lock.locked || (filegetflags(f) & LINUX_O_DIRECT))
+    return -1;
+  uint64 pos = positioned ? tf->a3 : f->off;
+  if (pos > 0x7fffffffffffffffUL ||
+      !ext4_rw_read_cached_user(f, pos, tf->a1, n))
+    return -1;
+  if (!positioned) f->off = pos + n;
+  return n;
+}
+
 static long
 linux_scalar_transfer(struct proc *p, struct file *f, uint64 addr, uint64 count, int writing)
 {

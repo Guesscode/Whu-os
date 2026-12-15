@@ -41,9 +41,12 @@ ready_syscall_entry(void)
     else if (nr == LINUX_SYS_getppid) ready = proc_parent_tgid(p);
     else if (nr == LINUX_SYS_gettid) ready = proc_tid(p);
     else if (nr == LINUX_SYS_pselect6) ready = linux_pselect_user_ready(p);
-    else if (p->trapframe->a2 <= PGSIZE)
+    else if (nr == LINUX_SYS_pread64) ready = linux_read_cached_ready(p, 1);
+    else if (p->trapframe->a2 <= PGSIZE) {
       ready = linux_device_user_ready(p, nr == LINUX_SYS_write);
-    else ready = linux_socket_user_ready(p, nr == LINUX_SYS_write);
+      if (ready < 0 && nr == LINUX_SYS_read)
+        ready = linux_read_cached_ready(p, 0);
+    } else ready = linux_socket_user_ready(p, nr == LINUX_SYS_write);
   }
   if (ready >= 0)
     w_stvec(TRAMPOLINE + (uservec - trampoline));
