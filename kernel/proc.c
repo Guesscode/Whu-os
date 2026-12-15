@@ -1354,7 +1354,7 @@ alloc_identity(struct proc *p)
 // and return with p->lock held.
 // If there are no free procs, or a memory allocation fails, return 0.
 static struct proc *
-allocproc(int *error)
+allocproc(int *error, uint64 flags)
 {
   struct proc *p;
   *error = -11; // No task slot or numeric identity remains.
@@ -1413,26 +1413,32 @@ found:
     release(&p->lock);
     return 0;
   }
-  p->files = (struct files_context *)kalloc();
-  if (!p->files) {
-    freeproc(p);
-    release(&p->lock);
-    return 0;
+  // Shared resources stay null until kclone attaches a held reference.
+  // The failure path releases only resources already attached to this slot.
+  if (!(flags & LINUX_CLONE_FILES)) {
+    p->files = (struct files_context *)kalloc();
+    if (!p->files) {
+      freeproc(p);
+      release(&p->lock);
+      return 0;
+    }
+    memset(p->files, 0, sizeof(*p->files));
+    initlock(&p->files->lock, "files");
+    p->files->ref = 1;
+    p->files->nofile_cur = p->files->nofile_max = NOFILE;
   }
-  memset(p->files, 0, sizeof(*p->files));
-  initlock(&p->files->lock, "files");
-  p->files->ref = 1;
-  p->files->nofile_cur = p->files->nofile_max = NOFILE;
   p->exe_file = 0;
-  p->fs = (struct fs_context *)kalloc();
-  if (!p->fs) { freeproc(p); release(&p->lock); return 0; }
-  memset(p->fs, 0, sizeof(*p->fs));
-  initlock(&p->fs->lock, "fsctx");
-  p->fs->ref = 1;
-  p->fs->umask = 022;
-  safestrcpy(p->fs->linux_cwd, "/", sizeof(p->fs->linux_cwd));
-  p->fs->linux_cwd_valid = 1;
-  p->fs->linux_cwd_backend = 0;p->fs->cwd_mount = 0;p->fs->cwd_fat_entry=0;
+  if (!(flags & LINUX_CLONE_FS)) {
+    p->fs = (struct fs_context *)kalloc();
+    if (!p->fs) { freeproc(p); release(&p->lock); return 0; }
+    memset(p->fs, 0, sizeof(*p->fs));
+    initlock(&p->fs->lock, "fsctx");
+    p->fs->ref = 1;
+    p->fs->umask = 022;
+    safestrcpy(p->fs->linux_cwd, "/", sizeof(p->fs->linux_cwd));
+    p->fs->linux_cwd_valid = 1;
+    p->fs->linux_cwd_backend = 0;p->fs->cwd_mount = 0;p->fs->cwd_fat_entry=0;
+  }
   p->user_ticks = p->system_ticks = 0;
   p->sched_runtime = p->sched_started = 0;
   memset(&p->stat, 0, sizeof(p->stat));
@@ -1449,22 +1455,23 @@ found:
   // repeatedly updates a small prefix of a possibly recycled code page.
   memset(p->trapframe, 0, PGSIZE);
 
-  p->mm = mm_alloc();
-  if (p->mm == 0) {
-    freeproc(p);
-    release(&p->lock);
-    return 0;
-  }
+  if (!(flags & LINUX_CLONE_VM)) {
+    p->mm = mm_alloc();
+    if (p->mm == 0) {
+      freeproc(p);
+      release(&p->lock);
+      return 0;
+    }
 
-  // An empty user page table.
-  p->mm->root = proc_pagetable(p);
-  aspace_init(p->mm,p->mm->root);
-  if (p->mm->root == 0) {
-    freeproc(p);
-    release(&p->lock);
-    return 0;
+    // An empty user page table.
+    p->mm->root = proc_pagetable(p);
+    aspace_init(p->mm,p->mm->root);
+    if (p->mm->root == 0) {
+      freeproc(p);
+      release(&p->lock);
+      return 0;
+    }
   }
-
   // Set up new context to start executing at forkret,
   // which returns to user space.
   memset(&p->context, 0, sizeof(p->context));
@@ -1617,7 +1624,7 @@ userinit(void)
   struct proc *p;
   int error;
 
-  p = allocproc(&error);
+  p = allocproc(&error, 0);
   if (!p) panic("userinit allocation");
   initproc = p;
 
@@ -1686,7 +1693,7 @@ int
 kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64 tls)
 {
   int error,share_private=0;
-  struct proc *p=myproc(),*np=allocproc(&error);
+  struct proc *p=myproc(),*np=allocproc(&error, flags);
   if(!np)return error;
   release(&np->lock);
   acquire(&wait_lock);acquire(&np->lock);
@@ -1712,9 +1719,14 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
   if ((flags & LINUX_CLONE_SYSVSEM) && linux_sem_clone(p, np) < 0) goto fail;
   mm_vm_lock(p->mm);mm_user_pause(p->mm);
   if(flags&LINUX_CLONE_VM) {
-    mm_live_put(np->mm);mm_put(np->mm);
-    np->mm=p->mm;mm_get(np->mm);mm_live_get(np->mm);
-    if(mm_trapframe_map(np->mm,proc_trapframe_va(np),np->trapframe))goto vm_fail;
+    struct mm_context *mm = p->mm;
+    if (mm_trapframe_map(mm, proc_trapframe_va(np), np->trapframe))
+      goto vm_fail;
+    acquire(&np->lock);
+    mm_get(mm);
+    mm_live_get(mm);
+    np->mm = mm;
+    release(&np->lock);
   } else {
     uint64 ordinary=p->mm->sz;
     if(p->syscall_abi==ABI_LINUX) {
@@ -1743,7 +1755,7 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
   linux_namespace_lock();
   if(flags&LINUX_CLONE_FS) {
     acquire(&p->fs->lock);p->fs->ref++;release(&p->fs->lock);
-    acquire(&np->lock);kfree(np->fs);np->fs=p->fs;release(&np->lock);
+    acquire(&np->lock);np->fs=p->fs;release(&np->lock);
   } else {
     acquire(&p->fs->lock);acquire(&np->fs->lock);
     fs_copy_locked(np->fs, p->fs);
@@ -1762,7 +1774,7 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
   if(flags&LINUX_CLONE_SETTLS)np->trapframe->tp=tls;
   if(flags&LINUX_CLONE_FILES) {
     acquire(&p->files->lock);p->files->ref++;release(&p->files->lock);
-    kfree(np->files);np->files=p->files;
+    np->files=p->files;
   } else {
     acquire(&p->files->lock);
     np->files->nofile_cur=p->files->nofile_cur;np->files->nofile_max=p->files->nofile_max;
@@ -1773,7 +1785,10 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
   }
   safestrcpy(np->name,p->name,sizeof(p->name));
   if(p->exe_file)np->exe_file=filedup(p->exe_file);
-  proc_publish_vm(np);
+  // A new supervisor trapframe is outside the Linux user accounting
+  // range. A shared mm already owns its live VM and RSS counters.
+  if (!(flags & LINUX_CLONE_VM) || np->syscall_abi != ABI_LINUX)
+    proc_publish_vm(np);
   acquire(&wait_lock);acquire(&np->lock);
   if(src->phase!=GROUP_RUNNING || src->epoch!=np->clone_epoch || p->killed) {
     release(&np->lock);release(&wait_lock);error=-11;goto fail;
