@@ -1159,15 +1159,15 @@ ext4_rw_shared_mark_writable(struct ext4_rw_mapping *m,uint64 offset)
 
 // The range pin keeps the object key live. Each prepared or installed PTE
 // takes one page reference. The recursive volume lock orders source reads,
-// ordinary file writes, and publication of the shared frame.
+// ordinary file writes, and publication of the shared frame. Callers
+// hold it through lookup, allocation and publication.
 static char *
-shared_get_page(struct ext4_rw_mapping *m, uint64 offset, int *error, const char *cached)
+shared_get_page_locked(struct ext4_rw_mapping *m, uint64 offset, int *error, const char *cached)
 {
   struct ext4_rw_mount *owner = m->owner;
   struct ext4_rw_shared_page *empty = 0;
   char *data = 0;
   int reclaimed = 0;
-  lock(0);
   uint limit = owner->minor == DISK_EXT4 ? EXT4_RW_SHARED_PAGES : EXT4_RW_DEMAND_PAGES;
 find:
   acquire(&owner->shared_lock);
@@ -1221,14 +1221,16 @@ find:
   __atomic_add_fetch(&owner->shared_pages, 1, __ATOMIC_RELEASE);
   release(&owner->shared_lock);
 done:
-  unlock(0);
   return data;
 }
 
 char *
 ext4_rw_shared_get(struct ext4_rw_mapping *m, uint64 offset, int *error)
 {
-  return shared_get_page(m, offset, error, 0);
+  lock(0);
+  char *data = shared_get_page_locked(m, offset, error, 0);
+  unlock(0);
+  return data;
 }
 
 int
@@ -1237,27 +1239,40 @@ ext4_rw_mapping_is_p3(const struct ext4_rw_mapping *m)
   return m->owner->minor == DISK_EXT4;
 }
 
-// Speculation only uses a complete cached page and never evicts a dirty
-// shared frame. The mount gate pins the cache bytes until the copy ends.
-char *
-ext4_rw_shared_get_cached(struct ext4_rw_mapping *m, uint64 offset)
+// The caller supplies empty PTEs in a single fault window. Bit zero is
+// the demand page and already has its own reference. Only bits returned
+// to the caller own a reference and have a corresponding output pointer.
+uint
+ext4_rw_shared_get_cached(struct ext4_rw_mapping *m, uint64 offset,
+                          uint candidates, char **pages)
 {
   struct ext4_rw_mount *owner = m->owner;
-  struct whu_lwext4_object_key key;
-  char *data = 0;
+  uint acquired = 0;
+  if (!candidates) return 0;
+
+  // The volume gate stabilizes cache bytes, shared frames and the mapping
+  // for this bounded walk. Keep the original admission checks per page.
   lock(0);
-  // Under the volume gate only puts can race this count, and those can
-  // only lower it. Include hits so aliases cannot retain extra speculation.
-  if (__atomic_load_n(&owner->shared_pages, __ATOMIC_ACQUIRE) < P3_EXTRA_PAGES) {
-    struct ext4_rw_read_page *slot = mapping_cache_slot(m, offset, &key, 1);
-    if (slot && read_cache_matches(slot, &key, offset / PGSIZE) &&
-        read_cache_covers(slot, 0, PGSIZE)) {
-      int ignored;
-      data = shared_get_page(m, offset, &ignored, slot->data);
-    }
+  for (uint i = 1; i < EXT4_RW_FAULT_PAGES; ++i) {
+    if (!(candidates & (1U << i))) continue;
+    uint64 delta = (uint64)i * PGSIZE;
+    if (offset > ~0UL - delta) break;
+    uint64 pos = offset + delta;
+    if (__atomic_load_n(&owner->shared_pages, __ATOMIC_ACQUIRE) >= P3_EXTRA_PAGES)
+      continue;
+    struct whu_lwext4_object_key key;
+    struct ext4_rw_read_page *slot = mapping_cache_slot(m, pos, &key, 1);
+    if (!slot || !read_cache_matches(slot, &key, pos / PGSIZE) ||
+        !read_cache_covers(slot, 0, PGSIZE))
+      continue;
+    int ignored;
+    char *data = shared_get_page_locked(m, pos, &ignored, slot->data);
+    if (!data) continue;
+    pages[i] = data;
+    acquired |= 1U << i;
   }
   unlock(0);
-  return data;
+  return acquired;
 }
 
 // The caller has detached the last PTE and any retained writer.

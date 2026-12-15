@@ -829,7 +829,8 @@ file_eof_page(struct linux_vma *v, uint64 va)
 
 // The 64 KiB window follows the file fault-around bound. Supplying only
 // cached neighbours leaves demand errors and the backing I/O unchanged.
-#define P3_FAULT_AROUND_PAGES 16U
+#define P3_FAULT_AROUND_PAGES EXT4_RW_FAULT_PAGES
+_Static_assert(P3_FAULT_AROUND_PAGES <= sizeof(uint) * 8, "fault window fits mask");
 
 // The VM transaction pins the VMA and its file range while the volume sleeps.
 static int
@@ -868,12 +869,7 @@ p3_file_fault(struct proc *p, uint64 va, uint access, int user_fault)
   char *page = ext4_rw_shared_get(v->rw_mapping, off, &error);
   if (!page) return error;
   char *adjacent[P3_FAULT_AROUND_PAGES];
-  uint acquired = 0;
-  for (uint i = 1; i < count; i++) {
-    if (!(neighbours & (1U << i))) continue;
-    adjacent[i] = ext4_rw_shared_get_cached(v->rw_mapping, off + (uint64)i * PGSIZE);
-    if (adjacent[i]) acquired |= 1U << i;
-  }
+  uint acquired = ext4_rw_shared_get_cached(v->rw_mapping, off, neighbours, adjacent);
   mm_pt_lock(mm);
   // All file faults and VMA changes serialize on this VM transaction.
   pte = walk(mm->root, va, 1);
