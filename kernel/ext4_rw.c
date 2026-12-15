@@ -444,9 +444,23 @@ read_cache_read(struct file *f, struct whu_lwext4_open *open, uint64 pos, void *
   return result;
 }
 
+// The handle is borrowed only until the next operation on either
+// volume. Last close, namespace changes and all writers enter this gate.
+static struct ext4_rw_handle *stat_handle;
+static struct ext4_rw_stat last_stat;
+
 // lwext4 reenters the same global gate from operations on either mount.
 static void lock(void *unused)
-{ (void)unused;if(holdingsleep(&mount_gate)){lock_depth++;return;}acquiresleep(&mount_gate);lock_depth=1; }
+{
+  (void)unused;
+  if (holdingsleep(&mount_gate)) {
+    lock_depth++;
+    return;
+  }
+  acquiresleep(&mount_gate);
+  lock_depth = 1;
+  stat_handle = 0;
+}
 static void unlock(void *unused)
 { (void)unused;if(!holdingsleep(&mount_gate)||!lock_depth)panic("ext4 lock owner");if(!--lock_depth)releasesleep(&mount_gate); }
 static const struct whu_lwext4_sleep_lock_ops locks={lock,unlock};
@@ -953,9 +967,24 @@ int ext4_rw_put(struct file *f)
 int ext4_rw_stat(struct file *f,struct ext4_rw_stat *out)
 {
   struct ext4_rw_mount *owner = f->rw_mount;
+  // An idle gate and masked interrupts pin the snapshot on UP. Even a
+  // recursive query inside a mutator must still consult the live inode.
+  int reusable = boot_info.cpu_count == 1 && owner->minor == DISK_EXT4 &&
+                 f->rw_handle && f->rw_handle->file;
+  if (reusable) {
+    int enabled = arch_irq_save();
+    int hit = !mount_gate.locked && stat_handle == f->rw_handle && read_cache_ready(owner);
+    if (hit) *out = last_stat;
+    if (enabled) intr_on();
+    if (hit) return 0;
+  }
   lock(0);int rc=0;struct whu_lwext4_stat s;
   if(f->rw_handle && f->rw_handle->file) {
     rc=whu_lwext4_stat_open(f->rw_handle->file,&s);if(!rc)convert(out,&s);
+    if (!rc && reusable && lock_depth == 1 && read_cache_ready(owner)) {
+      last_stat = *out;
+      stat_handle = f->rw_handle;
+    }
   } else if(f->rw_handle) {
     rc = whu_lwext4_dir_stat_removed(f->rw_handle->dir, &s);
     if (rc == 1) {
