@@ -1734,6 +1734,27 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
   struct linux_vma v={.start=base,.end=base+size,.offset=off,.prot=prot,
     .shm=shm,.flags=type|(anonymous?LINUX_MAP_ANONYMOUS:0),
     .discarded=anonymous && type==LINUX_MAP_PRIVATE && (!prot || !(flags & LINUX_MAP_POPULATE))};
+  // First fit has already proved the interval empty. For a lazy private
+  // mapping, neither a replacement table nor a staged root is needed when
+  // the current table has room. Keep the locked move to one VMA chunk.
+  struct mm_context *mm = p->mm;
+  if (!(flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)) &&
+      !mm->sysv_vmas && anonymous_discarded(&v) &&
+      mm->vma.pages == 1 && mm->vma.count < LINUX_VMA_CHUNK) {
+    int count = mm->vma.count;
+    mm_pt_lock(mm);
+    if (append_vma(&mm->vma, &count, v)) {
+      mm_pt_unlock(mm);
+      return -12;
+    }
+    mm->published_vm_bytes += size;
+    merge_anonymous(p);
+    if (mm->sz < v.end) mm->sz = v.end;
+    tlb_flush_mm_range(mm, base, size);
+    mm_pt_unlock(mm);
+    if (prot & 4) arch_icache_sync();
+    return base;
+  }
   struct linux_vma_table next,old;
   int result=alloc_vma_snapshots(p,&next,&old),held=0;
   if(result)return result;
@@ -1777,12 +1798,12 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
   uint64 prepared = base, populated_end = base;
   // Shared writable-volume mappings publish leaves only after VMA commit.
   // MAP_POPULATE still uses the normal fault path after the transaction.
-  if (!p3_shared(&v)) {
+  if (!p3_shared(&v) && !anonymous_discarded(&v)) {
     staged = uvmcreate();
     if (!staged) {drop_vma(&v);result=-12;goto done;}
     result = populate(staged,&v,&prepared);
     if (result) goto fail;
-    if (!anonymous_discarded(&v)) populated_end = v.end;
+    populated_end = v.end;
   }
   for(uint64 a=base;a<populated_end;a+=PGSIZE) {
     pte_t *src=walk(staged,a,0);
@@ -1869,6 +1890,38 @@ linux_mmap(struct proc *p,uint64 hint,uint64 len,uint64 prot,uint64 flags,uint64
   if(f)fileclose(f);
   return result;
 }
+// A private anonymous range has no object references or writeback.
+// Editing one end or erasing the whole entry needs no new VMA slots.
+// The VM transaction pins the table and the PT lock serializes faults.
+static int
+unmap_anonymous_edge(struct proc *p, uint64 start, uint64 end)
+{
+  struct mm_context *mm = p->mm;
+  struct linux_vma_table *t = &mm->vma;
+  if (t->pages != 1 || mm->sysv_vmas) return 0;
+  struct linux_vma *v = find_vma(p, start);
+  if (!v || v->file || v->shm ||
+      v->flags != (LINUX_MAP_ANONYMOUS | LINUX_MAP_PRIVATE) ||
+      end > v->end || (start != v->start && end != v->end))
+    return 0;
+
+  mm_pt_lock(mm);
+  unmap_overlaps(mm, start, end);
+  if (start > v->start) {
+    v->end = start;
+  } else if (end < v->end) {
+    v->offset += end - start;
+    v->start = end;
+  } else {
+    uint n = t->count - 1 - (v - t->page[0]);
+    memmove(v, v + 1, n * sizeof(*v));
+    memset(t->page[0] + --t->count, 0, sizeof(*v));
+  }
+  mm_pt_unlock(mm);
+  linux_mlock_remove(mm, start, end);
+  return 1;
+}
+
 int
 linux_munmap(struct proc *p,uint64 start,uint64 len)
 {
@@ -1877,6 +1930,10 @@ linux_munmap(struct proc *p,uint64 start,uint64 len)
   if(end>SIGTRAMP || start<linux_mmap_base(p))return -22;
   struct linux_vma_table next,old;
   int own=vm_begin(p);
+  if (unmap_anonymous_edge(p, start, end)) {
+    vm_end(p, own);
+    return 0;
+  }
   int result=alloc_vma_snapshots(p,&next,&old);
   if(result) {vm_end(p,own);return result;}
   result=range_vmas(p,&next,start,end,VMA_REMOVE,0);
