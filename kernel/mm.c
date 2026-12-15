@@ -224,7 +224,11 @@ void aspace_enter(struct mm_context *mm,struct proc *p)
   if(__atomic_fetch_or(&mm->active,bit,__ATOMIC_ACQ_REL)&bit)
     panic("duplicate mm CPU entry");
 #if defined(__riscv)
-  arch_vm_activate(mm->root);
+  // The UP scheduler borrows the previous root until dispatch or final
+  // put. Only a different root needs installation. prepare_return still
+  // checks the user generation before each admission.
+  if (boot_info.cpu_count != 1 || r_satp() != MAKE_SATP(mm->root))
+    arch_vm_activate(mm->root);
 #else
   uint64 root = kva_to_pa((uint64)mm->root);
   // PGDH keeps supervisor stacks mapped throughout the paired CSR writes.
@@ -268,6 +272,7 @@ int mm_trapframe_map(struct mm_context *mm,uint64 va,struct trapframe *tf)
   (void)tf;
   return 0;
 #else
+  if (boot_info.cpu_count == 1) return 0;
   mm_pt_lock(mm);
   pte_t *pte=walk(mm->root,va,1);
   int result=-1;
@@ -284,6 +289,7 @@ void mm_trapframe_unmap(struct mm_context *mm,uint64 va)
 #if defined(__loongarch__)
   (void)mm;
 #else
+  if (boot_info.cpu_count == 1) return;
   if(!mm->root)return; // allocproc may fail before publishing a page-table root.
   mm_pt_lock(mm);
   pte_t *pte=walk(mm->root,va,0);

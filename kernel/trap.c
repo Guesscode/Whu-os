@@ -178,7 +178,10 @@ prepare_return(void)
       tf->clock_hz = clock_frequency();
     }
   }
-  asm volatile("csrw sscratch, %0"::"r"(proc_trapframe_va(p)):"memory");
+  // All RV roots share the supervisor-only kernel half. A task owns
+  // its trapframe until retirement off the CPU, including across exec.
+  uint64 slot = boot_info.cpu_count == 1 ? (uint64)tf : proc_trapframe_va(p);
+  asm volatile("csrw sscratch, %0" :: "r"(slot) : "memory");
 
   // send syscalls, interrupts, and exceptions to uservec in trampoline.S
   uint64 trampoline_uservec = TRAMPOLINE + (uservec - trampoline);

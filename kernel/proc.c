@@ -823,8 +823,12 @@ proc_parent_anchor_locked(struct proc *p)
 void proc_group_wake_locked(struct task_group *g)
 {
   if(!g)return;
-  for(struct proc *p=proc;p<proc+NPROC;p++) {
-    if(p->group!=g)continue;
+  // wait_lock excludes membership changes. On a single hart it also
+  // pins all registrations, including those not yet asleep.
+  int stable = boot_info.cpu_count == 1 && !intr_get();
+  uint limit = stable ? __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE) : NPROC;
+  for (struct proc *p = proc; p < proc + limit; p++) {
+    if (p->group != g || (stable && !p->chan)) continue;
     acquire(&p->lock);
     if(p->group==g && p->state!=UNUSED && p->state!=USED && p->chan) {
       p->chan=0;
@@ -1578,8 +1582,8 @@ freeproc(struct proc *p)
     panic("task slot underflow");
 }
 
-// Create an empty user page table. RISC-V also needs supervisor aliases
-// for the trampoline and trapframe while this page table is installed.
+// The RV trampoline is supervisor-only. UP uses the existing direct
+// map for the trapframe. SMP keeps the per-task supervisor slots.
 pagetable_t
 proc_pagetable(struct proc *p)
 {
@@ -1604,9 +1608,8 @@ proc_pagetable(struct proc *p)
     return 0;
   }
 
-  // map the trapframe page just below the trampoline page, for
-  // trampoline.S.
-  if (mappages(pagetable, proc_trapframe_va(p), PGSIZE, (uint64)(p->trapframe),
+  if (boot_info.cpu_count != 1 &&
+      mappages(pagetable, proc_trapframe_va(p), PGSIZE, (uint64)p->trapframe,
                PTE_R | PTE_W) < 0) {
     uvmunmap(pagetable, TRAMPOLINE, 1, 0);
     uvmfree(pagetable);
