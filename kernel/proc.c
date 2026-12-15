@@ -3027,6 +3027,12 @@ scheduler(void)
       __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE) : NPROC;
     uint64 resume_before = 0;
     for (uint slot = 0;;) {
+      // A task can block past an RT deadline before the timer IRQ runs.
+      // Between dispatches on UP the previous task lock is released,
+      // IRQs are off, and no new slice has started. Expire due sleepers
+      // before selecting the next task. Leave tick accounting to the IRQ.
+      if (found && boot_info.cpu_count == 1 && fifo_tasks)
+        boot_clock_poll_rt(0);
       p = next_fifo_task();
       uint64 fair_start = 0;
       int weighted = !p && __atomic_load_n(&runnable_weighted_tasks, __ATOMIC_ACQUIRE);
