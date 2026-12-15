@@ -115,7 +115,16 @@ static struct whu_lwext4_object_key read_cache_empty_key;
 static struct ext4_rw_read_page *
 read_cache_slot(uint32_t inode, uint64 index)
 {
-  return &read_cache[((uint)index + inode * 0x9e3779b1U) % EXT4_RW_READ_SLOTS];
+  // Adjacent inodes tend to use the same low file offsets. Reverse the
+  // ten slot bits so their first pages spread across the cache. XOR keeps
+  // aligned power-of-two ranges within a single block of slots.
+  static const unsigned char reverse5[32] = {
+     0, 16,  8, 24,  4, 20, 12, 28,  2, 18, 10, 26,  6, 22, 14, 30,
+     1, 17,  9, 25,  5, 21, 13, 29,  3, 19, 11, 27,  7, 23, 15, 31,
+  };
+  _Static_assert(EXT4_RW_READ_SLOTS == 1024, "ten cache index bits");
+  uint color = (reverse5[inode & 31] << 5) | reverse5[(inode >> 5) & 31];
+  return &read_cache[((uint)index ^ color) % EXT4_RW_READ_SLOTS];
 }
 
 static int
