@@ -1415,7 +1415,9 @@ found:
   p->parent_death_watching = 0;
   p->set_child_tid = p->clear_child_tid = 0;
   p->robust_head = 0;
-  if (linux_signal_proc_init(p) < 0) {
+  struct linux_sighand *shared = (flags & LINUX_CLONE_SIGHAND) ?
+                                  myproc()->signals.sighand : 0;
+  if (linux_signal_proc_init(p, shared) < 0) {
     freeproc(p);
     release(&p->lock);
     return 0;

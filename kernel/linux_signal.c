@@ -443,10 +443,19 @@ claim_pending_locked(struct proc *p, uint64 wanted, int *rearm, int peek_alarm)
 }
 
 int
-linux_signal_proc_init(struct proc *p)
+linux_signal_proc_init(struct proc *p, struct linux_sighand *shared)
 {
   memset(&p->signals, 0, sizeof(p->signals));
   p->signals.altstack.flags = SS_DISABLE;
+  // The running caller owns the source table throughout clone. Hold a
+  // reference now so failure and retirement use the same destroy path.
+  if (shared) {
+    acquire(&shared->lock);
+    shared->ref++;
+    release(&shared->lock);
+    p->signals.sighand = shared;
+    return 0;
+  }
   struct linux_sighand *h = (struct linux_sighand *)kalloc();
   if (!h) return -1;
   memset(h, 0, sizeof(*h));
@@ -476,21 +485,16 @@ linux_signal_fork(struct proc *parent, struct proc *child, uint64 clone_flags)
   int share_sighand = clone_flags & LINUX_CLONE_SIGHAND;
   acquire(&parent->lock);
   struct linux_sighand *h=parent->signals.sighand;
-  acquire(&h->lock);
-  if (share_sighand) h->ref++;
-  else memmove(child->signals.sighand->action, h->action, sizeof(h->action));
-  release(&h->lock);
+  if (!share_sighand) {
+    acquire(&h->lock);
+    memmove(child->signals.sighand->action, h->action, sizeof(h->action));
+    release(&h->lock);
+  }
   child->signals.blocked = parent->signals.blocked;
   child->signals.legacy32 = parent->signals.legacy32;
   if (!(clone_flags & LINUX_CLONE_VM) || (clone_flags & LINUX_CLONE_VFORK))
     child->signals.altstack = parent->signals.altstack;
   release(&parent->lock);
-  if (share_sighand) {
-    acquire(&child->lock);
-    linux_signal_proc_destroy(child);
-    child->signals.sighand=h;
-    release(&child->lock);
-  }
 }
 
 int

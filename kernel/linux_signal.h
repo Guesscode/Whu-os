@@ -84,7 +84,7 @@ struct proc;
 
 void linux_signal_init(void);
 uint64 linux_signal_page(void);
-int linux_signal_proc_init(struct proc *);
+int linux_signal_proc_init(struct proc *, struct linux_sighand *);
 void linux_signal_proc_destroy(struct proc *);
 void linux_signal_fork(struct proc *, struct proc *, uint64 clone_flags);
 int linux_signal_exec_prepare(struct proc *, struct linux_sighand **);
