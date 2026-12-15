@@ -15,6 +15,15 @@ memset(void *dst, int c, uint n)
     n--;
   }
   string_word word = (string_word)byte * 0x0101010101010101UL;
+  // Use one loop branch for a full cache line, retaining the original
+  // exact byte bounds for small and unaligned spans.
+  while (n >= 8 * sizeof(word)) {
+    string_word *out = (string_word *)d;
+#pragma GCC unroll 8
+    for (uint i = 0; i < 8; i++) out[i] = word;
+    d += 8 * sizeof(word);
+    n -= 8 * sizeof(word);
+  }
   while (n >= sizeof(word)) {
     *(string_word *)d = word;
     d += sizeof(word);
