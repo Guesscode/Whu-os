@@ -103,6 +103,34 @@ memmove(void *dst, const void *src, uint n)
         n -= sizeof(string_word);
       }
     }
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    else if (n >= 64) {
+      // Align stores, then consume one extra word so even the first
+      // aligned load starts inside the source. Forward overlap can
+      // change only bytes shifted out of the low word.
+      uint lead = 8 + ((-(uint64)d) & WORD_MASK);
+      n -= lead;
+      while (lead--) *d++ = *s++;
+      uint offset = (uint64)s & WORD_MASK;
+      uint shift = offset * 8;
+      const string_word *in = (const string_word *)(s - offset);
+      string_word low = *in++;
+      // Keep a full word in reserve. No load crosses the source end,
+      // including copies abutting an unmapped page.
+      while (n >= 5 * sizeof(low)) {
+        string_word *out = (string_word *)d;
+#pragma GCC unroll 4
+        for (uint i = 0; i < 4; ++i) {
+          string_word high = *in++;
+          out[i] = (low >> shift) | (high << (64 - shift));
+          low = high;
+        }
+        d += 4 * sizeof(low);
+        s += 4 * sizeof(low);
+        n -= 4 * sizeof(low);
+      }
+    }
+#endif
     while (n--)
       *d++ = *s++;
   }
