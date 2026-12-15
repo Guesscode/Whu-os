@@ -390,20 +390,21 @@ read_cache_read(struct file *f, struct whu_lwext4_open *open, uint64 pos, void *
     return n;
   }
 
-  // Fetch a whole cold page only when the original demand begins at its
-  // first sector. On an error or insufficient prefix, retry the exact demand.
-  if (!matches && !inside && n >= DISK_SECTOR_SIZE && n < PGSIZE &&
-      pos <= ~0UL - PGSIZE) {
+  // A partial write can leave holes in the sector mask of a tagged page.
+  // Refill on a miss at either page edge. Only return bytes covered by a
+  // successful read. Otherwise retry exactly the original demand.
+  if ((!inside || inside + n == PGSIZE) && n >= DISK_SECTOR_SIZE &&
+      n < PGSIZE && pos - inside <= ~0UL - PGSIZE && !(filegetflags(f) & LINUX_O_DIRECT)) {
     slot->valid_sectors = 0;
-    long filled = read_cache_backend_read(owner, open, pos, slot->data, PGSIZE);
-    if (filled >= n && filled <= PGSIZE) {
+    long filled = read_cache_backend_read(owner, open, pos - inside, slot->data, PGSIZE);
+    if (filled >= inside + n && filled <= PGSIZE) {
       if (!owner->volume.blockdev.write_error_sticky) {
         slot->key = key;
         slot->index = index;
         read_cache_empty_key.inode = 0;
         slot->valid_sectors = (1U << (filled / DISK_SECTOR_SIZE)) - 1U;
       }
-      memmove(buffer, slot->data, n);
+      memmove(buffer, slot->data + inside, n);
       return n;
     }
   }
