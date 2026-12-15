@@ -827,6 +827,12 @@ sys_linux_clone(void)
       (thread && !(flags&LINUX_CLONE_SIGHAND))) return -22;
   // Legacy Linux clone passes the supplied SP through unchanged. The libc
   // trampoline, including old RV musl with SP % 16 == 8, restores its C ABI.
+  // On UP a creator can fill the task table in one slice while its
+  // children are still waiting to run. Give runnable tasks one turn
+  // before the allocation. A genuinely full table still returns EAGAIN.
+  if (thread && boot_info.cpu_count == 1 && proc_slots_pressure() &&
+      proc_sched_policy(0) == SCHED_OTHER)
+    yield();
   int pid = kclone(stack, flags, parent_tid, child_tid, tls);
   return pid;
 }
