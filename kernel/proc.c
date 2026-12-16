@@ -40,6 +40,9 @@ static struct proc *parent_death_watchers;
 static uint occupied_slots;
 // The first slot beyond every successfully allocated task.
 static uint task_slot_limit;
+// On UP every slot below this bound is occupied. Only reservation
+// and release under a task lock can change the bound.
+static uint occupied_prefix;
 
 // FIFO is introduced for the one-CPU image. The task lock protects each
 // priority, and IRQ masking serializes queue order and selection on that CPU.
@@ -1388,7 +1391,9 @@ allocproc(int *error, uint64 flags)
   struct proc *p;
   *error = -11; // No task slot or numeric identity remains.
 
-  for (p = proc; p < &proc[NPROC]; p++) {
+  uint start = boot_info.cpu_count == 1 ?
+      __atomic_load_n(&occupied_prefix, __ATOMIC_RELAXED) : 0;
+  for (p = proc + start; p < &proc[NPROC]; p++) {
     // The lock still decides who claims a free slot. A busy slot may
     // be passed over just as it could be freed after a locked check.
     if (boot_info.cpu_count == 1 &&
@@ -1407,6 +1412,10 @@ found:
     release(&p->lock);
     return 0;
   }
+  // The scan itself remains preemptible. Advance the bound only
+  // when this reservation extends the current occupied prefix.
+  if (boot_info.cpu_count == 1 && (uint)(p - proc) == occupied_prefix)
+    occupied_prefix++;
   __atomic_add_fetch(&occupied_slots,1,__ATOMIC_RELEASE);
   *error = -12; // All remaining failures allocate task-owned resources.
   p->supplementary_groups = 0;
@@ -1604,6 +1613,8 @@ freeproc(struct proc *p)
   p->killed = 0;
   p->xstate = 0;
   p->state = UNUSED;
+  if (boot_info.cpu_count == 1 && (uint)(p - proc) < occupied_prefix)
+    occupied_prefix = p - proc;
   if (occupied) trim_task_slots(p);
   if(occupied && !__atomic_fetch_sub(&occupied_slots,1,__ATOMIC_RELEASE))
     panic("task slot underflow");
