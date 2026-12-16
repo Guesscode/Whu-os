@@ -15,6 +15,15 @@ memset(void *dst, int c, uint n)
     n--;
   }
   string_word word = (string_word)byte * 0x0101010101010101UL;
+  // Clear page-sized regions with four cache lines per iteration.
+  // The prefix already aligned d. Never store beyond the requested range.
+  while (n >= 32 * sizeof(word)) {
+    string_word *out = (string_word *)d;
+#pragma GCC unroll 32
+    for (uint i = 0; i < 32; i++) out[i] = word;
+    d += 32 * sizeof(word);
+    n -= 32 * sizeof(word);
+  }
   // Use one loop branch for a full cache line, retaining the original
   // exact byte bounds for small and unaligned spans.
   while (n >= 8 * sizeof(word)) {
