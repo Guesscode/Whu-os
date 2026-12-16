@@ -76,6 +76,8 @@ int             fileseekable(struct file*);
 long            filevector(struct file*, struct file_iovec**, int, int, int, long);
 int             fileread(struct file*, uint64, int n);
 int             linux_read_cached_ready(struct proc *, int);
+int             linux_file_user_ready(struct proc *, int);
+int             fileseek_ready(struct file *, long, int);
 int             filepread(struct file*, uint64, int, uint64);
 int             filepwrite(struct file*, uint64, int, uint64);
 long            filesendfile(struct file*, struct file*, long*, uint64);

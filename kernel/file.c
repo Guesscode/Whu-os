@@ -1452,6 +1452,36 @@ fileseek(struct file *f, long delta, int whence)
   return error ? error : (long)offset;
 }
 
+static long
+seek_position(uint64 base, long delta)
+{
+  const uint64 maximum = 0x7fffffffffffffffUL;
+  long result;
+  if (delta < 0) {
+    uint64 magnitude = -(uint64)delta; // also represents LONG_MIN safely
+    if (magnitude > base) result = -22;
+    else result = base - magnitude > maximum ? -75 : (long)(base - magnitude);
+  } else if (base > maximum || (uint64)delta > maximum - base) {
+    result = -75;
+  } else result = base + delta;
+  return result;
+}
+
+// A single-CPU entry holds IRQs off. An idle lock excludes any
+// unfinished seek, read, write or transient pread/pwrite offset.
+int
+fileseek_ready(struct file *f, long delta, int whence)
+{
+  if ((uint)whence > 1 || f->ext4_lock.locked || f->ext4_lock.waiters)
+    return -1;
+  long pos = seek_position(whence ? f->off : 0, delta);
+  // The ready-entry ABI returns int. Re-enter full dispatch without
+  // publishing an offset if the result needs an error or more bits.
+  if (pos < 0 || pos > 0x7fffffff) return -1;
+  f->off = pos;
+  return pos;
+}
+
 // Resolve SEEK_CUR and SEEK_END for both lseek and byte-range locks.
 long
 fileoffset(struct file *f, long delta, int whence, int move)
@@ -1486,15 +1516,7 @@ fileoffset(struct file *f, long delta, int whence, int move)
       base = info.size;
     } else base = f->ext4_inode.size;
   }
-  const uint64 maximum = 0x7fffffffffffffffUL;
-  long result;
-  if (delta < 0) {
-    uint64 magnitude = -(uint64)delta; // also represents LONG_MIN safely
-    if (magnitude > base) result = -22;
-    else result = base - magnitude > maximum ? -75 : (long)(base - magnitude);
-  } else if (base > maximum || (uint64)delta > maximum - base) {
-    result = -75;
-  } else result = base + delta;
+  long result = seek_position(base, delta);
   if (result >= 0 && move) f->off = result;
   releasesleep(&f->ext4_lock);
   return result;

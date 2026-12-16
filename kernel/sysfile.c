@@ -1414,6 +1414,52 @@ linux_fat_mode(const struct fat16_node *node)
   return mode;
 }
 
+static void
+ext4_stat_fields(struct file *f, struct linux_stat *st, const struct ext4_rw_stat *s)
+{
+  st->dev = ext4_rw_file_dev(f);
+  st->ino = s->ino;
+  st->mode = s->mode;
+  st->nlink = s->nlink;
+  st->uid = s->uid;
+  st->gid = s->gid;
+  st->size = s->size;
+  st->blocks = s->blocks;
+  st->blksize = ext4_rw_file_block_size(f);
+  st->rdev = s->rdev;
+  st->atime = s->atime;
+  st->mtime = s->mtime;
+  st->ctime = s->ctime;
+  st->atime_ns = s->atime_ns;
+  st->mtime_ns = s->mtime_ns;
+  st->ctime_ns = s->ctime_ns;
+}
+
+// IRQ exclusion pins this descriptor and its mount. All misses precede
+// any update of user bytes, the copy sequence or the file position.
+int
+linux_file_user_ready(struct proc *p, int seek)
+{
+  struct trapframe *tf = p->trapframe;
+  int fd = (int)tf->a0;
+  if ((uint)fd >= NOFILE || p->wait_restart.active || p->wait_restart.buffer)
+    return -1;
+  struct file *f = p->files->ofile[fd];
+  if (!f || f->type != FD_EXT4_RW || !f->rw_mount || f->path_only ||
+      (f->rw_stat.mode & 0170000) != 0100000) return -1;
+  if (seek) return fileseek_ready(f, (long)tf->a1, (int)tf->a2);
+  struct ext4_rw_stat s;
+  if (p->mm->used_p3_shared || !ext4_rw_stat_ready(f, &s)) return -1;
+  struct linux_stat st;
+  char *dst = vm_resident_span_irqoff(p->mm->root, tf->a1, sizeof(st), 1);
+  if (!dst) return -1;
+  memset(&st, 0, sizeof(st));
+  ext4_stat_fields(f, &st, &s);
+  memmove(dst, &st, sizeof(st));
+  p->mm->copy_seq++;
+  return 0;
+}
+
 static int linux_file_stat_details(struct file *f, struct linux_stat *st, uint *time_valid, uint *inode_flags)
 {
   memset(st,0,sizeof(*st));
@@ -1438,12 +1484,8 @@ static int linux_file_stat_details(struct file *f, struct linux_stat *st, uint *
     if (time_valid && info.ctime_ns) *time_valid = INODE_TIME_ATIME | INODE_TIME_MTIME | INODE_TIME_CTIME;
   } else if(f->rw_mount) {
     struct ext4_rw_stat s;int rc=ext4_rw_stat(f,&s);if(rc)return rc;
-    st->dev=ext4_rw_file_dev(f);st->ino=s.ino;st->mode=s.mode;st->nlink=s.nlink;st->uid=s.uid;st->gid=s.gid;
-    st->size=s.size;st->blocks=s.blocks;st->blksize=ext4_rw_file_block_size(f);
-    st->rdev=s.rdev;
+    ext4_stat_fields(f, st, &s);
     if (inode_flags) *inode_flags = s.flags;
-    st->atime=s.atime;st->mtime=s.mtime;st->ctime=s.ctime;
-    st->atime_ns=s.atime_ns;st->mtime_ns=s.mtime_ns;st->ctime_ns=s.ctime_ns;
     if(time_valid)*time_valid=INODE_TIME_ATIME|INODE_TIME_MTIME|INODE_TIME_CTIME;
   } else if(f->type==FD_FAT) {
     linux_mount_lock(f->mount);

@@ -43,6 +43,8 @@ ready_syscall_entry(void)
     else if (nr == LINUX_SYS_rt_sigaction || nr == LINUX_SYS_rt_sigprocmask)
       ready = linux_signal_user_ready(p);
     else if (nr == LINUX_SYS_pselect6) ready = linux_pselect_user_ready(p);
+    else if (nr == LINUX_SYS_fstat || nr == LINUX_SYS_lseek)
+      ready = linux_file_user_ready(p, nr == LINUX_SYS_lseek);
     else if (nr == LINUX_SYS_pread64) ready = linux_read_cached_ready(p, 1);
     else if (p->trapframe->a2 <= PGSIZE) {
       ready = linux_device_user_ready(p, nr == LINUX_SYS_write);

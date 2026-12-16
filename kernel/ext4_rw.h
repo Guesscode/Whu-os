@@ -58,6 +58,8 @@ int ext4_rw_mount_text(char *,uint);
 void ext4_rw_get(struct file *);
 int ext4_rw_put(struct file *);
 int ext4_rw_stat(struct file *,struct ext4_rw_stat *);
+// Requires UP with interrupts disabled and a pinned p3 or p4 descriptor.
+int ext4_rw_stat_ready(struct file *, struct ext4_rw_stat *);
 int ext4_rw_file_limit(struct file *, uint64 *);
 int ext4_rw_get_user_xattr(struct file *, const char *, void *, uint);
 int ext4_rw_list_xattr(struct file *, char *, uint, int show_trusted);

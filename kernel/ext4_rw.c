@@ -1074,6 +1074,16 @@ int ext4_rw_put(struct file *f)
   owner->expiry_mark = 0;
   owner->refs--;unlock(0);return rc;
 }
+// Reuse the last handle snapshot under UP IRQ exclusion only.
+int
+ext4_rw_stat_ready(struct file *f, struct ext4_rw_stat *out)
+{
+  if (mount_gate.locked || !f->rw_handle || stat_handle != f->rw_handle ||
+      !read_cache_ready(f->rw_mount)) return 0;
+  *out = last_stat;
+  return 1;
+}
+
 int ext4_rw_stat(struct file *f,struct ext4_rw_stat *out)
 {
   struct ext4_rw_mount *owner = f->rw_mount;
@@ -1088,8 +1098,7 @@ int ext4_rw_stat(struct file *f,struct ext4_rw_stat *out)
                  f->rw_handle && f->rw_handle->file;
   if (reusable) {
     int enabled = arch_irq_save();
-    int hit = !mount_gate.locked && stat_handle == f->rw_handle && read_cache_ready(owner);
-    if (hit) *out = last_stat;
+    int hit = ext4_rw_stat_ready(f, out);
     if (enabled) intr_on();
     if (hit) return 0;
   }
