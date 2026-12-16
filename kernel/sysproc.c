@@ -62,7 +62,7 @@ sys_linux_exit_group(void)
 // transaction is in flight. Keep directory allocation and every shared
 // address space on the general path. No lock is dropped across publication.
 static int
-brk_extend_leaf(struct mm_context *mm, uint64 requested)
+brk_extend_leaf(struct mm_context *mm, uint64 requested, int admitted)
 {
   if (boot_info.cpu_count != 1) return 0;
   int grew = 0;
@@ -70,7 +70,7 @@ brk_extend_leaf(struct mm_context *mm, uint64 requested)
   uint64 first = PGROUNDUP(mm->linux_brk);
   if (requested > first && requested - first <= PGSIZE && requested < SIGTRAMP &&
       requested - mm->linux_brk_min <= LINUX_BRK_LIMIT && !mm->vm_busy &&
-      !mm->user_gate && !mm->user_active &&
+      !mm->user_gate && mm->user_active == (uint64)admitted &&
       __atomic_load_n(&mm->live, __ATOMIC_ACQUIRE) == 1) {
     pte_t *pte = walk(mm->root, first, 0);
     void *page;
@@ -96,6 +96,19 @@ brk_extend_leaf(struct mm_context *mm, uint64 requested)
   return grew;
 }
 
+// While the sole hart still owns user admission, an existing leaf
+// table needs no directory allocation or wait. Keep the full syscall
+// for nonresident directories, shared heaps, large results and errors.
+int
+linux_brk_user_ready(struct proc *p)
+{
+  uint64 requested = p->trapframe->a0;
+  if (!requested || requested > 0x7fffffff || p->wait_restart.active ||
+      p->wait_restart.buffer) return -1;
+  if (!brk_extend_leaf(p->mm, requested, 1)) return -1;
+  return (int)requested;
+}
+
 // Linux brk 的失败结果是原 break，不是 -errno。
 // 临时布局将堆放在解释器及栈之后；限制堆大小以防耗尽整个内核。
 uint64
@@ -109,7 +122,7 @@ sys_linux_brk(void)
     mm_pt_unlock(p->mm);
     return current;
   }
-  if (brk_extend_leaf(p->mm, requested)) return requested;
+  if (brk_extend_leaf(p->mm, requested, 0)) return requested;
   mm_vm_lock(p->mm);mm_user_pause(p->mm);
   uint64 old=p->mm->linux_brk,result=old;
   int refresh = 0;
