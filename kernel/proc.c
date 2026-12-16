@@ -1796,6 +1796,7 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
   np->set_child_tid=(flags&LINUX_CLONE_CHILD_SETTID)?child_tid:0;
   np->clear_child_tid=(flags&LINUX_CLONE_CHILD_CLEARTID)?child_tid:0;
   *np->trapframe=*p->trapframe;np->trapframe->a0=0;
+  np->trapframe->fp_live = 0;
   // Inherit the accounting mode, never the parent's time or open interval.
   np->stat.active = p->stat.active;
   np->trapframe->user_start = np->stat.active;
@@ -3263,6 +3264,9 @@ sched(void)
     to = &next->context;
     dispatch_start(next);
   }
+  // A resumed task may run on a different CPU or follow another
+  // register owner. Restore its own saved FP image on user return.
+  p->trapframe->fp_live = 0;
   swtch(&p->context, to);
   mycpu()->intena = intena;
 }

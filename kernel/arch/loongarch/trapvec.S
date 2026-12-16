@@ -97,6 +97,9 @@ uservec:
         st.b $t1, $t0, 558
         movcf2gr $t1, $fcc7
         st.b $t1, $t0, 559
+        // Kernel C uses no FP. Scheduler and frame replacement clear this.
+        li.w $t1, 1
+        st.d $t1, $t0, TF_FP_LIVE
         csrrd $t1, 0x6
         st.d $t1, $t0, TF_EPC
         // The task's supervisor stack is permanently mapped through PGDH.
@@ -107,6 +110,8 @@ userret:
         csrrd $t0, 0x30
         li.w $t1, 1
         csrwr $t1, 0x2
+        ld.d $t1, $t0, TF_FP_LIVE
+        bnez $t1, .Lfp_restored
         ld.d $t1, $t0, TF_FCSR
         movgr2fcsr $fcsr0, $t1
         fld.d $f0, $t0, 288
@@ -157,6 +162,7 @@ userret:
         movgr2cf $fcc6, $t1
         ld.bu $t1, $t0, 559
         movgr2cf $fcc7, $t1
+.Lfp_restored:
         ld.d $ra, $t0, TF_RA
         ld.d $tp, $t0, TF_TP
         ld.d $sp, $t0, TF_SP

@@ -230,6 +230,10 @@ uservec:
         fsd f31, 536(a0)
         frcsr t0
         sd t0, TF_FCSR(a0)
+        # The kernel is soft-float. Switching tasks or replacing
+        # the saved FP image invalidates this marker before userret.
+        li t0, 1
+        sd t0, TF_FP_LIVE(a0)
 
         # initialize kernel stack pointer, from p->trapframe->kernel_sp
         ld sp, 8(a0)
@@ -254,6 +258,8 @@ userret:
 
         csrr a0, sscratch
 
+        ld t0, TF_FP_LIVE(a0)
+        bnez t0, .Lfp_restored
         ld t0, TF_FCSR(a0)
         fscsr t0
         fld f0, 288(a0)
@@ -288,6 +294,7 @@ userret:
         fld f29, 520(a0)
         fld f30, 528(a0)
         fld f31, 536(a0)
+.Lfp_restored:
 
         ld s1, 104(a0)
         ld s2, 176(a0)

@@ -965,6 +965,7 @@ static void
 restore_machine(struct trapframe *tf, struct signal_frame *frame)
 {
   struct signal_mcontext *m = &frame->context.machine;
+  tf->fp_live = 0; // sigreturn may replace every user FP register.
   memmove(&tf->ra, &m->regs[1], 31 * sizeof(uint64));
 #if defined(__riscv)
   tf->epc = m->regs[0];

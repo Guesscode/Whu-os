@@ -800,6 +800,7 @@ exec_image(char *path, char **argv, char **envp, char *execfn, struct exec_at *a
   arch_icache_sync();
   memset(p->trapframe->fregs, 0, sizeof(p->trapframe->fregs));
   p->trapframe->fcsr = 0;
+  p->trapframe->fp_live = 0;
 #if defined(__loongarch__)
   p->trapframe->fcc = 0;
 #endif

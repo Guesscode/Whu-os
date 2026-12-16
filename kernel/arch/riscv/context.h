@@ -49,6 +49,7 @@
 #define TF_CLOCK_NS_SCALE 608
 #define TF_USER_START 616
 #define TF_USER_RUNTIME 624
+#define TF_FP_LIVE 632
 #ifndef __ASSEMBLER__
 struct context {
   uint64 ra, sp;
@@ -99,7 +100,9 @@ struct trapframe {
   uint64 ready_syscall;
   uint64 clock_base, clock_seconds, clock_ns_scale;
   uint64 user_start, user_runtime;
+  uint64 fp_live; // Current hart still holds the frame saved at entry.
 };
+_Static_assert(__builtin_offsetof(struct trapframe,fp_live) == TF_FP_LIVE, "live FP marker");
 _Static_assert(__builtin_offsetof(struct trapframe,user_start) == TF_USER_START, "user entry timestamp");
 _Static_assert(__builtin_offsetof(struct trapframe,user_runtime) == TF_USER_RUNTIME, "user time counter");
 _Static_assert(__builtin_offsetof(struct trapframe,user_tlb_generation) == TF_TLB_GENERATION, "trapframe user_tlb_generation");
