@@ -367,12 +367,18 @@ default_ignored(int sig)
 }
 
 static int
+ignored_handler(uint64 handler, int sig)
+{
+  return handler == LINUX_SIG_IGN || (handler == LINUX_SIG_DFL && default_ignored(sig));
+}
+
+static int
 ignored(struct linux_signals *s, int sig)
 {
   acquire(&s->sighand->lock);
   uint64 handler = s->sighand->action[sig - 1].handler;
   release(&s->sighand->lock);
-  return handler == LINUX_SIG_IGN || (handler == LINUX_SIG_DFL && default_ignored(sig));
+  return ignored_handler(handler, sig);
 }
 
 struct linux_sigaction
@@ -1429,7 +1435,7 @@ linux_signal_deliver(struct proc *p)
       return;
     }
     struct linux_sigaction action = linux_signal_disposition(p, sig);
-    if (ignored(s, sig)) {
+    if (ignored_handler(action.handler, sig)) {
       take_signal(&s->pending, s->info, &s->rt_pending, sig, 1);
       release(&p->lock);
       proc_signal_unlock();
@@ -1503,19 +1509,35 @@ linux_signal_deliver(struct proc *p)
   }
 }
 
+// On UP, masked IRQs pin both the group phase and the current task.
+// Keep lifecycle work on the ordinary checkpoint path. A pending signal
+// still uses full delivery and may itself introduce new lifecycle work.
+static int
+checkpoint_clear(struct proc *p)
+{
+  return p->group->phase == GROUP_RUNNING && !p->group->stop_requested &&
+         !p->killed && !p->exec_die && !p->exec_parked &&
+         !p->exec_interrupt && !p->exec_restore_stopped;
+}
+
 void
 linux_prepare_user_return(struct proc *p)
 {
   if (boot_info.cpu_count == 1) {
-    // With interrupts off on the only hart, neither a signal producer nor
-    // another group member can run between these checks and restart handling.
     int enabled = arch_irq_save();
-    struct task_group *g = p->group;
-    if (g->phase == GROUP_RUNNING && !g->stop_requested && !p->killed &&
-        !p->exec_die && !p->exec_parked && !p->exec_interrupt &&
-        !p->exec_restore_stopped && !p->signals.restore_mask &&
-        !((p->signals.pending | g->pending) & ~p->signals.blocked)) {
-      syscall_restart(p, 0);
+    if (checkpoint_clear(p)) {
+      if (!p->signals.restore_mask &&
+          !((p->signals.pending | p->group->pending) & ~p->signals.blocked)) {
+        syscall_restart(p, 0);
+        return;
+      }
+      if (enabled) intr_on();
+      linux_signal_deliver(p);
+      int active = arch_irq_save();
+      if (checkpoint_clear(p)) return;
+      if (active) intr_on();
+      proc_user_checkpoint();
+      intr_off();
       return;
     }
     if (enabled) intr_on();
@@ -1721,7 +1743,7 @@ sys_linux_rt_sigaction(void)
     release(&p->signals.sighand->lock);
     if (legacy)
       p->signals.legacy32 = 1;
-    int discard=ignored(&p->signals,sig);
+    int discard = ignored_handler(action.handler, sig);
     release(&p->lock);
     if(discard)proc_signal_discard_locked(p->group,SIGNAL_BIT(sig));
     if (sig == LINUX_SIGCHLD &&
