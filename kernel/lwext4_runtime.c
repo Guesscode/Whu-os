@@ -3,13 +3,48 @@
 #include "arch.h"
 #include "defs.h"
 typedef __SIZE_TYPE__ size_t;
-void *whu_lwext4_memset(void *dst,int value,size_t n)
-{ unsigned char *d=dst;while(n--)*d++=value;return dst; }
-void *whu_lwext4_memmove(void *dst,const void *src,size_t n)
+// The library ABI uses size_t. Keep tiny fields local, and call the
+// kernel's aligned helpers only with a representable uint byte count.
+void *
+whu_lwext4_memset(void *dst, int value, size_t n)
 {
-  unsigned char *d=dst;const unsigned char *s=src;
-  if((size_t)d>(size_t)s && (size_t)d-(size_t)s<n)while(n){--n;d[n]=s[n];}
-  else for(size_t i=0;i<n;i++)d[i]=s[i];
+  uchar *d = dst;
+  while (n > (uint)-1) {
+    memset(d, value, (uint)-1);
+    d += (uint)-1;
+    n -= (uint)-1;
+  }
+  if (n >= 32) memset(d, value, (uint)n);
+  else while (n--) *d++ = value;
+  return dst;
+}
+
+void *
+whu_lwext4_memmove(void *dst, const void *src, size_t n)
+{
+  if (!n || dst == src) return dst;
+  if (n >= 32 && n <= (uint)-1) return memmove(dst, src, (uint)n);
+
+  uchar *d = dst;
+  const uchar *s = src;
+  // Choose the direction for the entire range before splitting it.
+  if ((size_t)d > (size_t)s && (size_t)d - (size_t)s < n) {
+    while (n > (uint)-1) {
+      n -= (uint)-1;
+      memmove(d + n, s + n, (uint)-1);
+    }
+    if (n >= 32) memmove(d, s, (uint)n);
+    else while (n) { --n; d[n] = s[n]; }
+  } else {
+    while (n > (uint)-1) {
+      memmove(d, s, (uint)-1);
+      d += (uint)-1;
+      s += (uint)-1;
+      n -= (uint)-1;
+    }
+    if (n >= 32) memmove(d, s, (uint)n);
+    else for (size_t i = 0; i < n; i++) d[i] = s[i];
+  }
   return dst;
 }
 void *whu_lwext4_memcpy(void *dst,const void *src,size_t n)
