@@ -447,14 +447,15 @@ uint64 sys_linux_ppoll(void)
   return poll_wait(address,count,timeaddr,maskaddr,masksize,0);
 }
 
-// One socket bitmap word can be sampled and returned in a single bounded
-// non-scheduling section. A fault, other file type or actual wait goes through
-// poll_wait before any output is changed.
+// Probe a single socket word or a bounded set of static files while
+// a single CPU has interrupts masked. Validate all input and output
+// pages before publishing any result. Real waits use the full path.
 static int
 select_resident(struct proc *p, uint nfds, const uint64 addr[3], uint64 timeaddr)
 {
   int enabled = arch_irq_save();
   int result = -1;
+  uint bytes = ((nfds + 63) / 64) * sizeof(uint64);
   struct select_bits sets;
   char *user[3], *timeout = 0;
   struct poll_time requested = {0}, left;
@@ -472,34 +473,37 @@ select_resident(struct proc *p, uint nfds, const uint64 addr[3], uint64 timeaddr
   char *mapping = timeout ? timeout - (timeaddr - last_page) : 0;
   for (int i = 0; i < 3; i++) {
     user[i] = 0;
-    sets.input[i][0] = 0;
-    if (!addr[i]) continue;
+    if (!addr[i]) {
+      memset(sets.input[i], 0, bytes);
+      continue;
+    }
     uint64 page = PGROUNDDOWN(addr[i]), offset = addr[i] - page;
     // All three masks need the same permissions. Interrupts stay disabled
     // until copyout finishes, so a validated page is still writable here.
-    if (mapping && page == last_page && offset <= PGSIZE - sizeof(uint64)) {
+    if (mapping && page == last_page && offset <= PGSIZE - bytes) {
       user[i] = mapping + offset;
     } else {
-      user[i] = vm_resident_span_irqoff(p->mm->root, addr[i], sizeof(uint64), 1);
+      user[i] = vm_resident_span_irqoff(p->mm->root, addr[i], bytes, 1);
       if (!user[i]) goto out;
       last_page = page;
       mapping = user[i] - offset;
     }
-    if (offset % sizeof(uint64) == 0)
+    if (bytes == sizeof(uint64) && offset % sizeof(uint64) == 0)
       sets.input[i][0] = *(const poll_word *)user[i];
     else
-      memmove(&sets.input[i][0], user[i], sizeof(uint64));
+      memmove(sets.input[i], user[i], bytes);
   }
-  int ready = select_scan(p, &sets, nfds, 1);
+  int ready = nfds > 64 ? select_static_scan(p, &sets, nfds) :
+                          select_scan(p, &sets, nfds, 1);
   if (ready < 0 || (!ready && (timed || !timeaddr))) goto out;
   // Inputs and socket states were all captured before the first write. Match
   // the normal read/write/except/timeout copy order even for aliased pointers.
   for (int i = 0; i < 3; i++) {
     if (!user[i]) continue;
-    if (addr[i] % sizeof(uint64) == 0)
+    if (bytes == sizeof(uint64) && addr[i] % sizeof(uint64) == 0)
       *(poll_word *)user[i] = sets.output[i][0];
     else
-      memmove(user[i], &sets.output[i][0], sizeof(uint64));
+      memmove(user[i], sets.output[i], bytes);
     p->mm->copy_seq++;
   }
   if (timed && !(p->personality & LINUX_STICKY_TIMEOUTS)) {
@@ -520,7 +524,7 @@ linux_pselect_user_ready(struct proc *p)
 {
   struct trapframe *tf = p->trapframe;
   int nfds = (int)tf->a0;
-  if (nfds <= 0 || nfds > 64 || p->wait_restart.active || p->wait_restart.buffer)
+  if (nfds <= 0 || nfds > NOFILE || p->wait_restart.active || p->wait_restart.buffer)
     return -1;
   if (tf->a5) {
     uint64 mask[2];
