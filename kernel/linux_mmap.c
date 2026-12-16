@@ -1405,6 +1405,21 @@ int linux_vma_table_alloc(struct linux_vma_table *v,uint slots)
   }
   return 0;
 }
+// One new anonymous tail descriptor never moves or drops existing
+// references. Hold the VM transaction and PT until the slot is published.
+// Allocation failure leaves the old page array and every interval intact.
+static int
+vma_tail_room(struct linux_vma_table *t)
+{
+  if (t->count < t->pages * LINUX_VMA_CHUNK) return 0;
+  if (t->pages == LINUX_VMA_PAGES) return -12;
+  char *page = kalloc();
+  if (!page) return -12;
+  memset(page, 0, PGSIZE);
+  t->page[t->pages++] = (void *)page;
+  return 0;
+}
+
 static void hold_vmas(struct linux_vma_table *v)
 { for(uint i=0;i<v->count;i++)hold_vma(linux_vma_at(v,i)); }
 static void put_vmas(struct linux_vma_table *v)
@@ -1762,9 +1777,9 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
     .shm=shm,.flags=type|(anonymous?LINUX_MAP_ANONYMOUS:0),
     .discarded=anonymous && type==LINUX_MAP_PRIVATE && (!prot || !(flags & LINUX_MAP_POPULATE))};
   // First fit has already proved the interval empty. For a lazy private
-  // mapping, neither a replacement table nor a staged root is needed when
-  // the current table has room. For larger tables only append at the
-  // end, where no other references need to move.
+  // mapping, neither a replacement table nor a staged root is needed
+  // for an append, even when it needs one new chunk. Keep non-tail
+  // insertions bounded to the existing single-chunk path.
   struct mm_context *mm = p->mm;
   struct linux_vma_table *table = &mm->vma;
   int count = table->count;
@@ -1772,9 +1787,11 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
   int at_end = !last || last->end <= base;
   if (!(flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)) &&
       !mm->sysv_vmas && anonymous_discarded(&v) &&
-      (at_end || table->pages == 1) && table->count < table->pages * LINUX_VMA_CHUNK) {
+      table->count < LINUX_VMAS &&
+      (at_end || (table->pages == 1 && table->count < LINUX_VMA_CHUNK))) {
     mm_pt_lock(mm);
-    if (!(at_end && extend_anonymous(last, &v)) && append_vma(table, &count, v)) {
+    if (!(at_end && extend_anonymous(last, &v)) &&
+        (vma_tail_room(table) || append_vma(table, &count, v))) {
       mm_pt_unlock(mm);
       return -12;
     }
@@ -1997,7 +2014,7 @@ static int
 protect_lazy_tail(struct mm_context *mm, uint64 start, uint64 end, uint prot)
 {
   struct linux_vma_table *t = &mm->vma;
-  if (!t->count || mm->sysv_vmas || t->count >= t->pages * LINUX_VMA_CHUNK ||
+  if (!t->count || mm->sysv_vmas || t->count >= LINUX_VMAS ||
       (start >> (PGSHIFT + 9)) != ((end - 1) >> (PGSHIFT + 9))) return 0;
   struct linux_vma *v = linux_vma_at(t, t->count - 1);
   if (v->start >= start || v->end != end || !anonymous_discarded(v) ||
@@ -2011,6 +2028,10 @@ protect_lazy_tail(struct mm_context *mm, uint64 start, uint64 end, uint prot)
         return 0;
       }
     }
+  }
+  if (vma_tail_room(t)) {
+    mm_pt_unlock(mm);
+    return 0;
   }
   struct linux_vma tail = *v;
   tail.offset += start - tail.start;
