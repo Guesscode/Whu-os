@@ -1462,9 +1462,8 @@ unmap_only(pagetable_t root,struct linux_vma *v,uint64 lo,uint64 hi)
         if(pte && (*pte&PTE_V))present|=1UL<<i;
       }
       removed += uvmunmap(root,start,count,0);
-      for(uint64 i=0;present && i<count;i++,present>>=1)
-        if(present&1)
-          ext4_rw_shared_put(v->rw_mapping,v->offset+start+i*PGSIZE-v->start);
+      if (present)
+        ext4_rw_shared_put_mask(v->rw_mapping, v->offset + start - v->start, present);
       start+=count*PGSIZE;
     }
     return removed;

@@ -1344,7 +1344,7 @@ ext4_rw_shared_mark_writable(struct ext4_rw_mapping *m,uint64 offset)
 // ordinary file writes, and publication of the shared frame. Callers
 // hold it through lookup, allocation and publication.
 static char *
-shared_get_page_locked(struct ext4_rw_mapping *m, uint64 offset, int *error, const char *cached)
+shared_get_page_locked(struct ext4_rw_mapping *m, uint64 offset, int *error)
 {
   struct ext4_rw_mount *owner = m->owner;
   struct ext4_rw_shared_page *empty = 0;
@@ -1367,27 +1367,18 @@ find:
   if (!empty && owner->shared_end < limit)
     empty = &owner->shared[owner->shared_end];
   release(&owner->shared_lock);
-  if (!empty && !reclaimed && !cached) {
+  if (!empty && !reclaimed) {
     reclaimed=1;
     *error=sync_shared(owner,0,0,~0UL,1);
     if(*error)goto done;
     goto find;
   }
-  if (empty && cached) {
-    void *frame;
-    if (page_batch_alloc_above(&frame, 1, 0, P3_FREE_RESERVE))
-      data = frame;
-  } else if (empty)
-    data = kalloc();
+  if (empty) data = kalloc();
   if (!data) {
     *error = -12;
     goto done;
   }
-  if (cached) {
-    memmove(data, cached, PGSIZE);
-    *error = 0;
-  } else
-    *error = mapping_read(m, offset, data, 1);
+  *error = mapping_read(m, offset, data, 1);
   if (*error) {
     kfree(data);
     data = 0;
@@ -1410,7 +1401,7 @@ char *
 ext4_rw_shared_get(struct ext4_rw_mapping *m, uint64 offset, int *error)
 {
   lock(0);
-  char *data = shared_get_page_locked(m, offset, error, 0);
+  char *data = shared_get_page_locked(m, offset, error);
   unlock(0);
   return data;
 }
@@ -1429,30 +1420,81 @@ ext4_rw_shared_get_cached(struct ext4_rw_mapping *m, uint64 offset,
                           uint candidates, char **pages)
 {
   struct ext4_rw_mount *owner = m->owner;
-  uint acquired = 0;
-  if (!candidates) return 0;
+  if (!candidates || owner->minor != DISK_EXT4) return 0;
+  uint acquired = 0, pending = 0, need = 0;
+  const char *source[EXT4_RW_FAULT_PAGES];
 
-  // The volume gate stabilizes cache bytes, shared frames and the mapping
-  // for this bounded walk. Keep the original admission checks per page.
+  // Keep the volume gate throughout lookup, allocation and publication.
+  // Only puts can remove frames while we drop the shared lock. Nothing
+  // can occupy an empty slot or invalidate a cache page behind our back.
   lock(0);
+  uint used = __atomic_load_n(&owner->shared_pages, __ATOMIC_ACQUIRE);
+  if (used >= P3_EXTRA_PAGES) goto done;
   for (uint i = 1; i < EXT4_RW_FAULT_PAGES; ++i) {
     if (!(candidates & (1U << i))) continue;
     uint64 delta = (uint64)i * PGSIZE;
     if (offset > ~0UL - delta) break;
     uint64 pos = offset + delta;
-    if (__atomic_load_n(&owner->shared_pages, __ATOMIC_ACQUIRE) >= P3_EXTRA_PAGES)
-      continue;
     struct whu_lwext4_object_key key;
     struct ext4_rw_read_page *slot = mapping_cache_slot(m, pos, &key, 1);
     if (!slot || !read_cache_matches(slot, &key, pos / PGSIZE) ||
         !read_cache_covers(slot, 0, PGSIZE))
       continue;
-    int ignored;
-    char *data = shared_get_page_locked(m, pos, &ignored, slot->data);
-    if (!data) continue;
-    pages[i] = data;
+    source[i] = slot->data;
+    pending |= 1U << i;
+    ++need;
+  }
+  if (!pending) goto done;
+
+  // Scan once for the whole window. Even an unreferenced writer takes
+  // precedence over the cached bytes. Pin hits before dropping the lock.
+  uint empty[EXT4_RW_FAULT_PAGES], available = 0;
+  acquire(&owner->shared_lock);
+  for (uint j = 0; j < owner->shared_end && pending; ++j) {
+    struct ext4_rw_shared_page *page = &owner->shared[j];
+    if (!page->object && available < need) empty[available++] = j;
+    if (page->object != m->object) continue;
+    uint64 delta = page->offset - offset;
+    if (delta >= EXT4_RW_FAULT_PAGES * PGSIZE || delta % PGSIZE) continue;
+    uint i = delta / PGSIZE;
+    if (!(pending & (1U << i))) continue;
+    if ((!page->refs && !page->writer) || !page->data) panic("ext4 shared reference");
+    ++page->refs;
+    pages[i] = page->data;
+    acquired |= 1U << i;
+    pending &= ~(1U << i);
+    --need;
+  }
+  if (need > P3_EXTRA_PAGES - used) need = P3_EXTRA_PAGES - used;
+  for (uint j = owner->shared_end; available < need && j < EXT4_RW_SHARED_PAGES; ++j)
+    empty[available++] = j;
+  release(&owner->shared_lock);
+  if (need > available) need = available;
+  if (!need) goto done;
+
+  // The allocator can grant a prefix or nothing. Publish exactly those
+  // initialized frames and leave the remaining PTEs for demand faults.
+  void *frames[EXT4_RW_FAULT_PAGES];
+  uint got = page_batch_alloc_above(frames, need, 0, P3_FREE_RESERVE);
+  if (!got) goto done;
+  uint k = 0;
+  for (uint i = 1; i < EXT4_RW_FAULT_PAGES && k < got; ++i)
+    if (pending & (1U << i)) memmove(frames[k++], source[i], PGSIZE);
+
+  acquire(&owner->shared_lock);
+  k = 0;
+  for (uint i = 1; i < EXT4_RW_FAULT_PAGES && k < got; ++i) {
+    if (!(pending & (1U << i))) continue;
+    uint j = empty[k];
+    pages[i] = frames[k++];
+    owner->shared[j] = (struct ext4_rw_shared_page){
+        .object=m->object, .offset=offset + (uint64)i * PGSIZE, .data=pages[i], .refs=1};
+    if (owner->shared_end <= j) owner->shared_end = j + 1;
     acquired |= 1U << i;
   }
+  __atomic_add_fetch(&owner->shared_pages, got, __ATOMIC_RELEASE);
+  release(&owner->shared_lock);
+done:
   unlock(0);
   return acquired;
 }
@@ -1486,6 +1528,44 @@ ext4_rw_shared_put(struct ext4_rw_mapping *m, uint64 offset)
     return;
   }
   panic("ext4 shared put");
+}
+
+// Each bit represents one detached leaf after its TLB invalidation.
+// Bound both the IRQ-off metadata work and the stack of retired frames.
+// As with a single put, writer pins survive the last PTE and frame frees
+// happen outside shared_lock.
+void
+ext4_rw_shared_put_mask(struct ext4_rw_mapping *m, uint64 offset, uint64 present)
+{
+  struct ext4_rw_mount *owner = m->owner;
+  enum { group = 16 };
+  while (present) {
+    uint mask = present & ((1U << group) - 1);
+    if (mask) {
+      char *retired[group];
+      uint n = 0;
+      acquire(&owner->shared_lock);
+      for (uint j = 0; mask && j < owner->shared_end; ++j) {
+        struct ext4_rw_shared_page *page = &owner->shared[j];
+        if (page->object != m->object) continue;
+        uint64 delta = page->offset - offset;
+        if (delta >= group * PGSIZE || delta % PGSIZE) continue;
+        uint bit = 1U << (delta / PGSIZE);
+        if (!(mask & bit)) continue;
+        if (!page->refs || !page->data) panic("ext4 shared reference");
+        if (!--page->refs && !page->writer) {
+          retired[n++] = page->data;
+          clear_shared_page(owner, page);
+        }
+        mask &= ~bit;
+      }
+      if (mask) panic("ext4 shared put");
+      release(&owner->shared_lock);
+      for (uint i = 0; i < n; ++i) kfree(retired[i]);
+    }
+    present >>= group;
+    offset += group * PGSIZE;
+  }
 }
 
 uint

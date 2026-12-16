@@ -90,6 +90,7 @@ int ext4_rw_mapping_is_p3(const struct ext4_rw_mapping *);
 // Bit i selects offset + i pages. The demand page at bit 0 is excluded.
 uint ext4_rw_shared_get_cached(struct ext4_rw_mapping *, uint64, uint, char **);
 void ext4_rw_shared_put(struct ext4_rw_mapping *,uint64);
+void ext4_rw_shared_put_mask(struct ext4_rw_mapping *, uint64, uint64);
 void ext4_rw_shared_mark_writable(struct ext4_rw_mapping *,uint64);
 int ext4_rw_shared_flush(struct ext4_rw_mapping *,uint64,uint64);
 int ext4_rw_shared_sync(struct ext4_rw_mapping *,uint64,uint64);
