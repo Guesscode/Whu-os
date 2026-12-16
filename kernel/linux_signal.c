@@ -1614,8 +1614,7 @@ linux_signal_user_ready(struct proc *p)
     if (in) s->blocked = update_mask(arg, s->blocked, bits);
     return 0;
   }
-  // Legacy restorers, ignored signals, child reaping and cross-page
-  // structures need the normal validation and side effects.
+  // Ignored dispositions and child reaping require full dispatch.
   if (tf->a7 != LINUX_SYS_rt_sigaction || arg < 1 || arg > LINUX_NSIG ||
       arg == LINUX_SIGCHLD || arg == LINUX_SIGKILL || arg == LINUX_SIGSTOP ||
       !in || !user_range(in, sizeof(struct signal_action24))) return -1;
@@ -1626,17 +1625,35 @@ linux_signal_user_ready(struct proc *p)
   struct linux_sigaction action = { .handler = wire.handler, .mask = clean_mask(wire.mask) };
   int legacy;
   if (wire.handler <= LINUX_SIG_IGN ||
-      decode_action_flags(wire.flags, &action.flags, &legacy) || legacy)
+      decode_action_flags(wire.flags, &action.flags, &legacy))
     return -1;
+  uint bytes = sizeof(wire);
+  if (legacy) {
+    // The first three words include the restorer instead of the mask.
+    // Validate the final word separately but never span a user page here.
+    bytes = sizeof(struct signal_action32);
+    if (bytes > PGSIZE - in % PGSIZE || !user_range(in, bytes)) return -1;
+    action.restorer = wire.mask;
+    if (!user_pc(p, action.restorer)) return -1;
+    uint64 mask;
+    memmove(&mask, src + sizeof(wire), sizeof(mask));
+    action.mask = clean_mask(mask);
+  }
   struct linux_sigaction *slot = &s->sighand->action[arg - 1];
   if (out) {
-    if (!user_range(out, sizeof(wire))) return -1;
-    char *dst = vm_resident_span_irqoff(p->mm->root, out, sizeof(wire), 1);
+    if (!user_range(out, bytes)) return -1;
+    char *dst = vm_resident_span_irqoff(p->mm->root, out, bytes, 1);
     if (!dst) return -1;
-    struct signal_action24 old = {slot->handler, slot->flags, slot->mask};
-    memmove(dst, &old, sizeof(old));
+    if (legacy) {
+      struct signal_action32 old = {slot->handler, slot->flags, slot->restorer, slot->mask};
+      memmove(dst, &old, sizeof(old));
+    } else {
+      struct signal_action24 old = {slot->handler, slot->flags, slot->mask};
+      memmove(dst, &old, sizeof(old));
+    }
     p->mm->copy_seq++;
   }
+  if (legacy) s->legacy32 = 1;
   *slot = action;
   return 0;
 }
