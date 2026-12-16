@@ -901,7 +901,12 @@ group_exit_request_locked(struct task_group *g,int status,int fatal)
   if(!g->exit_kind) {g->exit_kind=1;g->exit_status=status;g->fatal_signum=fatal;}
   if(g->phase!=GROUP_EXEC_COMMIT)g->phase=GROUP_EXITING;
   g->epoch++;
-  for(struct proc *q=proc;q<proc+NPROC;q++) {
+  // wait_lock pins published membership. With IRQs masked on the
+  // only CPU, skip unrelated slots before taking the task lock.
+  int single = boot_info.cpu_count == 1;
+  uint limit = single ? __atomic_load_n(&task_slot_limit, __ATOMIC_ACQUIRE) : NPROC;
+  for (struct proc *q = proc; q < proc + limit; q++) {
+    if (single && q->group != g) continue;
     acquire(&q->lock);
     if(q->group==g && q->state!=UNUSED && q->state!=USED && q->state!=ZOMBIE) {
       q->killed=1;q->chan=0;
@@ -3007,6 +3012,23 @@ linux_kill(int pid,int sig)
   const struct linux_signal_info info = {.sender = proc_tgid(caller), .uid = caller->uids.real};
   int result=-3,kick=0;
   acquire(&wait_lock);
+  // This running anchor already pins its group. Handle both the
+  // permission probe and ordinary signals under the same lock order.
+  struct task_group *self = caller->group;
+  if (boot_info.cpu_count == 1 && pid > 0 && pid == self->tgid &&
+      self->anchor == caller && self->anchor_cookie == caller->task_cookie &&
+      self->phase == GROUP_RUNNING && self->live == 1 && !self->preparing &&
+      !self->draining && !self->stop_requested && !self->stopped &&
+      sig < 32 && sig != LINUX_SIGKILL && (sig < LINUX_SIGCONT || sig > 22) &&
+      !caller->chan && !caller->exiting && !caller->exec_interrupt) {
+    acquire(&caller->lock);
+    result = signal_permission_locked(caller, caller, sig);
+    if (!result && sig)
+      result = linux_signal_group_post_locked(caller, sig, &info);
+    release(&caller->lock);
+    release(&wait_lock);
+    return result;
+  }
   long pgid=pid==0?caller->group->pgid:-(long)pid;
   for(struct proc *p=proc;p<proc+NPROC;p++) {
     acquire(&p->lock);
