@@ -176,17 +176,24 @@ whu_lwext4_object_get(struct whu_lwext4_volume *volume, uint32_t inode,
   *out = 0;
   error = lock_volume(volume);
   if (error) return error;
+  // The registry gate serializes get, put, orphan reap and remount.
+  // A hole alone does not prove absence. Once all identities for this
+  // mount have been visited, keep only the first empty slot as before.
+  unsigned seen = 0;
   for (unsigned i = 0; i < WHU_LWEXT4_OBJECT_LIMIT; i++) {
     struct whu_lwext4_object *candidate = object_table[i];
     if (!candidate) {
       if (free_slot == WHU_LWEXT4_OBJECT_LIMIT) free_slot = i;
-      continue;
+    } else if (candidate->volume == volume &&
+               candidate->generation == volume->generation) {
+      if (candidate->inode == inode) {
+        object = candidate;
+        break;
+      }
+      ++seen;
     }
-    if (candidate->volume == volume && candidate->generation == volume->generation &&
-        candidate->inode == inode) {
-      object = candidate;
+    if (free_slot != WHU_LWEXT4_OBJECT_LIMIT && seen == volume->live_objects)
       break;
-    }
   }
   if (object) {
     if (object->references == UINT32_MAX) {

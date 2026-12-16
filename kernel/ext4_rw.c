@@ -449,6 +449,9 @@ read_cache_read(struct file *f, struct whu_lwext4_open *open, uint64 pos, void *
 // volume. Last close, namespace changes and all writers enter this gate.
 static struct ext4_rw_handle *stat_handle;
 static struct ext4_rw_stat last_stat;
+// Only p3 participates. A path query and a handle query cannot both
+// own last_stat. Every outer acquisition clears both lookup keys.
+static char stat_path[MAXPATH];
 
 // lwext4 reenters the same global gate from operations on either mount.
 static void lock(void *unused)
@@ -461,6 +464,7 @@ static void lock(void *unused)
   acquiresleep(&mount_gate);
   lock_depth = 1;
   stat_handle = 0;
+  stat_path[0] = 0;
 }
 static void unlock(void *unused)
 { (void)unused;if(!holdingsleep(&mount_gate)||!lock_depth)panic("ext4 lock owner");if(!--lock_depth)releasesleep(&mount_gate); }
@@ -527,6 +531,16 @@ static int path_locked(struct ext4_rw_mount *owner,const char *path,char *out)
 }
 uint ext4_rw_mount_id(const char *path)
 {
+  if (boot_info.cpu_count == 1) {
+    int enabled = arch_irq_save();
+    if (!mount_gate.locked) {
+      struct ext4_rw_mount *m = find_mount_locked(path);
+      uint id = m ? mount_device_id(m) : 0;
+      if (enabled) intr_on();
+      return id;
+    }
+    if (enabled) intr_on();
+  }
   lock(0);
   struct ext4_rw_mount *owner = find_mount_locked(path);
   uint id = owner ? mount_device_id(owner) : 0;
@@ -607,8 +621,7 @@ lookup_slot(const struct ext4_rw_mount *owner, const char *path)
 {
   if (owner->minor != DISK_EXT4 || owner->detached ||
       owner->volume.state != WHU_LWEXT4_VOLUME_MOUNTED ||
-      owner->volume.blockdev.write_error_sticky ||
-      !strncmp(path, owner->volume.mount_path, 5))
+      owner->volume.blockdev.write_error_sticky)
     return -1;
 
   uint32_t hash = 2166136261U;
@@ -628,7 +641,8 @@ lookup_hit(const char *path, uint slot)
 // Return the named inode and its file type. Permissions and other metadata
 // are fetched by the caller when needed and never enter the identity cache.
 // Hidden-path recovery can restore an absent name but cannot replace an
-// existing one; misses and mount-root lookups never enter this cache.
+// existing one. A root entry also requires a successful stat on first
+// use. Unmount invalidates it together with the other names.
 static int
 lookup_locked(struct ext4_rw_mount *owner, const char *path, uint32_t *inode, uint32_t *type)
 {
@@ -759,19 +773,90 @@ inotify_file(struct file *f, uint mask)
   linux_inotify_event(owner->volume.generation, inode, mask, 0, 0);
 }
 
+static int
+publish_metadata(struct ext4_rw_mount *owner, struct file *f, const char *path,
+                 const struct ext4_rw_stat *result)
+{
+  if (owner->refs == UINT32_MAX) return -24;
+  f->type = FD_EXT4_RW;
+  f->rw_handle = 0;
+  f->rw_mount = owner;
+  f->ext4_unlinked_parent = 0;
+  f->rw_stat = *result;
+  owner->refs++;
+  safestrcpy(f->linux_path, path, MAXPATH);
+  return 0;
+}
+
 int ext4_rw_metadata(const char *path,struct file *f)
 {
   char internal[MAXPATH+5];struct whu_lwext4_stat s;
+  if (boot_info.cpu_count == 1) {
+    int enabled = arch_irq_save();
+    if (!mount_gate.locked && stat_path[0] && !strncmp(stat_path, path, MAXPATH)) {
+      struct ext4_rw_mount *m = find_mount_locked(path);
+      if (m && read_cache_ready(m)) {
+        int rc = publish_metadata(m, f, path, &last_stat);
+        if (enabled) intr_on();
+        return rc;
+      }
+    }
+    if (enabled) intr_on();
+  }
   lock(0);
   struct ext4_rw_mount *owner = find_mount_locked(path);
   int rc=path_locked(owner,path,internal);
   if(!rc)rc=stat_cached_name(owner,internal,&s);
-  if(!rc){f->type=FD_EXT4_RW;f->rw_handle=0;f->rw_mount=owner;f->ext4_unlinked_parent=0;convert(&f->rw_stat,&s);owner->refs++;safestrcpy(f->linux_path,path,MAXPATH);}
+  if (!rc) {
+    struct ext4_rw_stat result;
+    convert(&result, &s);
+    rc = publish_metadata(owner, f, path, &result);
+    if (!rc && boot_info.cpu_count == 1 && lock_depth == 1 &&
+        read_cache_ready(owner) && strlen(path) < MAXPATH) {
+      last_stat = result;
+      safestrcpy(stat_path, path, MAXPATH);
+    }
+  }
   unlock(0);return rc;
 }
+
+// On the sole hart an idle mount gate stays idle while IRQs are off.
+// Only an exact cached type can be returned here, never a symlink
+// target or a negative directory entry. The caller still checks DAC.
+static int
+lookup_resident(const char *path, int *type, int follow, int keep_expiry)
+{
+  int enabled = arch_irq_save();
+  int rc = -1;
+  if (!mount_gate.locked) {
+    struct ext4_rw_mount *owner = find_mount_locked(path);
+    if (!owner) {
+      rc = 1;
+    } else if (owner->active && owner->minor == DISK_EXT4) {
+      char internal[MAXPATH + 5];
+      if (!path_locked(owner, path, internal)) {
+        int slot = lookup_slot(owner, internal);
+        const struct ext4_rw_lookup_entry *hit = slot < 0 ? 0 : lookup_hit(internal, slot);
+        if (hit && (!follow || hit->type != 0120000)) {
+          if (!keep_expiry) owner->expiry_mark = 0;
+          *type = hit->type == 0040000 ? T_DIR : hit->type == 0120000 ? T_SYMLINK :
+                  hit->type == 0100000 ? T_FILE : hit->type == 0010000 ? T_FIFO : T_DEVICE;
+          rc = 0;
+        }
+      }
+    }
+  }
+  if (enabled) intr_on();
+  return rc;
+}
+
 int ext4_rw_lookup(const char *path,int *type,char *target,int keep_expiry)
 {
   char internal[MAXPATH+5];uint32_t inode,mode;
+  if (boot_info.cpu_count == 1) {
+    int rc = lookup_resident(path, type, target != 0, keep_expiry);
+    if (rc >= 0) return rc;
+  }
   lock(0);
   struct ext4_rw_mount *owner = find_mount_locked(path);
   int rc=path_locked(owner,path,internal);
@@ -946,6 +1031,17 @@ void ext4_rw_get(struct file *f)
 int ext4_rw_put(struct file *f)
 {
   struct ext4_rw_mount *owner = f->rw_mount;
+  // A detached metadata snapshot has no open handle to close.
+  if (!f->rw_handle && boot_info.cpu_count == 1) {
+    int enabled = arch_irq_save();
+    if (!mount_gate.locked && owner->minor == DISK_EXT4 && owner->refs) {
+      owner->expiry_mark = 0;
+      owner->refs--;
+      if (enabled) intr_on();
+      return 0;
+    }
+    if (enabled) intr_on();
+  }
   lock(0);int rc=0;struct ext4_rw_handle *h=f->rw_handle;
   if(!owner->refs)panic("ext4 reference");
   if(h && !--h->refs){
@@ -968,6 +1064,11 @@ int ext4_rw_put(struct file *f)
 int ext4_rw_stat(struct file *f,struct ext4_rw_stat *out)
 {
   struct ext4_rw_mount *owner = f->rw_mount;
+  if (!f->rw_handle && boot_info.cpu_count == 1 && owner->minor == DISK_EXT4) {
+    // The resolving caller owns this immutable snapshot.
+    *out = f->rw_stat;
+    return 0;
+  }
   // An idle gate and masked interrupts pin the snapshot on UP. Even a
   // recursive query inside a mutator must still consult the live inode.
   int reusable = boot_info.cpu_count == 1 && owner->minor == DISK_EXT4 &&
