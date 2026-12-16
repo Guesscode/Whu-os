@@ -302,6 +302,35 @@ handle_tlbr:
         csrwr $t1, 0x8c
         ld.d $t1, $t0, 7
         csrwr $t1, 0x8d
+        // SAVE2 is optional. A zero budget selects the original path.
+        // No stack or memory access is allowed during placement.
+        csrrd $t0, 0x21
+        andi $t0, $t0, 15
+        sltui $t0, $t0, 3
+        bnez $t0, refill_auto
+        csrrd $t0, 0x32
+        andi $t1, $t0, 255
+        beqz $t1, refill_auto
+        addi.d $t0, $t0, -1
+        csrwr $t0, 0x32
+        // csrwr returns the old hint. Decode its TLBIDX template.
+        bstrpick.d $t1, $t0, 39, 8
+        bltz $t0, refill_mtlb
+        csrrd $t0, 0x89
+        bstrpick.d $t0, $t0, 20, 13
+        or $t1, $t1, $t0
+refill_indexed:
+        csrwr $t1, 0x10
+        tlbwr
+        csrwr $t1, 0x10
+        csrrd $t1, 0x31
+        csrrd $t0, 0x8b
+        ertn
+refill_mtlb:
+        // The budget also rotates through this owner's sixteen entries.
+        bstrins.d $t1, $t0, 3, 0
+        b refill_indexed
+refill_auto:
         csrrd $t1, 0x31
         tlbfill
         csrrd $t0, 0x8b

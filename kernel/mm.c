@@ -14,6 +14,7 @@ extern pagetable_t kernel_pagetable;
 // Only used on UP with IRQs masked. The final put disconnects this
 // borrowed root before any part of its page table can be reclaimed.
 static struct mm_context *la_resident_mm;
+static void la_release_placement(struct mm_context *mm);
 #endif
 
 void aspace_init(struct mm_context *mm,pagetable_t root)
@@ -165,6 +166,7 @@ void mm_put(struct mm_context *mm)
 #else
   if (boot_info.cpu_count == 1) {
     push_off();
+    la_release_placement(mm);
     if (la_resident_mm == mm) {
       la_set_user_root(kva_to_pa((uint64)kernel_pagetable), 0);
       la_resident_mm = 0;
@@ -192,12 +194,106 @@ int mm_live_put(struct mm_context *mm)
 // contexts. Tag zero is reserved for the kernel root.
 static uint64 la_asid_cursor = LA_ASID_MASK + 1;
 
+// UP only. These are replacement hints, independent of tag allocation.
+// Seven STLB ways protect recurrent address spaces, four more use 16
+// MTLB pairs apiece. Overflow shares way 7. Zero means no reservation.
+enum { LA_DEDICATED = 7, LA_SLOTS = LA_DEDICATED + 4 };
+static int la_placement;
+static struct {
+  uint tick, scan, used, outgoing, count;
+  uint seen[LA_SLOTS + 1];
+  ushort owner[LA_SLOTS + 1];
+  uchar cursor[LA_SLOTS + 1], slot[LA_ASID_MASK + 1];
+} la_pool;
+
+static inline uint64
+la_hint(void)
+{
+  uint64 value;
+  asm volatile("csrrd %0, 0x32" : "=r"(value));
+  return value;
+}
+
+static inline void
+la_set_hint(uint64 value)
+{
+  asm volatile("csrwr %0, 0x32" : "+r"(value) :: "memory");
+}
+
+static void
+la_free_slot(uint s)
+{
+  la_pool.used &= ~(1U << s);
+  la_pool.count--;
+  la_pool.slot[la_pool.owner[s]] = 0;
+  la_pool.owner[s] = la_pool.cursor[s] = 0;
+}
+
+static void
+la_release_placement(struct mm_context *mm)
+{
+  if (!la_placement || ((mm->la_asid_token ^ la_asid_cursor) & ~LA_ASID_MASK))
+    return;
+  uint s = la_pool.slot[mm_user_asid(mm)];
+  if (s) la_free_slot(s);
+  if (la_resident_mm == mm) {
+    la_pool.outgoing = 0;
+    la_set_hint(0);
+  }
+}
+
+static void
+la_select_placement(uint asid)
+{
+  // One age check per root change. A blocked owner cannot pin a slot
+  // forever. Unsigned distances also work across the 32-bit tick wrap.
+  uint prev = la_pool.outgoing;
+  if (prev > LA_DEDICATED) la_pool.cursor[prev] = la_hint() & 15;
+  uint now = ++la_pool.tick;
+  uint check = la_pool.scan == LA_SLOTS ? 1 : la_pool.scan + 1;
+  la_pool.scan = check;
+  if (la_pool.owner[check] && now - la_pool.seen[check] > 128)
+    la_free_slot(check);
+
+  uint s = la_pool.slot[asid];
+  uint available = ((2U << LA_SLOTS) - 2) & ~la_pool.used;
+  if (!s && available) {
+    s = __builtin_ctz(available);
+    la_pool.used |= 1U << s;
+    la_pool.count++;
+    la_pool.owner[s] = asid;
+    la_pool.slot[asid] = s;
+  }
+  if (s) la_pool.seen[s] = now;
+  // Preserve associativity when the active roots fit the eight ways.
+  if (la_pool.count <= LA_DEDICATED + 1) {
+    if (prev) la_set_hint(0);
+    la_pool.outgoing = 0;
+    return;
+  }
+  // SAVE2[39:8] is a TLBIDX template, bit 63 selects MTLB, and the
+  // low byte is a finite refill budget. Long streams revert to tlbfill.
+  uint64 hint = (12UL << 32) | 64;
+  if (s > LA_DEDICATED) {
+    uint base = 2048 + (s - LA_DEDICATED - 1) * 16;
+    hint |= (1UL << 63) | (base << 8) | la_pool.cursor[s];
+  } else {
+    hint |= (s ? s - 1 : 7) << 16;
+  }
+  la_pool.outgoing = s ? s : 1; // overflow also has a live STLB hint
+  la_set_hint(hint);
+}
+
 static int
 la_up_asids(void)
 {
   static int supported = -1;
-  if (supported < 0)
+  if (supported < 0) {
     supported = ((la_asid() >> 16) & 0xff) == LA_ASID_BITS;
+    uint64 config;
+    asm volatile("csrrd %0, 0x21" : "=r"(config));
+    la_placement = supported && (config & 15) >= 3 && la_hint() == (1UL << 8);
+  }
   return supported;
 }
 
@@ -209,6 +305,10 @@ la_assign_asid(struct mm_context *mm)
       if (la_asid_cursor == ~0UL) panic("LoongArch ASID epoch exhausted");
       // A freed mm's tag stays reserved until this full local flush.
       arch_tlb_flush_local_all();
+      if (la_placement) {
+        memset(&la_pool, 0, sizeof(la_pool));
+        la_set_hint(0);
+      }
       la_asid_cursor++;
     }
     mm->la_asid_token = ++la_asid_cursor;
@@ -234,7 +334,9 @@ void aspace_enter(struct mm_context *mm,struct proc *p)
   // PGDH keeps supervisor stacks mapped throughout the paired CSR writes.
   if (boot_info.cpu_count == 1 && la_up_asids()) {
     if (la_resident_mm != mm) {
-      la_set_user_root(root, la_assign_asid(mm));
+      uint64 asid = la_assign_asid(mm);
+      if (la_placement) la_select_placement(asid);
+      la_set_user_root(root, asid);
       la_resident_mm = mm;
     }
   } else {

@@ -8,6 +8,46 @@
 #include "kernel/arch/riscv/sbi.h"
 #endif
 
+#if defined(__loongarch__)
+// Only at boot on the direct-mapped stack, with ASID zero and an empty
+// TLB. Both halves of the temporary pair are invalid. Preserve the normal
+// exception CSRs and discard the probe even when the lookup fails.
+static int
+la_probe_slot(uint slot, int indexed)
+{
+  uint64 hi = 37UL << 13, even = 0, odd = 0, idx = (12UL << 24) | slot;
+  uint64 found;
+  asm volatile("csrwr %0, 0x11\n\tcsrwr %1, 0x12\n\tcsrwr %2, 0x13\n\t"
+               "csrwr %3, 0x10\n\tbeqz %5, 1f\n\ttlbwr\n\tb 2f\n"
+               "1:\ttlbfill\n"
+               "2:\ttlbsrch\n\tcsrrd %4, 0x10\n\tinvtlb 0, $zero, $zero\n\t"
+               "csrwr %0, 0x11\n\tcsrwr %1, 0x12\n\tcsrwr %2, 0x13\n\t"
+               "csrwr %3, 0x10"
+               : "+&r"(hi), "+&r"(even), "+&r"(odd), "+&r"(idx),
+                 "=&r"(found) : "r"((uint64)indexed) : "memory");
+  if (found & (1UL << 31)) return 0;
+  found &= 0xfff;
+  return indexed ? found == slot : found < 2048 && (found & 255) == 37;
+}
+
+static void
+la_probe_placement(void)
+{
+  uint64 config, hint = 0;
+  asm volatile("csrrd %0, 0x21" : "=r"(config));
+  if ((config & 15) < 3) return;
+  asm volatile("csrrd %0, 0x23" : "=r"(config));
+  // Type 2, 64 MTLB entries, 8 ways x 256 sets. Verify way-major
+  // indexing and that a 4 KiB pair is searchable in the last MTLB slot.
+  if (boot_info.cpu_count == 1 && ((la_asid() >> 16) & 255) == LA_ASID_BITS &&
+      config == (2UL | 63UL << 4 | 7UL << 12 | 8UL << 20) &&
+      la_probe_slot(0, 0) && la_probe_slot(7 * 256 + 37, 1) &&
+      la_probe_slot(2111, 1))
+    hint = 1UL << 8; // enabled marker, zero placement budget
+  asm volatile("csrwr %0, 0x32" : "+r"(hint) :: "memory");
+}
+#endif
+
 void arch_vm_activate(pagetable_t root)
 {
 #if defined(__riscv)
@@ -22,6 +62,7 @@ void arch_vm_activate(pagetable_t root)
   la_set_pgdl(kva_to_pa((uint64)root));
   la_set_pgdh(kva_to_pa((uint64)root));
   arch_tlb_flush_local_all();
+  la_probe_placement();
 #endif
 }
 
