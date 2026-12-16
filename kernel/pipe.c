@@ -593,6 +593,42 @@ pipe_complete(struct pipe *pi, struct proc *pr, int writing, int done, int error
   return error < 0 && pr->syscall_abi != ABI_LINUX ? -1 : error;
 }
 
+// An admitted UP trap pins the file and page tables with IRQs off.
+// Serve only an empty inline stream with a single sleeping reader.
+// A miss must leave all bytes, counters and wait channels untouched.
+int
+pipe_write_ready(struct proc *p, struct pipe *pi, uint64 addr, uint n)
+{
+  if (!n || n > PIPESIZE || pi->readers_waiting != &pi->first_waiter ||
+      p->signals.mask_active || p->signals.pending || p->group->pending ||
+      proc_sched_rt_active())
+    return -1;
+
+  acquire(&pi->lock);
+  struct proc *reader = pi->first_waiter.proc;
+  if (pi->first_waiter.next || !reader || reader->state != SLEEPING ||
+      reader->chan != &pi->nread || !pi->readopen || !pi->linux_stream ||
+      pi->fifo_key || pi->packet_mode || pi->splice_reading || pi->buffer ||
+      pi->stream_page || pi->head_offset || pi->nread != pi->nwrite ||
+      !pipe_queue_capacity(pi, pipe_capacity_locked(pi))) {
+    release(&pi->lock);
+    return -1;
+  }
+  const char *src = vm_resident_span_irqoff(p->mm->root, addr, n, 0);
+  if (!src) {
+    release(&pi->lock);
+    return -1;
+  }
+
+  // Publish the usual slot before the normal channel wake. The reader
+  // still competes for the CPU and rechecks its own destination on resume.
+  memmove(pi->data, src, n);
+  pi->stream_end = n;
+  pi->nwrite++;
+  pi->read_events++;
+  return pipe_complete(pi, p, 1, n, 0);
+}
+
 static int
 pipe_splice_room(struct pipe *pi)
 {

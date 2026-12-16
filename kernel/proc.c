@@ -319,11 +319,19 @@ advance_sched_floor(uint64 time)
                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
 }
 
+// Includes sleeping FIFO and RR tasks. A wake from a partial trapframe
+// must not bypass the complete return path's RT deadline check.
+int
+proc_sched_rt_active(void)
+{
+  return __atomic_load_n(&fifo_tasks, __ATOMIC_ACQUIRE) != 0;
+}
+
 // Return through the existing scheduler after all signal/IRQ locks are gone.
 int
 proc_sched_preempt(void)
 {
-  if (!__atomic_load_n(&fifo_tasks,__ATOMIC_ACQUIRE)) return 0;
+  if (!proc_sched_rt_active()) return 0;
   push_off();
   struct proc *p=mycpu()->proc;
   struct proc *next=p && mycpu()->noff==1 ? next_fifo_task() : 0;

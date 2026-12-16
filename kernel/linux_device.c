@@ -82,6 +82,10 @@ linux_device_user_ready(struct proc *p, int writing)
       p->wait_restart.active || p->wait_restart.buffer)
     return -1;
   struct file *f = p->files->ofile[fd];
+  if (writing && f && f->type == FD_PIPE && f->writable && !f->path_only &&
+      !p->mm->used_p3_shared && boot_info.cpu_count == 1 && !intr_get() &&
+      __atomic_load_n(&p->files->ref, __ATOMIC_ACQUIRE) == 1)
+    return pipe_write_ready(p, f->pipe, addr, n);
   if (!f || f->type != FD_DEVICE || f->path_only || f->off ||
       (writing ? !f->writable : !f->readable) ||
       (f->major != LINUX_DEVICE_NULL && f->major != LINUX_DEVICE_ZERO) ||
