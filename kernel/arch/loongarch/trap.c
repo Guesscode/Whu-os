@@ -50,6 +50,7 @@ user_ready(struct proc *p)
   uint64 nr = tf->a7;
   if (nr != LINUX_SYS_getpid && nr != LINUX_SYS_getppid && nr != LINUX_SYS_gettid &&
       nr != LINUX_SYS_read && nr != LINUX_SYS_write && nr != LINUX_SYS_pselect6 &&
+      nr != LINUX_SYS_rt_sigaction && nr != LINUX_SYS_rt_sigprocmask &&
       nr != LINUX_SYS_pread64)
     return -1;
   if (p->syscall_abi != ABI_LINUX || p->group->phase != GROUP_RUNNING ||
@@ -61,6 +62,8 @@ user_ready(struct proc *p)
   if (nr == LINUX_SYS_getpid) return proc_tgid(p);
   if (nr == LINUX_SYS_getppid) return proc_parent_tgid(p);
   if (nr == LINUX_SYS_gettid) return proc_tid(p);
+  if (nr == LINUX_SYS_rt_sigaction || nr == LINUX_SYS_rt_sigprocmask)
+    return linux_signal_user_ready(p);
   if (nr == LINUX_SYS_pselect6) return linux_pselect_user_ready(p);
   if (nr == LINUX_SYS_pread64) return linux_read_cached_ready(p, 1);
   if (tf->a2 <= PGSIZE) {

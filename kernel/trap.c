@@ -40,6 +40,8 @@ ready_syscall_entry(void)
     if (nr == LINUX_SYS_getpid) ready = proc_tgid(p);
     else if (nr == LINUX_SYS_getppid) ready = proc_parent_tgid(p);
     else if (nr == LINUX_SYS_gettid) ready = proc_tid(p);
+    else if (nr == LINUX_SYS_rt_sigaction || nr == LINUX_SYS_rt_sigprocmask)
+      ready = linux_signal_user_ready(p);
     else if (nr == LINUX_SYS_pselect6) ready = linux_pselect_user_ready(p);
     else if (nr == LINUX_SYS_pread64) ready = linux_read_cached_ready(p, 1);
     else if (p->trapframe->a2 <= PGSIZE) {

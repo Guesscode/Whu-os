@@ -146,6 +146,10 @@ uservec:
         beq a7, t0, .Ltry_ready
         li t0, LINUX_SYS_gettid
         beq a7, t0, .Ltry_ready
+        li t0, LINUX_SYS_rt_sigaction
+        beq a7, t0, .Ltry_ready
+        li t0, LINUX_SYS_rt_sigprocmask
+        beq a7, t0, .Ltry_ready
         li t0, LINUX_SYS_pselect6
         beq a7, t0, .Ltry_ready
         li t0, LINUX_SYS_pread64

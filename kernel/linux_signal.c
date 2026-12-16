@@ -1560,6 +1560,87 @@ struct signal_action32 { uint64 handler, flags, restorer, mask; };
 _Static_assert(sizeof(struct signal_action24) == 24, "standard sigaction wire size");
 _Static_assert(sizeof(struct signal_action32) == 32, "legacy RV sigaction wire size");
 
+static int
+decode_action_flags(uint64 raw, uint64 *flags, int *legacy)
+{
+  // User sa_flags may have a sign-extended SA_RESETHAND.
+  if (raw >> 32 && raw != (uint64)(long)(int)(uint32)raw) return -22;
+  *flags = (uint32)raw & ~LINUX_SA_INTERRUPT;
+  uint64 allowed = LINUX_SA_NOCLDSTOP | LINUX_SA_NOCLDWAIT | LINUX_SA_SIGINFO |
+                   LINUX_SA_ONSTACK | LINUX_SA_RESTART | LINUX_SA_NODEFER | LINUX_SA_RESETHAND;
+#if defined(__riscv)
+  allowed |= LINUX_SA_RESTORER;
+#endif
+  *legacy = (*flags & LINUX_SA_RESTORER) != 0;
+  return (*flags & ~allowed) ? -22 : 0;
+}
+
+static uint64
+update_mask(int how, uint64 old, uint64 bits)
+{
+  if (how == 0) bits |= old;
+  else if (how == 1) bits = old & ~bits;
+  return clean_mask(bits);
+}
+
+// IRQs remain masked on the sole CPU through validation and commit.
+// Consume all input before writing the old value, including aliased
+// pointers. No shared state or user byte changes on a fallback.
+int
+linux_signal_user_ready(struct proc *p)
+{
+  struct trapframe *tf = p->trapframe;
+  struct linux_signals *s = &p->signals;
+  int arg = (int)tf->a0;
+  uint64 in = tf->a1, out = tf->a2;
+  if (tf->a3 != 8 || s->pending || p->group->pending || s->mask_active ||
+      p->wait_restart.active || p->wait_restart.buffer)
+    return -1;
+  if (tf->a7 == LINUX_SYS_rt_sigprocmask) {
+    uint64 bits = 0;
+    if (in) {
+      if ((uint)arg > 2 || !user_range(in, sizeof(bits))) return -1;
+      char *src = vm_resident_span_irqoff(p->mm->root, in, sizeof(bits), 0);
+      if (!src) return -1;
+      memmove(&bits, src, sizeof(bits));
+    }
+    if (out) {
+      if (!user_range(out, sizeof(bits))) return -1;
+      char *dst = vm_resident_span_irqoff(p->mm->root, out, sizeof(bits), 1);
+      if (!dst) return -1;
+      memmove(dst, &s->blocked, sizeof(bits));
+      p->mm->copy_seq++;
+    }
+    if (in) s->blocked = update_mask(arg, s->blocked, bits);
+    return 0;
+  }
+  // Legacy restorers, ignored signals, child reaping and cross-page
+  // structures need the normal validation and side effects.
+  if (tf->a7 != LINUX_SYS_rt_sigaction || arg < 1 || arg > LINUX_NSIG ||
+      arg == LINUX_SIGCHLD || arg == LINUX_SIGKILL || arg == LINUX_SIGSTOP ||
+      !in || !user_range(in, sizeof(struct signal_action24))) return -1;
+  struct signal_action24 wire;
+  char *src = vm_resident_span_irqoff(p->mm->root, in, sizeof(wire), 0);
+  if (!src) return -1;
+  memmove(&wire, src, sizeof(wire));
+  struct linux_sigaction action = { .handler = wire.handler, .mask = clean_mask(wire.mask) };
+  int legacy;
+  if (wire.handler <= LINUX_SIG_IGN ||
+      decode_action_flags(wire.flags, &action.flags, &legacy) || legacy)
+    return -1;
+  struct linux_sigaction *slot = &s->sighand->action[arg - 1];
+  if (out) {
+    if (!user_range(out, sizeof(wire))) return -1;
+    char *dst = vm_resident_span_irqoff(p->mm->root, out, sizeof(wire), 1);
+    if (!dst) return -1;
+    struct signal_action24 old = {slot->handler, slot->flags, slot->mask};
+    memmove(dst, &old, sizeof(old));
+    p->mm->copy_seq++;
+  }
+  *slot = action;
+  return 0;
+}
+
 uint64
 sys_linux_rt_sigaction(void)
 {
@@ -1577,20 +1658,7 @@ sys_linux_rt_sigaction(void)
     if (read_user(p, prefix, newaddr, sizeof(prefix)) < 0)
       return -14;
     action.handler = prefix[0];
-    // libc 的 int sa_flags 可能在转 unsigned long 时符号扩展 SA_RESETHAND。
-    if (prefix[1] >> 32 && prefix[1] != (uint64)(long)(int)(uint32)prefix[1])
-      return -22;
-    action.flags = (uint32)prefix[1];
-    // Linux accepts this obsolete flag and masks it out on readback.
-    action.flags &= ~LINUX_SA_INTERRUPT;
-    uint64 allowed = LINUX_SA_NOCLDSTOP | LINUX_SA_NOCLDWAIT | LINUX_SA_SIGINFO |
-                     LINUX_SA_ONSTACK | LINUX_SA_RESTART | LINUX_SA_NODEFER | LINUX_SA_RESETHAND;
-#if defined(__riscv)
-    allowed |= LINUX_SA_RESTORER;
-    legacy = (action.flags & LINUX_SA_RESTORER) != 0;
-#endif
-    if (action.flags & ~allowed)
-      return -22;
+    if (decode_action_flags(prefix[1], &action.flags, &legacy)) return -22;
     if (legacy) {
       struct signal_action32 wire;
       if (read_user(p, &wire, newaddr, sizeof(wire)) < 0)
@@ -1664,11 +1732,7 @@ sys_linux_rt_sigprocmask(void)
     return -14;
   if (newaddr) {
     acquire(&p->lock);
-    if (how == 0)
-      mask |= p->signals.blocked;
-    else if (how == 1)
-      mask = p->signals.blocked & ~mask;
-    p->signals.blocked = clean_mask(mask);
+    p->signals.blocked = update_mask(how, p->signals.blocked, mask);
     release(&p->lock);
   }
   return 0;

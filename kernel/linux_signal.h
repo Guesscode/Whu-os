@@ -115,6 +115,8 @@ void linux_signal_force(struct proc *, int, int, uint64);
 // Complete signal and group work, then leave IRQs disabled for mm admission.
 void linux_prepare_user_return(struct proc *);
 int linux_signal_pending(struct proc *);
+// Only from an admitted single-CPU user trap with IRQs masked.
+int linux_signal_user_ready(struct proc *);
 // Real killed/deliverable signal wins over an internal safe-point request.
 int linux_signal_wait_interrupt(struct proc *);
 // Futex retains its queue/deadline across default STOP and internal checkpoints.
