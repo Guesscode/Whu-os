@@ -3044,13 +3044,47 @@ linux_tkill(int tgid,int tid,int sig)
   release(&wait_lock);proc_group_kick();return result;
 }
 
+// On UP this cursor belongs to one ordinary scheduler pass. Zero
+// disables a direct switch. Only the current CPU with IRQs off writes it.
+static uint up_next_slot;
+
+static inline void
+dispatch_start(struct proc *p)
+{
+  uint64 started = r_time();
+  p->sched_started = started;
+  if (p->perf_events) p->perf_start = started;
+}
+
+static inline uint64
+dispatch_finish(struct proc *p, uint64 ended)
+{
+  uint64 elapsed = ended - p->sched_started;
+  p->sched_runtime += elapsed;
+  p->sched_started = 0;
+  if (p->perf_events) {
+    p->perf_runtime += ended - p->perf_start;
+    p->perf_start = 0;
+  }
+  if (p->stat.active) {
+    uint64 user = p->trapframe->user_runtime;
+    uint64 total = p->sched_runtime - p->stat.base;
+    if (user > total) panic("user interval exceeds dispatch");
+    p->stat.user += user;
+    p->stat.system += total - user;
+    p->stat.base = p->sched_runtime;
+    p->trapframe->user_runtime = 0;
+  }
+  return elapsed;
+}
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
 //  - choose a process to run.
 //  - swtch to start running that process.
-//  - eventually that process transfers control
-//    via swtch back to the scheduler.
+//  - the last task in this dispatch chain switches back
+//    to the scheduler with its own lock held.
 void
 scheduler(void)
 {
@@ -3132,30 +3166,23 @@ scheduler(void)
         // delivered only after switching to the next task.
         uint64 slice_end = scanned && boot_info.cpu_count == 1 && fifo_tasks
                          ? timer_next_deadline() : 0;
-        uint64 started = r_time();
-        p->sched_started = started;
-        if (p->perf_events) p->perf_start = started;
+        if (boot_info.cpu_count == 1)
+          up_next_slot = scanned && !fifo_tasks ? slot : 0;
+        dispatch_start(p);
         swtch(&c->context, &p->context);
-        uint64 ended = r_time(), elapsed = ended - started;
+        uint64 ended = r_time();
+        // Each direct switch consumed the very next slot of this pass
+        // and accounted for its predecessor. This is the final task,
+        // including when it has exited or replaced its address space.
+        if (boot_info.cpu_count == 1 && up_next_slot) {
+          slot = up_next_slot;
+          p = c->proc;
+        }
         if (c->rt_preempted) {
           c->rt_preempted = 0;
           if (ended < slice_end) resume_before = slice_end;
         }
-        p->sched_runtime += elapsed;
-        p->sched_started = 0;
-        if (p->perf_events) {
-          p->perf_runtime += ended - p->perf_start;
-          p->perf_start = 0;
-        }
-        if (p->stat.active) {
-          uint64 user = p->trapframe->user_runtime;
-          uint64 total = p->sched_runtime - p->stat.base;
-          if (user > total) panic("user interval exceeds dispatch");
-          p->stat.user += user;
-          p->stat.system += total - user;
-          p->stat.base = p->sched_runtime;
-          p->trapframe->user_runtime = 0;
-        }
+        uint64 elapsed = dispatch_finish(p, ended);
         if (weighted) {
           uint64 runtime = elapsed * 1024 / weight;
           p->sched_vruntime = fair_start + (runtime ? runtime : 1);
@@ -3208,8 +3235,35 @@ sched(void)
   if (intr_get())
     panic("sched interruptible");
 
-  intena = mycpu()->intena;
-  swtch(&p->context, &mycpu()->context);
+  struct cpu *c = mycpu();
+  intena = c->intena;
+  struct context *to = &c->context;
+  // No wrap, idle or policy decision here. Only a blocking ordinary
+  // dispatch can take the immediately following runnable slot. A hole,
+  // any RT task, or weighted competition returns to the scheduler.
+  if (boot_info.cpu_count == 1 && p->state == SLEEPING && p->chan &&
+      up_next_slot && up_next_slot < NPROC && !fifo_tasks && !c->rt_preempted &&
+      !__atomic_load_n(&runnable_weighted_tasks, __ATOMIC_ACQUIRE) &&
+      proc[up_next_slot].state == RUNNABLE) {
+    struct proc *next = &proc[up_next_slot++];
+    dispatch_finish(p, r_time());
+    // IRQ exclusion pins both contexts on UP until swtch saves the
+    // outgoing stack. Every root maps all supervisor stacks. Drop the
+    // old task lock before acquiring the new one, exactly as on return
+    // to the scheduler. The incoming task resumes holding its own lock.
+    c->intena = 0;
+    aspace_leave(p->mm);
+    c->proc = 0;
+    release(&p->lock);
+    acquire(&next->lock);
+    if (next->state != RUNNABLE) panic("UP dispatch state");
+    next->state = RUNNING;
+    c->proc = next;
+    aspace_enter(next->mm, next);
+    to = &next->context;
+    dispatch_start(next);
+  }
+  swtch(&p->context, to);
   mycpu()->intena = intena;
 }
 
