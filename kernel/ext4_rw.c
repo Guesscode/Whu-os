@@ -87,6 +87,7 @@ static struct ext4_rw_mount mounts[] = {
 struct ext4_rw_lookup_entry {
   char path[MAXPATH+5];
   uint32_t inode, type;
+  struct ext4_mountpoint *read_mount;
 };
 
 // Only the p3 volume uses this cache. The mount gate owns all entries.
@@ -630,10 +631,10 @@ lookup_slot(const struct ext4_rw_mount *owner, const char *path)
   return hash % EXT4_RW_LOOKUP_SLOTS;
 }
 
-static const struct ext4_rw_lookup_entry *
+static struct ext4_rw_lookup_entry *
 lookup_hit(const char *path, uint slot)
 {
-  const struct ext4_rw_lookup_entry *entry = &p3_lookup[slot];
+  struct ext4_rw_lookup_entry *entry = &p3_lookup[slot];
   return (p3_lookup_valid & (1U << slot)) && !strncmp(entry->path, path, sizeof(entry->path)) ?
          entry : 0;
 }
@@ -661,6 +662,7 @@ lookup_locked(struct ext4_rw_mount *owner, const char *path, uint32_t *inode, ui
     safestrcpy(entry->path, path, sizeof(entry->path));
     entry->inode = *inode;
     entry->type = *type;
+    entry->read_mount = 0;
     p3_lookup_valid |= 1U << slot;
   }
   return rc;
@@ -995,7 +997,18 @@ ext4_rw_open_access(const char *path, int flags, uint permissions, struct file *
       read_cache_invalidate_inode(owner, 0);
     }
     else if (flags & truncate) read_cache_invalidate_inode(owner, s.inode);
-    rc=whu_lwext4_open(&owner->volume,internal,((flags&3)==1?(flags&~3)|2:flags)&0x6c3,&h->file);
+    int access = ((flags & 3) == 1 ? (flags & ~3) | 2 : flags) & 0x6c3;
+    struct ext4_rw_lookup_entry *entry = 0;
+    if (!missing && !access && boot_info.cpu_count == 1 &&
+        read_cache_ready(owner) && internal[strlen(internal) - 1] != '/') {
+      int slot = lookup_slot(owner, internal);
+      if (slot >= 0) entry = lookup_hit(internal, slot);
+    }
+    if (entry && entry->type == 0100000 && entry->inode == s.inode)
+      rc = whu_lwext4_open_read_cached(&owner->volume, internal, &s, &entry->read_mount,
+                                        &h->file);
+    else
+      rc = whu_lwext4_open(&owner->volume, internal, access, &h->file);
   }
   if(rc){kfree(h);goto done;}
   if(missing) {

@@ -16,6 +16,13 @@ struct whu_lwext4_object *whu_lwext4_open_object(
 /* flags are lwext4 O_* flags. Buffers are kernel memory, never user pointers. */
 int whu_lwext4_open(struct whu_lwext4_volume *volume, const char *path,
                     int flags, struct whu_lwext4_open **out);
+/* Under an outer volume lock, the caller supplies the current stat and
+ * an exact-name cache entry. Clear the mount hint at every invalidation
+ * or replacement, including detach and remount. Read-only handles only. */
+int whu_lwext4_open_read_cached(struct whu_lwext4_volume *volume, const char *path,
+                                const struct whu_lwext4_stat *stat,
+                                struct ext4_mountpoint **mount_hint,
+                                struct whu_lwext4_open **out);
 int whu_lwext4_open_get(struct whu_lwext4_open *open_file);
 int whu_lwext4_open_put(struct whu_lwext4_open *open_file);
 int whu_lwext4_open_path(struct whu_lwext4_volume *volume, const char *path,

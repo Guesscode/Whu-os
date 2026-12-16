@@ -72,9 +72,10 @@ static int refresh_size(ext4_file *file)
   return EOK;
 }
 
-int
-whu_lwext4_open(struct whu_lwext4_volume *volume, const char *path,
-                int flags, struct whu_lwext4_open **out)
+static int
+open_file_impl(struct whu_lwext4_volume *volume, const char *path, int flags,
+               const struct whu_lwext4_stat *stat, struct ext4_mountpoint **mount_hint,
+               struct whu_lwext4_open **out)
 {
   struct whu_lwext4_open *open_file;
   struct whu_lwext4_object *reserved_object = 0;
@@ -130,7 +131,19 @@ whu_lwext4_open(struct whu_lwext4_volume *volume, const char *path,
       return whu_lwext4_to_linux_errno(error);
     }
   }
-  error = ext4_fopen2(&open_file->file, path, flags);
+  if (mount_hint && *mount_hint && !volume->blockdev.write_error_sticky) {
+    // A previous full read-only open verified this exact directory
+    // entry. The current inode and size were sampled under the same
+    // gate. Keep lwext4's delayed-cache flush boundary on an open.
+    struct ext4_blockdev *device = &volume->blockdev.device;
+    ext4_block_cache_write_back(device, 1);
+    open_file->file = (ext4_file){.mp = *mount_hint, .inode = (uint32_t)stat->inode,
+                                  .flags = O_RDONLY, .fsize = stat->size, .fpos = 0};
+    ext4_block_cache_write_back(device, 0);
+    error = EOK;
+  } else {
+    error = ext4_fopen2(&open_file->file, path, flags);
+  }
   if (error != EOK) {
     if (reserved_write) {
       (void)whu_lwext4_object_open_detach_mode(reserved_object, 1);
@@ -173,8 +186,30 @@ whu_lwext4_open(struct whu_lwext4_volume *volume, const char *path,
   }
   volume->open_handles++;
   *out = open_file;
+  if (mount_hint && open_file->file.inode == stat->inode &&
+      !volume->blockdev.write_error_sticky)
+    *mount_hint = open_file->file.mp;
   leave_volume(volume);
   return 0;
+}
+
+int
+whu_lwext4_open(struct whu_lwext4_volume *volume, const char *path,
+                int flags, struct whu_lwext4_open **out)
+{
+  return open_file_impl(volume, path, flags, NULL, NULL, out);
+}
+
+int
+whu_lwext4_open_read_cached(struct whu_lwext4_volume *volume, const char *path,
+                            const struct whu_lwext4_stat *stat,
+                            struct ext4_mountpoint **mount_hint,
+                            struct whu_lwext4_open **out)
+{
+  if (!stat || !mount_hint || !stat->inode || stat->inode > UINT32_MAX ||
+      (stat->mode & EXT4_INODE_MODE_TYPE_MASK) != EXT4_INODE_MODE_FILE)
+    return whu_lwext4_open(volume, path, O_RDONLY, out);
+  return open_file_impl(volume, path, O_RDONLY, stat, mount_hint, out);
 }
 
 int
