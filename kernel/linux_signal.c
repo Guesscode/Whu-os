@@ -871,6 +871,22 @@ linux_signal_mask_end(struct proc *p, int interrupted)
   release(&p->lock);
 }
 
+// On the sole CPU, masking interrupts pins the leaf through the
+// value copy. The caller never retains a page-table pointer.
+static pte_t
+signal_leaf(struct proc *p, uint64 address)
+{
+  int single = boot_info.cpu_count == 1;
+  int enabled = 0;
+  if (single) enabled = arch_irq_save();
+  else mm_pt_lock(p->mm);
+  pte_t *entry = walk(p->mm->root, address, 0);
+  pte_t value = entry ? *entry : 0;
+  if (!single) mm_pt_unlock(p->mm);
+  else if (enabled) intr_on();
+  return value;
+}
+
 static int
 user_pc(struct proc *p, uint64 pc)
 {
@@ -882,11 +898,8 @@ user_pc(struct proc *p, uint64 pc)
     return 0;
   if (pc >= SIGTRAMP + PGSIZE)
     return 0;
-  mm_pt_lock(p->mm);
-  pte_t *pte = walk(p->mm->root, pc, 0);
-  int valid = pte && (*pte & PTE_V) && pte_is_user(*pte) && (*pte & PTE_X);
-  mm_pt_unlock(p->mm);
-  return valid;
+  pte_t entry = signal_leaf(p, pc);
+  return (entry & PTE_V) && pte_is_user(entry) && (entry & PTE_X);
 }
 
 #if !defined(__riscv)
@@ -895,11 +908,8 @@ user_sp(struct proc *p, uint64 sp)
 {
   if (sp < 16 || sp > SIGNAL_USER_TOP || (sp & 15))
     return 0;
-  mm_pt_lock(p->mm);
-  pte_t *pte = walk(p->mm->root, sp - 1, 0);
-  int valid = pte && (*pte & PTE_V) && pte_is_user(*pte) && pte_can_write(*pte);
-  mm_pt_unlock(p->mm);
-  return valid;
+  pte_t entry = signal_leaf(p, sp - 1);
+  return (entry & PTE_V) && pte_is_user(entry) && pte_can_write(entry);
 }
 #endif
 
@@ -1383,10 +1393,37 @@ sys_linux_sigaltstack(void)
   return 0;
 }
 
+// The user frame is aligned by the caller. Never hold a borrowed
+// user alias across a fault, a sleep, or re-enabling interrupts.
+static int
+write_frame(struct proc *p, uint64 sp, int sig, struct linux_signal_info *info,
+            struct linux_sigstack altstack, uint64 old_mask)
+{
+  struct signal_frame staged;
+  struct signal_frame *frame = 0;
+  int enabled = 0;
+  if (boot_info.cpu_count == 1 && user_range(sp, sizeof(*frame)) &&
+      sizeof(*frame) <= PGSIZE - sp % PGSIZE) {
+    enabled = arch_irq_save();
+    frame = (void *)vm_resident_span_irqoff(p->mm->root, sp, sizeof(*frame), 1);
+    if (!frame && enabled) intr_on();
+  }
+  if (!frame) frame = &staged;
+  memset(frame, 0, sizeof(*frame));
+  save_info(&frame->info, sig, info);
+  frame->context.stack = altstack;
+  frame->context.mask[0] = old_mask;
+  save_machine(frame, p->trapframe);
+  if (frame == &staged)
+    return write_user(p, sp, frame, sizeof(*frame));
+  p->mm->copy_seq++;
+  if (enabled) intr_on();
+  return 0;
+}
+
 static void
 linux_signal_deliver(struct proc *p)
 {
-  struct signal_frame frame;
   for (;;) {
     // Serialize shared-disposition selection/RESETHAND with action updates
     // and their cross-task pending discard. No user copy spans this guard.
@@ -1478,17 +1515,12 @@ linux_signal_deliver(struct proc *p)
       top = altstack.sp + altstack.size;
     }
     if (!user_pc(p, action.handler) || !user_pc(p, restorer) ||
-        top < sizeof(frame) || top > SIGNAL_USER_TOP)
+        top < sizeof(struct signal_frame) || top > SIGNAL_USER_TOP)
       signal_die(p, LINUX_SIGSEGV);
-    uint64 sp = (top - sizeof(frame)) & ~15UL;
+    uint64 sp = (top - sizeof(struct signal_frame)) & ~15UL;
     if ((on_stack || enter_stack) && sp < altstack.sp)
       signal_die(p, LINUX_SIGSEGV);
-    memset(&frame, 0, sizeof(frame));
-    save_info(&frame.info, sig, &info);
-    frame.context.stack = altstack;
-    frame.context.mask[0] = old_mask;
-    save_machine(&frame, p->trapframe);
-    if (write_user(p, sp, &frame, sizeof(frame)) < 0)
+    if (write_frame(p, sp, sig, &info, altstack, old_mask) < 0)
       signal_die(p, LINUX_SIGSEGV);
 
     acquire(&p->lock);
