@@ -100,16 +100,28 @@ static int key_locked(struct mm_context *mm, uint64 address, int private,
   uint64 offset = address % PGSIZE;
   *word = (uint32 *)(page + offset);
   if (private) return 0;
-  for (int i = 0; i < mm->vma.count; i++) {
-    struct linux_vma *v = linux_vma_at(&mm->vma,i);
-    if (address < v->start || address >= v->end) continue;
+  // The published intervals are sorted and non-overlapping. A
+  // thread-exit TID clear must also resolve a possible shared key,
+  // even if the table contains many unrelated private thread stacks.
+  uint lo = 0, hi = mm->vma.count;
+  while (lo < hi) {
+    uint mid = lo + (hi - lo) / 2;
+    struct linux_vma *v = linux_vma_at(&mm->vma, mid);
+    if (address < v->start) {
+      hi = mid;
+      continue;
+    }
+    if (address >= v->end) {
+      lo = mid + 1;
+      continue;
+    }
     if (v->shm) {
       // Shared anonymous mmap and SysV aliases retain the same backing page
       // across fork, attachment addresses and VMA splits.
       *key = (struct futex_key){(void *)page, offset, FUTEX_SHARED_PAGE};
       break;
     }
-    if (!v->file || v->flags != LINUX_MAP_SHARED) continue;
+    if (!v->file || v->flags != LINUX_MAP_SHARED) break;
     if (v->file->type != FD_INODE) return -95;
     *key = (struct futex_key){v->file->ip,
                              v->offset + address - v->start,
@@ -217,7 +229,7 @@ void futex_clock_tick(uint64 now)
     waiter->result = -110;
     // An internally parked peer has a different channel. Keep its result;
     // the group's ABORT/COMMIT will release that checkpoint separately.
-    wakeup(waiter);
+    proc_wake_on(waiter->proc, waiter);
   }
   release(&futex_lock);
 }
@@ -274,7 +286,9 @@ static void wake_selected(struct futex_waiter *ready)
   while (ready) {
     struct futex_waiter *next = ready->next;
     ready->next = 0;
-    wakeup(ready);
+    // A waiter is a task-owned channel. futex_lock excludes reset
+    // and reuse until this exact-channel check has completed.
+    proc_wake_on(ready->proc, ready);
     ready = next;
   }
 }
