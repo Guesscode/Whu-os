@@ -194,7 +194,7 @@ lock_pages(void)
 // Take the smallest available block, preferring high memory on ties.
 // The right half of each split becomes a separate free block.
 static void *
-take_locked(uint order, uint flags)
+take_locked(uint order, uint flags, uint limit, uint *taken)
 {
   struct run *r = 0;
   uint found;
@@ -207,11 +207,24 @@ take_locked(uint order, uint flags)
   struct page_range *range = r->range;
   uint64 pa = kva_to_pa((uint64)r);
   remove_block(r);
+  // A batch starts at the smallest available order. Repeated page
+  // allocations would exhaust its left subtree before touching another
+  // list. Skip building that subtree when all its pages are requested.
+  if (taken) {
+    while (order < found && (2U << order) <= limit) order++;
+    *taken = 1U << order;
+  }
   while (found > order) {
     found--;
     insert_block(range, pa + block_bytes(found), found);
   }
-  __atomic_store_n(state_at(range, pa), order ? OWNED_HEAD | order : 1, __ATOMIC_RELEASE);
+  uint *state = state_at(range, pa);
+  if (taken) {
+    for (uint i = 0; i < *taken; i++)
+      __atomic_store_n(state + i, 1, __ATOMIC_RELEASE);
+  } else {
+    __atomic_store_n(state, order ? OWNED_HEAD | order : 1, __ATOMIC_RELEASE);
+  }
   kmem.stats.free_pages -= 1UL << order;
 #ifdef PERF_DIAG
   kmem.stats.allocations += 1UL << order;
@@ -234,7 +247,7 @@ page_alloc(uint order, uint flags, void **out)
   if (!out || order > PAGE_MAX_ORDER || (flags & ~(PAGE_ZERO | PAGE_DMA32)))
     return -95;
   lock_pages();
-  void *block = take_locked(order, flags);
+  void *block = take_locked(order, flags, 0, 0);
   release(&kmem.lock);
   *out = block;
   if (!block) return -12;
@@ -303,9 +316,13 @@ page_batch_alloc_above(void **pages, uint count, uint flags, uint64 reserve)
   uint n = 0;
   lock_pages();
   while (n < count && kmem.stats.free_pages > reserve) {
-    void *p = take_locked(0, flags);
-    if (!p) break;
-    pages[n++] = p;
+    uint64 available = kmem.stats.free_pages - reserve;
+    uint limit = count - n, taken;
+    if (available < limit) limit = available;
+    char *base = take_locked(0, flags, limit, &taken);
+    if (!base) break;
+    for (uint i = 0; i < taken; i++)
+      pages[n++] = base + i * PGSIZE;
   }
   release(&kmem.lock);
   for (uint i = 0; i < n; i++) prepare_block(pages[i], 0, flags);
@@ -314,6 +331,40 @@ page_batch_alloc_above(void **pages, uint count, uint flags, uint64 reserve)
 
 uint page_batch_alloc(void **pages, uint count, uint flags)
 { return page_batch_alloc_above(pages, count, flags, 0); }
+
+static void
+return_batch(void **pages, uint count)
+{
+  lock_pages();
+  for (uint i = 0; i < count; ) {
+    struct run *first = pages[i];
+    struct page_range *range = first->range;
+    uint64 pa = kva_to_pa((uint64)first);
+    uint end = i + 1;
+    while (end < count) {
+      struct run *next = pages[end];
+      if (next->range != range ||
+          kva_to_pa((uint64)next) != pa + (uint64)(end - i) * PGSIZE)
+        break;
+      end++;
+    }
+
+    // All references in this run have already reached zero. A naturally
+    // aligned complete block can only merge with an outside buddy after
+    // its last page is returned. Skip inserting and removing the internal
+    // buddies, preserving the order of unrelated free-list entries.
+    do {
+      uint order = 0;
+      while (order < PAGE_MAX_ORDER && (2U << order) <= end - i &&
+             !(pa & (block_bytes(order + 1) - 1)))
+        order++;
+      return_locked(range, pa, order);
+      pa += block_bytes(order);
+      i += 1U << order;
+    } while (i < end);
+  }
+  release(&kmem.lock);
+}
 
 void
 page_batch_free(void **pages, uint count)
@@ -331,12 +382,34 @@ page_batch_free(void **pages, uint count)
     // The page is detached: record its range before taking the lock.
     r->range = range;
   }
-  lock_pages();
+  return_batch(pages, count);
+}
+
+// After TLB acknowledgement each entry owns one order-0 reference.
+// A shared frame is still live and must not be used as list storage.
+// Compact only the last releases, retaining the existing free order.
+void
+page_put_batch(void **pages, uint count)
+{
+  uint retired = 0;
   for (uint i = 0; i < count; i++) {
     struct run *r = pages[i];
-    return_locked(r->range, kva_to_pa((uint64)r), 0);
+    struct page_range *range = find_range(r);
+    if (!range) panic("page_put_batch: ownership");
+    uint *state = state_at(range, kva_to_pa((uint64)r));
+    uint refs = __atomic_load_n(state, __ATOMIC_RELAXED);
+    do {
+      if (!refs || refs > REF_MAX) panic("page_put_batch: reference count");
+    } while (!__atomic_compare_exchange_n(state, &refs, refs - 1, 0,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+    if (refs > 1) continue;
+#ifdef PAGE_POISON
+    memset(r, 1, PGSIZE);
+#endif
+    r->range = range;
+    pages[retired++] = r;
   }
-  release(&kmem.lock);
+  if (retired) return_batch(pages, retired);
 }
 
 void page_get_stats(struct page_stats *s)

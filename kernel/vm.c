@@ -267,18 +267,23 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
   struct tlb_gather gather;
   tlb_gather_begin(&gather,pagetable);
   if(va>=MAXVA || npages>(MAXVA-va)/PGSIZE)panic("uvmunmap: range");
+  uint64 stop = va + npages * PGSIZE;
   uint64 next, removed = 0;
-  for (a = va; a < va + npages * PGSIZE; a = next) {
-    if ((pte = walk_span(pagetable,a,&next)) == 0) // leaf page table entry allocated?
-      continue;
-    if ((*pte & PTE_V) == 0) {
+  for (a = va; a < stop; a = next) {
+    pte = walk_span(pagetable, a, &next);
+    if (!pte) continue;
+    // The caller owns a private root or holds PT throughout. Neither
+    // TLB acknowledgement nor page retirement prunes a leaf table.
+    // Once a leaf array is found, revisit the tree only at its boundary.
+    next = a + (PXMASK + 1 - PX(0, a)) * PGSIZE;
+    if (next > stop) next = stop;
+    for (; a < next; a += PGSIZE, ++pte) {
+      pte_t entry = *pte;
       *pte = 0;
-      continue;
+      if (!(entry & PTE_V)) continue;
+      removed++;
+      tlb_gather_add(&gather, a, PTE2PA(entry), do_free);
     }
-    uint64 pa = PTE2PA(*pte);
-    *pte = 0;
-    removed++;
-    tlb_gather_add(&gather,a,pa,do_free);
   }
   tlb_gather_finish(&gather);
   pt_leave(locked);

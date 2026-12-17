@@ -6,6 +6,7 @@
 #include "defs.h"
 #include "boot/boot.h"
 #include "memlayout.h"
+#include "page.h"
 #include "linux_aio.h"
 
 extern pagetable_t kernel_pagetable;
@@ -422,7 +423,10 @@ void tlb_gather_finish(struct tlb_gather *g)
   if(p && p->mm->root==g->root)tlb_flush_mm_range(p->mm,g->first,g->end-g->first);
   else arch_tlb_flush(g->root,g->first,g->end-g->first);
   // 所有相关 CPU 确认后才能归还页面。
-  for(uint i=0;i<g->count;i++)kfree(g->retired[i]);
+  if (g->count > 1 && boot_info.cpu_count == 1 && !intr_get())
+    page_put_batch(g->retired, g->count);
+  else
+    for (uint i = 0; i < g->count; i++) kfree(g->retired[i]);
   g->count=0;g->first=~0UL;g->end=0;
 }
 void tlb_gather_add(struct tlb_gather *g,uint64 va,uint64 pa,int retire)

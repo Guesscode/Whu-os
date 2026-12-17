@@ -14,5 +14,7 @@ uint page_refs(void *);
 uint page_batch_alloc(void **, uint, uint);
 uint page_batch_alloc_above(void **, uint, uint, uint64);
 void page_batch_free(void **, uint);
+// Consume the array, dropping one order-0 reference per entry.
+void page_put_batch(void **, uint);
 void page_get_stats(struct page_stats *);
 #endif
