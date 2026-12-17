@@ -45,6 +45,29 @@ static inline void la_set_user_root(uint64 root, uint64 asid)
   asm volatile("csrwr %0, 0x19\n\tcsrwr %1, 0x18"
                : "+&r"(root), "+r"(asid) :: "memory");
 }
+// The sole CPU owns this user root with IRQs masked and the PT lock
+// held. Only a previously empty leaf may use this operation. Replacing
+// valid mappings and changing permissions still require invalidation.
+// Carry the full sibling entry, including NX/NR and COW restrictions.
+static inline void
+la_publish_new_leaf(uint64 va, const uint64 *entry)
+{
+  const uint64 *pair = entry - ((va >> 12) & 1);
+  uint64 hi = va & ~8191UL;
+  uint64 even = pair[0], odd = pair[1], index = 12UL << 24, found;
+  // No memory reference (or nested refill) between probe and write.
+  // The search preserves PS and selects an existing matching slot.
+  asm volatile("dbar 0\n\t"
+               "csrwr %0, 0x11\n\tcsrwr %1, 0x12\n\tcsrwr %2, 0x13\n\t"
+               "csrwr %3, 0x10\n\ttlbsrch\n\tcsrrd %4, 0x10\n\t"
+               "srli.d %4, %4, 31\n\tbnez %4, 1f\n\t"
+               "tlbwr\n\tb 2f\n"
+               "1:\ttlbfill\n"
+               "2:\tcsrwr %3, 0x10\n\tcsrwr %0, 0x11\n\t"
+               "csrwr %1, 0x12\n\tcsrwr %2, 0x13"
+               : "+&r"(hi), "+&r"(even), "+&r"(odd), "+&r"(index),
+                 "=&r"(found) :: "memory");
+}
 static inline uint64 la_cpucfg(uint64 n) { uint64 v; asm volatile("cpucfg %0, %1" : "=r"(v) : "r"(n)); return v; }
 static inline uint64 r_time(void) { uint64 v; asm volatile("rdtime.d %0, $zero" : "=r"(v)); return v; }
 // Exchange only CRMD.IE, preserving all other mode bits in hardware.

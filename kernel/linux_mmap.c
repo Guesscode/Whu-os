@@ -783,7 +783,8 @@ linux_mmap_fault_locked(struct proc *p, uint64 address, uint access, int user_fa
               !__atomic_load_n(&p->mm->user_active, __ATOMIC_RELAXED);
   // Only a pre-existing leaf table permits a single-VA fence on RV.
   // The PT lock pins the slot from the first lookup until publication.
-  if (local && pte && !*pte) {
+  int fresh = local && pte && !*pte;
+  if (fresh) {
     __atomic_store_n(pte, pte_leaf(kva_to_pa((uint64)page), perm), __ATOMIC_RELEASE);
   } else {
     if (mappages(p->mm->root, va, PGSIZE, (uint64)page, perm)) {
@@ -799,10 +800,18 @@ linux_mmap_fault_locked(struct proc *p, uint64 address, uint access, int user_fa
 #if defined(__riscv)
     asm volatile("sfence.vma %0, zero" :: "r"(va) : "memory");
 #else
-    uint64 pair = va & ~(2UL * PGSIZE - 1);
-    uint64 asid = mm_user_asid(p->mm);
-    io_fence();
-    asm volatile("invtlb 0x5, %0, %1" :: "r"(asid), "r"(pair) : "memory");
+    // Only repair the current address space's previously empty half.
+    // Never replace an older valid mapping via a refill operation.
+    if (fresh && p->mm->la_asid_token &&
+        la_pgdl() == kva_to_pa((uint64)p->mm->root) &&
+        (la_asid() & LA_ASID_MASK) == mm_user_asid(p->mm)) {
+      la_publish_new_leaf(va, pte);
+    } else {
+      uint64 pair = va & ~(2UL * PGSIZE - 1);
+      uint64 asid = mm_user_asid(p->mm);
+      io_fence();
+      asm volatile("invtlb 0x5, %0, %1" :: "r"(asid), "r"(pair) : "memory");
+    }
 #endif
 #if defined(__loongarch__)
   } else if (boot_info.cpu_count == 1) {
