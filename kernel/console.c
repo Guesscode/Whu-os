@@ -19,6 +19,7 @@
 #include "file.h"
 #include "memlayout.h"
 #include "arch.h"
+#include "boot/boot.h"
 #include "defs.h"
 #include "proc.h"
 #include "linux_poll.h"
@@ -59,6 +60,29 @@ struct {
 // Serialise whole write calls even while UART transmission sleeps.
 static struct sleeplock console_write_lock;
 
+// A short terminal line can span several writes. On one CPU, give a
+// preempted peer one chance to finish before starting another fragment.
+// This is only a hint: never buffer bytes, wait for a newline, or hold
+// the console lock across yield. Process slots are permanent; a cookie
+// distinguishes their successive occupants. Both fields use the write lock.
+static struct proc *partial_writer;
+static uint64 partial_cookie;
+
+static int
+console_peer_ready(struct proc *p)
+{
+  struct proc *q = partial_writer;
+  if (!q || q == p || p->syscall_abi != ABI_LINUX ||
+      p->sleep_locks != 1 || proc_sched_rt_active() || linux_signal_pending(p))
+    return 0;
+  acquire(&q->lock);
+  int ready = q->state == RUNNABLE && proc_task_cookie(q) == partial_cookie &&
+              p->sched_policy == SCHED_OTHER && q->sched_policy == SCHED_OTHER &&
+              q->nice_value == p->nice_value;
+  release(&q->lock);
+  return ready;
+}
+
 int
 consolepoll(void)
 {
@@ -81,6 +105,15 @@ consolewrite(int user_src, uint64 src, int n)
 
   if (acquiresleep_interruptible(&console_write_lock) < 0)
     return myproc()->syscall_abi == ABI_LINUX ? -LINUX_ERESTARTSYS : -1;
+  struct proc *p = myproc();
+  int single = boot_info.cpu_count == 1;
+  if (single && user_src && n > 0 && n <= (int)sizeof(buf) && intr_get() &&
+      console_peer_ready(p)) {
+    releasesleep(&console_write_lock);
+    yield();
+    if (acquiresleep_interruptible(&console_write_lock) < 0)
+      return -LINUX_ERESTARTSYS;
+  }
   while (i < n) {
     if (myproc()->syscall_abi == ABI_LINUX && linux_signal_pending(myproc())) {
       if (!i) i = -LINUX_ERESTARTSYS;
@@ -100,6 +133,14 @@ consolewrite(int user_src, uint64 src, int n)
     }
     i += sent;
     if (sent != nn) break;
+  }
+  if (single && i > 0) {
+    partial_writer = 0;
+    if (user_src && p->syscall_abi == ABI_LINUX && i == n && i <= (int)sizeof(buf) &&
+        buf[i - 1] != '\n' && buf[i - 1] != '\r') {
+      partial_writer = p;
+      partial_cookie = proc_task_cookie(p);
+    }
   }
   releasesleep(&console_write_lock);
 
