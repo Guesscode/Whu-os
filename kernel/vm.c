@@ -149,19 +149,41 @@ walk(pagetable_t pagetable, uint64 va, int alloc)
 }
 
 // 在稀疏地址空间中跳过缺失的整个下级树；避免按虚拟空洞逐页扫描。
-static pte_t *walk_span(pagetable_t root,uint64 va,uint64 *next)
+// The fork walk may coalesce adjacent zero slots under the parent
+// PT lock. Bound IRQ-off work to 64 entries at one level. In particular,
+// an invalid but nonzero stack reservation must still be inherited.
+static inline pte_t *
+walk_span_limit(pagetable_t root, uint64 va, uint64 *next, uint64 skip_until)
 {
-  if(va>=MAXVA)panic("walk_span");
-  for(int level=PTLEVELS-1;level>0;level--) {
-    pte_t pte=root[PX(level,va)];
-    if(!(pte&PTE_V)) {
-      uint64 span=1UL<<(PGSHIFT+9*level);
-      *next=(va| (span-1))+1;return 0;
+  if (va >= MAXVA) panic("walk_span");
+  for (int level = PTLEVELS - 1; ; level--) {
+    uint slot = PX(level, va);
+    pte_t pte = root[slot];
+    if (!level) {
+      *next = va + PGSIZE;
+      if (!skip_until || pte) return &root[slot];
+    } else if (pte & PTE_V) {
+      if (pte_is_leaf(pte)) panic("walk_span: large leaf unsupported");
+      root = (void *)pa_to_kva(PTE2PA(pte));
+      continue;
     }
-    if(pte_is_leaf(pte))panic("walk_span: large leaf unsupported");
-    root=(void *)pa_to_kva(PTE2PA(pte));
+    uint64 span = 1UL << (PGSHIFT + 9 * level);
+    *next = (va | (span - 1)) + 1;
+    if (skip_until && !pte) {
+      uint last = slot | 63U;
+      while (slot < last && *next < skip_until && root[slot + 1] == 0) {
+        slot++;
+        *next += span;
+      }
+    }
+    return 0;
   }
-  *next=va+PGSIZE;return &root[PX(0,va)];
+}
+
+static pte_t *
+walk_span(pagetable_t root, uint64 va, uint64 *next)
+{
+  return walk_span_limit(root, va, next, 0);
 }
 
 static inline int
@@ -569,7 +591,7 @@ uvmcopy(struct mm_context *mm,pagetable_t new,uint64 sz,int share_private)
   uint64 i=0,next;
   for(;i<sz;i=next) {
     struct mm_context *locked=pt_enter(old);
-    pte_t *pte=walk_span(old,i,&next);
+    pte_t *pte = walk_span_limit(old, i, &next, boot_info.cpu_count == 1 ? sz : 0);
     if(!pte) {pt_leave(locked);continue;}
     uint64 entry=*pte;
     if(pte_is_stack_reservation(entry)) {

@@ -134,9 +134,13 @@ void arch_tlb_flush_mask(uint64 mask,uint64 va,uint64 size)
   push_off();
   io_fence(); // PTE stores must be globally visible before remote invalidation.
 #if defined(__riscv)
-  if(size && size<=16*4096 && va<=~0UL-size)
-    for(uint64 a=va;a<va+size;a+=4096)asm volatile("sfence.vma %0, zero"::"r"(a):"memory");
-  else arch_tlb_flush_local_all();
+  // This target already flushes the local TLB for an addressed
+  // SFENCE.VMA. Invalidate the full range locally with one fence
+  // for multi-page updates. Remote targets keep the supplied range.
+  if (size && size <= PGSIZE - (va & (PGSIZE - 1)) && va <= ~0UL - size)
+    asm volatile("sfence.vma %0, zero" :: "r"(va) : "memory");
+  else
+    arch_tlb_flush_local_all();
 #else
   arch_tlb_flush_local_all();
 #endif

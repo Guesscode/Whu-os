@@ -798,7 +798,14 @@ linux_mmap_fault_locked(struct proc *p, uint64 address, uint access, int user_fa
   if (local) {
     // Do not acknowledge any unrelated pending generation change here.
 #if defined(__riscv)
-    asm volatile("sfence.vma %0, zero" :: "r"(va) : "memory");
+    // RISC-V permits a lazy fence on an invalid-to-valid leaf change.
+    // Limit it to a new RW data page of the single user. A stale
+    // negative translation faults again and the present-leaf checks
+    // above flush before retrying. No old valid mapping is replaced.
+    if (!fresh || v->prot != 3 || (access != 1 && access != 2) ||
+        p->mm->vm_busy || p->mm->user_gate ||
+        __atomic_load_n(&p->mm->live, __ATOMIC_ACQUIRE) != 1)
+      asm volatile("sfence.vma %0, zero" :: "r"(va) : "memory");
 #else
     // Only repair the current address space's previously empty half.
     // Never replace an older valid mapping via a refill operation.
