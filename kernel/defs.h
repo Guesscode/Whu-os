@@ -78,6 +78,9 @@ int             fileread(struct file*, uint64, int n);
 int             linux_read_cached_ready(struct proc *, int);
 int             linux_file_user_ready(struct proc *, int);
 int             linux_brk_user_ready(struct proc *);
+#if defined(__riscv)
+int             linux_clock_user_ready(struct proc *);
+#endif
 int             fileseek_ready(struct file *, long, int);
 int             filepread(struct file*, uint64, int, uint64);
 int             filepwrite(struct file*, uint64, int, uint64);

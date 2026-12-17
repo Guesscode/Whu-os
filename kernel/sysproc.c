@@ -408,6 +408,44 @@ linux_clock_read(int clock, struct linux_time *ts)
   return 0;
 }
 
+#if defined(__riscv)
+// A fresh hardware sample, with the same epoch and precision as the full
+// syscall. Only the admitted single-hart trap may use the resident alias.
+// Never fetch or retain user data across a possible fault or sleep.
+int
+linux_clock_user_ready(struct proc *p)
+{
+  struct trapframe *tf = p->trapframe;
+  int timeval = tf->a7 == LINUX_SYS_gettimeofday;
+  int clock = timeval ? LINUX_CLOCK_REALTIME : (int)tf->a0;
+  uint64 addr = timeval ? tf->a0 : tf->a1;
+  if ((timeval && tf->a1) || !addr || p->wait_restart.active ||
+      p->wait_restart.buffer || p->mm->used_p3_shared ||
+      boot_info.cpu_count != 1 || intr_get())
+    return -1;
+
+  // Keep CPU clocks and the existing MONOTONIC page certification on
+  // their original paths. Only nonblocking clock sources belong here.
+  switch (clock) {
+  case LINUX_CLOCK_REALTIME:
+  case LINUX_CLOCK_MONOTONIC_RAW:
+  case LINUX_CLOCK_REALTIME_COARSE:
+  case LINUX_CLOCK_MONOTONIC_COARSE:
+  case LINUX_CLOCK_BOOTTIME:
+    break;
+  default:
+    return -1;
+  }
+  struct linux_time now;
+  char *dst = vm_resident_span_irqoff(p->mm->root, addr, sizeof(now), 1);
+  if (!dst || linux_clock_read(clock, &now)) return -1;
+  if (timeval) now.subsec /= 1000;
+  memmove(dst, &now, sizeof(now));
+  p->mm->copy_seq++;
+  return 0;
+}
+#endif
+
 uint64
 sys_linux_clock_gettime(void)
 {
