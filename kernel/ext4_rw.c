@@ -63,6 +63,7 @@ struct ext4_rw_shared_page {
 };
 struct ext4_rw_mount {
   uint minor, refs, mkdir_mode, context_refs;
+  uint create_mode; // Armed for one regular-file create while holding the gate.
   int detached, expiry_mark;
   int active, leased, ext2, nodev;
   struct inode *covered;
@@ -628,6 +629,17 @@ init_created_inode(const struct ext4_inode_ref *parent, struct ext4_inode_ref *c
         mode = mounts[i].mkdir_mode;
     if (parent_mode & 02000) mode |= 02000;
     ext4_inode_set_mode(sb, child->inode, mode);
+  } else if ((mode & 0170000) == 0100000) {
+    // Install the masked permissions before linking this inode.
+    // The file type distinguishes mode 0000 from an inactive request.
+    for (uint i = 0; i < NELEM(mounts); i++) {
+      struct ext4_rw_mount *owner = &mounts[i];
+      if (owner->create_mode && owner->volume.blockdev.device.fs == child->fs) {
+        ext4_inode_set_mode(sb, child->inode, owner->create_mode);
+        owner->create_mode = 0;
+        break;
+      }
+    }
   }
   child->dirty = true;
 }
@@ -1079,6 +1091,7 @@ ext4_rw_open_access(const char *path, int flags, uint permissions, struct file *
   lock(0);
   struct ext4_rw_mount *owner = find_mount_locked(path);
   int rc=path_locked(owner,path,internal),missing=0;
+  int applied = 0;
   if(rc){unlock(0);return rc;}
   if (flags & LINUX_O_PATH) {
     rc = whu_lwext4_stat_path(&owner->volume, internal, &s);
@@ -1153,11 +1166,14 @@ ext4_rw_open_access(const char *path, int flags, uint permissions, struct file *
   // Keep that capability on the private handle; the public OFD still rejects
   // reads on O_WRONLY before reaching the backend.
   else {
-    if (missing) {
-      lookup_invalidate(owner);
-      read_cache_invalidate_inode(owner, 0);
-    }
+    if (missing) lookup_invalidate(owner);
     else if (flags & truncate) read_cache_invalidate_inode(owner, s.inode);
+    // Only an ordinary create can consume this request. Keep the
+    // original chmod path on other mounts, nested calls and errors.
+    int set_mode = missing && lock_depth == 1 && !owner->create_mode &&
+                   read_cache_ready(owner) && owner->leased && !owner->ext2 &&
+                   !(permissions & ~07777U) && !(flags & (LINUX_O_SYNC | LINUX_O_DIRECT));
+    if (set_mode) owner->create_mode = 0100000 | permissions;
     int access = ((flags & 3) == 1 ? (flags & ~3) | 2 : flags) & 0x6c3;
     if (!missing && !access && boot_info.cpu_count == 1 && read_cache_ready(owner) &&
         record && record->type == 0100000 && record->inode == s.inode)
@@ -1165,11 +1181,29 @@ ext4_rw_open_access(const char *path, int flags, uint permissions, struct file *
                                         &h->file);
     else
       rc = whu_lwext4_open(&owner->volume, internal, access, &h->file);
+    if (set_mode) {
+      applied = !owner->create_mode && !owner->volume.blockdev.write_error_sticky;
+      owner->create_mode = 0;
+    }
+  }
+  if (missing && owner->minor == DISK_EXT4) {
+    // The gate has excluded cache readers since lookup. Before the new
+    // handle is published, discard any previous lifetime of its inode,
+    // without evicting unrelated files. On an uncertain result retain
+    // the whole-volume invalidation.
+    if (!rc && h->file && read_cache_ready(owner))
+      read_cache_invalidate_object(owner, h->file);
+    else
+      read_cache_invalidate_inode(owner, 0);
   }
   if(rc){kfree(h);goto done;}
   if(missing) {
-    rc=whu_lwext4_chmod(&owner->volume,internal,permissions);
-    if(!rc)rc=whu_lwext4_stat_open(h->file,&s);
+    if (!applied) rc = whu_lwext4_chmod(&owner->volume, internal, permissions);
+    if (!rc) rc = whu_lwext4_stat_open(h->file, &s);
+    if (!rc && applied && s.mode != (0100000 | permissions)) {
+      rc = whu_lwext4_chmod(&owner->volume, internal, permissions);
+      if (!rc) rc = whu_lwext4_stat_open(h->file, &s);
+    }
     if(rc){int e=whu_lwext4_open_put(h->file);kfree(h);if(e)rc=e;goto done;}
   }
   convert(&h->stat,&s);f->rw_stat=h->stat;f->rw_handle=h;f->rw_mount=owner;
