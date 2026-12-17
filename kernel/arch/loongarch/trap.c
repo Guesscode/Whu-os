@@ -51,7 +51,8 @@ user_ready(struct proc *p)
   if (nr != LINUX_SYS_getpid && nr != LINUX_SYS_getppid && nr != LINUX_SYS_gettid &&
       nr != LINUX_SYS_read && nr != LINUX_SYS_write && nr != LINUX_SYS_pselect6 &&
       nr != LINUX_SYS_rt_sigaction && nr != LINUX_SYS_rt_sigprocmask &&
-      nr != LINUX_SYS_fstat && nr != LINUX_SYS_lseek && nr != LINUX_SYS_pread64)
+      nr != LINUX_SYS_fstat && nr != LINUX_SYS_lseek && nr != LINUX_SYS_pread64 &&
+      nr != LINUX_SYS_newfstatat && nr != LINUX_SYS_statx)
     return -1;
   if (p->syscall_abi != ABI_LINUX || p->group->phase != GROUP_RUNNING ||
       p->group->stop_requested || p->killed || p->exec_die || p->exec_interrupt ||
@@ -65,8 +66,9 @@ user_ready(struct proc *p)
   if (nr == LINUX_SYS_rt_sigaction || nr == LINUX_SYS_rt_sigprocmask)
     return linux_signal_user_ready(p);
   if (nr == LINUX_SYS_pselect6) return linux_pselect_user_ready(p);
-  if (nr == LINUX_SYS_fstat || nr == LINUX_SYS_lseek)
-    return linux_file_user_ready(p, nr == LINUX_SYS_lseek);
+  if (nr == LINUX_SYS_fstat || nr == LINUX_SYS_lseek ||
+      nr == LINUX_SYS_newfstatat || nr == LINUX_SYS_statx)
+    return linux_file_user_ready(p, nr);
   if (nr == LINUX_SYS_pread64) return linux_read_cached_ready(p, 1);
   if (tf->a2 <= PGSIZE) {
     int ready = linux_device_user_ready(p, nr == LINUX_SYS_write);

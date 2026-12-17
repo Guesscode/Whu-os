@@ -167,6 +167,10 @@ uservec:
         li t0, LINUX_SYS_read
         beq a7, t0, .Ltry_ready
         li t0, LINUX_SYS_write
+        beq a7, t0, .Ltry_ready
+        li t0, LINUX_SYS_newfstatat
+        beq a7, t0, .Ltry_ready
+        li t0, LINUX_SYS_statx
         bne a7, t0, .Lsave_full
 .Ltry_ready:
         ld t0, TF_READY_SYSCALL(a0)

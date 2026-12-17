@@ -17,6 +17,7 @@
 #include "file.h"
 #include "linux_inotify.h"
 #include "fcntl.h"
+#include "syscall.h"
 #include "boot/boot.h"
 #include "linux_device.h"
 #include "linux_dac.h"
@@ -1435,31 +1436,6 @@ ext4_stat_fields(struct file *f, struct linux_stat *st, const struct ext4_rw_sta
   st->ctime_ns = s->ctime_ns;
 }
 
-// IRQ exclusion pins this descriptor and its mount. All misses precede
-// any update of user bytes, the copy sequence or the file position.
-int
-linux_file_user_ready(struct proc *p, int seek)
-{
-  struct trapframe *tf = p->trapframe;
-  int fd = (int)tf->a0;
-  if ((uint)fd >= NOFILE || p->wait_restart.active || p->wait_restart.buffer)
-    return -1;
-  struct file *f = p->files->ofile[fd];
-  if (!f || f->type != FD_EXT4_RW || !f->rw_mount || f->path_only ||
-      (f->rw_stat.mode & 0170000) != 0100000) return -1;
-  if (seek) return fileseek_ready(f, (long)tf->a1, (int)tf->a2);
-  struct ext4_rw_stat s;
-  if (p->mm->used_p3_shared || !ext4_rw_stat_ready(f, &s)) return -1;
-  struct linux_stat st;
-  char *dst = vm_resident_span_irqoff(p->mm->root, tf->a1, sizeof(st), 1);
-  if (!dst) return -1;
-  memset(&st, 0, sizeof(st));
-  ext4_stat_fields(f, &st, &s);
-  memmove(dst, &st, sizeof(st));
-  p->mm->copy_seq++;
-  return 0;
-}
-
 static int linux_file_stat_details(struct file *f, struct linux_stat *st, uint *time_valid, uint *inode_flags)
 {
   memset(st,0,sizeof(*st));
@@ -1602,6 +1578,44 @@ uint64 sys_linux_fstat(void)
   return copyout(p->mm->root,p->mm->sz,addr,(char *)&st,sizeof(st))<0?-14:0;
 }
 
+// An empty path selects the open file itself. As in linux_scalar_io,
+// the sole files-table owner cannot replace this descriptor while the
+// syscall is running, even if a live inode lookup sleeps. Avoid a
+// temporary metadata handle (and its mount-gate round trip) in this
+// case. All other paths retain the owned metadata snapshot.
+static int
+stat_target(int fd, struct linux_path_input *path, int flags,
+            struct file *storage, struct file **result)
+{
+  if ((flags & LINUX_AT_EMPTY_PATH) && !path->name[0] &&
+      (uint)fd < NOFILE && boot_info.cpu_count == 1) {
+    struct files_context *files = myproc()->files;
+    if (__atomic_load_n(&files->ref, __ATOMIC_ACQUIRE) == 1) {
+      struct file *f = files->ofile[fd];
+      if (f && !f->path_only && f->type == FD_EXT4_RW && f->rw_mount &&
+          f->rw_handle && (f->rw_stat.mode & 0170000) == 0100000) {
+        *result = f;
+        return 0;
+      }
+    }
+  }
+  *result = storage;
+  return linux_metadata_at_user(fd, path->name, flags, storage);
+}
+
+static int
+stat_flags_valid(int flags)
+{
+  return !(flags & ~(LINUX_AT_SYMLINK_NOFOLLOW | LINUX_AT_EMPTY_PATH | 0x800));
+}
+
+static int
+statx_flags_valid(int flags, uint mask)
+{
+  return stat_flags_valid(flags & ~0x6000) && (flags & 0x6000) != 0x6000 &&
+         !(mask & 0x80000000U);
+}
+
 uint64
 sys_linux_newfstatat(void)
 {
@@ -1610,16 +1624,16 @@ sys_linux_newfstatat(void)
   struct linux_path_input input;
   argint(0, &dirfd); argaddr(2, &address); argint(3, &flags);
   // AT_NO_AUTOMOUNT is accepted: this namespace has no automount triggers.
-  if (flags & ~(LINUX_AT_SYMLINK_NOFOLLOW | LINUX_AT_EMPTY_PATH | 0x800)) return -22;
+  if (!stat_flags_valid(flags)) return -22;
   int rc = linux_copy_path(1, &input, flags & LINUX_AT_EMPTY_PATH);
   if (rc) return rc;
-  struct file metadata;
-  rc = linux_metadata_at_user(dirfd, input.name, flags, &metadata);
+  struct file metadata, *target;
+  rc = stat_target(dirfd, &input, flags, &metadata, &target);
   linux_free_path(&input);
   if (rc) return rc;
   struct linux_stat st;
-  rc = linux_file_stat(&metadata, &st, 0);
-  linux_metadata_put(&metadata);
+  rc = linux_file_stat(target, &st, 0);
+  if (target == &metadata) linux_metadata_put(&metadata);
   if (rc) return rc;
   struct proc *p = myproc();
   return copyout(p->mm->root, p->mm->sz, address, (char *)&st, sizeof(st)) < 0 ? -14 : 0;
@@ -1657,42 +1671,109 @@ linux_statx_mount_root(const struct file *file, const struct linux_stat *stat)
   }
 }
 
+static void
+statx_fields(struct linux_statx *sx, const struct linux_stat *st, uint valid,
+             uint inode_flags, int ext_attributes, int mount_root)
+{
+  const uint64 mount_root_flag = 0x2000; // STATX_ATTR_MOUNT_ROOT
+  memset(sx, 0, sizeof(*sx));
+  sx->attributes_mask = mount_root_flag;
+  if (mount_root) sx->attributes |= mount_root_flag;
+  if (ext_attributes) {
+    // These statx attributes use the corresponding ext inode flag bits.
+    const uint64 inode_mask = 0x4 | 0x10 | 0x20 | 0x40;
+    sx->attributes_mask |= inode_mask;
+    sx->attributes |= inode_flags & inode_mask;
+  }
+  sx->mask = 0x71f | ((valid & INODE_TIME_ATIME) ? 0x20 : 0) |
+             ((valid & INODE_TIME_MTIME) ? 0x40 : 0) |
+             ((valid & INODE_TIME_CTIME) ? 0x80 : 0);
+  sx->blksize = st->blksize;
+  sx->nlink = st->nlink;
+  sx->uid = st->uid;
+  sx->gid = st->gid;
+  sx->mode = st->mode;
+  sx->ino = st->ino;
+  sx->size = st->size;
+  sx->blocks = st->blocks;
+  sx->atime.sec = st->atime;
+  sx->mtime.sec = st->mtime;
+  sx->ctime.sec = st->ctime;
+  sx->atime.nsec = st->atime_ns;
+  sx->mtime.nsec = st->mtime_ns;
+  sx->ctime.nsec = st->ctime_ns;
+  sx->dev_major = (st->dev >> 8) & 0xfff;
+  sx->dev_minor = (st->dev & 255) | ((st->dev >> 12) & 0xffffff00);
+  sx->rdev_major = (st->rdev >> 8) & 0xfff;
+  sx->rdev_minor = (st->rdev & 255) | ((st->rdev >> 12) & 0xffffff00);
+}
+
+// UP with IRQs masked. All fallback checks precede the first user write.
+// For *at requests only an accessible, empty string selects the descriptor.
+// A page fault, COW or live metadata lookup needs the full syscall path.
+int
+linux_file_user_ready(struct proc *p, int nr)
+{
+  struct trapframe *tf = p->trapframe;
+  int fd = (int)tf->a0;
+  if ((uint)fd >= NOFILE || p->wait_restart.active || p->wait_restart.buffer)
+    return -1;
+  struct file *f = p->files->ofile[fd];
+  if (!f || f->type != FD_EXT4_RW || !f->rw_mount || f->path_only ||
+      (f->rw_stat.mode & 0170000) != 0100000) return -1;
+  if (nr == LINUX_SYS_lseek) return fileseek_ready(f, (long)tf->a1, (int)tf->a2);
+
+  struct ext4_rw_stat s;
+  if (p->mm->used_p3_shared || !ext4_rw_stat_ready(f, &s)) return -1;
+  uint64 address = tf->a1;
+  int extended = nr == LINUX_SYS_statx;
+  if (nr != LINUX_SYS_fstat) {
+    int flags = extended ? (int)tf->a2 : (int)tf->a3;
+    if (!(flags & LINUX_AT_EMPTY_PATH) ||
+        (extended ? !statx_flags_valid(flags, (uint)tf->a3) : !stat_flags_valid(flags)) ||
+        __atomic_load_n(&p->files->ref, __ATOMIC_RELAXED) != 1) return -1;
+    const char *path = vm_resident_span_irqoff(p->mm->root, tf->a1, 1, 0);
+    if (!path || *path) return -1;
+    address = extended ? tf->a4 : tf->a2;
+  }
+  struct linux_stat st;
+  struct linux_statx sx;
+  uint size = extended ? sizeof(sx) : sizeof(st);
+  char *dst = vm_resident_span_irqoff(p->mm->root, address, size, 1);
+  if (!dst) return -1;
+  memset(&st, 0, sizeof(st));
+  ext4_stat_fields(f, &st, &s);
+  if (extended) {
+    uint valid = INODE_TIME_ATIME | INODE_TIME_MTIME | INODE_TIME_CTIME;
+    statx_fields(&sx, &st, valid, s.flags, ext4_rw_file_inode_flags(f),
+                 linux_statx_mount_root(f, &st));
+    memmove(dst, &sx, sizeof(sx));
+  } else {
+    memmove(dst, &st, sizeof(st));
+  }
+  p->mm->copy_seq++;
+  return 0;
+}
+
 uint64 sys_linux_statx(void)
 {
   int dirfd,flags,mask;uint64 address;struct linux_path_input input;
   argint(0,&dirfd);argint(2,&flags);argint(3,&mask);argaddr(4,&address);
-  if(flags&~(0x100|0x800|0x1000|0x6000) || (flags&0x6000)==0x6000 || (uint)mask&0x80000000U)return -22;
+  if (!statx_flags_valid(flags, mask)) return -22;
   int path_error = linux_copy_path(1, &input, flags & LINUX_AT_EMPTY_PATH);
   if (path_error) return path_error;
-  struct file metadata;
-  int rc=linux_metadata_at_user(dirfd,input.name,flags,&metadata);
+  struct file metadata, *target;
+  int rc = stat_target(dirfd, &input, flags, &metadata, &target);
   linux_free_path(&input);
   if(rc)return rc;
   struct linux_stat st;uint valid, inode_flags = 0;
-  int ext_attributes = ext4_rw_file_inode_flags(&metadata);
-  rc=linux_file_stat_details(&metadata,&st,&valid,&inode_flags);
-  int mount_root = !rc && linux_statx_mount_root(&metadata, &st);
-  linux_metadata_put(&metadata);
+  int ext_attributes = ext4_rw_file_inode_flags(target);
+  rc = linux_file_stat_details(target, &st, &valid, &inode_flags);
+  int mount_root = !rc && linux_statx_mount_root(target, &st);
+  if (target == &metadata) linux_metadata_put(&metadata);
   if(rc)return rc;
-  const uint64 mount_root_flag = 0x2000; // STATX_ATTR_MOUNT_ROOT
-  struct linux_statx sx;memset(&sx,0,sizeof(sx));
-  sx.attributes_mask = mount_root_flag;
-  if (mount_root) sx.attributes |= mount_root_flag;
-  if (ext_attributes) {
-    // These statx attributes use the corresponding ext inode flag bits.
-    const uint64 inode_mask = 0x4 | 0x10 | 0x20 | 0x40;
-    sx.attributes_mask |= inode_mask;
-    sx.attributes |= inode_flags & inode_mask;
-  }
-  sx.mask=0x71f | ((valid&INODE_TIME_ATIME)?0x20:0) |
-          ((valid&INODE_TIME_MTIME)?0x40:0) | ((valid&INODE_TIME_CTIME)?0x80:0);
-  sx.blksize=st.blksize;
-  sx.nlink=st.nlink;sx.uid=st.uid;sx.gid=st.gid;sx.mode=st.mode;
-  sx.ino=st.ino;sx.size=st.size;sx.blocks=st.blocks;
-  sx.atime.sec=st.atime;sx.mtime.sec=st.mtime;sx.ctime.sec=st.ctime;
-  sx.atime.nsec=st.atime_ns;sx.mtime.nsec=st.mtime_ns;sx.ctime.nsec=st.ctime_ns;
-  sx.dev_major=(st.dev>>8)&0xfff;sx.dev_minor=(st.dev&255)|((st.dev>>12)&0xffffff00);
-  sx.rdev_major=(st.rdev>>8)&0xfff;sx.rdev_minor=(st.rdev&255)|((st.rdev>>12)&0xffffff00);
+  struct linux_statx sx;
+  statx_fields(&sx, &st, valid, inode_flags, ext_attributes, mount_root);
   struct proc *p=myproc();
   return copyout(p->mm->root,p->mm->sz,address,(char *)&sx,sizeof(sx))<0?-14:0;
 }
