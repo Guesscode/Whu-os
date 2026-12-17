@@ -302,7 +302,7 @@ handle_tlbr:
         csrwr $t1, 0x8c
         ld.d $t1, $t0, 7
         csrwr $t1, 0x8d
-        // SAVE2 is optional. A zero budget selects the original path.
+        // SAVE2 is optional. A zero budget permits general replacement.
         // No stack or memory access is allowed during placement.
         csrrd $t0, 0x21
         andi $t0, $t0, 15
@@ -310,7 +310,7 @@ handle_tlbr:
         bnez $t0, refill_auto
         csrrd $t0, 0x32
         andi $t1, $t0, 255
-        beqz $t1, refill_auto
+        beqz $t1, refill_rotate
         addi.d $t0, $t0, -1
         csrwr $t0, 0x32
         // csrwr returns the old hint. Decode its TLBIDX template.
@@ -329,6 +329,24 @@ refill_indexed:
 refill_mtlb:
         // The budget also rotates through this owner's sixteen entries.
         bstrins.d $t1, $t0, 3, 0
+        b refill_indexed
+refill_rotate:
+        // No active way reservation. On a probed CPU use a local
+        // 11-bit cursor. Step by one way plus one set, so the chosen
+        // way advances both on same-set misses and every 256 misses
+        // of a sequential stream. The address always supplies the set.
+        csrrd $t0, 0x21
+        andi $t0, $t0, 15
+        sltui $t0, $t0, 4
+        bnez $t0, refill_auto
+        csrrd $t1, 0x33
+        beqz $t1, refill_auto
+        addi.d $t0, $t1, 257
+        bstrins.d $t1, $t0, 10, 0
+        csrwr $t1, 0x33
+        csrrd $t0, 0x89
+        bstrpick.d $t0, $t0, 20, 13
+        bstrins.d $t1, $t0, 7, 0
         b refill_indexed
 refill_auto:
         csrrd $t1, 0x31

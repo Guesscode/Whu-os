@@ -35,15 +35,23 @@ la_probe_placement(void)
 {
   uint64 config, hint = 0;
   asm volatile("csrrd %0, 0x21" : "=r"(config));
-  if ((config & 15) < 3) return;
+  uint64 saves = config & 15;
+  if (saves < 3) return;
   asm volatile("csrrd %0, 0x23" : "=r"(config));
   // Type 2, 64 MTLB entries, 8 ways x 256 sets. Verify way-major
   // indexing and that a 4 KiB pair is searchable in the last MTLB slot.
-  if (boot_info.cpu_count == 1 && ((la_asid() >> 16) & 255) == LA_ASID_BITS &&
-      config == (2UL | 63UL << 4 | 7UL << 12 | 8UL << 20) &&
-      la_probe_slot(0, 0) && la_probe_slot(7 * 256 + 37, 1) &&
-      la_probe_slot(2111, 1))
+  int indexed = ((la_asid() >> 16) & 255) == LA_ASID_BITS &&
+                config == (2UL | 63UL << 4 | 7UL << 12 | 8UL << 20) &&
+                la_probe_slot(0, 0) && la_probe_slot(7 * 256 + 37, 1) &&
+                la_probe_slot(2111, 1);
+  if (indexed && boot_info.cpu_count == 1)
     hint = 1UL << 8; // enabled marker, zero placement budget
+  // A separate local cursor never carries a mapping or an ASID. Zero
+  // disables indexed replacement if probing this CPU was unsuccessful.
+  if (saves >= 4) {
+    uint64 cursor = indexed ? (12UL << 24) : 0;
+    asm volatile("csrwr %0, 0x33" : "+r"(cursor) :: "memory");
+  }
   asm volatile("csrwr %0, 0x32" : "+r"(hint) :: "memory");
 }
 #endif
