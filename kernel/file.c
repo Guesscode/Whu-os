@@ -417,11 +417,22 @@ static int file_rw_io(struct file *f,uint64 address,int length,int writing,uint6
     if(n>(uint)(length-done))n=length-done;
     // Validate the current fragment before publishing it. A later miss,
     // fault or allocation failure still returns the completed prefix.
-    if (!writing && !(status & LINUX_O_DIRECT) &&
-        ext4_rw_read_cached_user(f, f->off, address + done, n)) {
-      f->off += n;
-      done += n;
-      continue;
+    if (!writing && !(status & LINUX_O_DIRECT)) {
+      uint request = n;
+      if (n == PGSIZE && !(f->off % PGSIZE) && length - done >= 2 * PGSIZE) {
+        uint pages = (length - done) / PGSIZE;
+        request = (pages < 8 ? pages : 8) * PGSIZE;
+      }
+      if (request > n && ext4_rw_read_cached_user(f, f->off, address + done, request)) {
+        f->off += request;
+        done += request;
+        continue;
+      }
+      if (ext4_rw_read_cached_user(f, f->off, address + done, n)) {
+        f->off += n;
+        done += n;
+        continue;
+      }
     }
     if (!buffer && !(buffer = kalloc())) {
       error = -12;
