@@ -335,7 +335,9 @@ copy_cached_bytes(char *dst, const char *src, uint n)
   }
 }
 
-// Only after coverage and writer selection, with IRQs masked on UP.
+// UP after coverage and writer selection. User copies mask IRQs while
+// the volume gate is idle. Filling a new mapping frame instead holds the
+// gate, so no CPU can overwrite the slot before the copy is complete.
 // Classify all words once, never a sample. A shared writer may change
 // independently of the byte cache and always uses its current data.
 static void
@@ -1450,6 +1452,18 @@ mapping_cache_slot(struct ext4_rw_mapping *m, uint64 offset, struct whu_lwext4_o
   return read_cache_slot(key->inode, offset / PGSIZE);
 }
 
+// Source is a complete validated cache page, after the live shared
+// frame lookup missed. The destination is a new, unpublished page.
+// The existing mount gate covers the whole fill; keep IRQs enabled.
+static inline void
+mapping_copy_cached(char *dst, struct ext4_rw_read_page *slot)
+{
+  if (boot_info.cpu_count == 1)
+    copy_cached_page(dst, slot->data, slot);
+  else
+    memmove(dst, slot->data, PGSIZE);
+}
+
 static int
 mapping_read(struct ext4_rw_mapping *m, uint64 offset, void *page, int shared_lookup)
 {
@@ -1460,7 +1474,10 @@ mapping_read(struct ext4_rw_mapping *m, uint64 offset, void *page, int shared_lo
   uint64 index = offset / PGSIZE;
   if (slot) {
     if (read_cache_matches(slot, &key, index) && read_cache_covers(slot, 0, PGSIZE)) {
-      memmove(page, slot->data, PGSIZE);
+      if (shared_lookup)
+        mapping_copy_cached(page, slot);
+      else
+        memmove(page, slot->data, PGSIZE);
       unlock(0);
       return 0;
     }
@@ -1613,7 +1630,7 @@ ext4_rw_shared_get_cached(struct ext4_rw_mapping *m, uint64 offset,
   struct ext4_rw_mount *owner = m->owner;
   if (!candidates || owner->minor != DISK_EXT4) return 0;
   uint acquired = 0, pending = 0, need = 0;
-  const char *source[EXT4_RW_FAULT_PAGES];
+  struct ext4_rw_read_page *source[EXT4_RW_FAULT_PAGES];
 
   // Keep the volume gate throughout lookup, allocation and publication.
   // Only puts can remove frames while we drop the shared lock. Nothing
@@ -1631,7 +1648,7 @@ ext4_rw_shared_get_cached(struct ext4_rw_mapping *m, uint64 offset,
     if (!slot || !read_cache_matches(slot, &key, pos / PGSIZE) ||
         !read_cache_covers(slot, 0, PGSIZE))
       continue;
-    source[i] = slot->data;
+    source[i] = slot;
     pending |= 1U << i;
     ++need;
   }
@@ -1670,7 +1687,7 @@ ext4_rw_shared_get_cached(struct ext4_rw_mapping *m, uint64 offset,
   if (!got) goto done;
   uint k = 0;
   for (uint i = 1; i < EXT4_RW_FAULT_PAGES && k < got; ++i)
-    if (pending & (1U << i)) memmove(frames[k++], source[i], PGSIZE);
+    if (pending & (1U << i)) mapping_copy_cached(frames[k++], source[i]);
 
   acquire(&owner->shared_lock);
   k = 0;

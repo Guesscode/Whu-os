@@ -995,6 +995,17 @@ linux_mmap_fault_signal(struct proc *p,uint64 va,uint access)
   if(own)mm_pt_unlock(p->mm);
   return sig;
 }
+// walk(..., 0) locates one leaf array, or reports that the array
+// does not exist. PT keeps that answer stable until the next boundary.
+// The callers pass page-aligned, nonempty, validated user intervals.
+static inline uint
+leaf_span_pages(uint64 va, uint64 end)
+{
+  uint room = PXMASK + 1 - PX(0, va);
+  uint64 pages = (end - va) / PGSIZE;
+  return pages < room ? (uint)pages : room;
+}
+
 uint64
 linux_mmap_hole_pages(struct mm_context *mm)
 {
@@ -1003,9 +1014,16 @@ linux_mmap_hole_pages(struct mm_context *mm)
   for(uint i=0;i<mm->vma.count;i++) {
     struct linux_vma *v=linux_vma_at(&mm->vma,i);
     if (anonymous_discarded(v) || p3_shared(v) || v->memfd) {
-      for (uint64 va = v->start; va < v->end; va += PGSIZE) {
+      for (uint64 va = v->start; va < v->end;) {
+        uint count = leaf_span_pages(va, v->end);
         pte_t *pte = walk(mm->root, va, 0);
-        if (!pte || !(*pte & PTE_V)) pages++;
+        if (!pte) {
+          pages += count;
+        } else {
+          for (uint j = 0; j < count; ++j)
+            pages += !(pte[j] & PTE_V);
+        }
+        va += count * PGSIZE;
       }
       continue;
     }
@@ -1346,6 +1364,31 @@ linux_mlock(struct proc *p, uint64 address, uint64 len, enum linux_mlock_mode mo
   return result;
 }
 
+// Check one private anonymous interval under PT. Sparse mappings allow
+// absent pages. A valid leaf must be user accessible or PROT_NONE.
+static int
+discardable_pages(pagetable_t root, uint64 va, uint64 limit, int sparse)
+{
+  while (va < limit) {
+    uint count = leaf_span_pages(va, limit);
+    pte_t *pte = walk(root, va, 0);
+    if (pte) {
+      for (uint i = 0; i < count; ++i) {
+        pte_t entry = pte[i];
+        if (!(entry & PTE_V)) {
+          if (!sparse) return 0;
+        } else if (!pte_is_leaf(entry) || (!pte_is_user(entry) && !(entry & PTE_NONE))) {
+          return 0;
+        }
+      }
+    } else if (!sparse) {
+      return 0;
+    }
+    va += count * PGSIZE;
+  }
+  return 1;
+}
+
 // Initial mmap stays eager. DONTNEED releases only anonymous PRIVATE pages,
 // retaining their VMA/protection for the existing fault/copy path to restore.
 static int
@@ -1368,24 +1411,28 @@ madvise_dontneed(struct proc *p, uint64 start, uint64 len)
     goto out;
   }
   mm_pt_lock(p->mm);
-  // Preflight the entire range before changing any VMA, PTE or data page.
-  for (uint64 va = start; va < end; va += PGSIZE) {
-    struct linux_vma *v = find_vma(p, va);
+  // Preserve the first error in address order. For the usual single
+  // mapping this needs one VMA lookup and no whole-table rescan.
+  struct linux_vma *first = find_vma(p, start);
+  for (uint64 va = start; va < end;) {
+    struct linux_vma *v = va == start ? first : find_vma(p, va);
     if (!v) { result = -12; break; }
     if (v->file || v->flags != (LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS)) {
       result = -22; break;
     }
-    pte_t *pte = walk(p->mm->root, va, 0);
-    if (pte && (*pte & PTE_V)) {
-      if (!pte_is_leaf(*pte) || (!pte_is_user(*pte) && !(*pte & PTE_NONE))) {
-        result = -12; break;
-      }
-    } else if (!anonymous_discarded(v)) { result = -12; break; }
+    uint64 limit = v->end < end ? v->end : end;
+    if (!discardable_pages(p->mm->root, va, limit, anonymous_discarded(v))) {
+      result = -12; break;
+    }
+    va = limit;
   }
   if (!result) {
-    for (int i = 0; i < p->mm->vma.count; i++) {
-      struct linux_vma *v = linux_vma_at(&p->mm->vma,i);
-      if (v->end && v->start < end && v->end > start) v->discarded = 1;
+    // VM and PT still pin all intervals checked above.
+    first->discarded = 1;
+    for (uint64 va = first->end; va < end;) {
+      struct linux_vma *v = find_vma(p, va);
+      v->discarded = 1;
+      va = v->end;
     }
     // uvmunmap completes remote TLB acknowledgement before returning pages.
     // The VMA remains mapped. Only leaves actually removed stop counting
@@ -1490,6 +1537,14 @@ unmap_only(pagetable_t root,struct linux_vma *v,uint64 lo,uint64 hi)
 // Ordinary VMA mutations commit the metadata, PTEs and process statistics
 // under the same PT lock. Hole pages count toward virtual bytes only.
 static void
+unmap_interval(struct mm_context *mm, struct linux_vma *v, uint64 lo, uint64 hi)
+{
+  uint64 removed = unmap_only(mm->root, v, lo, hi);
+  mm->published_vm_bytes -= hi - lo;
+  mm->published_resident_pages -= removed;
+}
+
+static void
 unmap_overlaps(struct mm_context *mm, uint64 start, uint64 end)
 {
   for (uint i = 0; i < mm->vma.count; i++) {
@@ -1498,9 +1553,7 @@ unmap_overlaps(struct mm_context *mm, uint64 start, uint64 end)
     if (v->end <= start) continue;
     uint64 lo = v->start > start ? v->start : start;
     uint64 hi = v->end < end ? v->end : end;
-    uint64 removed = unmap_only(mm->root, v, lo, hi);
-    mm->published_vm_bytes -= hi - lo;
-    mm->published_resident_pages -= removed;
+    unmap_interval(mm, v, lo, hi);
   }
 }
 
@@ -1971,7 +2024,8 @@ unmap_anonymous_edge(struct proc *p, uint64 start, uint64 end)
     return 0;
 
   mm_pt_lock(mm);
-  unmap_overlaps(mm, start, end);
+  // The validated edge lies wholly inside v.
+  unmap_interval(mm, v, start, end);
   t->dense = 0;
   if (start > v->start) {
     v->end = start;
@@ -2022,32 +2076,34 @@ done:
   linux_vma_table_free(&old);linux_vma_table_free(&next);
   vm_end(p,own);return result;
 }
-// Splitting a suffix of the last private anonymous mapping leaves the
-// prefix in place. With no resident leaves the only change is the VMA.
-// Caller holds the VM transaction. Bound the PT scan to one leaf table.
+// Only metadata changes for an untouched suffix of the final private
+// anonymous VMA. PT pins the entire lookup and the descriptor append.
+// Bound the number of directory walks as well as populated PTE reads.
 static int
-protect_lazy_tail(struct mm_context *mm, uint64 start, uint64 end, uint prot)
+protect_lazy_tail_locked(struct mm_context *mm, uint64 start, uint64 end, uint prot)
 {
   struct linux_vma_table *t = &mm->vma;
   if (!t->count || mm->sysv_vmas || t->count >= LINUX_VMAS ||
-      (start >> (PGSHIFT + 9)) != ((end - 1) >> (PGSHIFT + 9))) return 0;
+      end - start > 4UL * (PXMASK + 1) * PGSIZE)
+    return 0;
   struct linux_vma *v = linux_vma_at(t, t->count - 1);
   if (v->start >= start || v->end != end || !anonymous_discarded(v) ||
       v->shm || v->prot == prot) return 0;
-  mm_pt_lock(mm);
-  pte_t *pte = walk(mm->root, start, 0);
-  if (pte) {
-    for (uint64 i = 0; i < (end - start) / PGSIZE; i++) {
-      if (pte[i]) {
-        mm_pt_unlock(mm);
-        return 0;
-      }
+
+  uint budget = PXMASK + 1;
+  for (uint64 va = start; va < end;) {
+    uint count = PXMASK + 1 - PX(0, va);
+    if (count > (end - va) / PGSIZE) count = (end - va) / PGSIZE;
+    pte_t *pte = walk(mm->root, va, 0);
+    if (pte) {
+      if (count > budget) return 0;
+      for (uint i = 0; i < count; i++)
+        if (pte[i]) return 0;
+      budget -= count;
     }
+    va += count * PGSIZE;
   }
-  if (vma_tail_room(t)) {
-    mm_pt_unlock(mm);
-    return 0;
-  }
+  if (vma_tail_room(t)) return 0;
   struct linux_vma tail = *v;
   tail.offset += start - tail.start;
   tail.start = start;
@@ -2057,7 +2113,6 @@ protect_lazy_tail(struct mm_context *mm, uint64 start, uint64 end, uint prot)
   t->count++;
   // The locked scan above verified that no translation changed.
   if (boot_info.cpu_count != 1) tlb_flush_mm_range(mm, start, end - start);
-  mm_pt_unlock(mm);
   return 1;
 }
 
@@ -2068,10 +2123,29 @@ linux_mprotect(struct proc *p,uint64 start,uint64 len,uint64 prot)
   if(!len)return 0;
   uint64 end=start+PGROUNDUP(len);if(end>SIGTRAMP)return -22;
   struct linux_vma_table next,old;
+  // On UP the PT lock masks interrupts. With no VM owner, waiters
+  // or admitted users, the metadata-only split needs no second gate.
+  // A miss leaves no pointer or other observation for the slow path.
+  struct mm_context *mm = p->mm;
+  int checked = 0, split;
+  if (boot_info.cpu_count == 1) {
+    mm_pt_lock(mm);
+    checked = !mm->vm_busy && !mm->vm_waiters && !mm->user_gate &&
+              !mm->user_waiters &&
+              !__atomic_load_n(&mm->user_active, __ATOMIC_ACQUIRE);
+    split = checked && protect_lazy_tail_locked(mm, start, end, prot);
+    mm_pt_unlock(mm);
+    if (split) return 0;
+  }
   int own=vm_begin(p),executable=0;
-  if (protect_lazy_tail(p->mm, start, end, prot)) {
-    vm_end(p, own);
-    return 0;
+  if (!checked) {
+    mm_pt_lock(mm);
+    split = protect_lazy_tail_locked(mm, start, end, prot);
+    mm_pt_unlock(mm);
+    if (split) {
+      vm_end(p, own);
+      return 0;
+    }
   }
   int result=alloc_vma_snapshots(p,&next,&old);
   if(result) {vm_end(p,own);return result;}
@@ -2450,6 +2524,20 @@ linux_mmap_fork(struct proc *src,struct proc *dst)
       mm_pt_lock(src->mm);
       pte_t *pte=walk(src->mm->root,va,0);
       int present=pte && (*pte&PTE_V);
+      if (!present && boot_info.cpu_count == 1 && (!pte || !*pte) &&
+          anonymous_discarded(v)) {
+        // A missing leaf array is empty through its boundary. In a
+        // populated array, bound the scan and stop at any nonzero PTE.
+        uint count = leaf_span_pages(va, v->end);
+        if (pte) {
+          uint run = 1;
+          while (run < count && run < 64 && pte[run] == 0) ++run;
+          count = run;
+        }
+        mm_pt_unlock(src->mm);
+        child->end += count * PGSIZE;
+        continue;
+      }
       uint flags=present?PTE_FLAGS(*pte):0;
       char *page = 0;
       mm_pt_unlock(src->mm);

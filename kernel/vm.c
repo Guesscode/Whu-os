@@ -450,11 +450,39 @@ uvmdealloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz)
   return newsz;
 }
 
+// A detached leaf array is private to this walk. Borrowed leaves were
+// removed and their translations invalidated before the descent. Reuse
+// the same bounded reference release as the TLB gather, also for COW.
+// Keep the temporary array out of the recursive directory frames.
+static __attribute__((noinline)) void
+free_leaf_table(pagetable_t table, uint64 base, uint64 owned_end)
+{
+  void *pages[32];
+  uint count = 0;
+  for (uint i = 0; i <= PXMASK; ++i) {
+    pte_t entry = table[i];
+    if (!(entry & PTE_V)) continue;
+    if (base + (uint64)i * PGSIZE >= owned_end || !pte_is_leaf(entry))
+      panic("freewalk: unexpected leaf");
+    pages[count++] = (void *)pa_to_kva(PTE2PA(entry));
+    if (count == NELEM(pages)) {
+      page_put_batch(pages, count);
+      count = 0;
+    }
+  }
+  if (count) page_put_batch(pages, count);
+}
+
 // Traverse a detached hierarchy. Only ordinary leaves below owned_end
 // may still be present.
 static void
 freewalk(pagetable_t pagetable,int level,uint64 base,uint64 owned_end)
 {
+  if (!level) {
+    free_leaf_table(pagetable, base, owned_end);
+    kfree((void *)pagetable);
+    return;
+  }
   int entries = 512;
 #if defined(__riscv)
   if (level == PTLEVELS - 1) entries = 256; // shared kernel half
@@ -464,12 +492,8 @@ freewalk(pagetable_t pagetable,int level,uint64 base,uint64 owned_end)
     if(!(pte&PTE_V))continue;
     uint64 va=base+((uint64)i<<(PGSHIFT+9*level));
     void *page=(void *)pa_to_kva(PTE2PA(pte));
-    if(level && !pte_is_leaf(pte)) {
-      freewalk(page,level-1,va,owned_end);
-    } else {
-      if(level || va>=owned_end || !pte_is_leaf(pte))panic("freewalk: unexpected leaf");
-      kfree(page);
-    }
+    if (pte_is_leaf(pte)) panic("freewalk: unexpected leaf");
+    freewalk(page, level - 1, va, owned_end);
   }
   kfree((void *)pagetable);
 }
@@ -590,13 +614,17 @@ uvmcopy(struct mm_context *mm,pagetable_t new,uint64 sz,int share_private)
   int protected=0,error=0;
   uint64 i=0,next;
   for(;i<sz;i=next) {
-    struct mm_context *locked=pt_enter(old);
+    // kclone passes the current, VM-locked source with user admission
+    // paused and PT unlocked. It cannot be a private construction root.
+    // Keep the bounded PT critical sections, without checking ownership
+    // and pinning the same current mm again on every group of leaves.
+    mm_pt_lock(mm);
     pte_t *pte = walk_span_limit(old, i, &next, boot_info.cpu_count == 1 ? sz : 0);
-    if(!pte) {pt_leave(locked);continue;}
+    if(!pte) {mm_pt_unlock(mm);continue;}
     uint64 entry=*pte;
     if(pte_is_stack_reservation(entry)) {
       pte_t *child=walk(new,i,1);
-      if(!child) {pt_leave(locked);error=-1;break;}
+      if(!child) {mm_pt_unlock(mm);error=-1;break;}
       // Carry stack permissions without allocating data pages. Like COW
       // inheritance, each group stays in this leaf table under the PT lock.
       uint64 end=i+(32-(i/PGSIZE)%32)*PGSIZE;
@@ -605,24 +633,24 @@ uvmcopy(struct mm_context *mm,pagetable_t new,uint64 sz,int share_private)
         if(*child)panic("stack child remap");
         *child=*pte;
       }
-      pt_leave(locked);
+      mm_pt_unlock(mm);
       continue;
     }
-    if(!(entry&PTE_V)) {pt_leave(locked);continue;}
+    if(!(entry&PTE_V)) {mm_pt_unlock(mm);continue;}
     uint64 pa=PTE2PA(entry);
     if(share_private && share_ordinary_leaf(mm,i,entry)) {
       pte_t *child=walk(new,i,1);
-      if(!child) {pt_leave(locked);error=-1;break;}
+      if(!child) {mm_pt_unlock(mm);error=-1;break;}
       next=clone_cow_leaves(mm,pte,child,i,sz,&protected);
-      pt_leave(locked);
+      mm_pt_unlock(mm);
       continue;
     }
     if(pte_is_cow(entry))
       entry=pte_reprotect(entry,(entry & (PTE_R | PTE_X)) | PTE_W);
     char *mem=kalloc();
-    if(!mem) {pt_leave(locked);error=-1;break;}
+    if(!mem) {mm_pt_unlock(mm);error=-1;break;}
     memmove(mem,(void *)pa_to_kva(pa),PGSIZE);
-    pt_leave(locked);
+    mm_pt_unlock(mm);
     if(mappages(new,i,PGSIZE,(uint64)mem,PTE_FLAGS(entry))) {
       kfree(mem);error=-1;break;
     }
@@ -1105,14 +1133,19 @@ user_leaf_pages(pagetable_t table, int level, uint64 base, uint64 limit,
                 uint64 *stack_holes)
 {
   uint64 pages = 0;
-  for (uint i = 0; i < 512; i++) {
+  if (base >= limit) return 0;
+  // Visit exactly the slots whose first address is below the bound,
+  // including the final partially covered subtree.
+  uint shift = PGSHIFT + 9*level;
+  uint64 needed = 1 + ((limit - 1 - base) >> shift);
+  uint count = needed < 512 ? (uint)needed : 512;
+  for (uint i = 0; i < count; i++) {
     pte_t entry = table[i];
-    uint64 address = base + ((uint64)i << (PGSHIFT + 9*level));
     if (!(entry & PTE_V)) {
-      if (!level && pte_is_stack_reservation(entry) && address < limit) (*stack_holes)++;
+      if (!level && pte_is_stack_reservation(entry)) (*stack_holes)++;
       continue;
     }
-    if (address >= limit) continue;
+    uint64 address = base + ((uint64)i << shift);
     if (pte_is_leaf(entry)) {
       if (pte_is_user(entry) || (entry & PTE_NONE)) pages += 1UL << (9*level);
     } else if (level) {
@@ -1130,6 +1163,14 @@ mm_publish_vm(struct mm_context *mm,int linux_abi)
 {
   mm_pt_lock(mm);
   uint64 limit=linux_abi?SIGTRAMP:TF_BANK_BASE;
+  // In a stable, single-owner Linux root, sz bounds the entire ELF,
+  // reserved stack, brk and all mapped intervals. The high signal and
+  // supervisor pages are outside the snapshot. Keep the full bound for
+  // shared roots and for in-flight VM changes, including heap growth.
+  if (linux_abi && boot_info.cpu_count == 1 && !mm->vm_busy &&
+      !mm->user_gate && mm->sz && mm->linux_brk <= mm->sz && mm->sz < limit &&
+      __atomic_load_n(&mm->live, __ATOMIC_ACQUIRE) == 1)
+    limit = PGROUNDUP(mm->sz);
   uint64 holes=0;
   uint64 pages=user_leaf_pages(mm->root,PTLEVELS-1,0,limit,&holes);
   holes+=linux_mmap_hole_pages(mm);
