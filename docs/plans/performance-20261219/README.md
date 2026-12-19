@@ -94,3 +94,29 @@ bash scripts/boot/docker-submission.sh
 run=logs/run/submission-docker-qtXU7774
 python3 scripts/boot/ltp_regressions.py "$run" docs/plans/performance-20261219/ltp-changes.tsv
 ```
+
+## RV glibc 四进程 pwrite 配对结果
+
+**本地未稳定复现 GroveS 的线上低吞吐。** 两轮分别以 A（GroveS 7fe03c4）、B（Ridge 342d2fd，与 9bb1d43 内核一致）按 ABBA 顺序独立启动。只在临时源码快照应用[诊断补丁](pwrite.patch)，未修改正式启动器、缓存或官盘。两版辅助盘 SHA-256 均为 `72b28a3167c3dca5eb5612d003e68bd74b4cac86ceab6d94465e681abeb6cee8`。以下是单项诊断，不是完整套件或平台成绩。
+
+| 轮次 | 顺序 | 四进程写完用时 ms | 卷锁占比 | iozone 子进程汇总 kB/s | 父进程 kB/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | A1 | 83.371 | 78.8% | 57687.11 | 11453.50 |
+| 1 | B1 | 73.684 | 75.1% | 57612.05 | 13031.96 |
+| 1 | B2 | 73.562 | 75.3% | 56815.64 | 13005.48 |
+| 1 | A2 | 74.505 | 75.7% | 56955.02 | 12814.26 |
+| 2 | A1 | 71.797 | 75.4% | 70835.70 | 13275.05 |
+| 2 | B1 | 77.649 | 75.7% | 50796.27 | 12337.93 |
+| 2 | B2 | 75.684 | 76.0% | 52499.42 | 12624.06 |
+| 2 | A2 | 76.995 | 76.1% | 52343.30 | 12407.58 |
+
+- **实际写入量。** 八次均报告最小传输量 0，但 32 个进程各完成 1024 次调用、返回总计 1048576 字节，均退出 0，八次清理和关机成功。随测试集提供的 `iozone/iozone.c:thread_pwrite_test` 在一个进程完成后设置 stop_flag，其他进程继续写，但从 written_so_far 扣回后续记录。统计窗口可以解释零值。返回字节数本身不证明持久化内容正确。
+- **写入阶段。** [逐进程记录](pwrite.tsv)以 10 MHz 计时，span 从该进程首次进入 filepwrite 到末次返回，KiB/s 用实际字节数除以 span。表中整轮用时从最早进入到最后返回。卷锁占比取四进程 ext4_rw_write_at 内 lock(0) 获取耗时之和除以累计 filepwrite 耗时，含检查和调度等待。等待相互重叠，不能按这个比例推算提速。
+- **同步阶段。** 第一轮 devices_ms 覆盖整个任务生命周期，含准备阶段。第二轮增加分阶段计数。每个进程在 filepwrite 内提交 0–1 次设备请求，累计等待 0–0.229 ms。每个进程一次 filesync 耗时 1.82–2.67 ms，其中 19 次 disk_submit_wait 累计 1.27–2.09 ms。每进程一次非空写回排空，writeback_drain 累计 1.74–2.54 ms。设备时间含唤醒调度，嵌套时间不能相加。
+- **判断。** 第一轮 B 相对 A 正序快 9.687 ms、反序快 0.943 ms，第二轮正序慢 5.852 ms、反序快 1.311 ms。单核下卷锁等待集中在后完成的进程，但没有证据将线上低分归因于 Ridge 或缓存容量。先保留实现。若线上再次出现低值，优先对照完整前序下的卷锁持有时间与调度间隔。
+
+### 复现范围
+
+在仓库外的临时目录分别解包两个提交的 Makefile、README、kernel、user、mkfs、scripts、mk，对每份快照执行 `patch -p1 < /绝对路径/pwrite.patch`。补丁为第二轮版本，只供诊断。它绕开其他组，在原 glibc 启动器挂载 p3 后直接调用官盘 ELF，参数与官盘脚本相同，均为 `./iozone -t 4 -i 9 -i 10 -r 1k -s 1m`。保留原工作目录、环境和清理。探针改变任务结构和执行时间，跨轮不可当成无探针性能对照。
+
+在比赛镜像 zhouzhouyi/os-contest:20260510 内独占 /tmp/whu-validation.lock，分别 make -j4 submission-riscv。每次使用 QEMU 9.2.1、单核、1 GiB、只读官盘和新快照。原始文件位于本机 logs/run/pwrite-342d2fd/，cmd 为启动命令，first/output.txt 和 output.txt 为两轮串口，results.py 汇总逐进程数据。日志按文件名字典序输出，运行顺序以 run.sh 为准。

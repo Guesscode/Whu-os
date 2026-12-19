@@ -1,0 +1,146 @@
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -1390,4 +1390,5 @@
+   if (!next_task_cookie) panic("task cookie exhausted");
+   p->pid = nextpid++;
++  memset(&p->probe,0,sizeof(p->probe));
+   p->task_cookie = next_task_cookie++;
+   release(&pid_lock);
+@@ -2397,4 +2398,5 @@
+ {
+   struct proc *p=myproc();struct task_group *g=p->group;
++  if(p->probe.calls) printk("PWR pid=%d exit=%d bytes=%lu calls=%lu start=%lu end=%lu pw=%lu lock=%lu sync=%lu nsync=%lu drain=%lu nd=%lu dev=%lu ndev=%lu pdev=%lu sdev=%lu pn=%lu sn=%lu\n",p->pid,status,p->probe.bytes,p->probe.calls,p->probe.start,p->probe.end,p->probe.pw,p->probe.lock,p->probe.sync,p->probe.nsync,p->probe.drain,p->probe.nd,p->probe.dev,p->probe.ndev,p->probe.pdev,p->probe.sdev,p->probe.pn,p->probe.sn);
+   linux_wait_reset(p);
+   linux_sem_exit(p);
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -142,4 +142,5 @@
+ // Per-process state
+ struct proc {
++  struct { uint64 bytes,calls,start,end,pw,lock,sync,nsync,drain,nd,dev,ndev,phase,pdev,sdev,pn,sn; } probe;
+   uint sleep_locks; // Owned only by this task. A locked user copy cannot read a file page.
+   struct spinlock lock;
+--- a/kernel/file.c
++++ b/kernel/file.c
+@@ -776,6 +776,24 @@
+ }
+
++static int probe_filepwrite(struct file *f, uint64 addr, int n, uint64 position);
+ int
+ filepwrite(struct file *f, uint64 addr, int n, uint64 position)
++{
++  struct proc *p=myproc();
++
++  uint64 t=r_time();
++  if(p) p->probe.phase=1;
++  int rc=probe_filepwrite(f,addr,n,position);
++  uint64 end=r_time();
++  if(p){
++    p->probe.phase=0;
++    p->probe.pw+=end-t;
++    if(!p->probe.calls++) p->probe.start=t;
++    p->probe.end=end;
++    if(rc>0) p->probe.bytes+=rc;
++  }
++  return rc;
++}
++static int probe_filepwrite(struct file *f, uint64 addr, int n, uint64 position)
+ {
+   if (!f->writable) return -9;
+@@ -1371,6 +1389,22 @@
+ }
+
++static int probe_filesync(struct file *f);
+ int
+ filesync(struct file *f)
++{
++  struct proc *p=myproc();
++
++  uint64 t=r_time();
++  if(p) p->probe.phase=2;
++  int rc=probe_filesync(f);
++  uint64 end=r_time();
++  if(p){
++    p->probe.phase=0;
++    p->probe.sync+=end-t;
++    p->probe.nsync++;
++  }
++  return rc;
++}
++static int probe_filesync(struct file *f)
+ {
+   if (f->type == FD_MEMFD) return 0;
+--- a/kernel/virtio_disk.c
++++ b/kernel/virtio_disk.c
+@@ -173,6 +173,22 @@
+ // The synchronous caller holds io_lock and vdisk_lock. Publishing the
+ // completion and preparing to sleep under vdisk_lock prevents a missed IRQ.
++static int probe_disk_submit_wait(int head, uint expected_length);
+ static int
+ disk_submit_wait(int head, uint expected_length)
++{
++  struct proc *p=myproc();
++
++  uint64 t=r_time();
++  int rc=probe_disk_submit_wait(head,expected_length);
++  uint64 end=r_time();
++  if(p){
++    p->probe.dev+=end-t;
++    p->probe.ndev++;
++    if(p->probe.phase==1){p->probe.pdev+=end-t; p->probe.pn++;}
++    if(p->probe.phase==2){p->probe.sdev+=end-t; p->probe.sn++;}
++  }
++  return rc;
++}
++static int probe_disk_submit_wait(int head, uint expected_length)
+ {
+   struct disk_completion completion = {.waiter = myproc()};
+@@ -462,6 +478,20 @@
+ }
+
++static int probe_writeback_drain(uint minor, struct writeback_cache *cache);
+ static int
+ writeback_drain(uint minor, struct writeback_cache *cache)
++{
++  struct proc *p=myproc();
++  int busy=cache->used!=0;
++  uint64 t=r_time();
++  int rc=probe_writeback_drain(minor,cache);
++  uint64 end=r_time();
++  if(p){
++    p->probe.drain+=end-t;
++    p->probe.nd+=busy;
++  }
++  return rc;
++}
++static int probe_writeback_drain(uint minor, struct writeback_cache *cache)
+ {
+   if (!cache->used)
+--- a/kernel/ext4_rw.c
++++ b/kernel/ext4_rw.c
+@@ -1996,5 +1996,7 @@
+   if (!f->rw_handle || !f->rw_handle->file) return -21;
+   struct whu_lwext4_open *open = f->rw_handle->file;
+-  lock(0);
++  uint64 before_lock=r_time();
++  lock(0);
++  myproc()->probe.lock+=r_time()-before_lock;
+   uint64 size;
+   int frozen_size = n && size_frozen(owner, open, &size);
+--- a/user/contest.c
++++ b/user/contest.c
+@@ -107,4 +107,5 @@
+ main(void)
+ {
++  exit(run_case("/glibc/iozone_testcode.sh","linux_iozone","glibc",0,18000));
+   char *libcs[] = {"musl", "glibc"};
+   int executed = 0, failed = 0;
+--- a/user/linux_iozone.c
++++ b/user/linux_iozone.c
+@@ -212,5 +212,5 @@
+   if(!pid){
+    if(call(49,(word)root,0,0,0,0)<0)finish(126);
+-   char program[MAXPATH];copy(copy(program,root),"/busybox");char *argv[]={"busybox","ash","./iozone_testcode.sh",0};
++   char program[MAXPATH];copy(copy(program,root),"/iozone");char *argv[]={"./iozone","-t","4","-i","9","-i","10","-r","1k","-s","1m",0};
+    char *env[]={musl?"PATH=/musl":"PATH=/glibc",musl?"LD_LIBRARY_PATH=/musl/lib":"LD_LIBRARY_PATH=/glibc/lib","LC_ALL=C",0};
+    long rc=call(221,(word)program,(word)argv,(word)env,0,0);error("child-exec",rc);finish(127);
