@@ -49,3 +49,48 @@ GroveS 本地原判 2765.520361，比本轮线上高 80.164027。冻结 Guard �
 2. **第一项性能开发选 RV glibc pwrite。** 分别在 GroveS 和 Ridge 上复用原 `./iozone -t 4 -i 9 -i 10 -r 1k -s 1m` 对应的负载，以官盘实际命令为准。记录每进程吞吐、卷锁等待、写回排空、设备完成和 fsync 时间。先确定最慢阶段，再从 kernel/file.c、ext4_rw.c、virtio_disk.c 只改一个因素。检验写后读回、重挂载和出错重试。诊断插桩不参与计分。
 3. **复查 RV musl cyclictest。** 固定内核和辅助盘基底，仅改变是否有原 LTP 前序。分别保留 400 个压力进程、18 条线程输出、分组、原判和清理。若仅带前序时变慢，先核对残留任务和资源。若两臂均慢，分解定时器到期、唤醒、调度和输出等待。
 4. **再查 malloc 与网络。** 分开测 sparse、bubble、线程分配的缺页次数、清零与回收时间。网络先看相邻同机对照能否重现。原八档 lat_ctx 作为后续对照。每项保留正反序和四格，检查总分及回退幅度。冻结最终候选后再跑完整 44 组和固定对照。当前不建议依据短测替换平台分支。
+
+## 12 月 19 日 Ridge 本地原序复测
+
+在 `merge/xv6-test-20261219` 的干净提交 `0b00351`（内核与 Ridge `9bb1d43` 相同）执行一次完整双架构串行验收。五个目标均退出 0、无超时，LTP Summary 中的 passed 与 Guard 相同。**本轮未复现这五项回退，不能据此认定线上问题已修复。** GroveS 与 Ridge 的版本和宿主条件有差异，没有配对因果证据。
+
+| 组合 | 用例及实测 passed | 全组退出 0 / 总数 | 超时 |
+| --- | --- | ---: | ---: |
+| RV musl | move_mount01 6、move_mount02 5、timerfd01 12 | 823 / 854 | 2 |
+| RV glibc | fsync01 10 | 835 / 854 | 0 |
+| LA musl | 本次五项中无对应目标 | 821 / 854 | 2 |
+| LA glibc | pipe13 4 | 833 / 854 | 0 |
+
+两个 musl 组均在 sigtimedwait01 和 sigwaitinfo01 超时，退出 137。四组清单指纹前缀均为 2f038c11，组尾完整，启动器退出 0，进程回收、临时卷清理与卸载通过启动器检查。两块只读官盘前后 SHA-256 一致。QEMU 使用临时快照，未对退出后的 p3、p4 做独立离线检查。
+
+两架构各 22 组首尾齐全，RV 1093.570 秒、LA 743.598 秒自然关机。**宿主验收退出 1**。以下为本地运行器结果，未重放线上评分。
+
+| 套件 | 结果 |
+| --- | --- |
+| basic | RV、LA 各 64/64 |
+| busybox | 四组包装检查通过 |
+| cyclictest | 四组通过，共 72 行线程记录 |
+| iozone | 四组原向量模式均不支持 |
+| iperf | 四组通过 |
+| libcbench | 四组输出完整 |
+| libctest | musl 各 217/217，glibc RV 187/217、LA 188/217 |
+| lmbench | 四组通过 |
+| ltp | 四组完成，退出与超时见上表 |
+| lua | 四组包装检查通过 |
+| netperf | 四组通过 |
+
+RV glibc 四进程 pwrite 在本轮记录到子进程合计 84683.62、父进程 16119.18 kB/s，单进程最小吞吐和最小传输均为 0。尚缺逐进程字节数、卷锁等待、设备完成和同步耗时。下一步配对测量须核对实际工作量，不能把本次聚合值当成等量写入的优化收益。
+
+### 复查命令
+
+使用本机已有的 QEMU 9.2.1 工具卷、比赛镜像、单核和 1 GiB。原始证据在本机下列目录的 runner.log 和各架构的 guest.log、ltp-*.json、ltp-*.log 中。复跑时将 run 换成新输出目录。
+
+```sh
+SUBMISSION_QEMU_VOLUME=whu-qemu-9-2-1 \
+QEMU_RISCV=/submission-qemu/bin/qemu-system-riscv64 \
+QEMU_LOONGARCH=/submission-qemu/bin/qemu-system-loongarch64 \
+bash scripts/boot/docker-submission.sh
+
+run=logs/run/submission-docker-qtXU7774
+python3 scripts/boot/ltp_regressions.py "$run" docs/plans/performance-20261219/ltp-changes.tsv
+```
