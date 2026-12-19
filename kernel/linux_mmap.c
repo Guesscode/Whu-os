@@ -2008,9 +2008,16 @@ linux_mmap(struct proc *p,uint64 hint,uint64 len,uint64 prot,uint64 flags,uint64
   if(f)fileclose(f);
   return result;
 }
-// A private anonymous range has no object references or writeback.
-// Editing one end or erasing the whole entry needs no new VMA slots.
-// The VM transaction pins the table and the PT lock serializes faults.
+static int
+private_anonymous_interval(const struct linux_vma *v)
+{
+  return v && !v->file && !v->shm && !v->memfd && !v->rw_mapping &&
+         v->flags == (LINUX_MAP_ANONYMOUS | LINUX_MAP_PRIVATE);
+}
+
+// The VM transaction pins the sorted table. Trimming one interval or
+// removing a contiguous private anonymous suffix needs no new slots.
+// Check all ownership and boundaries before changing any PTE.
 static int
 unmap_anonymous_edge(struct proc *p, uint64 start, uint64 end)
 {
@@ -2018,13 +2025,40 @@ unmap_anonymous_edge(struct proc *p, uint64 start, uint64 end)
   struct linux_vma_table *t = &mm->vma;
   if (t->pages != 1 || mm->sysv_vmas) return 0;
   struct linux_vma *v = find_vma(p, start);
-  if (!v || v->file || v->shm ||
-      v->flags != (LINUX_MAP_ANONYMOUS | LINUX_MAP_PRIVATE) ||
-      end > v->end || (start != v->start && end != v->end))
+  if (!private_anonymous_interval(v) || (start != v->start && end < v->end))
     return 0;
 
+  uint first = v - t->page[0];
+  if (end > v->end) {
+    if (linux_vma_at(t, t->count - 1)->end != end) return 0;
+    uint64 cursor = v->end;
+    for (uint i = first + 1; i < t->count; i++) {
+      struct linux_vma *next = linux_vma_at(t, i);
+      if (next->start != cursor || !private_anonymous_interval(next)) return 0;
+      cursor = next->end;
+    }
+  }
+
   mm_pt_lock(mm);
-  // The validated edge lies wholly inside v.
+  if (end > v->end) {
+    // All intervals have identical page ownership, even across protection
+    // boundaries. Retire actual leaves once, retaining the original TLB
+    // acknowledgement and the 32-page limit on outstanding references.
+    uint64 removed = uvmunmap(mm->root, start, (end - start) / PGSIZE, 1);
+    mm->published_vm_bytes -= end - start;
+    mm->published_resident_pages -= removed;
+    if (start > v->start) {
+      v->end = start;
+      first++;
+    }
+    memset(t->page[0] + first, 0, (t->count - first) * sizeof(*v));
+    t->count = first;
+    // Trimming a suffix cannot introduce a gap in a dense prefix.
+    mm_pt_unlock(mm);
+    linux_mlock_remove(mm, start, end);
+    return 1;
+  }
+
   unmap_interval(mm, v, start, end);
   t->dense = 0;
   if (start > v->start) {
