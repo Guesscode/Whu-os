@@ -1,5 +1,9 @@
 # WHU-OS Linux 候选性能路线图
 
+## 2026-12-19 线上结果与开发入口
+
+GroveS 线上 2685.356334，较 Guard 低 2.390796。后续 Ridge `9bb1d437` 仅通过本地专项，尚无整机和线上结果。先读[性能交接](performance-handoff-20261219.md)和[本轮复盘与优化计划](performance-20261219/README.md)。下文历史状态按记录日期理解。
+
 2026-11-29 获批执行。交付目标是可发布的 WHU-OS Linux ABI 候选。在同架构 Linux 整机上测得的性能作为追赶目标，
 超过固定版本的 F7LY 是发布底线。实施从 `xv6-test` 的 `102cbd1` 和本地已验的 `cow-batched.patch` 起步。
 补丁 SHA-256 为 `e4190eee62eccff75fec4ea12d48b0a4e977d3f06e940563116a93c2e578797a`。

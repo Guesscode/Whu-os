@@ -1,5 +1,9 @@
 # 官方测试集最新通过情况
 
+## 2026-12-19 线上结果与开发入口
+
+GroveS 线上 2685.356334，较 Guard 低 2.390796。后续 Ridge `9bb1d437` 仅通过本地专项，尚无整机和线上结果。先读[性能交接](../plans/performance-handoff-20261219.md)和[本轮复盘与优化计划](../plans/performance-20261219/README.md)。下文历史状态按记录日期理解。
+
 > 2026-11-24：NET1公共网络接线完成规定验收，400项源的完整平台libctest为800/868；8个原socket身份新增通过，原身份和评分断言零回退。NET2原iperf仍保留启动竞态，见[网络计划](../plans/loopback-network-public-integration.md)。
 
 维护日期：2026-12-02（Asia/Shanghai）。最新线上回执为 1801.407400 分，iPerf 得 24 分，
