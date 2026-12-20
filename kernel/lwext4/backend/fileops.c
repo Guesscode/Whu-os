@@ -74,7 +74,7 @@ static int refresh_size(ext4_file *file)
 
 static int
 open_file_impl(struct whu_lwext4_volume *volume, const char *path, int flags,
-               const struct whu_lwext4_stat *stat, struct ext4_mountpoint **mount_hint,
+               int known_missing, const struct whu_lwext4_stat *stat, struct ext4_mountpoint **mount_hint,
                struct whu_lwext4_open **out)
 {
   struct whu_lwext4_open *open_file;
@@ -106,7 +106,7 @@ open_file_impl(struct whu_lwext4_volume *volume, const char *path, int flags,
   open_file->references = 1;
   open_file->readable = (flags & 3) != O_WRONLY;
   open_file->writable = (flags & 3) != O_RDONLY;
-  if (open_file->writable) {
+  if (open_file->writable && !known_missing) {
     ext4_file probe;
     error = ext4_fopen2(&probe, path, O_RDONLY);
     if (error == EOK) {
@@ -197,7 +197,15 @@ int
 whu_lwext4_open(struct whu_lwext4_volume *volume, const char *path,
                 int flags, struct whu_lwext4_open **out)
 {
-  return open_file_impl(volume, path, flags, NULL, NULL, out);
+  return open_file_impl(volume, path, flags, 0, NULL, NULL, out);
+}
+
+int
+whu_lwext4_create_missing(struct whu_lwext4_volume *volume, const char *path,
+                          int flags, struct whu_lwext4_open **out)
+{
+  if (!(flags & O_CREAT)) return -22;
+  return open_file_impl(volume, path, flags, 1, NULL, NULL, out);
 }
 
 int
@@ -209,7 +217,7 @@ whu_lwext4_open_read_cached(struct whu_lwext4_volume *volume, const char *path,
   if (!stat || !mount_hint || !stat->inode || stat->inode > UINT32_MAX ||
       (stat->mode & EXT4_INODE_MODE_TYPE_MASK) != EXT4_INODE_MODE_FILE)
     return whu_lwext4_open(volume, path, O_RDONLY, out);
-  return open_file_impl(volume, path, O_RDONLY, stat, mount_hint, out);
+  return open_file_impl(volume, path, O_RDONLY, 0, stat, mount_hint, out);
 }
 
 int

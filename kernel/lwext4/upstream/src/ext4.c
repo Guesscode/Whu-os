@@ -1017,6 +1017,21 @@ static int ext4_generic_open2(ext4_file *f, const char *path, int flags,
 				break;
 			}
 
+			/* A freshly linked regular file is already empty. Keep its
+			 * reference through open instead of resolving the name again. */
+			if (is_goal && ftype == EXT4_DE_REG_FILE &&
+			    !parent_inode && !name_off) {
+				r = ext4_fs_put_inode_ref(&ref);
+				if (r != EOK) {
+					ext4_fs_put_inode_ref(&child_ref);
+					return r;
+				}
+				f->mp = mp;
+				f->inode = child_ref.index;
+				f->fsize = ext4_inode_get_size(sb, child_ref.inode);
+				f->fpos = 0;
+				return ext4_fs_put_inode_ref(&child_ref);
+			}
 			ext4_fs_put_inode_ref(&child_ref);
 			continue;
 		}

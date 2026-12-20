@@ -16,6 +16,10 @@ struct whu_lwext4_object *whu_lwext4_open_object(
 /* flags are lwext4 O_* flags. Buffers are kernel memory, never user pointers. */
 int whu_lwext4_open(struct whu_lwext4_volume *volume, const char *path,
                     int flags, struct whu_lwext4_open **out);
+/* Only after ENOENT with the same mount gate held through creation.
+ * Existing writable files must reserve their object before truncation. */
+int whu_lwext4_create_missing(struct whu_lwext4_volume *volume, const char *path,
+                             int flags, struct whu_lwext4_open **out);
 /* Under an outer volume lock, the caller supplies the current stat and
  * an exact-name cache entry. Clear the mount hint at every invalidation
  * or replacement, including detach and remount. Read-only handles only. */

@@ -770,6 +770,17 @@ lookup_invalidate(const struct ext4_rw_mount *owner)
     p3_lookup_valid = 0;
 }
 
+// Creating or unlinking a regular file leaves directory identities intact.
+// Metadata and access decisions are always fetched separately.
+static void
+lookup_invalidate_files(const struct ext4_rw_mount *owner)
+{
+  if (owner->minor != DISK_EXT4) return;
+  for (uint slot = 0; slot < EXT4_RW_LOOKUP_SLOTS; slot++) {
+    if (p3_lookup[slot].type != 0040000) p3_lookup_valid &= ~(1U << slot);
+  }
+}
+
 static int
 lookup_slot(const struct ext4_rw_mount *owner, const char *path)
 {
@@ -1168,7 +1179,7 @@ ext4_rw_open_access(const char *path, int flags, uint permissions, struct file *
   // Keep that capability on the private handle; the public OFD still rejects
   // reads on O_WRONLY before reaching the backend.
   else {
-    if (missing) lookup_invalidate(owner);
+    if (missing) lookup_invalidate_files(owner);
     else if (flags & truncate) read_cache_invalidate_inode(owner, s.inode);
     // Only an ordinary create can consume this request. Keep the
     // original chmod path on other mounts, nested calls and errors.
@@ -1181,8 +1192,15 @@ ext4_rw_open_access(const char *path, int flags, uint permissions, struct file *
         record && record->type == 0100000 && record->inode == s.inode)
       rc = whu_lwext4_open_read_cached(&owner->volume, internal, &s, &record->read_mount,
                                         &h->file);
-    else
-      rc = whu_lwext4_open(&owner->volume, internal, access, &h->file);
+    else {
+      int batch=set_mode && owner->minor==DISK_EXT4 && !owner->volume.disk_bridge.buffered_write;
+      if(batch)owner->volume.disk_bridge.buffered_write=disk_buffered_write;
+      if (batch)
+        rc = whu_lwext4_create_missing(&owner->volume, internal, access, &h->file);
+      else
+        rc = whu_lwext4_open(&owner->volume, internal, access, &h->file);
+      if(batch)owner->volume.disk_bridge.buffered_write=0;
+    }
     if (set_mode) {
       applied = !owner->create_mode && !owner->volume.blockdev.write_error_sticky;
       owner->create_mode = 0;
@@ -2266,13 +2284,19 @@ int ext4_rw_unlink(const char *path,int directory)
   if(!rc)rc=lookup_locked(owner,internal,&inode,&mode);
   if(!rc && directory && (mode&0170000)!=0040000)rc=-20;
   if (!rc) {
-    lookup_invalidate(owner);
+    if (directory || (mode & 0170000) != 0100000) lookup_invalidate(owner);
+    else lookup_invalidate_files(owner);
     read_cache_invalidate_inode(owner, inode);
   }
   int open_handles = 0;
-  if (!rc)
+  if (!rc) {
+    int batch=!directory && owner->minor==DISK_EXT4 && owner->leased && !owner->ext2 &&
+       lock_depth==1 && !owner->volume.disk_bridge.buffered_write && read_cache_ready(owner);
+    if(batch)owner->volume.disk_bridge.buffered_write=disk_buffered_write;
     rc = directory ? whu_lwext4_rmdir(&owner->volume, internal) :
                      whu_lwext4_unlink_open(&owner->volume, internal, &open_handles);
+    if(batch)owner->volume.disk_bridge.buffered_write=0;
+  }
   if (!rc) {
     if (directory) {
       linux_cwd_ext4_removed(owner, inode, owner->path);
