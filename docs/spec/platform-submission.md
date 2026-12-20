@@ -241,7 +241,11 @@ WSL 可设置 `DOCKER_BIN` 指向 Docker Desktop 客户端。无法直接 bind W
 `QEMU_LOONGARCH` 指定其中的二进制，用于核对平台 QEMU 9.2.1。
 
 脚本执行源码私有快照、无隐藏目录的 `make all`、增量构建、ELF/导出散列检查，
-以平台单核/1 GiB、磁盘顺序、网络/RTC/默认 VirtIO 参数启动，无 stdin 注入。
+以平台单核/1 GiB、磁盘顺序、网络和默认 VirtIO 参数启动，无 stdin 注入。
+双架构提交评测按 2026-12-21 串口命令使用
+`-icount shift=3,align=off,sleep=off -rtc base=utc,clock=vm`。
+每次检查各架构的 `command.json`。客体运行时间来自虚拟时钟，宿主验收预算仍按墙钟计。
+旧版默认时钟的性能结果不能直接与此配置比较。
 只增加 `-snapshot` 保护原盘；底层设备仍表现为可写，避免掩盖 RO feature 差异。
 检查自动分组、64 项顺序/真实输出/退出状态、自然关机、既有通过项和前后镜像散列。
 

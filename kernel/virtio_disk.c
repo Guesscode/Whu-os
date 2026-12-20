@@ -170,6 +170,14 @@ alloc_descs(int *idx, int count)
   }
 }
 
+// io_lock permits only one outstanding synchronous request.
+static uint waiting;
+int
+disk_waiting(void)
+{
+  return __atomic_load_n(&waiting, __ATOMIC_ACQUIRE);
+}
+
 // The synchronous caller holds io_lock and vdisk_lock. Publishing the
 // completion and preparing to sleep under vdisk_lock prevents a missed IRQ.
 static int
@@ -187,12 +195,14 @@ disk_submit_wait(int head, uint expected_length)
   io_fence();
   vt_notify(&disk.transport);
 
+  __atomic_store_n(&waiting, 1, __ATOMIC_RELEASE);
   while (!completion.done) {
     sleep_prepare(&completion);
     release(&disk.vdisk_lock);
     sleep();
     acquire(&disk.vdisk_lock);
   }
+  __atomic_store_n(&waiting, 0, __ATOMIC_RELEASE);
   disk.info[head].completion = 0;
   free_chain(head);
   return completion.error;

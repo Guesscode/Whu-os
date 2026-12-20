@@ -198,6 +198,10 @@ iinit()
 
 static struct inode *iget(uint dev, uint inum);
 
+// A stale hint only changes scan order. The locked disk buffer is the
+// authority for allocation, including when two CPUs start at the same inode.
+static uint inode_hint = 1;
+
 // Allocate an inode on device dev.
 // Mark it as allocated by  giving it type type.
 // Returns an unlocked but allocated and referenced inode,
@@ -205,14 +209,18 @@ static struct inode *iget(uint dev, uint inum);
 struct inode *
 ialloc(uint dev, short type)
 {
-  int inum;
-  struct buf *bp;
-  struct dinode *dip;
-
-  for (inum = 1; inum < sb.ninodes; inum++) {
-    bp = bread(dev, IBLOCK(inum, sb));
-    dip = (struct dinode *)bp->data + inum % IPB;
-    if (dip->type == 0) { // a free inode
+  uint inum = __atomic_load_n(&inode_hint, __ATOMIC_RELAXED);
+  if (!inum || inum >= sb.ninodes)
+    inum = 1;
+  uint left = sb.ninodes > 1 ? sb.ninodes - 1 : 0;
+  while (left) {
+    struct buf *bp = bread(dev, IBLOCK(inum, sb));
+    uint count = min(left, sb.ninodes - inum);
+    count = min(count, IPB - inum % IPB);
+    for (uint i = 0; i < count; i++) {
+      struct dinode *dip = (struct dinode *)bp->data + inum % IPB + i;
+      if (dip->type)
+        continue;
       memset(dip, 0, sizeof(*dip));
       dip->type = type;
       dip->mode = 0777; // Native callers retain their existing permissions.
@@ -223,10 +231,15 @@ ialloc(uint dev, short type)
         dip->time_valid = INODE_TIME_ATIME | INODE_TIME_MTIME | INODE_TIME_CTIME;
       }
       log_write(bp); // mark it allocated on the disk
+      __atomic_store_n(&inode_hint, inum + i + 1, __ATOMIC_RELAXED);
       brelse(bp);
-      return iget(dev, inum);
+      return iget(dev, inum + i);
     }
     brelse(bp);
+    left -= count;
+    inum += count;
+    if (inum == sb.ninodes)
+      inum = 1;
   }
   printk("ialloc: no inodes\n");
   return 0;
@@ -386,6 +399,7 @@ ifree(uint dev, uint inum)
   struct dinode *dip = (struct dinode *)bp->data + inum % IPB;
   dip->type = 0;
   log_write(bp);
+  __atomic_store_n(&inode_hint, inum, __ATOMIC_RELAXED);
   brelse(bp);
 }
 

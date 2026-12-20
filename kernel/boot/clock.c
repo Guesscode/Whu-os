@@ -146,6 +146,18 @@ void boot_clock_init(void)
   arch_timer_set_deadline(programmed[slot]);
 }
 uint64 timer_next_deadline(void) { return deadlines[cpuid()]; }
+// Called with local IRQs masked immediately before idle. Shorten only
+// the programmed wakeup. Periodic ticks and user deadlines stay intact.
+void boot_clock_idle_io(void)
+{
+  uint slot = cpuid();
+  uint64 next = r_time() + clock_frequency() / 1000;
+  if (next < programmed[slot]) {
+    programmed[slot] = next;
+    arch_timer_set_deadline(next);
+  }
+}
+
 void boot_clock_rearm(void)
 {
   push_off(); // Keep the CPU-local timer/periodic slot stable against migration.

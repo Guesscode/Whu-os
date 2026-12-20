@@ -628,7 +628,9 @@ def run(profile, disk, out, timeout):
             'virtio-blk-device,drive=x1,bus=virtio-mmio-bus.1' if rv else 'virtio-blk-pci,drive=x1',
             '-no-reboot', '-device',
             'virtio-net-device,netdev=net' if rv else 'virtio-net-pci,netdev=net0',
-            '-netdev', 'user,id=net' if rv else 'user,id=net0', '-rtc', 'base=utc', '-snapshot']
+            '-netdev', 'user,id=net' if rv else 'user,id=net0',
+            '-icount', 'shift=3,align=off,sleep=off',
+            '-rtc', 'base=utc,clock=vm', '-snapshot']
     (out / 'command.json').write_text(json.dumps(cmd, indent=2) + '\n')
     (out / 'qemu-version.txt').write_bytes(subprocess.check_output([qemu, '--version']))
     errors = run_guest(cmd, out, timeout, lmbench, extra)

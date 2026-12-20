@@ -49,5 +49,6 @@ void disk_release(uint minor);
 int disk_raw_write(uint minor, uint64 offset, const void *data, uint length);
 // Flush the device's volatile write cache, or return -95 if unavailable.
 int disk_flush(uint minor);
+int disk_waiting(void);
 
 #endif

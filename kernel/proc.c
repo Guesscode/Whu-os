@@ -3250,6 +3250,11 @@ scheduler(void)
     if (found == 0) {
       if (boot_info.cpu_count == 1 && fifo_tasks && boot_clock_poll_rt(1))
         continue;
+      // A virtual CPU can advance to the next timer while the host is
+      // still servicing a block request. Bound the idle interval only
+      // while I/O is outstanding, retaining interrupt-driven completion.
+      if (boot_info.cpu_count == 1 && disk_waiting())
+        boot_clock_idle_io();
       arch_idle();
     }
   }
