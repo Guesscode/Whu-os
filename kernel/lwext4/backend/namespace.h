@@ -62,6 +62,8 @@ struct whu_lwext4_statfs {
 int whu_lwext4_change_user_xattr(struct whu_lwext4_volume *, uint32_t, const char *,
                                  const void *, size_t, int flags, int remove, uint64_t now_ns);
 int whu_lwext4_unlink(struct whu_lwext4_volume *volume, const char *path);
+int whu_lwext4_unlink_regular(struct whu_lwext4_volume *volume, const char *path,
+                             uint32_t inode, int *open_handles);
 int whu_lwext4_unlink_open(struct whu_lwext4_volume *volume, const char *path,
                           int *open_handles);
 int whu_lwext4_create_file(struct whu_lwext4_volume *volume, const char *path,

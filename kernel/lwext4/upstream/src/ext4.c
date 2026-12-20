@@ -1467,6 +1467,11 @@ int ext4_cache_flush(const char *path)
 
 int ext4_fremove(const char *path)
 {
+	return ext4_fremove_checked(path, 0, NULL);
+}
+
+int ext4_fremove_checked(const char *path, uint32_t expected, uint16_t *links)
+{
 	ext4_file f;
 	uint32_t parent_inode;
 	uint32_t child_inode;
@@ -1511,6 +1516,15 @@ int ext4_fremove(const char *path)
 		ext4_trans_abort(mp);
 		EXT4_MP_UNLOCK(mp);
 		return r;
+	}
+	if (expected) {
+		if (child.index != expected ||
+		    !ext4_inode_is_type(&mp->fs.sb, child.inode, EXT4_INODE_MODE_FILE)) {
+			r = EIO;
+			goto Finish;
+		}
+		if (links)
+			*links = ext4_inode_get_links_cnt(child.inode);
 	}
 	/* We do not allow opening files here. */
 	if (ext4_inode_type(&mp->fs.sb, child.inode) ==
@@ -2143,6 +2157,24 @@ static int ext4_fwrite_internal(ext4_file *file, const void *buf, size_t size,
 	}
 	block_size = ext4_sb_get_block_size(sb);
 
+	if (defer_inode && !fs->bdev->journal && !file->fsize && !file->fpos &&
+	    size <= 64U * block_size && ext4_has_sparse_data(&ref)) {
+		uint32_t done = 0;
+		r = ext4_extent_write_first(&ref, u8_buf, size, &done);
+		if (r != EOK || done) {
+			file->fsize = file->fpos = done;
+			if (wcnt)
+				*wcnt = done;
+			if (r == EOK && done < size) {
+				/* Continue a fragmented write from the committed prefix. */
+				u8_buf += done;
+				size -= done;
+			} else {
+				goto Finish;
+			}
+		}
+	}
+
 	/* The volume lock protects the old EOF from concurrent changes. */
 	bool zero_tail = defer_inode && !fs->bdev->journal &&
 			 file->fpos <= file->fsize && size > file->fsize - file->fpos;
@@ -2193,7 +2225,7 @@ static int ext4_fwrite_internal(ext4_file *file, const void *buf, size_t size,
 				r = ext4_fs_init_inode_dblk_idx(&ref, iblk_idx,
 								&fblk);
 				if (r != EOK)
-					goto Finish;
+					goto stop_writeback;
 			} else {
 				rr = ext4_fs_append_inode_dblk(&ref, &fblk,
 							       &iblk_idx);
@@ -2217,6 +2249,10 @@ static int ext4_fwrite_internal(ext4_file *file, const void *buf, size_t size,
 			fblock_count++;
 		}
 
+		if (!fblock_count) {
+			r = rr ? rr : EIO;
+			break;
+		}
 		r = ext4_blocks_set_direct(file->mp->fs.bdev, u8_buf, fblock_start,
 					   fblock_count);
 		if (r != EOK)
@@ -2237,15 +2273,16 @@ static int ext4_fwrite_internal(ext4_file *file, const void *buf, size_t size,
 			 * more blocks might be written. But node size
 			 * should be updated.*/
 			r = rr;
-			goto out_fsize;
+			break;
 		}
 	}
 
-	/*Stop write back cache mode*/
-	ext4_block_cache_write_back(file->mp->fs.bdev, 0);
-
+stop_writeback:
+	rr = ext4_block_cache_write_back(file->mp->fs.bdev, 0);
+	if (r == EOK)
+		r = rr;
 	if (r != EOK)
-		goto Finish;
+		goto out_fsize;
 
 	if (size) {
 		uint64_t off;
@@ -2279,7 +2316,9 @@ out_fsize:
 	}
 
 Finish:
-	r = ext4_fs_put_inode_ref_after_write(&ref, defer_inode && r == EOK);
+	rr = ext4_fs_put_inode_ref_after_write(&ref, defer_inode && r == EOK);
+	if (r == EOK)
+		r = rr;
 
 	if (r != EOK)
 		ext4_trans_abort(file->mp);

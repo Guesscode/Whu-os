@@ -162,6 +162,14 @@ block_write_partial(struct ext4_blockdev *device, const void *data,
   if (offset >= sector_size || length > sizeof(adapter->physical_buffer) - offset)
     return EINVAL;
   uint32_t end = offset + length;
+  /* A block-aligned extension owns the suffix beyond EOF. Fill it in
+   * the adapter buffer so successive writes can form a single disk run. */
+  if (zero_tail && !offset && device->lg_bsize <= sizeof(adapter->physical_buffer) &&
+      device->lg_bsize > end && device->lg_bsize % sector_size == 0 &&
+      block % (device->lg_bsize / sector_size) == 0) {
+    memset(scratch + end, 0, device->lg_bsize - end);
+    end = device->lg_bsize;
+  }
   uint32_t count = (end + sector_size - 1) / sector_size;
   int error = request_range(adapter, block, count);
   if (error)

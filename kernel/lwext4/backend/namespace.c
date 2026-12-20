@@ -129,6 +129,32 @@ static int reserve_orphan_name(struct whu_lwext4_volume *volume,
   return -28;
 }
 
+// The mount gate protects the name and object table until unlink completes.
+// With no live identities, no open handle or mapping can need an orphan.
+int
+whu_lwext4_unlink_regular(struct whu_lwext4_volume *volume, const char *path,
+                          uint32_t inode, int *open_handles)
+{
+  int error = whu_lwext4_path_validate(volume, path);
+  if (error) return error;
+  error = enter_writable(volume);
+  if (error) return error;
+  if (!inode || volume->live_objects) {
+    leave(volume);
+    return whu_lwext4_unlink_open(volume, path, open_handles);
+  }
+  uint16_t links = 0;
+  if (open_handles) *open_handles = 0;
+  error = whu_lwext4_to_linux_errno(ext4_fremove_checked(path, inode, &links));
+  if (!error && volume->inode_event) {
+    volume->inode_event(volume->generation, inode, WHU_LWEXT4_INODE_LINK_COUNT);
+    if (links == 1)
+      volume->inode_event(volume->generation, inode, WHU_LWEXT4_INODE_REMOVED);
+  }
+  leave(volume);
+  return error;
+}
+
 int
 whu_lwext4_unlink_open(struct whu_lwext4_volume *volume, const char *path,
                       int *open_handles)

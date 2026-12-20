@@ -276,6 +276,8 @@ int ext4_cache_flush(const char *path);
  *
  * @return  Standard error code. */
 int ext4_fremove(const char *path);
+/* Revalidate a regular inode before truncation and return its link count. */
+int ext4_fremove_checked(const char *path, uint32_t expected, uint16_t *links);
 
 /**@brief   Create a hardlink for a file.
  *

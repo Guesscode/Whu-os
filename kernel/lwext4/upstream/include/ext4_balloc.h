@@ -93,6 +93,10 @@ int ext4_balloc_free_block(struct ext4_inode_ref *inode_ref,
 int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
 			    ext4_fsblk_t first, uint32_t count);
 
+/* Allocate a contiguous prefix in one group, returning its actual length. */
+int ext4_balloc_alloc_run(struct ext4_inode_ref *inode_ref, ext4_fsblk_t goal,
+                           ext4_fsblk_t *fblock, uint32_t *length);
+
 /**@brief   Allocate block procedure.
  * @param   inode_ref inode reference
  * @param   baddr allocated block address

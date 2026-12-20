@@ -354,7 +354,9 @@ int ext4_block_write_filebytes(struct ext4_blockdev *bdev, uint64_t off,
 
 	unalg = off & (sector - 1);
 	/* Build at most one logical block, including the partial edges. */
-	if (len && (unalg || len % sector) && bdev->bdif->bwrite_partial &&
+	if (len && (unalg || len % sector ||
+                    (zero_tail && bdev->lg_bsize && !(off % bdev->lg_bsize))) &&
+            bdev->bdif->bwrite_partial &&
 	    (uint64_t)unalg + len <= (uint64_t)bdev->bdif->partial_write_blocks * sector &&
 	    bdev->lg_bsize && bdev->part_offset % bdev->lg_bsize == 0 &&
 	    len <= bdev->lg_bsize - off % bdev->lg_bsize)

@@ -355,8 +355,18 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 			    ext4_fsblk_t goal,
 			    ext4_fsblk_t *fblock)
 {
+	uint32_t length = 1;
+	return ext4_balloc_alloc_run(inode_ref, goal, fblock, &length);
+}
+
+int ext4_balloc_alloc_run(struct ext4_inode_ref *inode_ref, ext4_fsblk_t goal,
+                           ext4_fsblk_t *fblock, uint32_t *length)
+{
 	ext4_fsblk_t alloc = 0;
 	ext4_fsblk_t bmp_blk_adr;
+	uint32_t taken = 1, wanted = *length;
+	if (!wanted)
+		return EINVAL;
 	uint32_t rel_blk_idx = 0;
 	uint64_t free_blocks;
 	int r;
@@ -408,11 +418,19 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 			bg_ref.index);
 	}
 
-	/* Check if goal is free */
-	if (ext4_bmap_is_bit_clr(b.data, idx_in_bg)) {
-		ext4_bmap_bit_set(b.data, idx_in_bg);
-		ext4_balloc_set_bitmap_csum(sb, bg_ref.block_group,
-					    b.data);
+	/* Search the goal group once. Never cross a bitmap boundary or
+	 * consume a block marked in use, even on a fragmented volume. */
+	uint32_t blk_in_bg, end = ext4_blocks_in_group_cnt(sb, bg_id);
+	if (idx_in_bg < end &&
+	    ext4_bmap_bit_find_clr(b.data, idx_in_bg, end, &rel_blk_idx) == EOK &&
+	    ext4_bmap_is_bit_clr(b.data, rel_blk_idx)) {
+		while (taken < wanted && taken < free_blocks &&
+		       taken < end - rel_blk_idx &&
+		       ext4_bmap_is_bit_clr(b.data, rel_blk_idx + taken))
+			taken++;
+		for (uint32_t i = 0; i < taken; i++)
+			ext4_bmap_bit_set(b.data, rel_blk_idx + i);
+		ext4_balloc_set_bitmap_csum(sb, bg, b.data);
 		b.buf->retained = b.buf->bc->batch_metadata;
 		ext4_trans_set_block_dirty(b.buf);
 		r = ext4_block_set(inode_ref->fs->bdev, &b);
@@ -420,50 +438,6 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 			ext4_fs_put_block_group_ref(&bg_ref);
 			return r;
 		}
-
-		alloc = ext4_fs_bg_idx_to_addr(sb, idx_in_bg, bg_id);
-		goto success;
-	}
-
-	uint32_t blk_in_bg = ext4_blocks_in_group_cnt(sb, bg_id);
-
-	uint32_t end_idx = (idx_in_bg + 63) & ~63;
-	if (end_idx > blk_in_bg)
-		end_idx = blk_in_bg;
-
-	/* Try to find free block near to goal */
-	uint32_t tmp_idx;
-	for (tmp_idx = idx_in_bg + 1; tmp_idx < end_idx; ++tmp_idx) {
-		if (ext4_bmap_is_bit_clr(b.data, tmp_idx)) {
-			ext4_bmap_bit_set(b.data, tmp_idx);
-
-			ext4_balloc_set_bitmap_csum(sb, bg, b.data);
-			b.buf->retained = b.buf->bc->batch_metadata;
-			ext4_trans_set_block_dirty(b.buf);
-			r = ext4_block_set(inode_ref->fs->bdev, &b);
-			if (r != EOK) {
-				ext4_fs_put_block_group_ref(&bg_ref);
-				return r;
-			}
-
-			alloc = ext4_fs_bg_idx_to_addr(sb, tmp_idx, bg_id);
-			goto success;
-		}
-	}
-
-	/* Find free bit in bitmap */
-	r = ext4_bmap_bit_find_clr(b.data, idx_in_bg, blk_in_bg, &rel_blk_idx);
-	if (r == EOK) {
-		ext4_bmap_bit_set(b.data, rel_blk_idx);
-		ext4_balloc_set_bitmap_csum(sb, bg_ref.block_group, b.data);
-		b.buf->retained = b.buf->bc->batch_metadata;
-		ext4_trans_set_block_dirty(b.buf);
-		r = ext4_block_set(inode_ref->fs->bdev, &b);
-		if (r != EOK) {
-			ext4_fs_put_block_group_ref(&bg_ref);
-			return r;
-		}
-
 		alloc = ext4_fs_bg_idx_to_addr(sb, rel_blk_idx, bg_id);
 		goto success;
 	}
@@ -566,24 +540,25 @@ success:
 
 	/* Update superblock free blocks count */
 	uint64_t sb_free_blocks = ext4_sb_get_free_blocks_cnt(sb);
-	sb_free_blocks--;
+	sb_free_blocks -= taken;
 	ext4_sb_set_free_blocks_cnt(sb, sb_free_blocks);
 
 	/* Update inode blocks (different block size!) count */
 	uint64_t ino_blocks = ext4_inode_get_blocks_count(sb, inode_ref->inode);
-	ino_blocks += block_size / EXT4_INODE_BLOCK_SIZE;
+	ino_blocks += (uint64_t)taken * (block_size / EXT4_INODE_BLOCK_SIZE);
 	ext4_inode_set_blocks_count(sb, inode_ref->inode, ino_blocks);
 	inode_ref->dirty = true;
 
 	/* Update block group free blocks count */
 
 	uint32_t fb_cnt = ext4_bg_get_free_blocks_count(bg_ref.block_group, sb);
-	fb_cnt--;
+	fb_cnt -= taken;
 	ext4_bg_set_free_blocks_count(bg_ref.block_group, sb, fb_cnt);
 
 	bg_ref.dirty = true;
 	r = ext4_fs_put_block_group_ref(&bg_ref);
 
+	*length = taken;
 	*fblock = alloc;
 	return r;
 }

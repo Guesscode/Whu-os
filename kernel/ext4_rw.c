@@ -2400,8 +2400,12 @@ int ext4_rw_unlink(const char *path,int directory)
       owner->volume.disk_bridge.buffered_write = disk_buffered_write;
       metadata_batch(owner, 1);
     }
-    rc = directory ? whu_lwext4_rmdir(&owner->volume, internal) :
-                   whu_lwext4_unlink_open(&owner->volume, internal, &open_handles);
+    if (directory)
+      rc = whu_lwext4_rmdir(&owner->volume, internal);
+    else if (batch && (mode & 0170000) == 0100000 && !owner->volume.live_objects)
+      rc = whu_lwext4_unlink_regular(&owner->volume, internal, inode, &open_handles);
+    else
+      rc = whu_lwext4_unlink_open(&owner->volume, internal, &open_handles);
     if (batch) {
       metadata_batch(owner, 0);
       owner->volume.disk_bridge.buffered_write = 0;

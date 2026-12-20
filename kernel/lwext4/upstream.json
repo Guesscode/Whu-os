@@ -2,16 +2,18 @@
   "repository": "https://github.com/gkostka/lwext4",
   "commit": "58bcf89a121b72d4fb66334f1693d3b30e4cb9c5",
   "local_modifications": [
-    {"path": "src/ext4_balloc.c", "reason": "Bound fixed metadata writeback on opt-in nonjournaled operations"},
+    {"path": "src/ext4_bitmap.c", "reason": "Report the actual free bit after an unaligned start"},
+    {"path": "include/ext4_balloc.h", "reason": "Allocate and initialize the first contiguous extent in one pass"},
+    {"path": "src/ext4_balloc.c", "reason": "Allocate and initialize the first contiguous extent in one pass; Bound fixed metadata writeback on opt-in nonjournaled operations"},
     {"path": "src/ext4_ialloc.c", "reason": "Bound fixed metadata writeback on opt-in nonjournaled operations"},
     {"path": "src/ext4_dir.c", "reason": "Check bounds and reject different name suffixes before memcmp; Carry a linear insertion slot from final name lookup to regular create"},
     {
       "path": "include/ext4.h",
-      "reason": "WHU full-precision timestamps and raw inode access through an open file identity; Add a WHU positional write entry with inode-table writeback; Declare extent preallocation; Declare sparse write, extension and extent-based file offset lookup; Add persistent FIFO inode creation; Reuse the writer's inode reference to report a forward gap"
+      "reason": "Revalidate regular inode and report link count during unlink; WHU full-precision timestamps and raw inode access through an open file identity; Add a WHU positional write entry with inode-table writeback; Declare extent preallocation; Declare sparse write, extension and extent-based file offset lookup; Add persistent FIFO inode creation; Reuse the writer's inode reference to report a forward gap"
     },
     {
       "path": "src/ext4.c",
-      "reason": "WHU full-precision timestamps and raw inode access through an open file identity; balance writeback depth after failed symlink data allocation or write; Use bounded inode writeback on successful writes from the opt-in entry; Allow ordinary extending writes to zero the final sector suffix; Preallocate regular-file extents and release reservations beyond EOF on truncate; Write sparse extents and clear the prior EOF tail before extending; Return complete attribute list lengths and release the volume after failed lookup; Use C11-compatible control flow for inode release; Add persistent FIFO inode creation; Initialize group ownership and inherited directory mode before linking new inodes; Reuse the writer's inode reference to report a forward gap; Retain the newly linked regular inode until open completes; Reuse verified parent directory under mount gate; Carry a linear insertion slot from final name lookup to regular create"
+      "reason": "Allocate and initialize the first contiguous extent in one pass; Revalidate regular inode and report link count during unlink; Balance writeback and preserve errors on short allocations; WHU full-precision timestamps and raw inode access through an open file identity; balance writeback depth after failed symlink data allocation or write; Use bounded inode writeback on successful writes from the opt-in entry; Allow ordinary extending writes to zero the final sector suffix; Preallocate regular-file extents and release reservations beyond EOF on truncate; Write sparse extents and clear the prior EOF tail before extending; Return complete attribute list lengths and release the volume after failed lookup; Use C11-compatible control flow for inode release; Add persistent FIFO inode creation; Initialize group ownership and inherited directory mode before linking new inodes; Reuse the writer's inode reference to report a forward gap; Retain the newly linked regular inode until open completes; Reuse verified parent directory under mount gate; Carry a linear insertion slot from final name lookup to regular create"
     },
     {
       "path": "include/ext4_inode.h",
@@ -27,7 +29,7 @@
     },
     {
       "path": "src/ext4_blockdev.c",
-      "reason": "Order partial-sector retries and submit the staged unaligned edges of one logical block in one write; Retire deferred inode selection after successful flush; Allow ordinary extending writes to zero the final sector suffix; Bound fixed metadata writeback on opt-in nonjournaled operations"
+      "reason": "Route aligned EOF tails through the partial write callback; Order partial-sector retries and submit the staged unaligned edges of one logical block in one write; Retire deferred inode selection after successful flush; Allow ordinary extending writes to zero the final sector suffix; Bound fixed metadata writeback on opt-in nonjournaled operations"
     },
     {
       "path": "include/ext4_bcache.h",
@@ -47,11 +49,11 @@
     },
     {
       "path": "include/ext4_extent.h",
-      "reason": "Declare extent reservation; Declare data/hole span and partial block write helpers"
+      "reason": "Allocate and initialize the first contiguous extent in one pass; Declare extent reservation; Declare data/hole span and partial block write helpers"
     },
     {
       "path": "src/ext4_extent.c",
-      "reason": "Reserve unwritten extents and preserve extent-tree and block-cache consistency on conversion; Scan initialized extents and zero new blocks before partial writes. Resolve initialized extents in the inode root without allocating a traversal path"
+      "reason": "Allocate and initialize the first contiguous extent in one pass; Reserve unwritten extents and preserve extent-tree and block-cache consistency on conversion; Scan initialized extents and zero new blocks before partial writes. Resolve initialized extents in the inode root without allocating a traversal path"
     },
     {
       "path": "src/ext4_mkfs.c",
@@ -65,8 +67,8 @@
   "files": {
     "LICENSE": "969e219ae4d0e45a1fc0ca55ebc8f09eae67a2ccdddc1932e7a655dae4181a50",
     "README.md": "34968120e87f3aa0f2678a402c5106aab1885db67954ed3b3ba26bf35b040d3f",
-    "include/ext4.h": "6fd94950b0507d8b5af1453639c8aec205fc9320b600d603981a2f97d9e8c099",
-    "include/ext4_balloc.h": "3503f0b9411df125ec800172d0d83aa9a88ac2443077d874cee288b43bca8076",
+    "include/ext4.h": "f58c32dca75f38457eb74f7fad6447c352878781bbb081f1d9a1617a63ee8d6c",
+    "include/ext4_balloc.h": "c3fbb0d401e6bbed63af678a07fa885dd9559511a891438690200746c47a6f0d",
     "include/ext4_bcache.h": "4a7e189ab54ea6e729252143c955f1c0ba1f4d96e853c442c97807aa5ecb4a4a",
     "include/ext4_bitmap.h": "a8fdb10d0a13bd8351b3b2b43bf00c307d0834b809c0a6c9b9dc9745b4f181cd",
     "include/ext4_block_group.h": "9e225684211de9ff823feb828e5a7669927cd02144b6f35dc2defc16e2f2700f",
@@ -77,7 +79,7 @@
     "include/ext4_dir.h": "bbeb25a83a849d59586006ddcfbabc7bbce9d4fd4bb5b725a4a5f59c39515fbd",
     "include/ext4_dir_idx.h": "63a0c5db20ca49cf8a42661a149c318e0aa62310050077e1fc78bff21d7ff7c8",
     "include/ext4_errno.h": "fc21822172744af4771838a597bd062c2dfda2ea632938c87c189a9781e05a32",
-    "include/ext4_extent.h": "d7134cbc006c13f23553afc6d7533f267be1ac140ef76874e164412eeac09287",
+    "include/ext4_extent.h": "17c42cf3d4acbceff6fde795594be60e8eebec0c974dd5c65195ebc154e98726",
     "include/ext4_fs.h": "be8a97dad4a8e0da9bf3c28e09229f696ed0184d94197150bd228c13d8925a0d",
     "include/ext4_hash.h": "3a93d61d67a0096a317c9185fa5cf25e379be55666d76d1b976220614257cd35",
     "include/ext4_ialloc.h": "337c8409edbd350314017f9408cb08aebc716989980ede488d4ea7b06b48205f",
@@ -94,17 +96,17 @@
     "include/misc/queue.h": "cc8e16d9224059f90a21d099f583846e46ec8064768dfe0d6bf1816046bd6f89",
     "include/misc/tree.h": "624a1078f719dacbc82f0271a2b3d0b571a947e3b75f9ad0eac15dd262fd36d4",
     "src/CMakeLists.txt": "0193db18370fa5f98fe68c754a229ffd1b84540c94ac33cfda7419d443b55e44",
-    "src/ext4.c": "ec03d9dd520ebf7a9bd0f87013d02b9a021b9d1bf54961409c9fe8f4bc402780",
-    "src/ext4_balloc.c": "69cb2f4e6791740588ff8168ad9aaae827fbf6e72d036483056225c8b7b20451",
+    "src/ext4.c": "e6426853366ed64f71f657b5bfebe5f11c1587b74cc6ad639a70c7e651a249a2",
+    "src/ext4_balloc.c": "8dd96c898d2ef807c123172f0e549e4a741a80f92cf2c35be4fa6972238419b5",
     "src/ext4_bcache.c": "e5833918fd841d9cb068fcc30f91bc5b13c6d6d4550543d5f83f20436c091f18",
-    "src/ext4_bitmap.c": "917c51fb9144a3a9af10922687ea47b771c362d00b19b150def0753e1d250c6a",
+    "src/ext4_bitmap.c": "fff71bda84e9734fd1b83f0ef4cc70a9d9325c482cd70bbdd29eb00c3f1b03b9",
     "src/ext4_block_group.c": "d650c32025c724c3130f080464de3c98ae5e7c574074df731773cf7a0310cf2b",
-    "src/ext4_blockdev.c": "eed07ab2ec8d0a68210a91efc72a774585babac5af1d78edaa64337702ca77a5",
+    "src/ext4_blockdev.c": "aedfd6b1cdb61cb458ccb3a921c549e8648793735dbd2c956453dd077f3e15a3",
     "src/ext4_crc32.c": "79fd372cc84b9dce6b6ca0631c4f2589cdecfcef142997ec003121e6b4f5ae2b",
     "src/ext4_debug.c": "c3a1dfb96b26c11af56e96e18c5f2f33372447e6c278606aac975af512ec701a",
     "src/ext4_dir.c": "5b48c277bdbdb089cf1881d2a7934c74125c149e6cabc0ac2ceb92446f5ae676",
     "src/ext4_dir_idx.c": "26d2a2bda6a713fbeea348819947f5a8f7303a9334d737849ceb76430a66020a",
-    "src/ext4_extent.c": "60a342ceb530f83caa706b0cbb74c1fbb17339a69a6a2f841c2663604a4a77a6",
+    "src/ext4_extent.c": "82d96672c3642116279ea9ffbb5eec557a66e9c77b045bf69c717c0a75e51c9d",
     "src/ext4_fs.c": "d455c7e412e9ba099f90500ec8a4cb4083cd9aa4c5b105916f8026a3c4e161ab",
     "src/ext4_hash.c": "c4997d3b979b200a1f06e7400618dd5067b7f67f10549ce0356be51ab0248304",
     "src/ext4_ialloc.c": "13b4a873da87964dcac7fb9e92491b432d5d9b5629346d347e6a4aa0dfe3a32c",

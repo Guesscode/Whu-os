@@ -408,12 +408,23 @@ static int file_rw_io(struct file *f,uint64 address,int length,int writing,uint6
   if ((status & LINUX_O_DIRECT) &&
       ((address | (uint)length | (append ? 0 : f->off)) & (DISK_SECTOR_SIZE - 1)))
     return -22;
+  // A bounded staging area amortizes volume locking and inode updates.
+  // Never wait for it across a user fault. Contention uses the page path.
+  static char staging[4 * PGSIZE] __attribute__((aligned(PGSIZE)));
+  static uint busy;
   char *buffer = 0;
+  uint capacity = PGSIZE;
+  if (writing && length > PGSIZE && !(f->off % PGSIZE) && limit == ~0UL &&
+      !(status & (LINUX_O_APPEND | LINUX_O_DIRECT | LINUX_O_SYNC)) &&
+      !__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
+    buffer = staging;
+    capacity = sizeof(staging);
+  }
   int done=0,error=0;
   while(done<length) {
     // The completed prefix and shared offset survive a fatal signal.
     if (killed(myproc())) { error = -4; break; }
-    uint n=writing?PGSIZE:PGSIZE-(address+done)%PGSIZE;
+    uint n=writing?capacity:PGSIZE-(address+done)%PGSIZE;
     if(n>(uint)(length-done))n=length-done;
     // Validate the current fragment before publishing it. A later miss,
     // fault or allocation failure still returns the completed prefix.
@@ -472,7 +483,10 @@ static int file_rw_io(struct file *f,uint64 address,int length,int writing,uint6
     if (bad_tail) { error = -14; break; }
     if (clipped || actual < n) break;
   }
-  if (buffer) kfree(buffer);
+  if (buffer == staging)
+    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+  else if (buffer)
+    kfree(buffer);
   return done ? done : error;
 }
 

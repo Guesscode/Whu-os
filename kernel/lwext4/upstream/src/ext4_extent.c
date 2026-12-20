@@ -2230,6 +2230,46 @@ out2:
 	return err;
 }
 
+/* The caller owns an empty, nonjournaled regular inode. Publish only
+ * initialized blocks. An existing reservation uses the general path. */
+int ext4_extent_write_first(struct ext4_inode_ref *ref, const uint8_t *data,
+                            uint32_t size, uint32_t *done)
+{
+	struct ext4_extent_header *root = ext_inode_hdr(ref->inode);
+	uint32_t bs = ext4_sb_get_block_size(&ref->fs->sb);
+	if (ext_depth(ref->inode) || root->entries_count ||
+	    to_le16(root->magic) != EXT4_EXTENT_MAGIC ||
+	    to_le16(root->max_entries_count) != ext4_ext_space_root(ref))
+		return EOK;
+
+	uint32_t count = (size - 1) / bs + 1;
+	ext4_fsblk_t first;
+	int r = ext4_balloc_alloc_run(ref, ext4_fs_inode_to_goal_block(ref),
+	                               &first, &count);
+	if (r != EOK)
+		return r;
+	uint32_t bytes = size < count * bs ? size : count * bs;
+	uint32_t full = bytes / bs;
+	if (full)
+		r = ext4_blocks_set_direct(ref->fs->bdev, data, first, full);
+	if (!r && bytes % bs)
+		r = ext4_block_write_filebytes(ref->fs->bdev, (first + full) * bs,
+		                               data + full * bs, bytes % bs, true);
+	if (r != EOK) {
+		int release = ext4_balloc_free_blocks(ref, first, count);
+		return release ? release : r;
+	}
+	struct ext4_extent *ex = EXT_FIRST_EXTENT(root);
+	ex->first_block = 0;
+	ex->block_count = to_le16(count);
+	ext4_ext_store_pblock(ex, first);
+	root->entries_count = to_le16(1);
+	ext4_inode_set_size(ref->inode, bytes);
+	ref->dirty = true;
+	*done = bytes;
+	return EOK;
+}
+
 int ext4_extent_get_blocks(struct ext4_inode_ref *inode_ref, ext4_lblk_t iblock,
                            uint32_t max_blocks, ext4_fsblk_t *result,
                            bool create, uint32_t *blocks_count)

@@ -646,6 +646,42 @@ close:
   return 0;
 }
 
+static int buffered_tail_test(struct whu_lwext4_volume *volume)
+{
+  const char *path = "/whu/buffered-tail";
+  unsigned char data[12288], check[12288];
+  struct whu_lwext4_open *file;
+  uint32_t inode, mode;
+  for (unsigned i = 0; i < sizeof(data); i++)
+    data[i] = (unsigned char)(i * 13 + i / 4096);
+  if (whu_lwext4_open(volume, path, O_CREAT | O_RDWR, &file))
+    return EIO;
+  int error = whu_lwext4_write_at(file, 0, data, 10240) != 10240 ||
+              whu_lwext4_sync_open(file, 0) ||
+              whu_lwext4_read_at(file, 0, check, sizeof(check)) != 10240 ||
+              memcmp(data, check, 10240) ||
+              whu_lwext4_truncate(file, sizeof(data)) ||
+              whu_lwext4_read_at(file, 0, check, sizeof(check)) != sizeof(check);
+  for (unsigned i = 10240; !error && i < sizeof(check); i++)
+    if (check[i]) error = EIO;
+  // An aligned overwrite inside EOF must preserve the rest of the block.
+  if (!error && (whu_lwext4_write_at(file, 8192, data + 8192, 4096) != 4096 ||
+                 whu_lwext4_write_at(file, 8192, data, 2048) != 2048 ||
+                 whu_lwext4_sync_open(file, 0) ||
+                 whu_lwext4_read_at(file, 0, check, sizeof(check)) != sizeof(check) ||
+                 memcmp(check, data, 8192) || memcmp(check + 8192, data, 2048) ||
+                 memcmp(check + 10240, data + 10240, 2048)))
+    error = EIO;
+  if (whu_lwext4_open_put(file) || error ||
+      whu_lwext4_lookup(volume, path, &inode, &mode) ||
+      whu_lwext4_unlink_regular(volume, path, inode + 1, NULL) != -5 ||
+      whu_lwext4_lookup(volume, path, &inode, &mode) ||
+      whu_lwext4_unlink_regular(volume, path, inode, NULL))
+    return EIO;
+  printf("PASS buffered tail, overwrite and checked unlink\n");
+  return 0;
+}
+
 static int sparse_extent_test(struct whu_lwext4_volume *volume)
 {
   const uint64_t block = 4096, end = 9 * block + 17;
@@ -1449,6 +1485,8 @@ static int workload(struct whu_lwext4_volume *volume)
     return EIO;
   error = whu_lwext4_volume_sync(volume);
   if (error) return -error;
+  error = buffered_tail_test(volume);
+  if (error) return error;
   error = sparse_extent_test(volume);
   if (error) return error;
   error = path_only_removed_directory_test(volume);
