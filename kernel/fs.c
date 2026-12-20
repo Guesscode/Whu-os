@@ -579,6 +579,7 @@ inode_overwrite_commit(struct inode *ip, const void *src, uint off, uint n)
 void
 itrunc(struct inode *ip)
 {
+  if (ip->type == T_DIR) linux_native_dir_changed();
   int i, j;
   struct buf *bp;
   uint *a;
@@ -795,6 +796,7 @@ writei_internal(struct inode *ip, int user_src, uint64 src, uint off, uint n,
 int
 writei(struct inode *ip, int user_src, uint64 src, uint off, uint n)
 {
+  if (ip->type == T_DIR) linux_native_dir_changed();
   return writei_internal(ip, user_src, src, off, n, 0);
 }
 

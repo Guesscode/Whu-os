@@ -184,6 +184,7 @@ void ext4_bcache_drop_buf(struct ext4_bcache *bc, struct ext4_buf *buf)
 void ext4_bcache_invalidate_buf(struct ext4_bcache *bc,
 				struct ext4_buf *buf)
 {
+	buf->retained = false;
 	buf->end_write = NULL;
 	buf->end_write_arg = NULL;
 
@@ -298,6 +299,7 @@ int ext4_bcache_free(struct ext4_bcache *bc, struct ext4_block *b)
 		if (ext4_bcache_test_flag(buf, BC_DIRTY) &&
 		    ext4_bcache_test_flag(buf, BC_UPTODATE)) {
 			if ((bc->bdev->cache_write_back ||
+			     (buf->retained && !buf->end_write) ||
 			     bc->deferred_inode_lba == buf->lba) &&
 			    !ext4_bcache_test_flag(buf, BC_FLUSH) &&
 			    !ext4_bcache_test_flag(buf, BC_TMP))

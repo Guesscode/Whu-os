@@ -81,6 +81,7 @@ int linux_proc_lookup(const char*, int*, int*);
 struct linux_proc_fd_ref {
   struct file *file;
   int pid, fd;
+  int ext4_missing; // final component only, valid under namespace lock
 };
 int linux_proc_lookup_fdref(const char *, int *, int *, struct linux_proc_fd_ref *);
 struct file *linux_proc_fd_get(int, int);

@@ -299,6 +299,17 @@ datagrams(void)
   CHECK(SYS(recvfrom,server,receive,sizeof(receive),0,0,0) == sizeof(receive));
   for (word i = 0; i < sizeof(data); i++) CHECK(data[i] == receive[i]);
   CHECK(SYS(connect,client,&destination,sizeof(destination),0,0,0) == 0);
+  // Alternate addressed and connected sends. The second datagram must
+  // queue behind the first, including when a peek leaves the head intact.
+  for (int pass = 0; pass < 2; pass++) {
+    CHECK(SYS(sendto,client,data,64,0,&destination,sizeof(destination)) == 64);
+    CHECK(SYS(sendto,client,data+64,64,0,0,0) == 64);
+    CHECK(SYS(recvfrom,server,receive,64,2,0,0) == 64);
+    CHECK(SYS(recvfrom,server,receive,64,0,0,0) == 64);
+    CHECK(SYS(recvfrom,server,receive+64,64,0,0,0) == 64);
+    for (int j = 0; j < 128; j++) CHECK(receive[j] == data[j]);
+    CHECK(poll_mask(server,1) == 0);
+  }
   datagram_snapshots(client, server);
   datagram_table_boundary(client, server);
   queued_tails(client, server);
@@ -1119,12 +1130,14 @@ tcp_pressure(unsigned char *src,unsigned char *dst)
   long child=SYS(clone,17,0,0,0,0,0);
   CHECK(child>=0);
   if (!child) {
-    word maps[16],sizes[16],nr=0;
+    // A 1 GiB guest can need 32 full 8192-page mappings plus a tail.
+    enum { PRESSURE_MAPS = 33 };
+    word maps[PRESSURE_MAPS],sizes[PRESSURE_MAPS],nr=0;
     word base=SYS(brk,0,0,0,0,0,0),end=base,left;
     while((left=tcp_free_pages())>512) {
       word pages=left-256;
       if(pages>8192)pages=8192;
-      CHECK(nr<16);
+      CHECK(nr<PRESSURE_MAPS);
       word address=SYS(mmap,0,pages*T_PAGE,3,0x8022,-1,0);
       CHECK(address<(word)-4095);
       maps[nr]=address;sizes[nr++]=pages*T_PAGE;
@@ -1256,6 +1269,19 @@ tcp_blocks(void)
   unsigned char *dst=(void *)SYS(mmap,0,size,3,0x8022,-1,0);
   CHECK((word)src<(word)-4095 && (word)dst<(word)-4095);
   for(word i=0;i<size;i++)src[i]=(unsigned char)(i*13+i/73+i/T_PAGE);
+  // Exercise an allocated stream slot, including a failed user copy.
+  // A retry must still see the complete original payload exactly once.
+  int tx, rx;
+  tcp_pair(&tx, &rx);
+  for (int pass = 0; pass < 2; pass++) {
+    CHECK(SYS(sendto,tx,src+pass,1024,0,0,0) == 1024);
+    CHECK(SYS(recvfrom,rx,-1,1024,0,0,0) == -14);
+    CHECK(SYS(recvfrom,rx,dst,1024,0,0,0) == 1024);
+    tcp_check(dst,src+pass,1024);
+    CHECK(SYS(recvfrom,rx,dst,1024,0,0,0) == -11);
+  }
+  close_fd(tx);
+  close_fd(rx);
   tcp_promote(src,dst);
   tcp_inline_fault(src,dst);
   tcp_inline_short_append(src,dst);

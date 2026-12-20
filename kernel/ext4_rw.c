@@ -62,10 +62,13 @@ struct ext4_rw_shared_page {
   int synced_orphan;
 };
 struct ext4_rw_mount {
+  struct ext4_create_slot slot;
+  char slot_path[MAXPATH + 5];
   uint minor, refs, mkdir_mode, context_refs;
   uint create_mode; // Armed for one regular-file create while holding the gate.
   int detached, expiry_mark;
   int active, leased, ext2, nodev;
+  int writeback_enabled;
   struct inode *covered;
   struct file *covered_file;
   char path[MAXPATH], source[MAXPATH];
@@ -211,6 +214,19 @@ read_cache_mapped(const struct ext4_rw_mount *owner,
     if (m->object == object && (!writable_only || m->shared_writable))
       return 1;
   return 0;
+}
+
+// Mount gate held. Only ordinary buffered p3 operations may coalesce
+// fixed metadata. Sync and eviction keep the original full flush path.
+static void
+metadata_batch(struct ext4_rw_mount *owner, int enable)
+{
+  struct ext4_blockdev *dev = &owner->volume.blockdev.device;
+  if (dev->bc)
+    dev->bc->batch_metadata = enable && owner->writeback_enabled &&
+      !dev->journal && !owner->ext2 &&
+      owner->minor == DISK_EXT4 && owner->volume.block_size == PGSIZE &&
+      !owner->volume.blockdev.write_error_sticky;
 }
 
 static int
@@ -596,11 +612,21 @@ static struct ext4_rw_stat last_stat;
 // own last_stat. Every outer acquisition clears both lookup keys.
 static char stat_path[MAXPATH];
 
-// lwext4 reenters the same global gate from operations on either mount.
+// Reentry belongs to the current task, not the CPU. On a single hart
+// a preempted task cannot gain or lose ownership while another task runs.
+// Keep the guarded owner check when the mount can run on multiple CPUs.
+static int
+owns_mount_gate(void)
+{
+  if (boot_info.cpu_count != 1)
+    return holdingsleep(&mount_gate);
+  return mount_gate.locked && mount_gate.owner_cookie == myproc()->task_cookie;
+}
+
 static void lock(void *unused)
 {
   (void)unused;
-  if (holdingsleep(&mount_gate)) {
+  if (owns_mount_gate()) {
     lock_depth++;
     return;
   }
@@ -609,8 +635,13 @@ static void lock(void *unused)
   stat_handle = 0;
   stat_path[0] = 0;
 }
+
 static void unlock(void *unused)
-{ (void)unused;if(!holdingsleep(&mount_gate)||!lock_depth)panic("ext4 lock owner");if(!--lock_depth)releasesleep(&mount_gate); }
+{
+  (void)unused;
+  if (!owns_mount_gate() || !lock_depth) panic("ext4 lock owner");
+  if (!--lock_depth) releasesleep(&mount_gate);
+}
 static const struct whu_lwext4_sleep_lock_ops locks={lock,unlock};
 
 static void
@@ -801,6 +832,31 @@ lookup_hit(const char *path, uint slot)
   struct ext4_rw_lookup_entry *entry = &p3_lookup[slot];
   return (p3_lookup_valid & (1U << slot)) && !strncmp(entry->path, path, sizeof(entry->path)) ?
          entry : 0;
+}
+
+// Use only a positive directory identity on the leased p3 mount.
+// The mount gate serializes cache invalidation with this entire walk.
+static uint32_t
+cached_parent(struct ext4_fs *fs, const char *path, uint32_t *offset)
+{
+  uint end = strlen(path);
+  if (end >= MAXPATH + 5 || end <= *offset || path[end - 1] == '/') return 0;
+  while (end > *offset && path[end - 1] != '/') end--;
+  if (end <= *offset || path[end] == '.') return 0;
+  char parent[MAXPATH + 5];
+  memmove(parent, path, end - 1);
+  parent[end - 1] = 0;
+  for (uint i = 0; i < NELEM(mounts); i++) {
+    struct ext4_rw_mount *m = &mounts[i];
+    if (!m->leased || m->volume.blockdev.device.fs != fs) continue;
+    int slot = lookup_slot(m, parent);
+    if (slot < 0) return 0;
+    struct ext4_rw_lookup_entry *entry = lookup_hit(parent, slot);
+    if (!entry || entry->type != 0040000) return 0;
+    *offset = end;
+    return entry->inode;
+  }
+  return 0;
 }
 
 // Return the named inode and its file type. Permissions and other metadata
@@ -1026,8 +1082,9 @@ lookup_resident(const char *path, int *type, int follow, int keep_expiry)
   return rc;
 }
 
-int ext4_rw_lookup(const char *path,int *type,char *target,int keep_expiry)
+int ext4_rw_lookup(const char *path,int *type,char *target,int keep_expiry,int *missing)
 {
+  *missing = 0;
   char internal[MAXPATH+5];uint32_t inode,mode;
   if (boot_info.cpu_count == 1) {
     int rc = lookup_resident(path, type, target != 0, keep_expiry);
@@ -1038,7 +1095,25 @@ int ext4_rw_lookup(const char *path,int *type,char *target,int keep_expiry)
   int rc=path_locked(owner,path,internal);
   if (owner && owner->expiry_mark && !keep_expiry)
     owner->expiry_mark = 0;
-  if(!rc)rc=lookup_locked(owner,internal,&inode,&mode);
+  if (!rc) {
+    struct ext4_fs *fs = owner->volume.blockdev.device.fs;
+    int probe = owner->minor == DISK_EXT4 && fs && lock_depth == 1 &&
+                internal[strlen(internal)-1] != '/';
+    owner->slot.parent = 0;
+    if (probe) {
+      fs->probe = &owner->slot;
+    }
+    rc = lookup_locked(owner, internal, &inode, &mode);
+    if (probe) {
+      fs->probe = 0;
+      if (rc == -2 && owner->slot.parent)
+        safestrcpy(owner->slot_path, internal, sizeof(owner->slot_path));
+      else
+        owner->slot.parent = 0;
+    }
+    if (rc == -2 && owner->leased && read_cache_ready(owner) && !owner->ext2)
+      *missing = 1;
+  }
   if(!rc) {
     mode&=0170000;
     *type=mode==0040000?T_DIR:mode==0120000?T_SYMLINK:mode==0100000?T_FILE:
@@ -1099,6 +1174,13 @@ int
 ext4_rw_open_access(const char *path, int flags, uint permissions, struct file *f,
                      const struct linux_dac_cred *cred)
 {
+  return ext4_rw_open_resolved(path, flags, permissions, f, cred, 0);
+}
+
+int
+ext4_rw_open_resolved(const char *path, int flags, uint permissions, struct file *f,
+                       const struct linux_dac_cred *cred, int missing_final)
+{
   const int create = 0x40, truncate = 0x200;
   char internal[MAXPATH+5];struct whu_lwext4_stat s;
   lock(0);
@@ -1129,8 +1211,12 @@ ext4_rw_open_access(const char *path, int flags, uint permissions, struct file *
   // exact lookup result only for this call. Stat still reads live inode
   // metadata and a trailing slash still requires a full path check.
   uint32_t inode, mode;
-  struct ext4_rw_lookup_entry *record;
-  rc = lookup_record_locked(owner, internal, &inode, &mode, &record);
+  struct ext4_rw_lookup_entry *record = 0;
+  if (missing_final && (flags & create) && owner->leased &&
+      read_cache_ready(owner) && !owner->ext2)
+    rc = -2;
+  else
+    rc = lookup_record_locked(owner, internal, &inode, &mode, &record);
   if(!rc && (mode&0170000)==0120000){rc=(flags&0xc0)==0xc0?-17:-40;goto done;}
   if (!rc) {
     if (record && (!read_cache_ready(owner) || internal[strlen(internal) - 1] == '/'))
@@ -1170,7 +1256,7 @@ ext4_rw_open_access(const char *path, int flags, uint permissions, struct file *
     rc = linux_device_check(device, 0, flags & 3, flags);
     if (rc) goto done;
   }
-  struct ext4_rw_handle *h=(void *)kalloc();
+  struct ext4_rw_handle *h=kalloc();
   if(!h){rc=-12;goto done;}
   memset(h,0,sizeof(*h));h->refs=1;
   if(directory)rc=whu_lwext4_dir_open(&owner->volume,internal,&h->dir);
@@ -1194,12 +1280,26 @@ ext4_rw_open_access(const char *path, int flags, uint permissions, struct file *
                                         &h->file);
     else {
       int batch=set_mode && owner->minor==DISK_EXT4 && !owner->volume.disk_bridge.buffered_write;
-      if(batch)owner->volume.disk_bridge.buffered_write=disk_buffered_write;
-      if (batch)
+      if (batch) {
+        owner->volume.disk_bridge.buffered_write = disk_buffered_write;
+        metadata_batch(owner, 1);
+      }
+      if (batch) {
+        // Only the namespace-locked final ENOENT authorizes skipping lookup.
+        struct ext4_fs *fs = owner->volume.blockdev.device.fs;
+        if (missing_final && owner->slot.parent &&
+            !strncmp(owner->slot_path, internal, sizeof(owner->slot_path)))
+          fs->insert = &owner->slot;
         rc = whu_lwext4_create_missing(&owner->volume, internal, access, &h->file);
+        fs->insert = 0;
+        owner->slot.parent = 0;
+      }
       else
         rc = whu_lwext4_open(&owner->volume, internal, access, &h->file);
-      if(batch)owner->volume.disk_bridge.buffered_write=0;
+      if (batch) {
+        metadata_batch(owner, 0);
+        owner->volume.disk_bridge.buffered_write = 0;
+      }
     }
     if (set_mode) {
       applied = !owner->create_mode && !owner->volume.blockdev.write_error_sticky;
@@ -2037,8 +2137,12 @@ ext4_rw_write_at(struct file *f, uint64 pos, const void *buffer, uint n, int app
                   !(filegetflags(f) & (LINUX_O_DIRECT | LINUX_O_SYNC)));
   if (buffered && !append && !frozen_size)
     owner->volume.disk_bridge.buffered_write = disk_buffered_write;
+  int batch = buffered && !append && !frozen_size && lock_depth == 1 &&
+              owner->minor == DISK_EXT4 && !(filegetflags(f) & (LINUX_O_SYNC | LINUX_O_DIRECT));
+  if (batch) metadata_batch(owner, 1);
   long rc = append ? whu_lwext4_append(open, buffer, allowed, start) :
                      whu_lwext4_write_at(open, pos, buffer, allowed);
+  if (batch) metadata_batch(owner, 0);
   owner->volume.disk_bridge.buffered_write = 0;
   read_cache_after_write(owner, object, pos, buffer, allowed, append, rc);
   if (rc > 0) {
@@ -2292,10 +2396,16 @@ int ext4_rw_unlink(const char *path,int directory)
   if (!rc) {
     int batch=!directory && owner->minor==DISK_EXT4 && owner->leased && !owner->ext2 &&
        lock_depth==1 && !owner->volume.disk_bridge.buffered_write && read_cache_ready(owner);
-    if(batch)owner->volume.disk_bridge.buffered_write=disk_buffered_write;
+    if (batch) {
+      owner->volume.disk_bridge.buffered_write = disk_buffered_write;
+      metadata_batch(owner, 1);
+    }
     rc = directory ? whu_lwext4_rmdir(&owner->volume, internal) :
-                     whu_lwext4_unlink_open(&owner->volume, internal, &open_handles);
-    if(batch)owner->volume.disk_bridge.buffered_write=0;
+                   whu_lwext4_unlink_open(&owner->volume, internal, &open_handles);
+    if (batch) {
+      metadata_batch(owner, 0);
+      owner->volume.disk_bridge.buffered_write = 0;
+    }
   }
   if (!rc) {
     if (directory) {
@@ -2533,11 +2643,13 @@ mount_volume(const char *source, const char *path, int ext2, uint64 flags,
         cache->itemsize == PGSIZE && cache->cnt < 16)
       cache->cnt = 16;
     owner->volume.blockdev.device.fs->init_created_inode = init_created_inode;
+    if (minor == DISK_EXT4)
+      owner->volume.blockdev.device.fs->cached_parent = cached_parent;
     owner->volume.has_inode_listener = linux_inotify_active;
     owner->volume.inode_event = inotify_inode_event;
     owner->volume.unmounted = inotify_volume_unmounted;
-    if (!readonly && (minor == DISK_EXT4 || !ext2) && owner->volume.block_size == PGSIZE)
-      disk_enable_writeback(minor);
+    owner->writeback_enabled = !readonly && (minor == DISK_EXT4 || !ext2) &&
+      owner->volume.block_size == PGSIZE && disk_enable_writeback(minor);
     owner->active = 1;
     if (created) {
       owner->context_refs = 1;

@@ -55,7 +55,15 @@ extern "C" {
 
 struct ext4_inode_ref;
 
+/* No block pointers survive the lookup. A block past the end means append. */
+struct ext4_create_slot {
+	uint32_t parent, block, offset;
+};
+
 struct ext4_fs {
+	struct ext4_create_slot *probe, *insert;
+	/* Return a verified directory inode and the final component offset. */
+	uint32_t (*cached_parent)(struct ext4_fs *, const char *, uint32_t *);
 	bool read_only;
 
 	struct ext4_blockdev *bdev;

@@ -21,8 +21,10 @@ int ext4_rw_inotify_watch(const struct file *, struct linux_inotify *, uint);
 // A nonnegative mode changes permissions. -1 selects an ownership update.
 int ext4_rw_setattr(struct file *, int mode, uint uid, uint gid, uint64 now_ns);
 int ext4_rw_set_times(struct file *, const struct ext4_rw_stat *, uint fields);
-int ext4_rw_lookup(const char *,int *,char *,int);
+int ext4_rw_lookup(const char *,int *,char *,int,int *);
 int ext4_rw_open_path(const char *,int,uint,struct file *);
+// Requires namespace lock from final component lookup through open.
+int ext4_rw_open_resolved(const char *, int, uint, struct file *, const struct linux_dac_cred *, int);
 int ext4_rw_open_access(const char *, int, uint, struct file *, const struct linux_dac_cred *);
 int ext4_rw_mkdir(const char *,uint);
 int ext4_rw_create_node(const char *,uint,uint);

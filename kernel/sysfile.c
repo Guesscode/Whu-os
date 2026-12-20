@@ -3486,7 +3486,7 @@ linux_openat_impl(int dirfd, int flags, int permissions, uint resolve,
     // directory permission lookup runs outside the mount lock.
     if (create_flag && !(cred.caps & LINUX_CAP_DAC_OVERRIDE)) {
       struct linux_stat existing;
-      rc = linux_mutation_stat(path, &existing, 0);
+      rc = fdref.ext4_missing ? -2 : linux_mutation_stat(path, &existing, 0);
       if (rc == -2) rc = linux_check_create_parent(path, &cred);
       if (rc) {
         fdfinish_reserved(files, fd, 0, 0);
@@ -3495,7 +3495,7 @@ linux_openat_impl(int dirfd, int flags, int permissions, uint resolve,
     }
 
     f = filealloc();
-    rc = f ? ext4_rw_open_access(path, flags, permissions, f, &cred) : -23;
+    rc = f ? ext4_rw_open_resolved(path, flags, permissions, f, &cred, fdref.ext4_missing) : -23;
     if (!rc) {
       f->status_flags = mode | (flags & (LINUX_OPEN_STATUS_FLAGS | LINUX_O_DIRECT | 0x10000));
       if ((f->rw_stat.mode & 0170000) == 0010000) {

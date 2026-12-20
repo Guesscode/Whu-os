@@ -198,27 +198,31 @@ disk_submit_wait(int head, uint expected_length)
   return completion.error;
 }
 
-// io_lock is held. DMA buffers must be physically contiguous kernel memory.
+// io_lock pins all DMA segments through completion. The header and
+// status consume two descriptors, with the remaining slots for payloads.
+struct disk_segment {
+  void *data;
+  uint length;
+};
+
 static int
-disk_request(uint64 sector, void *data, uint length, int write)
+disk_requestv(uint64 sector, const struct disk_segment *segments, uint count, int write)
 {
-  if (!length || length % DISK_SECTOR_SIZE ||
-      sector >= disk.transport.capacity / DISK_SECTOR_SIZE ||
+  if (!count || count > NUM - 2) return -22;
+  uint length = 0;
+  for (uint i = 0; i < count; i++) {
+    uint n = segments[i].length;
+    if (!n || n % DISK_SECTOR_SIZE || n >= ~0U - length)
+      return -22;
+    length += n;
+  }
+  if (sector >= disk.transport.capacity / DISK_SECTOR_SIZE ||
       length > disk.transport.capacity - sector * DISK_SECTOR_SIZE)
     return -22;
   if (write && disk.transport.readonly) return -30;
   acquire(&disk.vdisk_lock);
-
-  // the spec's Section 5.2 says that legacy block operations use
-  // three descriptors: one for type/reserved/sector, one for the
-  // data, one for a 1-byte status result.
-
-  // allocate the three descriptors.
-  int idx[3];
-  alloc_descs(idx, 3);
-
-  // format the three descriptors.
-  // qemu's virtio-blk.c reads them.
+  int idx[NUM];
+  alloc_descs(idx, count + 2);
 
   struct virtio_blk_req *buf0 = &disk.ops[idx[0]];
 
@@ -234,24 +238,30 @@ disk_request(uint64 sector, void *data, uint length, int write)
   disk.desc[idx[0]].flags = VRING_DESC_F_NEXT;
   disk.desc[idx[0]].next = idx[1];
 
-  disk.desc[idx[1]].addr = kva_to_pa((uint64)data);
-  disk.desc[idx[1]].len = length;
-  if (write)
-    disk.desc[idx[1]].flags = 0; // device reads b->data
-  else
-    disk.desc[idx[1]].flags = VRING_DESC_F_WRITE; // device writes b->data
-  disk.desc[idx[1]].flags |= VRING_DESC_F_NEXT;
-  disk.desc[idx[1]].next = idx[2];
-
-  disk.info[idx[0]].status = 0xff; // device writes 0 on success
-  disk.desc[idx[2]].addr = kva_to_pa((uint64)&disk.info[idx[0]].status);
-  disk.desc[idx[2]].len = 1;
-  disk.desc[idx[2]].flags = VRING_DESC_F_WRITE; // device writes the status
-  disk.desc[idx[2]].next = 0;
+  for (uint i = 0; i < count; i++) {
+    struct virtq_desc *desc = &disk.desc[idx[i + 1]];
+    desc->addr = kva_to_pa((uint64)segments[i].data);
+    desc->len = segments[i].length;
+    desc->flags = VRING_DESC_F_NEXT | (write ? 0 : VRING_DESC_F_WRITE);
+    desc->next = idx[i + 2];
+  }
+  int tail = idx[count + 1];
+  disk.info[idx[0]].status = 0xff;
+  disk.desc[tail].addr = kva_to_pa((uint64)&disk.info[idx[0]].status);
+  disk.desc[tail].len = 1;
+  disk.desc[tail].flags = VRING_DESC_F_WRITE;
+  disk.desc[tail].next = 0;
 
   int rc = disk_submit_wait(idx[0], write ? 1 : length + 1);
   release(&disk.vdisk_lock);
   return rc;
+}
+
+static int
+disk_request(uint64 sector, void *data, uint length, int write)
+{
+  const struct disk_segment segment = {data, length};
+  return disk_requestv(sector, &segment, 1, write);
 }
 
 // Submit the virtio-blk FLUSH command. It has no data descriptor, only a
@@ -389,11 +399,13 @@ _Static_assert(WRITEBACK_SECTORS == 8, "writeback dirty mask represents one 4 Ki
 
 struct writeback_page {
   uint64 block;
-  uchar data[PGSIZE];
   uchar mask;
 };
-_Static_assert(__builtin_offsetof(struct writeback_page, data) % sizeof(uint64) == 0,
-               "writeback data must support aligned word copies");
+
+// Payloads live in a physically contiguous array, separate from the index.
+// Adjacent slice blocks can share a request even across disjoint slots.
+static uchar data_p3[WRITEBACK_P3_SLOTS][PGSIZE] __attribute__((aligned(PGSIZE)));
+static uchar data_p4[WRITEBACK_P4_SLOTS][PGSIZE] __attribute__((aligned(PGSIZE)));
 
 struct writeback_cache {
   int enabled;
@@ -401,6 +413,7 @@ struct writeback_cache {
   uint slots;
   ushort *order;
   struct writeback_page *pages;
+  uchar (*data)[PGSIZE];
 };
 static ushort order_p3[WRITEBACK_P3_SLOTS], order_p4[WRITEBACK_P4_SLOTS];
 static struct writeback_page pages_p3[WRITEBACK_P3_SLOTS], pages_p4[WRITEBACK_P4_SLOTS];
@@ -411,10 +424,10 @@ static uint64 completed_sector[sizeof(disk_write_bounce) / PGSIZE];
 static uint completed_valid;
 _Static_assert(NELEM(completed_sector) <= 32, "completed page mask");
 static struct writeback_cache writeback_p3 = {
-  .slots = WRITEBACK_P3_SLOTS, .order = order_p3, .pages = pages_p3,
+  .slots = WRITEBACK_P3_SLOTS, .order = order_p3, .pages = pages_p3, .data = data_p3,
 };
 static struct writeback_cache writeback_p4 = {
-  .slots = WRITEBACK_P4_SLOTS, .order = order_p4, .pages = pages_p4,
+  .slots = WRITEBACK_P4_SLOTS, .order = order_p4, .pages = pages_p4, .data = data_p4,
 };
 
 static struct writeback_cache *
@@ -473,6 +486,38 @@ writeback_drain(uint minor, struct writeback_cache *cache)
   uint bytes = 0;
   for (uint i = 0; i < cache->used; ++i) {
     const struct writeback_page *page = &cache->pages[cache->order[i]];
+    // io_lock pins the slots until synchronous completion. Preserve the
+    // complete dirty window on *any* failure, including a completed prefix.
+    if (minor == DISK_EXT4 && page->mask == 0xff) {
+      // Adjacent disk blocks need not occupy adjacent RAM. Merge
+      // consecutive slots first, then chain up to NUM-2 DMA segments.
+      struct disk_segment spans[NUM - 2];
+      uint count = 0, run = 0;
+      while (run < 64 && i + run < cache->used) {
+        uint slot = cache->order[i + run];
+        if (cache->pages[slot].block != page->block + run ||
+            cache->pages[slot].mask != 0xff)
+          break;
+        if (run && cache->order[i + run - 1] + 1U == slot) {
+          spans[count - 1].length += PGSIZE;
+        } else {
+          if (count == NELEM(spans)) break;
+          spans[count++] = (struct disk_segment){cache->data[slot], PGSIZE};
+        }
+        run++;
+      }
+      if (run >= 4) {
+        if (bytes) {
+          int rc = writeback_request(minor, first, disk_write_bounce, bytes, 1);
+          if (rc) return rc;
+          bytes = 0;
+        }
+        int rc = disk_requestv(base + page->block * WRITEBACK_SECTORS, spans, count, 1);
+        if (rc) return rc;
+        i += run - 1;
+        continue;
+      }
+    }
     for (uint j = 0; j < WRITEBACK_SECTORS; ++j) {
       if (!(page->mask & (1U << j)))
         continue;
@@ -492,7 +537,7 @@ writeback_drain(uint minor, struct writeback_cache *cache)
       while (j + run < WRITEBACK_SECTORS && (page->mask & (1U << (j + run))) &&
              bytes + run * DISK_SECTOR_SIZE < sizeof(disk_write_bounce))
         run++;
-      memmove(disk_write_bounce + bytes, page->data + j * DISK_SECTOR_SIZE,
+      memmove(disk_write_bounce + bytes, cache->data[cache->order[i]] + j * DISK_SECTOR_SIZE,
               run * DISK_SECTOR_SIZE);
       bytes += run * DISK_SECTOR_SIZE;
       j += run - 1;
@@ -500,7 +545,7 @@ writeback_drain(uint minor, struct writeback_cache *cache)
   }
   // A failed DMA may have changed a prefix. Keep every source sector until
   // the whole window succeeds, so the next drain can replay it idempotently.
-  int rc = writeback_request(minor, first, disk_write_bounce, bytes, 1);
+  int rc = bytes ? writeback_request(minor, first, disk_write_bounce, bytes, 1) : 0;
   if (!rc)
     cache->used = 0;
   return rc;
@@ -542,7 +587,7 @@ writeback_record(uint minor, struct writeback_cache *cache, uint64 offset,
       page->mask = 0;
     }
 
-    memmove(page->data + inside, data, copied);
+    memmove(cache->data[page - cache->pages] + inside, data, copied);
     uint mask = (1U << (copied / DISK_SECTOR_SIZE)) - 1;
     page->mask |= mask << (inside / DISK_SECTOR_SIZE);
     data += copied;
@@ -582,7 +627,7 @@ disk_read_sectors(uint minor, uint64 sector, uchar *data, uint length)
     uint index = relative % WRITEBACK_SECTORS;
     struct writeback_page *page = writeback_lookup(cache, block, writeback_position(cache, block));
     if (page && (page->mask & (1U << index))) {
-      overlays[i] = page->data + index * DISK_SECTOR_SIZE;
+      overlays[i] = cache->data[page - cache->pages] + index * DISK_SECTOR_SIZE;
       ++hits;
     }
   }
@@ -804,7 +849,7 @@ disk_mapped_write(uint minor, uint64 offset, const void *data, uint length)
 }
 
 // Called after lwext4 writes the dirty superblock, before the mount is visible.
-void
+int
 disk_enable_writeback(uint minor)
 {
   acquiresleep(&disk.io_lock);
@@ -813,7 +858,9 @@ disk_enable_writeback(uint minor)
   if (cache && (disk.claimed & (1U << minor)) && !slice_readonly(minor) &&
       !cache->enabled && disk_flush_request() == 0)
     cache->enabled = 1;
+  int enabled = cache && cache->enabled;
   releasesleep(&disk.io_lock);
+  return enabled;
 }
 
 int

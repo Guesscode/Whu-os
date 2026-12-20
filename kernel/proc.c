@@ -3296,8 +3296,7 @@ sched(void)
     c->intena = 0;
     aspace_leave(p->mm);
     c->proc = 0;
-    release(&p->lock);
-    acquire(&next->lock);
+    handoff_lock_up(&p->lock, &next->lock);
     if (next->state != RUNNABLE) panic("UP dispatch state");
     next->state = RUNNING;
     c->proc = next;
@@ -3454,16 +3453,13 @@ sleep_interruptible_on(void *chan, struct spinlock *lk)
   struct proc *p = myproc();
   if (boot_info.cpu_count == 1 && chan && !p->killed && !p->exec_interrupt &&
       !((p->signals.pending | p->group->pending) & ~p->signals.blocked)) {
-    acquire(&p->lock);
+    // The queue entry and channel stay private until the UP switch.
+    handoff_lock_up(lk, &p->lock);
     p->chan = chan;
-    release(lk);
     sched_set_state_locked(p, SLEEPING);
     sched();
     // Restore the original lock order without briefly enabling IRQs.
-    push_off();
-    release(&p->lock);
-    acquire(lk);
-    pop_off();
+    handoff_lock_up(&p->lock, lk);
     return 0;
   }
   // Keep signal classification, checkpoint retry and SMP registration

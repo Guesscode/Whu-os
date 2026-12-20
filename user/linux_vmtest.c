@@ -224,7 +224,8 @@ discard_tests(void)
   for(word i=0;i<4*PAGE;i++)p[i]='D';
   struct vm_snapshot before=vm_snapshot();
   CHECK(call(233,a+1,PAGE,4,0,0,0)==-22);
-  CHECK(call(233,a,PAGE,0,0,0,0)==-22);
+  CHECK(call(233,a,PAGE,0,0,0,0)==0 && p[0]=='D'); // MADV_NORMAL preserves data.
+  CHECK(call(233,a,PAGE,-1,0,0,0)==-22);
   CHECK(call(233,a,~0UL,4,0,0,0)==-22);
   CHECK(call(233,a,0,4,0,0,0)==0 && p[0]=='D');
   // The non-page length rounds up. Query before touching either discarded
@@ -290,6 +291,10 @@ capacity_tests(void)
   // arena span before comparing allocator pages across repeated transactions.
   word warm=anon(SLOTS*PAGE,3);CHECK(valid(warm));
   word tail=anon(2*PAGE,3);CHECK(valid(tail));
+  // Lazy anonymous mappings create leaf tables only on first access.
+  for(word i=0;i<SLOTS;i++) *(volatile char *)(warm+i*PAGE)=0;
+  *(volatile char *)tail=0;
+  *(volatile char *)(tail+PAGE)=0;
   CHECK(unmap(warm,SLOTS*PAGE)==0 && unmap(tail,2*PAGE)==0);
   word slots[SLOTS];
   // Commit the test's own stack before comparing mapping and allocator counts.
@@ -440,13 +445,23 @@ memory_rollback_tests(void)
   long fd=open_file("/vm_oom",0x242); CHECK(fd>=0);
   CHECK(call(64,fd,(word)"Q",1,0,0,0)==1);
   word shared=file_map(fd,1,3,1,0); CHECK(valid(shared)); close_file(fd);
-  word memory[16]; int count=0;
-  for(;count<16;count++) {
-    memory[count]=anon(32*1024*1024,3);
-    if(!valid(memory[count]))break;
-    *(volatile char *)memory[count]='A';
+  // Fault in real pages. Leave room for task creation but fewer pages
+  // than the child needs for its leaf tables, even with COW fork.
+  word memory[40],sizes[40],left;
+  int count=0;
+  while((left=vm_snapshot().free_pages)>48) {
+    CHECK(count<40);
+    word pages=left-40;
+    if(pages>8192)pages=8192;
+    if(pages>1024 && pages<8192)pages-=32;
+    sizes[count]=pages*PAGE;
+    memory[count]=anon(sizes[count],3);
+    CHECK(valid(memory[count]));
+    for(word i=0;i<sizes[count];i+=PAGE)
+      *(volatile char *)(memory[count]+i)='A';
+    count++;
   }
-  CHECK(count>0 && count<16);
+  CHECK(count>0 && left>=16);
   long pid=clone();
   if (!pid)quit(0);
   if (pid>0)wait_child(pid);
@@ -455,7 +470,7 @@ memory_rollback_tests(void)
   CHECK(pid==-12 && *(volatile char *)shared=='Q');
   for(int i=0;i<count;i++) {
     CHECK(*(volatile char *)memory[i]=='A');
-    CHECK(unmap(memory[i],32*1024*1024)==0);
+    CHECK(unmap(memory[i],sizes[i])==0);
   }
   CHECK(unmap(shared,1)==0);
   fd=open_file("/vm_oom",0x202); CHECK(fd>=0); close_file(fd);

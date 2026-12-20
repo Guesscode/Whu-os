@@ -134,6 +134,7 @@ int             linux_resolve_at_flags(int, const char*, char*, int);
 int             linux_resolve_at_open(int, const char*, char*, int, uint);
 int             linux_resolve_from_fd(struct file*, const char*, char*, int);
 void            linux_fs_init(void);
+void            linux_native_dir_changed(void);
 int             linux_overlay_dirs(char*);
 void            linux_namespace_lock(void);
 void            linux_namespace_unlock(void);
@@ -221,6 +222,7 @@ void            swtch(struct context*, struct context*);
 
 // spinlock.c
 void            acquire(struct spinlock*);
+void            handoff_lock_up(struct spinlock*, struct spinlock*);
 int             holding(struct spinlock*);
 void            initlock(struct spinlock*, char*);
 void            release(struct spinlock*);

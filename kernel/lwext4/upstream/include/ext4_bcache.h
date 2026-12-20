@@ -90,6 +90,8 @@ struct ext4_buf {
 
 	/**@brief   Whether or not buffer is on dirty list.*/
 	bool on_dirty_list;
+	/* Only fixed-location metadata is eligible for delayed submission. */
+	bool retained;
 
 	/**@brief   LBA tree node*/
 	RB_ENTRY(ext4_buf) lba_node;
@@ -146,6 +148,8 @@ struct ext4_bcache {
 
 	/* At most one inode-table block may remain dirty at writeback depth zero. */
 	uint64_t deferred_inode_lba;
+	bool batch_metadata;
+	uint8_t batch_ends;
 
 	/**@brief   A singly-linked list holding dirty buffers*/
 	SLIST_HEAD(ext4_buf_dirty, ext4_buf) dirty_list;

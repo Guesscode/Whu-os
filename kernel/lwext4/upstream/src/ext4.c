@@ -927,6 +927,45 @@ static int ext4_trunc_dir(struct ext4_mountpoint *mp,
  * NOTICE: if filetype is equal to EXT4_DIRENTRY_UNKNOWN,
  * any filetype of the target dir entry will be accepted.
  */
+/* Consume parent on failure or when returning an open regular file.
+ * A successful intermediate mkdir keeps it for the next lookup. */
+static int create_child(struct ext4_mountpoint *mp, struct ext4_inode_ref *parent,
+			const char *name, int len, int type, ext4_file *opened)
+{
+	struct ext4_fs *fs = &mp->fs;
+	struct ext4_inode_ref child;
+	int r = ext4_fs_alloc_inode(fs, &child, type);
+	if (r != EOK) {
+		ext4_fs_put_inode_ref(parent);
+		return r;
+	}
+	if (fs->init_created_inode)
+		fs->init_created_inode(parent, &child);
+	ext4_fs_inode_blocks_init(fs, &child);
+	r = ext4_link(mp, parent, &child, name, len, false);
+	if (r != EOK) {
+		ext4_fs_free_inode(&child);
+		child.dirty = false;
+		ext4_fs_put_inode_ref(&child);
+		ext4_fs_put_inode_ref(parent);
+		return r;
+	}
+	if (!opened) {
+		ext4_fs_put_inode_ref(&child);
+		return EOK;
+	}
+	r = ext4_fs_put_inode_ref(parent);
+	if (r != EOK) {
+		ext4_fs_put_inode_ref(&child);
+		return r;
+	}
+	opened->mp = mp;
+	opened->inode = child.index;
+	opened->fsize = ext4_inode_get_size(&fs->sb, child.inode);
+	opened->fpos = 0;
+	return ext4_fs_put_inode_ref(&child);
+}
+
 static int ext4_generic_open2(ext4_file *f, const char *path, int flags,
 			      int ftype, uint32_t *parent_inode,
 			      uint32_t *name_off)
@@ -954,14 +993,14 @@ static int ext4_generic_open2(ext4_file *f, const char *path, int flags,
 
 	f->flags = flags;
 
-	/*Skip mount point*/
-	path += strlen(mp->name);
-
+	/* A mount owner may supply a stable parent under its namespace gate.
+	 * Retain the normal final lookup, type checks and reference handling. */
+	uint32_t offset = strlen(mp->name);
+	uint32_t start = fs->cached_parent ? fs->cached_parent(fs, path, &offset) : 0;
+	path += offset;
 	if (name_off)
-		*name_off = strlen(mp->name);
-
-	/*Load root*/
-	r = ext4_fs_get_inode_ref(fs, EXT4_INODE_ROOT_INDEX, &ref);
+		*name_off = offset;
+	r = ext4_fs_get_inode_ref(fs, start ? start : EXT4_INODE_ROOT_INDEX, &ref);
 	if (r != EOK)
 		return r;
 
@@ -982,7 +1021,11 @@ static int ext4_generic_open2(ext4_file *f, const char *path, int flags,
 			break;
 		}
 
+		struct ext4_create_slot *probe = fs->probe;
+		if (!is_goal)
+			fs->probe = NULL;
 		r = ext4_dir_find_entry(&result, &ref, path, len);
+		fs->probe = probe;
 		if (r != EOK) {
 
 			/*Destroy last result*/
@@ -993,46 +1036,12 @@ static int ext4_generic_open2(ext4_file *f, const char *path, int flags,
 			if (!(f->flags & O_CREAT))
 				break;
 
-			/*O_CREAT allows create new entry*/
-			struct ext4_inode_ref child_ref;
-			r = ext4_fs_alloc_inode(fs, &child_ref,
-					is_goal ? ftype : EXT4_DE_DIR);
-
-			if (r != EOK)
-				break;
-
-			if (fs->init_created_inode)
-				fs->init_created_inode(&ref, &child_ref);
-			ext4_fs_inode_blocks_init(fs, &child_ref);
-
-			/*Link with root dir.*/
-			r = ext4_link(mp, &ref, &child_ref, path, len, false);
-			if (r != EOK) {
-				/*Fail. Free new inode.*/
-				ext4_fs_free_inode(&child_ref);
-				/*We do not want to write new inode.
-				  But block has to be released.*/
-				child_ref.dirty = false;
-				ext4_fs_put_inode_ref(&child_ref);
-				break;
-			}
-
-			/* A freshly linked regular file is already empty. Keep its
-			 * reference through open instead of resolving the name again. */
-			if (is_goal && ftype == EXT4_DE_REG_FILE &&
-			    !parent_inode && !name_off) {
-				r = ext4_fs_put_inode_ref(&ref);
-				if (r != EOK) {
-					ext4_fs_put_inode_ref(&child_ref);
-					return r;
-				}
-				f->mp = mp;
-				f->inode = child_ref.index;
-				f->fsize = ext4_inode_get_size(sb, child_ref.inode);
-				f->fpos = 0;
-				return ext4_fs_put_inode_ref(&child_ref);
-			}
-			ext4_fs_put_inode_ref(&child_ref);
+			r = create_child(mp, &ref, path, len, is_goal ? ftype : EXT4_DE_DIR,
+					 is_goal && ftype == EXT4_DE_REG_FILE &&
+					 !parent_inode && !name_off ? f : NULL);
+			if (r != EOK || (is_goal && ftype == EXT4_DE_REG_FILE &&
+					!parent_inode && !name_off))
+				return r;
 			continue;
 		}
 
@@ -1594,7 +1603,21 @@ int ext4_fopen2(ext4_file *file, const char *path, int flags)
 	if (flags & O_CREAT)
 		ext4_trans_start(mp);
 
-	r = ext4_generic_open2(file, path, flags, filetype, NULL, NULL);
+	if ((flags & O_CREAT) && mp->fs.insert && !mp->fs.read_only) {
+		/* The owner verified this exact missing name under the namespace lock. */
+		struct ext4_inode_ref parent;
+		size_t end = strlen(path), begin = end;
+		while (begin && path[begin - 1] != '/')
+			--begin;
+		file->mp = NULL;
+		file->flags = flags;
+		r = ext4_fs_get_inode_ref(&mp->fs, mp->fs.insert->parent, &parent);
+		if (r == EOK)
+			r = create_child(mp, &parent, path + begin, end - begin,
+					 EXT4_DE_REG_FILE, file);
+	} else {
+		r = ext4_generic_open2(file, path, flags, filetype, NULL, NULL);
+	}
 
 	if (flags & O_CREAT) {
 		if (r == EOK)

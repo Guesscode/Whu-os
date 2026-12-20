@@ -226,6 +226,7 @@ static void clone_tests(void)
   CHECK(bad>0 && parent_guard.value==(unsigned)bad);canaries(&parent_guard);
   int status=-1;
   CHECK(call(260,bad,(word)&status,0,0,0,0)==bad && status==11);
+  print("EXPECTED-USER-FAULT ");number(bad);print(" r 1008\n");
 }
 struct timespec64 {long sec,nsec;};
 static word now(void)

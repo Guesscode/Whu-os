@@ -89,6 +89,23 @@ acquire(struct spinlock *lk)
   lk->cpu = c;
 }
 
+// Exchange locks on the only hart without changing IRQ nesting. No
+// interrupt can observe the gap. Keep both fences and ownership checks.
+void
+handoff_lock_up(struct spinlock *from, struct spinlock *to)
+{
+  struct cpu *c = &cpus[0];
+  if (boot_info.cpu_count != 1 || intr_get() || c->noff != 1 ||
+      !from->locked || from->cpu != c || to->locked)
+    panic("handoff_lock_up");
+  from->cpu = 0;
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  __atomic_store_n(&from->locked, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&to->locked, 1, __ATOMIC_RELAXED);
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+  to->cpu = c;
+}
+
 // Release the lock.
 void
 release(struct spinlock *lk)

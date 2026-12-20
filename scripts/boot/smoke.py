@@ -123,6 +123,10 @@ def main():
                 if code != 0: raise RuntimeError(f'{c}: child exited {code}')
                 trap = re.search(rb'usertrap(?:\(\))?:',body)
                 known_faults = path in ('/linux_rlimittest', '/linux_cowtest')
+                if c == 'linux_run /linux_threadtest clone':
+                    known_faults = True
+                    if body.count(b'EXPECTED-USER-FAULT ') != 1:
+                        raise RuntimeError(f'{c}: expected one invalid stack fault')
                 unexpected = (not expected_linux_faults(a.profile, body) if known_faults else trap)
                 if unexpected or re.search(rb'panic:|BOOT-FAIL:',body):
                     tail=body[-12000:].decode(errors='replace')

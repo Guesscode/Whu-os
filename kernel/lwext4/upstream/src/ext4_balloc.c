@@ -187,6 +187,7 @@ int ext4_balloc_free_block(struct ext4_inode_ref *inode_ref, ext4_fsblk_t baddr)
 	/* Modify bitmap */
 	ext4_bmap_bit_clr(bitmap_block.data, index_in_group);
 	ext4_balloc_set_bitmap_csum(sb, bg, bitmap_block.data);
+	bitmap_block.buf->retained = bitmap_block.buf->bc->batch_metadata;
 	ext4_trans_set_block_dirty(bitmap_block.buf);
 
 	/* Release block with bitmap */
@@ -293,6 +294,7 @@ int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
 		/* Modify bitmap */
 		ext4_bmap_bits_free(blk.data, idx_in_bg_first, free_cnt);
 		ext4_balloc_set_bitmap_csum(sb, bg, blk.data);
+		blk.buf->retained = blk.buf->bc->batch_metadata;
 		ext4_trans_set_block_dirty(blk.buf);
 
 		count -= free_cnt;
@@ -411,6 +413,7 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 		ext4_bmap_bit_set(b.data, idx_in_bg);
 		ext4_balloc_set_bitmap_csum(sb, bg_ref.block_group,
 					    b.data);
+		b.buf->retained = b.buf->bc->batch_metadata;
 		ext4_trans_set_block_dirty(b.buf);
 		r = ext4_block_set(inode_ref->fs->bdev, &b);
 		if (r != EOK) {
@@ -435,6 +438,7 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 			ext4_bmap_bit_set(b.data, tmp_idx);
 
 			ext4_balloc_set_bitmap_csum(sb, bg, b.data);
+			b.buf->retained = b.buf->bc->batch_metadata;
 			ext4_trans_set_block_dirty(b.buf);
 			r = ext4_block_set(inode_ref->fs->bdev, &b);
 			if (r != EOK) {
@@ -452,6 +456,7 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 	if (r == EOK) {
 		ext4_bmap_bit_set(b.data, rel_blk_idx);
 		ext4_balloc_set_bitmap_csum(sb, bg_ref.block_group, b.data);
+		b.buf->retained = b.buf->bc->batch_metadata;
 		ext4_trans_set_block_dirty(b.buf);
 		r = ext4_block_set(inode_ref->fs->bdev, &b);
 		if (r != EOK) {
@@ -522,6 +527,7 @@ goal_failed:
 		if (r == EOK) {
 			ext4_bmap_bit_set(b.data, rel_blk_idx);
 			ext4_balloc_set_bitmap_csum(sb, bg, b.data);
+			b.buf->retained = b.buf->bc->batch_metadata;
 			ext4_trans_set_block_dirty(b.buf);
 			r = ext4_block_set(inode_ref->fs->bdev, &b);
 			if (r != EOK) {
@@ -625,6 +631,7 @@ int ext4_balloc_try_alloc_block(struct ext4_inode_ref *inode_ref,
 	if (*free) {
 		ext4_bmap_bit_set(b.data, index_in_group);
 		ext4_balloc_set_bitmap_csum(sb, bg_ref.block_group, b.data);
+		b.buf->retained = b.buf->bc->batch_metadata;
 		ext4_trans_set_block_dirty(b.buf);
 	}
 

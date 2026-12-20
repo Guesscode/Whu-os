@@ -161,6 +161,7 @@ int ext4_block_flush_buf(struct ext4_blockdev *bdev, struct ext4_buf *buf)
 
 		if (bc->deferred_inode_lba == buf->lba)
 			bc->deferred_inode_lba = 0;
+		buf->retained = false;
 		ext4_bcache_remove_dirty_node(bc, buf);
 		ext4_bcache_clear_flag(buf, BC_DIRTY);
 		if (buf->end_write) {
@@ -491,6 +492,27 @@ int ext4_block_cache_write_back(struct ext4_blockdev *bdev, uint8_t on_off)
 	if (bdev->cache_write_back)
 		return EOK;
 
+	/* At the outermost close keep a small set of hot, fixed-location
+	 * blocks on the ordinary dirty list. Explicit flush and LRU eviction
+	 * always submit them. Never defer data, callbacks or journal writes. */
+	struct ext4_bcache *bc = bdev->bc;
+	if (bc->batch_metadata && !bdev->journal && ++bc->batch_ends < 32) {
+		unsigned retained = 0;
+		struct ext4_buf *buf = SLIST_FIRST(&bc->dirty_list);
+		while (buf) {
+			struct ext4_buf *next = SLIST_NEXT(buf, dirty_node);
+			if (!buf->retained || buf->end_write || retained >= 8) {
+				int rc = ext4_block_flush_buf(bdev, buf);
+				if (rc != EOK)
+					return rc;
+			} else {
+				retained++;
+			}
+			buf = next;
+		}
+		return EOK;
+	}
+	bc->batch_ends = 0;
 	/*Flush data in all delayed cache blocks*/
 	return ext4_block_cache_flush(bdev);
 }

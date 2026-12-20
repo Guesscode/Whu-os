@@ -39,7 +39,8 @@ int disk_write(uint minor, uint64 offset, const void *data, uint length);
 int disk_mapped_write(uint minor, uint64 offset, const void *data, uint length);
 // Optional buffered writes on a mounted p3. Media errors may arrive during
 // pressure drain or sync. Other write callers retain synchronous submission.
-void disk_enable_writeback(uint minor);
+// Returns true only when the leased slice has an active writeback window.
+int disk_enable_writeback(uint minor);
 int disk_buffered_write(uint minor, uint64 offset, const void *data, uint length);
 // A filesystem lease excludes raw writes, including descriptors opened before
 // mount. Claim/release and raw-write permission share the device IO lock.

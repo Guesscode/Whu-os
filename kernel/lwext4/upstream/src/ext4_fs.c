@@ -644,6 +644,7 @@ int ext4_fs_put_block_group_ref(struct ext4_block_group_ref *ref)
 		ref->block_group->checksum = to_le16(cs);
 
 		/* Mark block dirty for writing changes to physical device */
+		ref->block.buf->retained = ref->block.buf->bc->batch_metadata;
 		ext4_trans_set_block_dirty(ref->block.buf);
 	}
 
@@ -808,6 +809,7 @@ int ext4_fs_put_inode_ref_after_write(struct ext4_inode_ref *ref,
 		}
 		/* Mark block dirty for writing changes to physical device */
 		ext4_fs_set_inode_checksum(ref);
+		ref->block.buf->retained = ref->block.buf->bc->batch_metadata;
 		ext4_trans_set_block_dirty(ref->block.buf);
 	}
 

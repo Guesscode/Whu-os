@@ -17,7 +17,29 @@
 
 static struct sleeplock namespace_lock;
 
-void linux_fs_init(void) { initsleeplock(&namespace_lock, "Linux namespace"); }
+// One positive native directory type, never an inode or an access decision.
+// Mount routing runs before this hint. Native directory writers invalidate it
+// under their inode lock, including writers outside the Linux namespace lock.
+static struct {
+  struct spinlock lock;
+  uint64 epoch;
+  char path[MAXPATH];
+} native_dir;
+
+void linux_fs_init(void)
+{
+  initsleeplock(&namespace_lock, "Linux namespace");
+  initlock(&native_dir.lock, "native directory hint");
+}
+
+void
+linux_native_dir_changed(void)
+{
+  acquire(&native_dir.lock);
+  native_dir.path[0] = 0;
+  native_dir.epoch++;
+  release(&native_dir.lock);
+}
 void linux_namespace_lock(void) { acquiresleep(&namespace_lock); }
 void linux_namespace_unlock(void) { releasesleep(&namespace_lock); }
 
@@ -45,7 +67,8 @@ static int
 lookup_raw(const char *path, int *type, char *target, struct linux_proc_fd_ref *fdref,
            int keep_expiry)
 {
-  int rw=ext4_rw_lookup(path,type,target,keep_expiry);if(rw!=1)return rw;
+  int rw = ext4_rw_lookup(path, type, target, keep_expiry, &fdref->ext4_missing);
+  if (rw != 1) return rw;
   struct linux_mount *mount;struct fat16_node node;
   int fat=linux_fat_lookup(path,&mount,&node);
   if(fat!=1) {
@@ -69,11 +92,28 @@ lookup_raw(const char *path, int *type, char *target, struct linux_proc_fd_ref *
     if (target && (kind == PROC_EXE || linux_proc_namespace(kind))) return 1;
     return 0;
   }
+  uint64 epoch = 0;
+  if (path[0] == '/') {
+    acquire(&native_dir.lock);
+    epoch = native_dir.epoch;
+    int hit = !strncmp(native_dir.path, path, MAXPATH);
+    release(&native_dir.lock);
+    if (hit) {
+      *type = T_DIR;
+      return 0;
+    }
+  }
   begin_op();
   struct inode *ip = linux_overlay_compatible(path) ? namei((char *)path) : 0;
   if (ip) {
     ilock(ip);
     *type = ip->type;
+    if (*type == T_DIR && ip->nlink && path[0] == '/' && strlen(path) < MAXPATH) {
+      acquire(&native_dir.lock);
+      if (native_dir.epoch == epoch)
+        safestrcpy(native_dir.path, path, sizeof(native_dir.path));
+      release(&native_dir.lock);
+    }
     int error = 0;
     if (target && ip->type == T_SYMLINK) {
       if (!ip->size || ip->size >= MAXPATH) error = ip->size ? -36 : -2;
@@ -257,6 +297,8 @@ resolve_path(const char *cwd, const char *input, char *out, int follow_final,
       return rc;
     }
     if (error == -2 && !more && !mountpoint) {
+      if (fdref_out && !slash && !force_directory)
+        fdref_out->ext4_missing = fdref.ext4_missing;
       // Creation callers may materialise the final component. Keep a trailing
       // slash so file creation cannot erase a directory-only request.
       if (slash || force_directory) {

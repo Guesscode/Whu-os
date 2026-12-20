@@ -340,6 +340,16 @@ void ext4_dir_write_entry(struct ext4_sblock *sb, struct ext4_dir_en *en,
 	memcpy(en->name, name, name_len);
 }
 
+static int scan_block(struct ext4_block *block, struct ext4_sblock *sb,
+			   size_t name_len, const char *name,
+			   struct ext4_dir_en **res_entry, struct ext4_create_slot *slot, uint32_t iblock);
+
+static int insert_at(struct ext4_sblock *sb,
+			      struct ext4_inode_ref *inode_ref,
+			      struct ext4_block *dst_blk,
+			      struct ext4_inode_ref *child, const char *name,
+			      uint32_t name_len, uint32_t offset);
+
 int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 		       uint32_t name_len, struct ext4_inode_ref *child)
 {
@@ -376,7 +386,13 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 
 	/* Find block, where is space for new entry and try to add */
 	bool success = false;
-	for (iblock = 0; iblock < total_blocks; ++iblock) {
+	struct ext4_create_slot *slot = fs->insert;
+	if (slot && slot->parent == parent->index && slot->block <= total_blocks &&
+	    slot->offset < block_size)
+		iblock = slot->block;
+	else
+		slot = NULL;
+	for (; iblock < total_blocks; ++iblock) {
 		r = ext4_fs_get_inode_dblk_idx(parent, iblock, &fblock, false);
 		if (r != EOK)
 			return r;
@@ -396,8 +412,8 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 		}
 
 		/* If adding is successful, function can finish */
-		r = ext4_dir_try_insert_entry(sb, parent, &block, child,
-						name, name_len);
+		r = insert_at(sb, parent, &block, child, name, name_len,
+			      slot && slot->block == iblock ? slot->offset : 0);
 		if (r == EOK)
 			success = true;
 
@@ -483,6 +499,11 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 	uint64_t inode_size = ext4_inode_get_size(sb, parent->inode);
 	uint32_t total_blocks = (uint32_t)(inode_size / block_size);
 
+	struct ext4_create_slot *slot = parent->fs->probe;
+	if (slot) {
+		slot->block = total_blocks;
+		slot->offset = 0;
+	}
 	/* Walk through all data blocks */
 	for (iblock = 0; iblock < total_blocks; ++iblock) {
 		/* Load block address */
@@ -507,13 +528,17 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 
 		/* Try to find entry in block */
 		struct ext4_dir_en *res_entry;
-		r = ext4_dir_find_in_block(&b, sb, name_len, name, &res_entry);
+		r = scan_block(&b, sb, name_len, name, &res_entry, slot, iblock);
 		if (r == EOK) {
 			result->block = b;
 			result->dentry = res_entry;
 			return EOK;
 		}
 
+		if (r != ENOENT) {
+			ext4_block_set(parent->fs->bdev, &b);
+			return r;
+		}
 		/* Entry not found - put block and continue to the next block */
 
 		r = ext4_block_set(parent->fs->bdev, &b);
@@ -521,6 +546,8 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 			return r;
 	}
 
+	if (slot)
+		slot->parent = parent->index;
 	return ENOENT;
 }
 
@@ -583,6 +610,15 @@ int ext4_dir_try_insert_entry(struct ext4_sblock *sb,
 			      struct ext4_inode_ref *child, const char *name,
 			      uint32_t name_len)
 {
+	return insert_at(sb, inode_ref, dst_blk, child, name, name_len, 0);
+}
+
+static int insert_at(struct ext4_sblock *sb,
+			      struct ext4_inode_ref *inode_ref,
+			      struct ext4_block *dst_blk,
+			      struct ext4_inode_ref *child, const char *name,
+			      uint32_t name_len, uint32_t offset)
+{
 	/* Compute required length entry and align it to 4 bytes */
 	uint32_t block_size = ext4_sb_get_block_size(sb);
 	uint16_t required_len = sizeof(struct ext4_fake_dir_entry) + name_len;
@@ -591,7 +627,7 @@ int ext4_dir_try_insert_entry(struct ext4_sblock *sb,
 		required_len += 4 - (required_len % 4);
 
 	/* Initialize pointers, stop means to upper bound */
-	struct ext4_dir_en *start = (void *)dst_blk->data;
+	struct ext4_dir_en *start = (void *)(dst_blk->data + offset);
 	struct ext4_dir_en *stop = (void *)(dst_blk->data + block_size);
 
 	/*
@@ -655,6 +691,13 @@ int ext4_dir_find_in_block(struct ext4_block *block, struct ext4_sblock *sb,
 			   size_t name_len, const char *name,
 			   struct ext4_dir_en **res_entry)
 {
+	return scan_block(block, sb, name_len, name, res_entry, NULL, 0);
+}
+
+static int scan_block(struct ext4_block *block, struct ext4_sblock *sb,
+			   size_t name_len, const char *name,
+			   struct ext4_dir_en **res_entry, struct ext4_create_slot *slot, uint32_t iblock)
+{
 	/* Start from the first entry in block */
 	struct ext4_dir_en *de = (struct ext4_dir_en *)block->data;
 
@@ -663,16 +706,33 @@ int ext4_dir_find_in_block(struct ext4_block *block, struct ext4_sblock *sb,
 
 	/* Walk through the block and check entries */
 	while ((uint8_t *)de < addr_limit) {
-		/* Termination condition */
-		if ((uint8_t *)de + name_len > addr_limit)
-			break;
+		size_t left = addr_limit - (uint8_t *)de;
+		if (left < sizeof(*de))
+			return EINVAL;
+		uint16_t span = ext4_dir_en_get_entry_len(de);
+		if (span < sizeof(*de) || span > left || (span & 3))
+			return EINVAL;
+		if (slot && slot->block > iblock) {
+			uint32_t used = 0;
+			if (ext4_dir_en_get_inode(de))
+				used = sizeof(*de) + ((ext4_dir_en_get_name_len(sb, de) + 3U) & ~3U);
+			else if (ext4_dir_en_get_inode_type(sb, de) == EXT4_DIRENTRY_DIR_CSUM)
+				used = span;
+			if (span >= used + sizeof(*de) + name_len) {
+				slot->block = iblock;
+				slot->offset = (uint8_t *)de - block->data;
+			}
+		}
 
 		/* Valid entry - check it */
 		if (ext4_dir_en_get_inode(de) != 0) {
 			/* For more efficient compare only lengths firstly*/
 			uint16_t el = ext4_dir_en_get_name_len(sb, de);
-			if (el == name_len) {
-				/* Compare names */
+			if (el == name_len && span >=
+			    sizeof(*de) + name_len &&
+			    (!name_len || (de->name[name_len - 1] == (uint8_t)name[name_len - 1] &&
+			                   de->name[0] == (uint8_t)name[0]))) {
+				/* Reject different suffixes before comparing common prefixes. */
 				if (memcmp(name, de->name, name_len) == 0) {
 					*res_entry = de;
 					return EOK;
@@ -680,11 +740,7 @@ int ext4_dir_find_in_block(struct ext4_block *block, struct ext4_sblock *sb,
 			}
 		}
 
-		uint16_t de_len = ext4_dir_en_get_entry_len(de);
-
-		/* Corrupted entry */
-		if (de_len == 0)
-			return EINVAL;
+		uint16_t de_len = span;
 
 		/* Jump to next entry */
 		de = (struct ext4_dir_en *)((uint8_t *)de + de_len);
