@@ -125,6 +125,9 @@ struct linux_socket {
   uint pending_count, backlog;
   // Bit i owns all four pages in ring block i as a single allocation.
   uint64 stream_blocks;
+  // One independent order-0 reference per snapshot slot. Never write
+  // through a shared reference, even when the ring wraps mid-page.
+  uint64 stream_shared[IPV4_TCP_DEFAULT_WINDOW / PGSIZE / 64];
   char *stream[STREAM_LIMIT / PGSIZE];
   uint stream_start, stream_count;
   uint stream_extra_slots;
@@ -1623,6 +1626,67 @@ copied:
   return 0;
 }
 
+static int
+stream_shared(struct linux_socket *s, uint pos)
+{
+  uint page = pos / PGSIZE;
+  return (s->stream_shared[page / 64] >> (page % 64)) & 1;
+}
+
+// The loopback lock owns the ring. Limit each transaction to resident,
+// private, page-aligned buffers on a single CPU. The first page is
+// copied and the rest use the same COW contract as datagrams.
+static uint
+stream_snapshot(struct linux_socket *s, uint pos, struct socket_iov *iov,
+                uint n, int receiving)
+{
+  enum { LIMIT = 32 };
+  if (s->domain != AF_INET || boot_info.cpu_count != 1 || iov->kernel_source ||
+      iov->count != 1 || n <= STREAM_BLOCK || pos % PGSIZE) return 0;
+  struct file_iovec *v = file_iov_at(iov->pages, 0);
+  uint64 address = v->base + iov->used;
+  if (address < v->base || address % PGSIZE || iov->used > v->len ||
+      n > v->len - iov->used) return 0;
+  if (n > IPV4_TCP_DEFAULT_WINDOW - pos) n = IPV4_TCP_DEFAULT_WINDOW - pos;
+  uint count = n / PGSIZE;
+  if (count > LIMIT) count = LIMIT;
+  if (count <= STREAM_PAGES) return 0;
+
+  void *pages[LIMIT], *retired[LIMIT];
+  for (uint i = 0; i < count; ++i) {
+    uint at = pos + i * PGSIZE;
+    if (s->stream_blocks & (1UL << (at / STREAM_BLOCK))) return 0;
+    if (receiving) {
+      if (!stream_shared(s, at)) return 0;
+      pages[i] = *stream_slot(s, at);
+    }
+  }
+  uint bytes = count * PGSIZE;
+  if (receiving) {
+    // Keep the queue's refs for partial drains and MSG_PEEK.
+    if (!linux_mmap_deliver_snapshot(myproc(), address, pages[0], pages,
+                                     bytes, retired, 0)) return 0;
+  } else {
+    if (linux_mmap_snapshot_pages(myproc(), address, pages, bytes, 0, 0)
+        != SNAPSHOT_NEW) return 0;
+    uint old = 0;
+    for (uint i = 0; i < count; ++i) {
+      uint index = pos / PGSIZE + i;
+      char **slot = stream_slot(s, pos + i * PGSIZE);
+      if (*slot) retired[old++] = *slot;
+      *slot = pages[i];
+      s->stream_shared[index / 64] |= 1UL << (index % 64);
+    }
+    page_put_batch(retired, old);
+  }
+  iov->used += bytes;
+  if (iov->used == v->len) {
+    iov->next++;
+    iov->used = 0;
+  }
+  return bytes;
+}
+
 static long
 send_stream(struct linux_socket *s, struct socket_iov *iov, uint len, int nonblock)
 {
@@ -1650,7 +1714,26 @@ send_stream(struct linux_socket *s, struct socket_iov *iov, uint len, int nonblo
     char **page = stream_slot(peer, end);
     uint n = window - peer->stream_count;
     if (n > len - done) n = len - done;
+    uint sent = stream_snapshot(peer, end, iov, n, 0);
+    if (sent) {
+      int empty = !peer->stream_count;
+      peer->stream_count += sent;
+      done += sent;
+      if (empty) socket_notify(peer);
+      continue;
+    }
     char *data = *page;
+    if (stream_shared(peer, end)) {
+      // A short write may wrap into the consumed prefix of a page
+      // whose suffix is still queued. Preserve it before detaching.
+      char *private = kalloc();
+      if (!private) return done ? (long)done : -12;
+      memmove(private, data, PGSIZE);
+      kfree(data);
+      data = *page = private;
+      uint index = end / PGSIZE;
+      peer->stream_shared[index / 64] &= ~(1UL << (index % 64));
+    }
     if (!data) {
       // An empty first slot means the IPv4 queue is still linear and
       // stream_start + stream_count fits in the inline area.
@@ -1720,8 +1803,12 @@ receive_stream(struct linux_socket *s, struct socket_iov *iov, uint len,
         panic("stream: missing data");
       data = stream_inline(s);
     }
-    int error = stream_copy(s, start, iov, data + offset, &n, 1);
-    if (error) return done ? (long)done : error;
+    uint received = stream_snapshot(s, start, iov, n, 1);
+    if (received) n = received;
+    else {
+      int error = stream_copy(s, start, iov, data + offset, &n, 1);
+      if (error) return done ? (long)done : error;
+    }
     if (!(flags & MSG_PEEK)) {
       uint previous_count = s->stream_count;
       s->stream_start = (s->stream_start + n) & (capacity - 1);

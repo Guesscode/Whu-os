@@ -402,13 +402,14 @@ disk_set_readahead(uint minor, uint64 sectors)
 // Blocks are indexed relative to their slice's MBR start.
 #define WRITEBACK_P3_SLOTS 320U
 #define WRITEBACK_P4_SLOTS 64U
-_Static_assert(WRITEBACK_P3_SLOTS <= 65536U && WRITEBACK_P4_SLOTS <= 65536U,
+_Static_assert(WRITEBACK_P3_SLOTS < 65536U && WRITEBACK_P4_SLOTS <= WRITEBACK_P3_SLOTS,
                "writeback slot index fits in 16 bits");
 #define WRITEBACK_SECTORS (PGSIZE / DISK_SECTOR_SIZE)
 _Static_assert(WRITEBACK_SECTORS == 8, "writeback dirty mask represents one 4 KiB block");
 
 struct writeback_page {
   uint64 block;
+  ushort next;
   uchar mask;
 };
 
@@ -422,6 +423,8 @@ struct writeback_cache {
   uint used;
   uint slots;
   ushort *order;
+  ushort buckets[512]; // one-based slot numbers, zero ends a chain
+  int unsorted;
   struct writeback_page *pages;
   uchar (*data)[PGSIZE];
 };
@@ -456,32 +459,54 @@ writeback_request(uint minor, uint64 sector, uchar *buffer, uint length, int wri
                              disk_request(sector, buffer, length, write);
 }
 
-static uint
-writeback_position(const struct writeback_cache *cache, uint64 block)
+// The hash index is independent of physical drain order. A full block
+// comparison disambiguates collisions, including across partial writes.
+static struct writeback_page *
+writeback_lookup(struct writeback_cache *cache, uint64 block)
 {
-  uint lo = 0, hi = cache->used;
-  // Sequential streams commonly update the last block or append one.
-  if (hi) {
-    uint64 last = cache->pages[cache->order[hi - 1]].block;
-    if (block >= last) return block == last ? hi - 1 : hi;
+  uint entry = cache->buckets[block % NELEM(cache->buckets)];
+  while (entry) {
+    struct writeback_page *page = &cache->pages[entry - 1];
+    if (page->block == block) return page;
+    entry = page->next;
   }
-  while (lo < hi) {
-    uint mid = (lo + hi) / 2;
-    if (cache->pages[cache->order[mid]].block < block)
-      lo = mid + 1;
-    else
-      hi = mid;
-  }
-  return lo;
+  return 0;
 }
 
-static struct writeback_page *
-writeback_lookup(struct writeback_cache *cache, uint64 block, uint position)
+// Both volumes serialize on disk.io_lock. Sort only the slot indices,
+// never payloads, and skip equal key bytes and already ordered runs.
+static void
+writeback_sort(struct writeback_cache *cache)
 {
-  if (position == cache->used)
-    return 0;
-  struct writeback_page *page = &cache->pages[cache->order[position]];
-  return page->block == block ? page : 0;
+  static ushort scratch[WRITEBACK_P3_SLOTS];
+  static ushort histogram[256];
+  if (!cache->unsorted) return;
+  uint64 different = 0, first = cache->pages[0].block;
+  for (uint i = 1; i < cache->used; i++)
+    different |= first ^ cache->pages[i].block;
+  ushort *src = cache->order, *dst = scratch;
+  for (uint shift = 0; different; shift += 8, different >>= 8) {
+    if (!(different & 255)) continue;
+    memset(histogram, 0, sizeof(histogram));
+    for (uint i = 0; i < cache->used; ++i)
+      histogram[(cache->pages[i].block >> shift) & 255]++;
+    uint sum = 0;
+    for (uint i = 0; i < NELEM(histogram); ++i) {
+      uint count = histogram[i];
+      histogram[i] = sum;
+      sum += count;
+    }
+    for (uint i = 0; i < cache->used; ++i) {
+      uint digit = (cache->pages[src[i]].block >> shift) & 255;
+      dst[histogram[digit]++] = src[i];
+    }
+    ushort *swap = src;
+    src = dst;
+    dst = swap;
+  }
+  if (src != cache->order)
+    memmove(cache->order, src, cache->used * sizeof(*src));
+  cache->unsorted = 0;
 }
 
 static int
@@ -489,6 +514,7 @@ writeback_drain(uint minor, struct writeback_cache *cache)
 {
   if (!cache->used)
     return 0;
+  writeback_sort(cache);
   completed_valid = 0; // Both p3 and p4 drains overwrite disk_write_bounce.
 
   uint64 base = disk.slice[minor].start / DISK_SECTOR_SIZE;
@@ -556,8 +582,10 @@ writeback_drain(uint minor, struct writeback_cache *cache)
   // A failed DMA may have changed a prefix. Keep every source sector until
   // the whole window succeeds, so the next drain can replay it idempotently.
   int rc = bytes ? writeback_request(minor, first, disk_write_bounce, bytes, 1) : 0;
-  if (!rc)
+  if (!rc) {
+    memset(cache->buckets, 0, sizeof(cache->buckets));
     cache->used = 0;
+  }
   return rc;
 }
 
@@ -566,15 +594,14 @@ writeback_record(uint minor, struct writeback_cache *cache, uint64 offset,
                  const uchar *data, uint length)
 {
   uint64 first = offset / PGSIZE, last = (offset + length - 1) / PGSIZE;
-  uint first_pos = writeback_position(cache, first);
-  uint needed = writeback_lookup(cache, first, first_pos) == 0;
+  struct writeback_page *initial = writeback_lookup(cache, first);
+  uint needed = !initial;
   for (uint64 block = first + 1; block <= last; ++block)
-    needed += writeback_lookup(cache, block, writeback_position(cache, block)) == 0;
+    needed += !writeback_lookup(cache, block);
   if (needed > cache->slots - cache->used) {
     int rc = writeback_drain(minor, cache);
-    if (rc)
-      return rc;
-    first_pos = 0; // The old ordering no longer exists.
+    if (rc) return rc;
+    initial = 0;
   }
 
   // Reserve space for this complete adapter request before changing its
@@ -586,13 +613,16 @@ writeback_record(uint minor, struct writeback_cache *cache, uint64 offset,
     if (copied > length)
       copied = length;
 
-    uint pos = block == first ? first_pos : writeback_position(cache, block);
-    struct writeback_page *page = writeback_lookup(cache, block, pos);
+    struct writeback_page *page = block == first ? initial : writeback_lookup(cache, block);
     if (!page) {
-      memmove(cache->order + pos + 1, cache->order + pos,
-              (cache->used - pos) * sizeof(*cache->order));
-      cache->order[pos] = cache->used;
-      page = &cache->pages[cache->used++];
+      uint pos = cache->used;
+      if (pos && cache->pages[cache->order[pos - 1]].block > block)
+        cache->unsorted = 1;
+      cache->order[pos] = pos;
+      page = &cache->pages[pos];
+      ushort *head = &cache->buckets[block % NELEM(cache->buckets)];
+      page->next = *head;
+      *head = ++cache->used;
       page->block = block;
       page->mask = 0;
     }
@@ -635,7 +665,7 @@ disk_read_sectors(uint minor, uint64 sector, uchar *data, uint length)
     uint64 relative = sector - base + i;
     uint64 block = relative / WRITEBACK_SECTORS;
     uint index = relative % WRITEBACK_SECTORS;
-    struct writeback_page *page = writeback_lookup(cache, block, writeback_position(cache, block));
+    struct writeback_page *page = writeback_lookup(cache, block);
     if (page && (page->mask & (1U << index))) {
       overlays[i] = cache->data[page - cache->pages] + index * DISK_SECTOR_SIZE;
       ++hits;

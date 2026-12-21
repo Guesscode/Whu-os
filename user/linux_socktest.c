@@ -1282,6 +1282,28 @@ tcp_blocks(void)
   }
   close_fd(tx);
   close_fd(rx);
+  // Sender writes and modifications to a peek must leave queued bytes intact.
+  tcp_pair(&tx,&rx);
+  const int span=2*T_BLOCK;
+  unsigned char saved=src[span-1];
+  CHECK(SYS(write,tx,src,span,0,0,0)==span);
+  src[span-1]^=1;
+  CHECK(SYS(recvfrom,rx,-1,span,2,0,0)==-14);
+  for(int i=0;i<2;i++){
+    CHECK(SYS(recvfrom,rx,dst,span,2,0,0)==span);
+    CHECK(dst[span-1]==saved);
+    dst[span-1]^=2;
+  }
+  CHECK(SYS(read,rx,dst,137,0,0,0)==137);
+  CHECK(SYS(read,rx,dst+137,span-137,0,0,0)==span-137);
+  CHECK(src[span-1]==(saved^1));
+  src[span-1]=saved;
+  tcp_check(dst,src,span);
+  CHECK(SYS(write,tx,src+1,T_PAGE+7,0,0,0)==T_PAGE+7);
+  CHECK(SYS(read,rx,dst,T_PAGE+7,0,0,0)==T_PAGE+7);
+  tcp_check(dst,src+1,T_PAGE+7);
+  close_fd(tx);
+  close_fd(rx);
   tcp_promote(src,dst);
   tcp_inline_fault(src,dst);
   tcp_inline_short_append(src,dst);
