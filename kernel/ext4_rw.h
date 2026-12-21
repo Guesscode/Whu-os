@@ -88,7 +88,7 @@ void ext4_rw_mapping_prefetch(struct ext4_rw_mapping *, uint64, uint64);
 uint64 ext4_rw_mapping_size(struct ext4_rw_mapping *);
 char *ext4_rw_shared_get(struct ext4_rw_mapping *,uint64,int *);
 int ext4_rw_mapping_is_p3(const struct ext4_rw_mapping *);
-#define EXT4_RW_FAULT_PAGES 16U
+#define EXT4_RW_FAULT_PAGES 32U
 // Bit i selects offset + i pages. The demand page at bit 0 is excluded.
 uint ext4_rw_shared_get_cached(struct ext4_rw_mapping *, uint64, uint, char **);
 void ext4_rw_shared_put(struct ext4_rw_mapping *,uint64);

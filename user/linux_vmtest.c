@@ -384,9 +384,36 @@ reservation_tests(void)
   message("linux_vmtest: bounded PROT_NONE reservation/lazy permission/fork/discard/recovery PASS\n");
 }
 
+// Cross a leaf-table boundary, with both a live page and an inaccessible
+// neighbour in the stream. Prefaulting must never replace either one.
+static void
+anonymous_run_tests(void)
+{
+  enum { pages = 528 };
+  word base = anon(pages * PAGE, 3);
+  CHECK(valid(base));
+  volatile unsigned char *p = (void *)base;
+  p[6*PAGE] = 77;
+  CHECK(call(226,base+13*PAGE,PAGE,0,0,0,0)==0);
+  for (int i=0; i<pages; i++) {
+    if (i==6 || i==13) continue;
+    p[i*PAGE] = i+1;
+    CHECK(p[i*PAGE+PAGE-1]==0);
+  }
+  CHECK(p[6*PAGE]==77 && call(64,1,base+13*PAGE,1,0,0,0)==-14);
+  CHECK(call(233,base+2*PAGE,4*PAGE,4,0,0,0)==0);
+  CHECK(p[2*PAGE]==0 && p[5*PAGE]==0 && p[6*PAGE]==77);
+  long pid = clone();
+  CHECK(pid>=0);
+  if (!pid) { p[510*PAGE]=42; quit(0); }
+  CHECK(wait_child(pid)==0 && p[510*PAGE]==255);
+  CHECK(unmap(base,pages*PAGE)==0);
+}
+
 static void
 anonymous_tests(void)
 {
+  anonymous_run_tests();
   discard_tests();
   reservation_tests();
   CHECK(anon(0,3)==(word)-22);

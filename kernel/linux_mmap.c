@@ -743,6 +743,39 @@ memfd_fault_locked(struct mm_context *mm, struct linux_vma *v, uint64 va, uint a
   return access & 2 ? vm_write_page_locked(mm, va, pte) : (uint64)page;
 }
 
+// Coalesce sequential private write faults only inside an existing leaf
+// table. The PT lock serializes publication. Sparse starts and memory
+// pressure retain single-page demand allocation.
+static uint64
+anon_write_run(struct mm_context *mm, struct linux_vma *v, uint64 va, pte_t *pte)
+{
+  enum { WINDOW = 8, HISTORY = 4, RESERVE = 1024 };
+  if (v->prot != 3 || va - v->start < HISTORY * PGSIZE || PX(0, va) < HISTORY ||
+      mm->vm_busy || mm->user_gate ||
+      __atomic_load_n(&mm->live, __ATOMIC_ACQUIRE) != 1)
+    return 0;
+  for (int i = 1; i <= HISTORY; ++i) {
+    pte_t prev = pte[-i];
+    if (!(prev & PTE_V) || !(prev & PTE_W) || !pte_is_user(prev) ||
+        !pte_is_leaf(prev) || (prev & PTE_NONE) || pte_is_cow(prev))
+      return 0;
+  }
+  uint count = 1;
+  while (count < WINDOW && count <= PXMASK - PX(0, va) &&
+         count < (v->end - va) / PGSIZE && !pte[count])
+    count++;
+  if (count == 1) return 0;
+  void *pages[WINDOW];
+  uint got = page_batch_alloc_above(pages, count, PAGE_ZERO, RESERVE);
+  if (!got) return 0;
+  int perm = PTE_U | mapping_permissions(v->prot);
+  for (uint i = 0; i < got; ++i)
+    __atomic_store_n(pte + i, pte_leaf(kva_to_pa((uint64)pages[i]), perm), __ATOMIC_RELEASE);
+  mm->published_resident_pages += got;
+  tlb_flush_mm_users_locked(mm, va, got * PGSIZE);
+  return (uint64)pages[0];
+}
+
 uint64
 linux_mmap_fault_locked(struct proc *p, uint64 address, uint access, int user_fault)
 {
@@ -772,9 +805,13 @@ linux_mmap_fault_locked(struct proc *p, uint64 address, uint access, int user_fa
     arch_tlb_flush_local_all();
     return pa_to_kva(PTE2PA(*pte));
   }
-  char *page = kalloc();
-  if (!page) return 0;
-  memset(page, 0, PGSIZE);
+  if (user_fault && access == 2 && pte && !*pte && boot_info.cpu_count == 1 &&
+      !__atomic_load_n(&p->mm->user_active, __ATOMIC_RELAXED)) {
+    uint64 run = anon_write_run(p->mm, v, va, pte);
+    if (run) return run;
+  }
+  void *page;
+  if (page_alloc(0, PAGE_ZERO, &page)) return 0;
   int perm = PTE_U | mapping_permissions(v->prot);
   // Clear stale instructions before another CPU can observe the new X PTE.
   // The existing fence mailbox/SBI path never takes VM, task or FS locks.
@@ -843,7 +880,7 @@ file_eof_page(struct linux_vma *v, uint64 va)
     v->offset + va - v->start >= PGROUNDUP(v->file->ext4_inode.size);
 }
 
-// The 64 KiB window follows the file fault-around bound. Supplying only
+// A 128 KiB window fits one 32-bit mask and one leaf table. Supplying only
 // cached neighbours leaves demand errors and the backing I/O unchanged.
 #define P3_FAULT_AROUND_PAGES EXT4_RW_FAULT_PAGES
 _Static_assert(P3_FAULT_AROUND_PAGES <= sizeof(uint) * 8, "fault window fits mask");
@@ -872,11 +909,11 @@ p3_file_fault(struct proc *p, uint64 va, uint access, int user_fault)
     uint64 vma_pages = (v->end - va) / PGSIZE;
     if (count > vma_pages) count = vma_pages;
     if (count > PXMASK + 1 - PX(0, va)) count = PXMASK + 1 - PX(0, va);
+    // The mapping pins the file size. Only full pages can be cache hits.
+    uint64 size = ext4_rw_mapping_size(v->rw_mapping);
+    uint64 full = size > off ? (size - off) / PGSIZE : 0;
+    if (count > full) count = full ? full : 1;
     for (uint i = 1; i < count; i++) {
-      if (file_eof_page(v, va + (uint64)i * PGSIZE)) {
-        count = i;
-        break;
-      }
       if (!pte || !pte[i]) neighbours |= 1U << i;
     }
   }
@@ -1519,12 +1556,8 @@ unmap_only(pagetable_t root,struct linux_vma *v,uint64 lo,uint64 hi)
     for(uint64 start=lo;start<hi;) {
       uint64 count=(hi-start)/PGSIZE;
       if(count>64)count=64;
-      uint64 present=0;
-      for(uint64 i=0;i<count;i++) {
-        pte_t *pte=walk(root,start+i*PGSIZE,0);
-        if(pte && (*pte&PTE_V))present|=1UL<<i;
-      }
-      removed += uvmunmap(root,start,count,0);
+      uint64 present;
+      removed += uvmunmap_shared(root, start, count, &present);
       if (present)
         ext4_rw_shared_put_mask(v->rw_mapping, v->offset + start - v->start, present);
       start+=count*PGSIZE;
@@ -1844,7 +1877,7 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
   struct linux_vma v={.start=base,.end=base+size,.offset=off,.prot=prot,
     .shm=shm,.flags=type|(anonymous?LINUX_MAP_ANONYMOUS:0),
     .discarded=anonymous && type==LINUX_MAP_PRIVATE && (!prot || !(flags & LINUX_MAP_POPULATE))};
-  // First fit has already proved the interval empty. For a lazy private
+  // First fit has already proved the interval empty. For a lazy
   // mapping, neither a replacement table nor a staged root is needed
   // for an append, even when it needs one new chunk. Keep non-tail
   // insertions bounded to the existing single-chunk path.
@@ -1853,16 +1886,29 @@ mmap_locked(struct proc *p,uint64 hint,uint64 len,uint64 prot,
   int count = table->count;
   struct linux_vma *last = count ? linux_vma_at(table, count - 1) : 0;
   int at_end = !last || last->end <= base;
+  // A read-only shared ext4 mapping installs no leaves here. Transfer
+  // the file and range references directly to the new descriptor.
+  int lazy_file = !anonymous && !shm && type == LINUX_MAP_SHARED &&
+                  prot == 1 && f && f->type == FD_EXT4_RW && f->readable && !f->writable;
   if (!(flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)) &&
-      !mm->sysv_vmas && anonymous_discarded(&v) &&
+      !mm->sysv_vmas && (anonymous_discarded(&v) || lazy_file) &&
       table->count < LINUX_VMAS &&
       (at_end || (table->pages == 1 && table->count < LINUX_VMA_CHUNK))) {
+    if (lazy_file) {
+      int error = ext4_rw_mapping_pin(f, off, size, 0, &v.rw_mapping);
+      if (error) return error;
+      v.file = filedup(f);
+    }
     mm_pt_lock(mm);
-    if (!(at_end && extend_anonymous(last, &v)) &&
+    int merged = !lazy_file && at_end && extend_anonymous(last, &v);
+    if (!merged &&
         (vma_tail_room(table) || append_vma(table, &count, v))) {
       mm_pt_unlock(mm);
+      drop_vma(&v);
       return -12;
     }
+    if (lazy_file)
+      __atomic_store_n(&mm->used_p3_shared, 1, __ATOMIC_RELEASE);
     mm->published_vm_bytes += size;
     if (!at_end) merge_anonymous(p);
     if (mm->sz < v.end) mm->sz = v.end;
@@ -2084,6 +2130,28 @@ linux_munmap(struct proc *p,uint64 start,uint64 len)
   if(end>SIGTRAMP || start<linux_mmap_base(p))return -22;
   struct linux_vma_table next,old;
   int own=vm_begin(p);
+  // Removing one whole read-only file interval needs neither a split
+  // nor writeback. Keep the mapping pin until every detached leaf has
+  // released its frame, then drop the file outside the page-table lock.
+  struct mm_context *mm = p->mm;
+  struct linux_vma_table *table = &mm->vma;
+  if (!mm->sysv_vmas && table->pages == 1) {
+    struct linux_vma *v = find_vma(p, start);
+    if (p3_shared(v) && v->start == start && v->end == end &&
+        v->prot == 1 && !v->file->writable) {
+      mm_pt_lock(mm);
+      struct linux_vma detached = *v;
+      unmap_interval(mm, v, start, end);
+      uint after = table->count - 1 - (v - table->page[0]);
+      memmove(v, v + 1, after * sizeof(*v));
+      memset(table->page[0] + --table->count, 0, sizeof(*v));
+      mm_pt_unlock(mm);
+      linux_mlock_remove(mm, start, end);
+      drop_vma(&detached);
+      vm_end(p, own);
+      return 0;
+    }
+  }
   if (unmap_anonymous_edge(p, start, end)) {
     vm_end(p, own);
     return 0;

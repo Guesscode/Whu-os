@@ -1756,14 +1756,17 @@ ext4_rw_shared_get_cached(struct ext4_rw_mapping *m, uint64 offset,
   lock(0);
   uint used = __atomic_load_n(&owner->shared_pages, __ATOMIC_ACQUIRE);
   if (used >= P3_EXTRA_PAGES) goto done;
-  for (uint i = 1; i < EXT4_RW_FAULT_PAGES; ++i) {
+  // The volume gate pins cache generation and writer state for this
+  // window. Validate the object once, then check every slot independently.
+  struct whu_lwext4_object_key key;
+  if (!mapping_cache_slot(m, offset, &key, 1)) goto done;
+  uint64 remaining = m->length - (offset - m->offset);
+  if (remaining > m->size - offset) remaining = m->size - offset;
+  for (uint i = 1; i < EXT4_RW_FAULT_PAGES && i < remaining / PGSIZE; ++i) {
     if (!(candidates & (1U << i))) continue;
-    uint64 delta = (uint64)i * PGSIZE;
-    if (offset > ~0UL - delta) break;
-    uint64 pos = offset + delta;
-    struct whu_lwext4_object_key key;
-    struct ext4_rw_read_page *slot = mapping_cache_slot(m, pos, &key, 1);
-    if (!slot || !read_cache_matches(slot, &key, pos / PGSIZE) ||
+    uint64 index = offset / PGSIZE + i;
+    struct ext4_rw_read_page *slot = read_cache_slot(key.inode, index);
+    if (!read_cache_matches(slot, &key, index) ||
         !read_cache_covers(slot, 0, PGSIZE))
       continue;
     source[i] = slot;
@@ -1868,7 +1871,7 @@ ext4_rw_shared_put_mask(struct ext4_rw_mapping *m, uint64 offset, uint64 present
   while (present) {
     uint mask = present & ((1U << group) - 1);
     if (mask) {
-      char *retired[group];
+      void *retired[group];
       uint n = 0;
       acquire(&owner->shared_lock);
       for (uint j = 0; mask && j < owner->shared_end; ++j) {
@@ -1887,7 +1890,7 @@ ext4_rw_shared_put_mask(struct ext4_rw_mapping *m, uint64 offset, uint64 present
       }
       if (mask) panic("ext4 shared put");
       release(&owner->shared_lock);
-      for (uint i = 0; i < n; ++i) kfree(retired[i]);
+      page_put_batch(retired, n);
     }
     present >>= group;
     offset += group * PGSIZE;

@@ -276,8 +276,8 @@ uvmcreate()
 // Remove npages of mappings starting from va. va must be
 // page-aligned. It's OK if the mappings don't exist.
 // Optionally free the physical memory. Return the number of installed leaves removed.
-uint64
-uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
+static uint64
+unmap_leaves(pagetable_t pagetable, uint64 va, uint64 npages, int do_free, uint64 *mask)
 {
   uint64 a;
   pte_t *pte;
@@ -303,6 +303,7 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
       pte_t entry = *pte;
       *pte = 0;
       if (!(entry & PTE_V)) continue;
+      if (mask) *mask |= 1UL << ((a - va) / PGSIZE);
       removed++;
       tlb_gather_add(&gather, a, PTE2PA(entry), do_free);
     }
@@ -310,6 +311,22 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
   tlb_gather_finish(&gather);
   pt_leave(locked);
   return removed;
+}
+
+uint64
+uvmunmap(pagetable_t root, uint64 va, uint64 npages, int do_free)
+{
+  return unmap_leaves(root, va, npages, do_free, 0);
+}
+
+// Report only detached leaves. File-backed frames remain pinned until
+// the caller gets the mask after the TLB gather has completed.
+uint64
+uvmunmap_shared(pagetable_t root, uint64 va, uint64 npages, uint64 *mask)
+{
+  if (npages > 64 || !mask) panic("uvmunmap_shared: mask");
+  *mask = 0;
+  return unmap_leaves(root, va, npages, 0, mask);
 }
 
 // Populate a private heap in bounded runs. Break each run at the end
