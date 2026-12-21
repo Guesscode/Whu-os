@@ -250,6 +250,12 @@ GETFL / SETFL 操作共享 open file description 的 status_flags；APPEND / NON
 NONBLOCK 管道无数据 / 空间返回 EAGAIN，至多512字节 pipe writev 作为一次原子写；
 设备 NONBLOCK 及设备多 iovec readv 暂不支持，不假定所有后端有相同能力。
 
+单核关中断且文件表独占时，普通匿名流管道可以在系统调用入口直接向空槽短写，
+也可以整段读出唯一的内联槽。短写允许无读者等待或一个已睡眠的读者，仍要求读端打开。
+短读仅在无等待者、无消费偏移、目标页已驻留可写且非 COW 时提交。涉及 FIFO、包模式、
+跨页、部分消费、splice 编码槽或其他不满足条件的请求走原路径。回归入口为
+`linux_run /linux_filetest --pipe-only` 和 `linux_run /linux_cowtest`。
+
 ## 信号、进程与可中断等待
 
 信号定点、旧回归与完整shell均有双架构实测；逐轮快照及最终候选结果见[阶段计划](../plans/README.md)。

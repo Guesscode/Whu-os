@@ -151,7 +151,7 @@ uint64 timer_next_deadline(void) { return deadlines[cpuid()]; }
 void boot_clock_idle_io(void)
 {
   uint slot = cpuid();
-  uint64 next = r_time() + clock_frequency() / 1000;
+  uint64 next = r_time() + clock_frequency() / 10000;
   if (next < programmed[slot]) {
     programmed[slot] = next;
     arch_timer_set_deadline(next);

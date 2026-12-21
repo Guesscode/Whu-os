@@ -414,7 +414,9 @@ static int file_rw_io(struct file *f,uint64 address,int length,int writing,uint6
   static uint busy;
   char *buffer = 0;
   uint capacity = PGSIZE;
-  if (writing && length > PGSIZE && !(f->off % PGSIZE) && limit == ~0UL &&
+  // A short write needs the same staging lifetime, but no alignment:
+  // it cannot coalesce fragments beyond the usual single-page bound.
+  if (writing && (length <= PGSIZE || !(f->off % PGSIZE)) && limit == ~0UL &&
       !(status & (LINUX_O_APPEND | LINUX_O_DIRECT | LINUX_O_SYNC)) &&
       !__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
     buffer = staging;

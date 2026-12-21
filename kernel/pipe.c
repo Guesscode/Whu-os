@@ -594,20 +594,22 @@ pipe_complete(struct pipe *pi, struct proc *pr, int writing, int done, int error
 }
 
 // An admitted UP trap pins the file and page tables with IRQs off.
-// Serve only an empty inline stream with a single sleeping reader.
+// Serve an empty inline stream with zero or one sleeping reader.
 // A miss must leave all bytes, counters and wait channels untouched.
 int
 pipe_write_ready(struct proc *p, struct pipe *pi, uint64 addr, uint n)
 {
-  if (!n || n > PIPESIZE || pi->readers_waiting != &pi->first_waiter ||
+  if (!n || n > PIPESIZE ||
+      (pi->readers_waiting && pi->readers_waiting != &pi->first_waiter) ||
       p->signals.mask_active || p->signals.pending || p->group->pending ||
       proc_sched_rt_active())
     return -1;
 
   acquire(&pi->lock);
   struct proc *reader = pi->first_waiter.proc;
-  if (pi->first_waiter.next || !reader || reader->state != SLEEPING ||
-      reader->chan != &pi->nread || !pi->readopen || !pi->linux_stream ||
+  if ((pi->readers_waiting && (pi->first_waiter.next || !reader ||
+       reader->state != SLEEPING || reader->chan != &pi->nread)) ||
+      pi->writers_waiting || !pi->readopen || !pi->linux_stream ||
       pi->fifo_key || pi->packet_mode || pi->splice_reading || pi->buffer ||
       pi->stream_page || pi->head_offset || pi->nread != pi->nwrite ||
       !pipe_queue_capacity(pi, pipe_capacity_locked(pi))) {
@@ -627,6 +629,37 @@ pipe_write_ready(struct proc *p, struct pipe *pi, uint64 addr, uint n)
   pi->nwrite++;
   pi->read_events++;
   return pipe_complete(pi, p, 1, n, 0);
+}
+
+// Consume only a complete, unencoded inline slot. Leave partial reads,
+// splice offsets, faults and waiting peers to the ordinary vector path.
+int
+pipe_read_ready(struct proc *p, struct pipe *pi, uint64 addr, uint n)
+{
+  if (!n || pi->nwrite == pi->nread || p->signals.mask_active ||
+      p->signals.pending || p->group->pending || proc_sched_rt_active())
+    return -1;
+
+  acquire(&pi->lock);
+  uint size = pi->stream_end;
+  if (!pi->linux_stream || pi->fifo_key || pi->packet_mode ||
+      pi->splice_reading || pi->buffer || pi->stream_page || pi->head_offset ||
+      pi->readers_waiting || pi->writers_waiting || pi->nwrite - pi->nread != 1 ||
+      !size || size > PIPESIZE || size > n) {
+    release(&pi->lock);
+    return -1;
+  }
+  char *dst = vm_resident_span_irqoff(p->mm->root, addr, size, 1);
+  if (!dst) {
+    release(&pi->lock);
+    return -1;
+  }
+  memmove(dst, pi->data, size);
+  p->mm->copy_seq++;
+  pi->nread++;
+  if (pipe_queue_capacity(pi, pipe_capacity_locked(pi)) == 1)
+    pi->write_events++;
+  return pipe_complete(pi, p, 0, size, 0);
 }
 
 static int

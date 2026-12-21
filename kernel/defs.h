@@ -161,6 +161,7 @@ void            pipeclose(struct pipe*, int);
 int             piperead(struct pipe*, uint64, int);
 int             pipewrite(struct pipe*, uint64, int);
 int             pipe_write_ready(struct proc *, struct pipe *, uint64, uint);
+int             pipe_read_ready(struct proc *, struct pipe *, uint64, uint);
 int             pipepoll(struct file*);
 void            pipe_fifo_init(void);
 int             pipe_fifo_open(struct file*);

@@ -275,6 +275,20 @@ static void pipe_tests(void)
   group="pipe";print("linux_filetest: pipe\n");
   static char data[PAGE+1],received[PAGE+1];fill(data,'p',sizeof(data));
   int fd[2];pipe_new(fd);
+  // Before resizing or promoting to a ring, exercise inline stream I/O.
+  for (int i=0; i<32; i++) {
+    write_bytes(fd[1],"inline",6);
+    CHECK(unread_pipe(fd[0])==6);
+    CHECK(call(63,fd[0],0,8,0,0,0)==-14);
+    CHECK(unread_pipe(fd[0])==6);
+    CHECK(call(63,fd[0],(word)received,8,0,0,0)==6);
+    CHECK(equal(received,"inline",6) && unread_pipe(fd[0])==0);
+  }
+  write_bytes(fd[1],"abcdef",6);
+  read_bytes(fd[0],received,2);
+  CHECK(unread_pipe(fd[0])==4);
+  read_bytes(fd[0],received+2,4);
+  CHECK(equal(received,"abcdef",6));
   CHECK(ctl(fd[0], F_GETPIPE_SZ, 0) >= PAGE);
   CHECK(ctl(fd[1], F_SETPIPE_SZ, PAGE) == PAGE);
   CHECK(unread_pipe(fd[0]) == 0 && unread_pipe(fd[1]) == 0);
