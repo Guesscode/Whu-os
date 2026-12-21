@@ -13,6 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts' / 'boot'))
 import submission
+import historical_scores as historical
 import libcbench_validate as bench
 import iozone_validate as iozone
 import lmbench_validate as lmbench
@@ -532,6 +533,23 @@ class LmbenchSubmission(unittest.TestCase):
             with patch.object(submission.subprocess, 'run', side_effect=TimeoutExpired(['qemu'], 11400)):
                 errors = submission.run_guest(['qemu'], out, 4200, True)
             self.assertIn('QEMU did not shut down before timeout', errors)
+
+
+class HistoricalScoreTests(unittest.TestCase):
+    def test_ltp_pools_architectures_before_capping_each_libc(self):
+        cells = {name: dict(status='scored', points=n) for name, n in
+                 zip(('glibc-la', 'glibc-rv', 'musl-la', 'musl-rv'), (9000, 3000, 0, 5000))}
+        self.assertAlmostEqual(historical.summarize({'ltp': cells})['ltp'], 870.181344747122)
+        self.assertEqual(historical.fold_ltp(0), 0)
+        self.assertEqual(historical.fold_ltp(10027), 500)
+
+    def test_missing_groups_are_not_zero_or_full_credit(self):
+        cells = {'glibc-la': dict(status='missing-group'),
+                 'musl-rv': dict(status='scored', points=0),
+                 'musl-la': dict(status='scored', points=217),
+                 'glibc-rv': dict(status='scored', points=185)}
+        scores = historical.summarize({'libctest': cells, 'ltp': cells, 'basic': cells})
+        self.assertEqual(scores, {'libctest': 217, 'ltp': None, 'basic': None})
 
 
 if __name__ == '__main__':

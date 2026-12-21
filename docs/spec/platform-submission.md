@@ -249,6 +249,13 @@ WSL 可设置 `DOCKER_BIN` 指向 Docker Desktop 客户端。无法直接 bind W
 只增加 `-snapshot` 保护原盘；底层设备仍表现为可写，避免掩盖 RO feature 差异。
 检查自动分组、64 项顺序/真实输出/退出状态、自然关机、既有通过项和前后镜像散列。
 
+历史 GroveS 回放使用 `python3 scripts/boot/historical_scores.py <双架构结果目录> <d1bb3a3裁判目录>`。
+仅接受 22 份公开裁判文件组成的已核对清单。对每种 libc 分别跨架构汇总 LTP
+Summary 的 passed，按 `500 * log10(1 + 9 * min(raw, 10000) / 10000)` 折算。
+退出码为零的用例数只用于诊断。按历史回执保留 glibc libctest 原值但不加到总分。
+计分组缺失时总分为 null，真实零分照录。本地历史模型不代表最新平台实际回执，
+也不覆盖完整性检查。仅有 a8583923 裁判集时缺少 LTP，不能据此推算整机总分。
+
 平台文档的 LA 示例把 PCI 设备指定到 MMIO bus，与实际评测日志矛盾；复现采用实际
 日志里的 `virtio-blk-pci,drive=xN`，不添加该无效 bus 参数。
 
