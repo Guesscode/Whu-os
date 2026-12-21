@@ -1115,6 +1115,7 @@ proc_fdtake(struct proc *p, int fd)
   struct file *f = p->files->ofile[fd];
   int records_released = f && record_close(p->files, f);
   p->files->ofile[fd] = 0;
+  p->files->always_ready[fd / 64] &= ~(1UL << (fd % 64));
   p->files->cloexec[fd] = 0;
   release(&p->files->lock);
   if (records_released) record_wake();
@@ -1134,6 +1135,7 @@ proc_fdtake_cloexec(struct proc *p, struct file **closing)
     struct file *f = files->ofile[fd];
     wake |= record_close(files, f);
     files->ofile[fd] = 0;
+    files->always_ready[fd / 64] &= ~(1UL << (fd % 64));
     files->cloexec[fd] = 0;
     closing[count++] = f;
   }
@@ -1432,15 +1434,27 @@ found:
   __atomic_add_fetch(&occupied_slots,1,__ATOMIC_RELEASE);
   *error = -12; // All remaining failures allocate task-owned resources.
   p->supplementary_groups = 0;
-  p->group = group_alloc_single(proc_tid(p));
+  // On UP kclone transfers this locked slot directly to wait_lock.
+  // No observer can see a member before clone registration. Take the
+  // final reference now instead of creating a temporary group and
+  // discarding its signal queues and resource limits a few lines later.
+  int join = boot_info.cpu_count == 1 && (flags & LINUX_CLONE_THREAD);
+  if (join) {
+    p->group = myproc()->group;
+    group_get(p->group);
+  } else {
+    p->group = group_alloc_single(proc_tid(p));
+  }
   if (!p->group) {
     freeproc(p);
     release(&p->lock);
     return 0;
   }
   p->start_clock = r_time();
-  p->group->anchor=p;p->group->anchor_cookie=p->task_cookie;
-  p->group->start_clock=p->start_clock;
+  if (!join) {
+    p->group->anchor=p;p->group->anchor_cookie=p->task_cookie;
+    p->group->start_clock=p->start_clock;
+  }
   p->clone_source=0;p->clone_epoch=0;p->constructing=p->exiting=p->retired=0;
   p->vfork_child = 0;
   p->sem_undo = 0;
@@ -1504,9 +1518,9 @@ found:
     release(&p->lock);
     return 0;
   }
-  // This page is private. Initialize it completely before trap entry
-  // repeatedly updates a small prefix of a possibly recycled code page.
-  memset(p->trapframe, 0, PGSIZE);
+  // Only the trapframe is accessed by C and the assembly entry points.
+  // The remainder of this private supervisor page is never user mapped.
+  memset(p->trapframe, 0, sizeof(*p->trapframe));
 
   if (!(flags & LINUX_CLONE_VM)) {
     p->mm = mm_alloc();
@@ -1749,8 +1763,13 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
   int error,share_private=0;
   struct proc *p=myproc(),*np=allocproc(&error, flags);
   if(!np)return error;
-  release(&np->lock);
-  acquire(&wait_lock);acquire(&np->lock);
+  if (boot_info.cpu_count == 1 && (flags & LINUX_CLONE_THREAD)) {
+    handoff_lock_up(&np->lock, &wait_lock);
+  } else {
+    release(&np->lock);
+    acquire(&wait_lock);
+  }
+  acquire(&np->lock);
   struct task_group *src=p->group;
   if ((flags & LINUX_CLONE_PARENT) && !src->parent) {
     freeproc(np);release(&np->lock);release(&wait_lock);return -22;
@@ -1759,7 +1778,9 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
     freeproc(np);release(&np->lock);release(&wait_lock);return -11;
   }
   if(flags&LINUX_CLONE_THREAD) {
-    group_put(np->group);np->group=src;group_get(src);
+    if (np->group != src) {
+      group_put(np->group);np->group=src;group_get(src);
+    }
   } else {
     np->group->limits = src->limits;
     linux_itimer_publish_cpu_locked(np->group);
@@ -1771,7 +1792,7 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
 
   error=-12;
   if ((flags & LINUX_CLONE_SYSVSEM) && linux_sem_clone(p, np) < 0) goto fail;
-  mm_vm_lock(p->mm);mm_user_pause(p->mm);
+  mm_vm_lock_paused(p->mm);
   if(flags&LINUX_CLONE_VM) {
     struct mm_context *mm = p->mm;
     if (mm_trapframe_map(mm, proc_trapframe_va(np), np->trapframe))
@@ -1804,7 +1825,7 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
   np->supplementary_groups=linux_groups_get(p->supplementary_groups);
   if(!(flags&LINUX_CLONE_VM) && np->syscall_abi==ABI_LINUX &&
      mappages(np->mm->root,SIGTRAMP,PGSIZE,linux_signal_page(),PTE_R|PTE_X|PTE_U))goto vm_fail;
-  mm_user_resume(p->mm);mm_vm_unlock(p->mm);
+  mm_vm_resume_unlock(p->mm);
 
   linux_namespace_lock();
   if(flags&LINUX_CLONE_FS) {
@@ -1881,7 +1902,7 @@ kclone(uint64 child_stack,uint64 flags,uint64 parent_tid,uint64 child_tid,uint64
   // Normal trap-return preemption still runs higher-priority runnable tasks.
   return id;
 vm_fail:
-  mm_user_resume(p->mm);mm_vm_unlock(p->mm);
+  mm_vm_resume_unlock(p->mm);
 fail:
   linux_sem_exit(np);
   clone_abort(np,flags);
@@ -3021,6 +3042,19 @@ linux_kill(int pid,int sig)
       !self->draining && !self->stop_requested && !self->stopped &&
       sig < 32 && sig != LINUX_SIGKILL && (sig < LINUX_SIGCONT || sig > 22) &&
       !caller->chan && !caller->exiting && !caller->exec_interrupt) {
+    // wait_lock masks interrupts on the only CPU. For a caught standard
+    // signal with an empty group slot there is no queue allocation, no
+    // permission boundary and no sleeping peer to wake. Publish in the
+    // group scope so a later mask change still has normal kill semantics.
+    if (sig && caller->signals.sighand &&
+        caller->signals.sighand->action[sig - 1].handler > LINUX_SIG_IGN &&
+        !(self->pending & (1UL << (sig - 1)))) {
+      self->info[sig - 1] = info;
+      self->pending |= 1UL << (sig - 1);
+      __atomic_add_fetch(&self->signal_generation, 1, __ATOMIC_RELEASE);
+      release(&wait_lock);
+      return 0;
+    }
     acquire(&caller->lock);
     result = signal_permission_locked(caller, caller, sig);
     if (!result && sig)
@@ -3481,6 +3515,17 @@ sleep_interruptible_on(void *chan, struct spinlock *lk)
 void
 proc_wake_on(struct proc *p, void *chan)
 {
+  // A sleeping task has already switched out. On UP the scheduler
+  // dropped its lock before this caller could run, and masked IRQs
+  // keep the registration stable until the state transition completes.
+  // A task still preparing to sleep uses the locked cancellation path.
+  if (boot_info.cpu_count == 1 && !intr_get() && p->state == SLEEPING) {
+    if (p->chan == chan) {
+      p->chan = 0;
+      proc_make_runnable_locked(p);
+    }
+    return;
+  }
   acquire(&p->lock);
   if (p->chan==chan) {
     p->chan=0;

@@ -463,7 +463,10 @@ static int file_rw_io(struct file *f,uint64 address,int length,int writing,uint6
       n = allowed;
     }
     int copied=n;
-    if(writing) {
+    const char *pinned = writing && !append && n >= 1024 &&
+                         !(status & (LINUX_O_DIRECT | LINUX_O_SYNC))
+                         ? linux_pin_private_read(myproc(), address + done, n) : 0;
+    if(writing && !pinned) {
       copied=file_copy_prefix(buffer,address+done,n);
       if(copied<0) {
         if (append && limit != ~0UL)
@@ -474,8 +477,9 @@ static int file_rw_io(struct file *f,uint64 address,int length,int writing,uint6
     }
     int bad_tail=(uint)copied<n;n=copied;
     uint64 start=f->off;
-    long actual=writing?ext4_rw_write_at(f,f->off,buffer,n,append,&start,limit):
+    long actual=writing?ext4_rw_write_at(f,f->off,pinned ? pinned : buffer,n,append,&start,limit):
       ext4_rw_read_at(f,f->off,buffer,n);
+    if (pinned) kfree((void *)PGROUNDDOWN((uint64)pinned));
     if(actual<0){error=actual;break;}
     if((uint64)actual>n)panic("ext4 IO length");
     if(!writing && actual && copyout(myproc()->mm->root,myproc()->mm->sz,address+done,buffer,actual)<0){error=-14;break;}

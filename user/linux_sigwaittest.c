@@ -330,7 +330,16 @@ static void select_sets(void)
   CHECK(select_now(0x7fffffff,r,0,0)==2 && r[1]==(1UL<<63) &&
         r[(NOFILE-1)/64]==(1UL<<((NOFILE-1)%64)));
   r[(NOFILE-1)/64]=0;
+  // Replace a cached ordinary descriptor with a non-ready pipe, then
+  // restore it and check that a close invalidates the second lookup.
+  int pair[2];pipe_new(pair);
+  CHECK(call(24,pair[0],70,0,0,0,0)==70);
+  r[1]=1UL<<6;CHECK(select_now(71,r,0,0)==0 && !r[1]);
+  close_fd(pair[0]);close_fd(pair[1]);
+  CHECK(call(24,f,70,0,0,0,0)==70);
+  r[1]=1UL<<6;CHECK(select_now(71,r,0,0)==1);
   close_fd(70);close_fd(127);close_fd(NOFILE-1);
+  CHECK(select_now(71,r,0,0)==-9);
   // Only low nfds bits are selected. Ignored trailing bits are cleared.
   r[0]=0;r[1]=~0UL;CHECK(select_now(1,r,0,0)==0 && !r[0] && r[1]==~0UL);
   r[0]=1UL<<63;CHECK(select_now(1,r,0,0)==0 && !r[0]);
@@ -348,10 +357,16 @@ static void select_sets(void)
   // Snapshot aliased inputs; read then except copyout leaves the shared set 0.
   r[0]=1UL<<p[0];CHECK(select_now(p[0]+1,r,0,r)==1 && !r[0]);
   get_byte(p[0]);
-  volatile char block[512];for(int i=0;i<512;i++)block[i]='a';
+  // The inline storage size is unrelated to the Linux pipe capacity.
+  // Verify both a partially occupied default pipe and a full one-page pipe.
+  static volatile char block[4096];
   CHECK(call(64,p[1],(word)block,512,0,0,0)==512);
-  w[0]=1UL<<p[1];CHECK(select_now(p[1]+1,0,w,0)==0 && !w[0]);
+  w[0]=1UL<<p[1];CHECK(select_now(p[1]+1,0,w,0)==1 && w[0]==(1UL<<p[1]));
   CHECK(call(63,p[0],(word)block,512,0,0,0)==512);
+  CHECK(call(25,p[1],1031,4096,0,0,0)==4096); // F_SETPIPE_SZ
+  CHECK(call(64,p[1],(word)block,4096,0,0,0)==4096);
+  w[0]=1UL<<p[1];CHECK(select_now(p[1]+1,0,w,0)==0 && !w[0]);
+  CHECK(call(63,p[0],(word)block,4096,0,0,0)==4096);
   w[0]=1UL<<p[1];CHECK(select_now(p[1]+1,0,w,0)==1 && w[0]==(1UL<<p[1]));
   close_fd(p[1]);r[0]=1UL<<p[0];e[0]=r[0];
   CHECK(select_now(p[0]+1,r,0,e)==1 && r[0]==(1UL<<p[0]) && !e[0]);close_fd(p[0]);

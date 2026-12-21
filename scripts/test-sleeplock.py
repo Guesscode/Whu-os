@@ -238,6 +238,9 @@ static void test_prepare_before_sleep(void)
   struct worker_args arg={1,interruptible,1};pthread_t t=start_worker(&arg);
   mutex_lock(&hook_lock);while(!sleep_gate_entered)condition_wait(&hook_condition,&hook_lock);CHECK(!pthread_mutex_unlock(&hook_lock));
   CHECK(waiters()==1);owner_leave();CHECK(atomic_load(&wake_calls)==1);
+  /* The registered worker has not returned from its gate yet. */
+  acquiresleep(&tested);releasesleep(&tested);
+  CHECK(waiters()==1 && atomic_load(&wake_calls)==1);
   mutex_lock(&hook_lock);sleep_gate_open=1;CHECK(!pthread_cond_broadcast(&hook_condition));CHECK(!pthread_mutex_unlock(&hook_lock));
   join(t);CHECK(processes[1].result==0 && processes[1].acquired==1);
   CHECK(!waiters() && !atomic_load(&slept_calls) && protected_counter==2);
@@ -326,7 +329,12 @@ int main(void)
 '''
 
 STUBS = {
-    'arch.h': '', 'memlayout.h': '',
+    # The pthread model uses the SMP path. UP interrupt exclusion is tested in QEMU.
+    'arch.h': 'static inline int arch_irq_save(void) { abort(); }\n'
+              'static inline void intr_on(void) { abort(); }\n',
+    'boot/boot.h': 'static const struct { int cpu_count; } boot_info = { 2 };\n'
+                   'static struct { struct proc *proc; } cpus[2];\n',
+    'memlayout.h': '',
     'spinlock.h': '''#ifndef HOST_SPINLOCK_H\n#define HOST_SPINLOCK_H\n#include <pthread.h>\nstruct spinlock { pthread_mutex_t mutex; int owner; };\nvoid initlock(struct spinlock *, char *);\nvoid acquire(struct spinlock *);\nvoid release(struct spinlock *);\n#endif\n''',
     'proc.h': '''#ifndef HOST_PROC_H\n#define HOST_PROC_H\n#include <pthread.h>\nstruct proc { int pid; uint64 task_cookie; pthread_mutex_t mutex; pthread_cond_t condition; void *chan; unsigned sleeping,signal,killed,prepared,acquired,finished,sleep_locks; int result; };\nstruct proc *myproc(void);\nstatic inline uint64 proc_task_cookie(const struct proc *p) { return p->task_cookie; }\n#endif\n''',
     'defs.h': '''void sleep_prepare(void *);\nint sleep_prepare_interruptible(void *);\nvoid model_sleep(void);\nvoid wakeup(void *);\nvoid panic(const char *) __attribute__((noreturn));\n''',
@@ -362,6 +370,7 @@ def main():
         original = ROOT / 'kernel' / name
         bound[str(original)] = sha(original)
         shutil.copyfile(original, out / name)
+    (out / "boot").mkdir()
     for name, text in STUBS.items():
         (out / name).write_text(text)
     (out / 'test.c').write_text(HARNESS)

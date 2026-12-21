@@ -29,23 +29,23 @@
     },
     {
       "path": "src/ext4_blockdev.c",
-      "reason": "Route aligned EOF tails through the partial write callback; Order partial-sector retries and submit the staged unaligned edges of one logical block in one write; Retire deferred inode selection after successful flush; Allow ordinary extending writes to zero the final sector suffix; Bound fixed metadata writeback on opt-in nonjournaled operations"
+      "reason": "Maintain unreferenced buffers in a last-release queue. Route aligned EOF tails through the partial write callback; Order partial-sector retries and submit the staged unaligned edges of one logical block in one write; Retire deferred inode selection after successful flush; Allow ordinary extending writes to zero the final sector suffix; Bound fixed metadata writeback on opt-in nonjournaled operations"
     },
     {
       "path": "include/ext4_bcache.h",
-      "reason": "Bound deferred inode writes to one existing cache entry; Bound fixed metadata writeback on opt-in nonjournaled operations"
+      "reason": "Maintain unreferenced buffers in a last-release queue. Bound deferred inode writes to one existing cache entry; Bound fixed metadata writeback on opt-in nonjournaled operations"
     },
     {
       "path": "src/ext4_bcache.c",
-      "reason": "Queue and retire the bounded deferred inode-table buffer; Bound fixed metadata writeback on opt-in nonjournaled operations"
+      "reason": "Maintain unreferenced buffers in a last-release queue. Queue and retire the bounded deferred inode-table buffer; Bound fixed metadata writeback on opt-in nonjournaled operations"
     },
     {
       "path": "include/ext4_fs.h",
-      "reason": "Optional cache retention for successful inode updates; Declare an optional filesystem-specific new inode initialization callback; Reuse verified parent directory under mount gate; Carry a linear insertion slot from final name lookup to regular create"
+      "reason": "Reuse inode table geometry on unjournaled metadata batches. Optional cache retention for successful inode updates; Declare an optional filesystem-specific new inode initialization callback; Reuse verified parent directory under mount gate; Carry a linear insertion slot from final name lookup to regular create"
     },
     {
       "path": "src/ext4_fs.c",
-      "reason": "Select a bounded dirty inode-table buffer on ordinary writes; Traverse extents beyond EOF when truncating; Reset the optional new inode callback with each filesystem initialization; Bound fixed metadata writeback on opt-in nonjournaled operations"
+      "reason": "Reuse inode table geometry on unjournaled metadata batches. Select a bounded dirty inode-table buffer on ordinary writes; Traverse extents beyond EOF when truncating; Reset the optional new inode callback with each filesystem initialization; Bound fixed metadata writeback on opt-in nonjournaled operations"
     },
     {
       "path": "include/ext4_extent.h",
@@ -69,7 +69,7 @@
     "README.md": "34968120e87f3aa0f2678a402c5106aab1885db67954ed3b3ba26bf35b040d3f",
     "include/ext4.h": "f58c32dca75f38457eb74f7fad6447c352878781bbb081f1d9a1617a63ee8d6c",
     "include/ext4_balloc.h": "c3fbb0d401e6bbed63af678a07fa885dd9559511a891438690200746c47a6f0d",
-    "include/ext4_bcache.h": "4a7e189ab54ea6e729252143c955f1c0ba1f4d96e853c442c97807aa5ecb4a4a",
+    "include/ext4_bcache.h": "a59c2d577a3e56f2a79e8333a8862bf74a1391a0ed9fbebba3366a7bfcfaeed4",
     "include/ext4_bitmap.h": "a8fdb10d0a13bd8351b3b2b43bf00c307d0834b809c0a6c9b9dc9745b4f181cd",
     "include/ext4_block_group.h": "9e225684211de9ff823feb828e5a7669927cd02144b6f35dc2defc16e2f2700f",
     "include/ext4_blockdev.h": "798f4e94054fca072b508d3e615374c04b2a213faa5461e6a9c02270c3e28d7e",
@@ -80,7 +80,7 @@
     "include/ext4_dir_idx.h": "63a0c5db20ca49cf8a42661a149c318e0aa62310050077e1fc78bff21d7ff7c8",
     "include/ext4_errno.h": "fc21822172744af4771838a597bd062c2dfda2ea632938c87c189a9781e05a32",
     "include/ext4_extent.h": "17c42cf3d4acbceff6fde795594be60e8eebec0c974dd5c65195ebc154e98726",
-    "include/ext4_fs.h": "be8a97dad4a8e0da9bf3c28e09229f696ed0184d94197150bd228c13d8925a0d",
+    "include/ext4_fs.h": "35aed80636b0dfb0ccb051e6b52ca2c007bc02ce49d903c9b8afab74178f6e6f",
     "include/ext4_hash.h": "3a93d61d67a0096a317c9185fa5cf25e379be55666d76d1b976220614257cd35",
     "include/ext4_ialloc.h": "337c8409edbd350314017f9408cb08aebc716989980ede488d4ea7b06b48205f",
     "include/ext4_inode.h": "dadac4c7f3ab1ddbcca8890ba34e27dc803d25c2775fc64d2dcdd18b60efd5de",
@@ -98,16 +98,16 @@
     "src/CMakeLists.txt": "0193db18370fa5f98fe68c754a229ffd1b84540c94ac33cfda7419d443b55e44",
     "src/ext4.c": "e6426853366ed64f71f657b5bfebe5f11c1587b74cc6ad639a70c7e651a249a2",
     "src/ext4_balloc.c": "8dd96c898d2ef807c123172f0e549e4a741a80f92cf2c35be4fa6972238419b5",
-    "src/ext4_bcache.c": "e5833918fd841d9cb068fcc30f91bc5b13c6d6d4550543d5f83f20436c091f18",
+    "src/ext4_bcache.c": "65606c97ed01a91501e9cd4f2fd8e5004882fd0e7bb85ef3a48d15924f05edc7",
     "src/ext4_bitmap.c": "fff71bda84e9734fd1b83f0ef4cc70a9d9325c482cd70bbdd29eb00c3f1b03b9",
     "src/ext4_block_group.c": "d650c32025c724c3130f080464de3c98ae5e7c574074df731773cf7a0310cf2b",
-    "src/ext4_blockdev.c": "aedfd6b1cdb61cb458ccb3a921c549e8648793735dbd2c956453dd077f3e15a3",
+    "src/ext4_blockdev.c": "0cbf175ae3bcfe5d5e1d0da59a73e307e5cf06d202667758cee14e0b6d7c77dc",
     "src/ext4_crc32.c": "79fd372cc84b9dce6b6ca0631c4f2589cdecfcef142997ec003121e6b4f5ae2b",
     "src/ext4_debug.c": "c3a1dfb96b26c11af56e96e18c5f2f33372447e6c278606aac975af512ec701a",
     "src/ext4_dir.c": "5b48c277bdbdb089cf1881d2a7934c74125c149e6cabc0ac2ceb92446f5ae676",
     "src/ext4_dir_idx.c": "26d2a2bda6a713fbeea348819947f5a8f7303a9334d737849ceb76430a66020a",
     "src/ext4_extent.c": "82d96672c3642116279ea9ffbb5eec557a66e9c77b045bf69c717c0a75e51c9d",
-    "src/ext4_fs.c": "d455c7e412e9ba099f90500ec8a4cb4083cd9aa4c5b105916f8026a3c4e161ab",
+    "src/ext4_fs.c": "f03f60b36f27d7071b16add3c3b0230c5960e9bad961c2665faa253f52298250",
     "src/ext4_hash.c": "c4997d3b979b200a1f06e7400618dd5067b7f67f10549ce0356be51ab0248304",
     "src/ext4_ialloc.c": "13b4a873da87964dcac7fb9e92491b432d5d9b5629346d347e6a4aa0dfe3a32c",
     "src/ext4_inode.c": "17ae2c34fc350e2a961b7706d71a6bbb7589266d50094c60e9dbc87728d6a7c4",

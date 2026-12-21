@@ -467,6 +467,16 @@ uvmdealloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz)
   return newsz;
 }
 
+// Detached page tables no longer have concurrent readers. Skip a
+// group only if all eight entries are invalid, including non-present
+// stack reservations. Both the RV half-root and full tables fit.
+static inline int
+empty_pte_group(const pte_t *p)
+{
+  return !((p[0] | p[1] | p[2] | p[3] |
+            p[4] | p[5] | p[6] | p[7]) & PTE_V);
+}
+
 // A detached leaf array is private to this walk. Borrowed leaves were
 // removed and their translations invalidated before the descent. Reuse
 // the same bounded reference release as the TLB gather, also for COW.
@@ -477,6 +487,7 @@ free_leaf_table(pagetable_t table, uint64 base, uint64 owned_end)
   void *pages[32];
   uint count = 0;
   for (uint i = 0; i <= PXMASK; ++i) {
+    if (!(i & 7) && empty_pte_group(table + i)) { i += 7; continue; }
     pte_t entry = table[i];
     if (!(entry & PTE_V)) continue;
     if (base + (uint64)i * PGSIZE >= owned_end || !pte_is_leaf(entry))
@@ -505,6 +516,7 @@ freewalk(pagetable_t pagetable,int level,uint64 base,uint64 owned_end)
   if (level == PTLEVELS - 1) entries = 256; // shared kernel half
 #endif
   for(int i=0;i<entries;i++) {
+    if (!(i & 7) && empty_pte_group(pagetable + i)) { i += 7; continue; }
     pte_t pte=pagetable[i];
     if(!(pte&PTE_V))continue;
     uint64 va=base+((uint64)i<<(PGSHIFT+9*level));
@@ -579,7 +591,13 @@ uvmfree_final(pagetable_t root,uint64 sz)
   uint64 next;
   for(uint64 va=TF_BANK_BASE;va<MAXVA;va=next) {
     pte_t *pte=walk_span(root,va,&next);
-    if(pte)*pte=0;
+    if (!pte) continue;
+    // The trapframe bank and trampoline contain borrowed leaves only.
+    // Clear up to this table's end without touching the adjacent vDSO.
+    uint slots = PXMASK + 1 - PX(0, va);
+    if (slots > (MAXVA - va) / PGSIZE) slots = (MAXVA - va) / PGSIZE;
+    memset(pte, 0, slots * sizeof(*pte));
+    next = va + (uint64)slots * PGSIZE;
   }
   pte_t *stub=walk(root,SIGTRAMP,0);
   if(stub && (*stub&PTE_V) && PTE2PA(*stub)==kva_to_pa(linux_signal_page()))
@@ -595,6 +613,9 @@ share_ordinary_leaf(struct mm_context *mm, uint64 va, pte_t entry)
     return 0;
   // A resident protected ELF page retains its real permissions. Unlike a
   // PROT_NONE page, the stack guard has neither PTE_U nor PTE_NONE.
+  if (va + PGSIZE == mm->linux_stack_min && !pte_is_user(entry) &&
+      !(entry & PTE_NONE) && !pte_can_write(entry))
+    return 1; // Immutable supervisor guard, retained by both roots.
   if (va < mm->linux_stack_min)
     return pte_is_user(entry) || (entry & PTE_NONE);
   return pte_is_user(entry) && pte_can_write(entry);
@@ -842,7 +863,9 @@ uvmclear(pagetable_t pagetable, uint64 va)
   pte = walk(pagetable, va, 0);
   if (pte == 0)
     panic("uvmclear");
-  *pte &= ~PTE_U;
+  // A guard never needs a writable translation, even in supervisor mode.
+  // This also lets fork retain the frame without copying its contents.
+  *pte &= ~(PTE_U | PTE_W | PTE_D);
   arch_tlb_flush(pagetable,va,PGSIZE);
   pt_leave(locked);
 }

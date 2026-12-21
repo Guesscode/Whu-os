@@ -518,6 +518,21 @@ exercise(void)
   shared_mm_write(heap);
   copyout_and_permissions(heap);
   brk_and_exec(heap);
+  phase = "brk-pipe";
+  int fd[2];
+  pipe_new(fd);
+  // Promote the pipe before queueing aligned heap pages.
+  for (int pass = 0; pass < 2; pass++) {
+    for (int i = 0; i < HEAP_PAGES; i++) heap[i * PAGE] = i + 17;
+    CHECK(call(LINUX_SYS_write, fd[1], start, end - start, 0, 0, 0) == end - start);
+    heap[PAGE] = 9;
+    CHECK(brk(end - PAGE) == end - PAGE);
+    CHECK(brk(end) == end && heap[(HEAP_PAGES - 1) * PAGE] == 0);
+    CHECK(call(LINUX_SYS_read, fd[0], start, end - start, 0, 0, 0) == end - start);
+    for (int i = 0; i < HEAP_PAGES; i++) CHECK(heap[i * PAGE] == i + 17);
+  }
+  close_fd(fd[0]);
+  close_fd(fd[1]);
   CHECK(brk(start) == start);
   phase = "brk-partial-page";
   CHECK(brk(start + 1) == start + 1);

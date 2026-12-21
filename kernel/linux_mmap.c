@@ -494,10 +494,15 @@ private_buffer(struct proc *p, uint64 addr, uint bytes, int same_only)
 {
   if (addr >= SIGTRAMP || !bytes || bytes > SIGTRAMP - addr ||
       ((addr | bytes) & (PGSIZE - 1))) return 0;
+  // Same-tail requests run IRQ-off on the sole hart and never edit a PTE.
+  if (!same_only && __atomic_load_n(&p->mm->user_active, __ATOMIC_ACQUIRE))
+    return 0;
+  // The private heap lives below the mmap arena. Restrict sharing to
+  // whole live heap pages, then validate every leaf just as for a VMA.
+  if (p->mm->linux_brk_min && addr >= p->mm->linux_brk_min &&
+      addr + bytes <= p->mm->linux_brk) return 1;
   struct linux_vma *v = find_vma(p, addr);
-  return private_mapping(v) && !v->memfd && v->prot == 3 && addr + bytes <= v->end &&
-         // Same-tail requests run IRQ-off on the sole hart and never edit a PTE.
-         (same_only || !__atomic_load_n(&p->mm->user_active, __ATOMIC_ACQUIRE));
+  return private_mapping(v) && !v->memfd && v->prot == 3 && addr + bytes <= v->end;
 }
 
 static int
@@ -505,6 +510,34 @@ buffer_leaf(pte_t pte)
 {
   return (pte & PTE_V) && pte_is_leaf(pte) && pte_is_user(pte) &&
          (pte & PTE_R) && pte_can_write(pte) && !(pte & (PTE_NONE | PTE_X));
+}
+
+// A sole address-space user cannot edit its heap or anonymous VMA
+// while blocked in the synchronous write. Other address spaces only
+// share these private leaves through COW. Pin the order-0 frame before
+// restoring IRQs. The caller drops the reference after the backend
+// has consumed the bytes, including on an error or short write.
+const char *
+linux_pin_private_read(struct proc *p, uint64 address, uint length)
+{
+  struct mm_context *mm = p->mm;
+  if (boot_info.cpu_count != 1 || address >= SIGTRAMP ||
+      !length || length > PGSIZE - address % PGSIZE ||
+      __atomic_load_n(&mm->live, __ATOMIC_ACQUIRE) != 1) return 0;
+  int enabled = arch_irq_save();
+  char *source = 0;
+  if (!mm->user_active && !mm->vm_busy && !mm->user_gate) {
+    int heap = mm->linux_brk_min && address >= mm->linux_brk_min &&
+               address + length <= mm->linux_brk;
+    struct linux_vma *v = heap ? 0 : find_vma(p, address);
+    if (heap || (private_mapping(v) && !v->file && !v->memfd &&
+                 (v->prot & 1) && address + length <= v->end)) {
+      source = vm_resident_span_irqoff(mm->root, address, length, 0);
+      if (source) page_get((void *)PGROUNDDOWN((uint64)source));
+    }
+  }
+  if (enabled) intr_on();
+  return source;
 }
 
 // Datagram buffers fit within two leaf tables. The PT lock keeps both table
@@ -1246,15 +1279,15 @@ static int
 vm_begin(struct proc *p)
 {
   int own=!mm_vm_holding(p->mm);
-  if(own)mm_vm_lock(p->mm);
-  mm_user_pause(p->mm);
+  if (own) mm_vm_lock_paused(p->mm);
+  else mm_user_pause(p->mm);
   return own;
 }
 static void
 vm_end(struct proc *p,int own)
 {
-  mm_user_resume(p->mm);
-  if(own)mm_vm_unlock(p->mm);
+  if (own) mm_vm_resume_unlock(p->mm);
+  else mm_user_resume(p->mm);
 }
 
 static int
@@ -2061,18 +2094,20 @@ private_anonymous_interval(const struct linux_vma *v)
          v->flags == (LINUX_MAP_ANONYMOUS | LINUX_MAP_PRIVATE);
 }
 
-// The VM transaction pins the sorted table. Trimming one interval or
-// removing a contiguous private anonymous suffix needs no new slots.
-// Check all ownership and boundaries before changing any PTE.
+// The VM transaction pins the sorted table. A private anonymous interval
+// has no external references to duplicate. A hole needs one extra slot;
+// only split in place when the current table page has room. All other
+// cases retain transactional allocation and rollback.
 static int
-unmap_anonymous_edge(struct proc *p, uint64 start, uint64 end)
+unmap_anonymous_range(struct proc *p, uint64 start, uint64 end)
 {
   struct mm_context *mm = p->mm;
   struct linux_vma_table *t = &mm->vma;
   if (t->pages != 1 || mm->sysv_vmas) return 0;
   struct linux_vma *v = find_vma(p, start);
-  if (!private_anonymous_interval(v) || (start != v->start && end < v->end))
-    return 0;
+  if (!private_anonymous_interval(v)) return 0;
+  int split = start > v->start && end < v->end;
+  if (split && t->count == LINUX_VMA_CHUNK) return 0;
 
   uint first = v - t->page[0];
   if (end > v->end) {
@@ -2107,7 +2142,15 @@ unmap_anonymous_edge(struct proc *p, uint64 start, uint64 end)
 
   unmap_interval(mm, v, start, end);
   t->dense = 0;
-  if (start > v->start) {
+  if (split) {
+    uint after = t->count - first - 1;
+    if (after) memmove(v + 2, v + 1, after * sizeof(*v));
+    v[1] = *v;
+    v[1].offset += end - v->start;
+    v[1].start = end;
+    v->end = start;
+    t->count++;
+  } else if (start > v->start) {
     v->end = start;
   } else if (end < v->end) {
     v->offset += end - start;
@@ -2152,7 +2195,7 @@ linux_munmap(struct proc *p,uint64 start,uint64 len)
       return 0;
     }
   }
-  if (unmap_anonymous_edge(p, start, end)) {
+  if (unmap_anonymous_range(p, start, end)) {
     vm_end(p, own);
     return 0;
   }

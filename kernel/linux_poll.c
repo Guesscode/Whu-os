@@ -186,49 +186,53 @@ poll_scan(struct proc *p, struct linux_pollfd *fds, uint nfds)
   return ready;
 }
 
-// Large sets of ordinary descriptors are often entirely ready. Installed
-// slots pin these files while the table is locked, so constant readiness
-// needs no extra file reference. Dynamic probes keep the ordinary scan.
+// Both targets can count a word without a libgcc popcount helper.
+static inline uint
+ready_count(uint64 bits)
+{
+  bits -= (bits >> 1) & 0x5555555555555555UL;
+  bits = (bits & 0x3333333333333333UL) + ((bits >> 2) & 0x3333333333333333UL);
+  bits = (bits + (bits >> 4)) & 0x0f0f0f0f0f0f0f0fUL;
+  return (bits * 0x0101010101010101UL) >> 56;
+}
+
+// A descriptor installed in a locked table pins its file type. Classify
+// ordinary files lazily and reuse the result until close or replacement.
+// Path-only handles need exceptional readiness. Dynamic sources still
+// use the event scan, including when mixed with ordinary files.
 static int
 select_static_scan(struct proc *p, struct select_bits *sets, uint nfds)
 {
   struct files_context *files = p->files;
-  uint64 output[3][SELECT_WORDS] = {0};
   int ready = 0;
-
   acquire(&files->lock);
   for (uint base = 0; base < nfds; base += 64) {
     uint slot = base / 64;
-    uint64 reads = sets->input[0][slot], writes = sets->input[1][slot];
-    uint64 excepts = sets->input[2][slot], pending = reads | writes | excepts;
-    for (uint fd = base; pending && fd < nfds; fd++, pending >>= 1) {
+    uint64 mask = nfds - base >= 64 ? ~0UL : (1UL << (nfds - base)) - 1;
+    uint64 reads = sets->input[0][slot] & mask;
+    uint64 writes = sets->input[1][slot] & mask;
+    uint64 excepts = sets->input[2][slot] & mask;
+    uint64 pending = (reads | writes | excepts) & ~files->always_ready[slot];
+    uint64 paths = 0;
+    for (uint fd = base; pending; fd++, pending >>= 1) {
       if (!(pending & 1)) continue;
       struct file *f = files->ofile[fd];
-      if (!f || (!f->path_only && f->type != FD_INODE && f->type != FD_EXT4 &&
-                 f->type != FD_PROC && f->type != FD_FAT && f->type != FD_EXT4_RW)) {
+      if (f && f->path_only)
+        paths |= 1UL << (fd - base);
+      else if (f && (f->type == FD_INODE || f->type == FD_EXT4 ||
+                     f->type == FD_PROC || f->type == FD_FAT || f->type == FD_EXT4_RW))
+        files->always_ready[slot] |= 1UL << (fd - base);
+      else {
         release(&files->lock);
         return -1;
       }
-      uint64 bit = 1UL << (fd - base);
-      if (reads & bit) {
-        output[0][slot] |= bit;
-        ready++;
-      }
-      if (writes & bit) {
-        output[1][slot] |= bit;
-        ready++;
-      }
-      if ((excepts & bit) && f->path_only) {
-        output[2][slot] |= bit;
-        ready++;
-      }
     }
+    sets->output[0][slot] = reads;
+    sets->output[1][slot] = writes;
+    sets->output[2][slot] = excepts & paths;
+    ready += ready_count(reads) + ready_count(writes) + ready_count(excepts & paths);
   }
   release(&files->lock);
-
-  uint bytes = ((nfds + 63) / 64) * sizeof(uint64);
-  for (int set = 0; set < 3; set++)
-    memmove(sets->output[set], output[set], bytes);
   return ready;
 }
 

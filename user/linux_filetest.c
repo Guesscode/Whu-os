@@ -289,6 +289,23 @@ static void pipe_tests(void)
   CHECK(unread_pipe(fd[0])==4);
   read_bytes(fd[0],received+2,4);
   CHECK(equal(received,"abcdef",6));
+  // Reuse a promoted ring, consume part of a shared page, then resize.
+  enum { span=8*PAGE };
+  word mapping=call(222,0,2*span+PAGE,3,0x8022,~0UL,0);
+  CHECK(mapping<(word)-4095);
+  unsigned char *src=(void *)mapping,*dst=src+span+128;
+  CHECK(ctl(fd[1],F_SETPIPE_SZ,16*PAGE)==16*PAGE);
+  for(int pass=0;pass<2;pass++){
+    for(int i=0;i<span;i++)src[i]=(unsigned char)(i+i/PAGE+pass);
+    write_bytes(fd[1],src,span);
+    src[span-1]^=1;
+    CHECK(call(63,fd[0],0,span,0,0,0)==-14);
+    read_bytes(fd[0],dst,PAGE+7);
+    if(pass)CHECK(ctl(fd[1],F_SETPIPE_SZ,span)==span);
+    read_bytes(fd[0],dst+PAGE+7,span-PAGE-7);
+    for(int i=0;i<span;i++)CHECK(dst[i]==(unsigned char)(i+i/PAGE+pass));
+  }
+  CHECK(call(215,mapping,2*span+PAGE,0,0,0,0)==0);
   CHECK(ctl(fd[0], F_GETPIPE_SZ, 0) >= PAGE);
   CHECK(ctl(fd[1], F_SETPIPE_SZ, PAGE) == PAGE);
   CHECK(unread_pipe(fd[0]) == 0 && unread_pipe(fd[1]) == 0);

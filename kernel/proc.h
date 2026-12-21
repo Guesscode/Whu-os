@@ -106,6 +106,9 @@ struct files_context {
   uint record_count;  // POSIX byte-range locks owned by this table.
   uint64 nofile_cur, nofile_max;
   struct file *ofile[NOFILE];
+  // Under lock, a set bit pins the classification of an installed
+  // ordinary descriptor. Clear it on detach or replacement.
+  uint64 always_ready[(NOFILE + 63) / 64];
   uchar cloexec[NOFILE];
   uchar reserved[NOFILE]; // Unpublished pipe slots; allocators must skip them.
 };

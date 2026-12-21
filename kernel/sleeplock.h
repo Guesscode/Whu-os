@@ -1,7 +1,8 @@
 // Long-term locks for processes
 struct sleeplock {
   uint locked;        // Is the lock held?
-  uint waiters;       // Prepared waiters, protected by lk (including runnable).
+  ushort wake_pending; // At least one registration since the last broadcast.
+  ushort waiters;       // Prepared waiters, protected by lk (including runnable).
   struct spinlock lk; // spinlock protecting this sleep lock
 
   // For debugging:

@@ -13,7 +13,9 @@
 #define VIRTIO0_IRQ 1
 #define PLIC platform_plic_base
 #define TRAMPOLINE (MAXVA - PGSIZE)
-#define KSTACK_PAGES 2
+// Leave room for a nested interrupt frame on deep exec/filesystem paths
+// with link-time inlining. Each task still has an unmapped guard below.
+#define KSTACK_PAGES 3
 #define KSTACK_TOP (0UL - PGSIZE)
 #define KSTACK(p) (KSTACK_TOP - ((p) + 1) * (KSTACK_PAGES + 1) * PGSIZE)
 #define TRAPFRAME (TRAMPOLINE - PGSIZE) // Slot zero; each task has its own slot.

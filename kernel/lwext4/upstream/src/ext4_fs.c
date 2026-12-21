@@ -67,6 +67,7 @@ int ext4_fs_init(struct ext4_fs *fs, struct ext4_blockdev *bdev,
 
 	ext4_assert(fs && bdev);
 
+	fs->cached_table_start = 0;
 	fs->bdev = bdev;
 	fs->init_created_inode = NULL;
 
@@ -734,22 +735,27 @@ __ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
 	uint32_t block_group = index / inodes_per_group;
 	uint32_t offset_in_group = index % inodes_per_group;
 
-	/* Load block group, where i-node is located */
-	struct ext4_block_group_ref bg_ref;
-
-	int rc = ext4_fs_get_block_group_ref(fs, block_group, &bg_ref);
-	if (rc != EOK) {
-		return rc;
-	}
-
-	/* Load block address, where i-node table is located */
-	ext4_fsblk_t inode_table_start =
-	    ext4_bg_get_inode_table_first_block(bg_ref.block_group, &fs->sb);
-
-	/* Put back block group reference (not needed more) */
-	rc = ext4_fs_put_block_group_ref(&bg_ref);
-	if (rc != EOK) {
-		return rc;
+	/* Fixed for the mounted volume. Use only on serialized nonjournaled
+	 * batches. The first lookup still initializes lazy group metadata.
+	 * The actual inode block is acquired and checked on every request. */
+	int rc;
+	bool reuse = fs->bdev->bc && fs->bdev->bc->batch_metadata &&
+		     !fs->bdev->journal && !fs->jbd_journal;
+	ext4_fsblk_t inode_table_start = fs->cached_table_start;
+	if (!reuse || !inode_table_start || fs->cached_table_group != block_group) {
+		struct ext4_block_group_ref bg_ref;
+		rc = ext4_fs_get_block_group_ref(fs, block_group, &bg_ref);
+		if (rc != EOK)
+			return rc;
+		inode_table_start = ext4_bg_get_inode_table_first_block(bg_ref.block_group,
+								       &fs->sb);
+		rc = ext4_fs_put_block_group_ref(&bg_ref);
+		if (rc != EOK)
+			return rc;
+		if (reuse) {
+			fs->cached_table_group = block_group;
+			fs->cached_table_start = inode_table_start;
+		}
 	}
 
 	/* Compute position of i-node in the block group */

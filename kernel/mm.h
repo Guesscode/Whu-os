@@ -56,6 +56,8 @@ void mm_pt_lock(struct mm_context *);
 void mm_pt_unlock(struct mm_context *);
 int mm_pt_holding(struct mm_context *);
 void mm_vm_lock(struct mm_context *);
+void mm_vm_lock_paused(struct mm_context *);
+void mm_vm_resume_unlock(struct mm_context *);
 void mm_vm_unlock(struct mm_context *);
 int mm_vm_holding(struct mm_context *);
 void mm_user_pause(struct mm_context *);

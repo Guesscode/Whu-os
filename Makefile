@@ -43,7 +43,9 @@ OBJECTS := $(addprefix $(B)/,$(SOURCES:.c=.o) $(ARCH_S:.S=.s.o))
 BASE_FLAGS := -O2 -g -std=gnu11 -Wall -Werror -Wno-unknown-attributes -Wno-main \
   -ffreestanding -fno-builtin -fno-common -fno-stack-protector -fno-pie \
   -fno-omit-frame-pointer -ffile-prefix-map=$(CURDIR)=. -I. -Ikernel -MMD -MP
-CFLAGS := $(BASE_FLAGS) $(KERNEL_ARCH_FLAGS) -DNCPU=$(MAX_CPUS)
+# Optimize across kernel translation units. Keep user and vDSO flags separate.
+KERNEL_OPT := -O3 -fomit-frame-pointer -flto=auto -flto-partition=one
+CFLAGS := $(filter-out -O2 -fno-omit-frame-pointer,$(BASE_FLAGS)) $(KERNEL_OPT) $(KERNEL_ARCH_FLAGS) -DNCPU=$(MAX_CPUS)
 ASFLAGS := -MMD -MP -g -I. -Ikernel -DNCPU=$(MAX_CPUS) $(ASM_ARCH_FLAGS)
 UFLAGS := $(BASE_FLAGS) $(USER_ARCH_FLAGS)
 ifeq ($(LTP_AUX_P4),1)
@@ -147,8 +149,10 @@ $(VDSO)/embed.o: kernel/vdso/embed.S $(VDSO)/linux-vdso.so
 $(B)/kernel/linux_signal.o: $(VDSO)/clock-image.h
 $(B)/kernel/linux_signal.o: private CFLAGS += -I$(VDSO)
 OBJECTS += $(VDSO)/embed.o
+# Keep compiler-generated memcpy and memset calls resolvable after LTO.
+$(B)/kernel/string.o: private CFLAGS += -fno-lto
 $(KERNEL): $(OBJECTS) $(LINKER)
-	$(LD) $(LDFLAGS) -T $(LINKER) -o $@ $(OBJECTS)
+	$(CC) $(filter-out -MMD -MP,$(CFLAGS)) -nostdlib -static -no-pie -Wl,--build-id=none $(LDFLAGS) -T $(LINKER) -o $@ $(OBJECTS)
 	$(OBJDUMP) -d $@ > $(B)/kernel.asm
 	$(OBJDUMP) -t $@ > $(B)/kernel.sym
 

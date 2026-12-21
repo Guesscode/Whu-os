@@ -34,6 +34,7 @@ static struct {
   struct spinlock lock;
   struct run *free[PAGE_MAX_ORDER + 1][2]; // below / above 4 GiB
   struct page_range usable[BOOT_MAX_RAM + BOOT_MAX_RESERVED];
+  struct page_range *largest;
   uint usable_count;
   struct page_stats stats;
 } kmem;
@@ -55,6 +56,10 @@ find_range(void *page)
 {
   uint64 va = (uint64)page, pa = kva_to_pa(va);
   if (!page || (pa & (PGSIZE - 1)) || pa_to_kva(pa) != va) return 0;
+  // The usable ranges are immutable after boot. Most order-0 references
+  // belong to the interval that also holds the allocator metadata.
+  struct page_range *likely = kmem.largest;
+  if (likely && pa >= likely->start && pa < likely->end) return likely;
   uint lo = 0, hi = kmem.usable_count;
   while (lo < hi) {
     uint mid = lo + (hi - lo) / 2;
@@ -140,6 +145,7 @@ kinit(void)
   for (uint64 off = 0; off < bytes; off += PGSIZE)
     memset((char *)state + off, 0, PGSIZE);
   metadata->start += bytes;
+  kmem.largest = metadata;
 
   // Decompose each interval independently, aligned to physical address
   // zero rather than to the (possibly unaligned) start of the interval.

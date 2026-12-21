@@ -6,7 +6,7 @@ typedef uint64 string_word __attribute__((__may_alias__));
 #define WORD_MASK (sizeof(string_word) - 1)
 
 void *
-memset(void *dst, int c, uint n)
+memset(void *dst, int c, __SIZE_TYPE__ n)
 {
   uchar *d = dst;
   uchar byte = c;
@@ -64,7 +64,7 @@ memcmp(const void *v1, const void *v2, uint n)
 // Share one implementation with memcpy as other kernel text moves.
 __attribute__((aligned(1024), noipa))
 void *
-memmove(void *dst, const void *src, uint n)
+memmove(void *dst, const void *src, __SIZE_TYPE__ n)
 {
   const uchar *s = src;
   uchar *d = dst;
@@ -158,7 +158,7 @@ memmove(void *dst, const void *src, uint n)
 
 // memcpy exists to placate GCC.  Use memmove.
 void *
-memcpy(void *dst, const void *src, uint n)
+memcpy(void *dst, const void *src, __SIZE_TYPE__ n)
 {
   return memmove(dst, src, n);
 }

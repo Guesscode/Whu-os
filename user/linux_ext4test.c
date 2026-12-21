@@ -746,6 +746,61 @@ static void mapping_tests(void)
   fd=openfile(path,0xc2);CHECK(fd>=0 && call(46,fd,0,0,0,0,0)==0);closefile(fd);CHECK(removefile(path,0)==0);
   print("linux_ext4test: PRIVATE EOF/SIGBUS/size pin/source/close/unlink/fork/split/release PASS\n");
 }
+static void shared_cache_collision(void)
+{
+  const char *path = POINT "/cache-alias";
+  const word span = 4 * PAGE, collision = 2048 * PAGE;
+  long writer = openfile(path, 0xc2);
+  CHECK(writer >= 0);
+  EXPECT(call(46, writer, collision + span, 0, 0, 0, 0), 0);
+  for (int i = 0; i < 4; i++) {
+    for (word j = 0; j < PAGE; j++) buffer[j] = 'a' + i;
+    EXPECT(call(68, writer, (word)buffer, PAGE, i * PAGE, 0, 0), PAGE);
+  }
+  long reader = openfile(path, 0);
+  CHECK(reader >= 0);
+  word addr = call(222, 0, span, 1, 1, reader, 0);
+  CHECK(addr < (word)-4095);
+  volatile unsigned char *view = (void *)addr;
+  for (int i = 0; i < 4; i++) CHECK(view[i * PAGE] == 'a' + i);
+  // A different offset hashes to the same slot. Its contents must never
+  // replace a mapped page, including during a backend refill.
+  for (word j = 0; j < PAGE; j++) buffer[j] = 'x';
+  for (int i = 0; i < 4; i++) {
+    word pos = collision + i * PAGE;
+    EXPECT(call(68, writer, (word)buffer, PAGE, pos, 0, 0), PAGE);
+    EXPECT(call(67, reader, (word)buffer, PAGE, pos, 0, 0), PAGE);
+    CHECK(buffer[0] == 'x' && view[i * PAGE] == 'a' + i);
+  }
+  word alias = call(222, 0, span, 3, 1, writer, 0);
+  CHECK(alias < (word)-4095);
+  ((volatile unsigned char *)alias)[2 * PAGE] = 'z';
+  CHECK(view[2 * PAGE] == 'z');
+  EXPECT(call(227, alias, span, 4, 0, 0, 0), 0);
+  EXPECT(call(215, alias, span, 0, 0, 0, 0), 0);
+  EXPECT(call(215, addr, span, 0, 0, 0, 0), 0);
+  EXPECT(call(67, reader, (word)buffer, PAGE, 2 * PAGE, 0, 0), PAGE);
+  CHECK(buffer[0] == 'z' && buffer[1] == 'c');
+  // Keep a dirty frame after its writable mapping goes away. Repeated
+  // read-only faults must see both that frame and its clean neighbours.
+  alias = call(222, 0, span, 3, 1, writer, 0);
+  CHECK(alias < (word)-4095);
+  ((volatile unsigned char *)alias)[PAGE] = 'y';
+  EXPECT(call(215, alias, span, 0, 0, 0, 0), 0);
+  for (int pass = 0; pass < 3; ++pass) {
+    addr = call(222, 0, span, 1, 1, reader, 0);
+    CHECK(addr < (word)-4095);
+    view = (void *)addr;
+    CHECK(view[0] == 'a' && view[PAGE] == 'y' &&
+          view[2 * PAGE] == 'z' && view[3 * PAGE] == 'd');
+    EXPECT(call(215, addr, span, 0, 0, 0, 0), 0);
+  }
+  closefile(reader);
+  closefile(writer);
+  EXPECT(removefile(path, 0), 0);
+  print("linux_ext4test: mapped cache collision and writable alias PASS\n");
+}
+
 static void shared_read_tests(void)
 {
   const char *path=POINT "/shared";
@@ -1041,7 +1096,7 @@ void entry(word *stack)
   long raw=openfile("/dev/vda3",2);CHECK(raw>=0);
   CHECK(call(40,(word)"/dev/vda2",(word)POINT,(word)"ext4",0,0,0)==-22);
   long marker=openfile(POINT "/covered-native-file",0x42);CHECK(marker>=0);closefile(marker);
-  CHECK(mount()==0);exec_tests();mapping_tests();shared_read_tests();shared_write_tests();
+  CHECK(mount()==0);exec_tests();mapping_tests();shared_cache_collision();shared_read_tests();shared_write_tests();
   writable_links();
   if(stack[0]==2 && same((char*)stack[2],"interfaces")){
     CHECK(call(81,0,0,0,0,0,0)==0 && unmount()==0);closefile(raw);

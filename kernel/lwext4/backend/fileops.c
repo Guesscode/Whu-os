@@ -597,9 +597,9 @@ whu_lwext4_open_object(const struct whu_lwext4_open *open_file)
   return open_file && !open_file->closed ? open_file->object : 0;
 }
 
-int64_t
-whu_lwext4_write_at(struct whu_lwext4_open *open_file, uint64_t offset,
-                    const void *buffer, size_t length)
+static int64_t
+write_at(struct whu_lwext4_volume *held, struct whu_lwext4_open *open_file, uint64_t offset,
+         const void *buffer, size_t length)
 {
   struct whu_lwext4_volume *volume;
   uint64_t saved_position;
@@ -614,8 +614,12 @@ whu_lwext4_write_at(struct whu_lwext4_open *open_file, uint64_t offset,
       length > max_file_end(open_file->volume) - offset) return -27;
   if (!open_file->writable) return -13;
   volume = open_file->volume;
-  error = enter_volume(volume);
-  if (error) return error;
+  if (held) {
+    if (held != volume || held->state != WHU_LWEXT4_VOLUME_MOUNTED) return -22;
+  } else {
+    error = enter_volume(volume);
+    if (error) return error;
+  }
   saved_position = open_file->file.fpos;
   open_file->file.fpos = offset;
   // Let the writer check live EOF using the inode reference it already holds.
@@ -633,9 +637,24 @@ whu_lwext4_write_at(struct whu_lwext4_open *open_file, uint64_t offset,
   }
   if (error == EOK && !written) error = ENOSPC;
   open_file->file.fpos = saved_position;
-  leave_volume(volume);
+  if (!held) leave_volume(volume);
   if (written) return (int64_t)written;
   return error == EOK ? 0 : whu_lwext4_to_linux_errno(error);
+}
+
+int64_t
+whu_lwext4_write_at(struct whu_lwext4_open *open_file, uint64_t offset,
+                    const void *buffer, size_t length)
+{
+  return write_at(NULL, open_file, offset, buffer, length);
+}
+
+int64_t
+whu_lwext4_write_at_locked(struct whu_lwext4_volume *held,
+                           struct whu_lwext4_open *open_file, uint64_t offset,
+                           const void *buffer, size_t length)
+{
+  return write_at(held, open_file, offset, buffer, length);
 }
 
 int64_t

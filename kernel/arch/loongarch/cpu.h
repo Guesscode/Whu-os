@@ -73,7 +73,9 @@ static inline uint64 r_time(void) { uint64 v; asm volatile("rdtime.d %0, $zero" 
 // Exchange only CRMD.IE, preserving all other mode bits in hardware.
 static inline uint64 la_irq_exchange(uint64 value)
 {
-  const uint64 mask = 4;
+  // CSRXCHG encodes r0/r1 as different CSR operations. Pin its mask
+  // to a caller-saved temporary even when LTO allocates the return register.
+  register uint64 mask asm("$t0") = 4;
   asm volatile("csrxchg %0, %1, 0x0" : "+r"(value) : "r"(mask) : "memory");
   return value;
 }

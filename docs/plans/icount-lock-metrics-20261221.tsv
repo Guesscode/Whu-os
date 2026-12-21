@@ -1,0 +1,541 @@
+run	cell	field	measurement	points
+fullnet21	musl-rv	iozone write/read 4 initial writers (kb/sec)	16437.66	1.785611820660605
+fullnet21	musl-rv	iozone write/read 4 rewriters (kb/sec)	19900.49	1.624578590778418
+fullnet21	musl-rv	iozone write/read 4 readers (kb/sec)	102226.51	1.8715045637379188
+fullnet21	musl-rv	iozone write/read 4 re-readers (kb/sec)	102389.79	1.8724018283463615
+fullnet21	musl-rv	iozone random-read 4 initial writers (kb/sec)	16437.6	1.793052513748966
+fullnet21	musl-rv	iozone random-read 4 rewriters (kb/sec)	19900.95	1.638393142035933
+fullnet21	musl-rv	iozone random-read 4 random readers (kb/sec)	83212.87	1.8668231248363383
+fullnet21	musl-rv	iozone random-read 4 random writers (kb/sec)	18982.34	1.6238182436938755
+fullnet21	musl-rv	iozone read-backwards 4 initial writers (kb/sec)	16437.41	1.797328776248813
+fullnet21	musl-rv	iozone read-backwards 4 rewriters (kb/sec)	19900.49	1.7534708944352626
+fullnet21	musl-rv	iozone read-backwards 4 reverse readers (kb/sec)	82848.49	1.8703244923353461
+fullnet21	musl-rv	iozone stride-read 4 initial writers (kb/sec)	16437.41	1.7890123809042908
+fullnet21	musl-rv	iozone stride-read 4 rewriters (kb/sec)	19900.49	1.648016707126307
+fullnet21	musl-rv	iozone stride-read 4 stride readers (kb/sec)	83117.85	1.8574540847724044
+fullnet21	musl-rv	iozone fwrite/fread 4 fwriters (kb/sec)	15300.9	1.7905842140004837
+fullnet21	musl-rv	iozone fwrite/fread 4 freaders (kb/sec)	20442.86	1.6515565825916725
+fullnet21	musl-rv	iozone pwrite/pread 4 pwrite writers (kb/sec)	16523.86	1.774628930528339
+fullnet21	musl-rv	iozone pwrite/pread 4 pread readers (kb/sec)	107124.52	1.867596979664413
+fullnet21	musl-rv	iozone pwritev/preadv 4 initial writers (kb/sec)	16437.41	1.7804246532756682
+fullnet21	musl-rv	iozone pwritev/preadv 4 rewriters (kb/sec)	19900.49	1.5826283674422088
+fullnet21	musl-rv	lmbench Pipe latency:(microseconds)	48.3696	1.6591544253917607
+fullnet21	musl-rv	lmbench Process fork+exit:(microseconds)	1230.6	1.720900991293635
+fullnet21	musl-rv	lmbench Process fork+execve:(microseconds)	2232.0	1.0
+fullnet21	musl-rv	lmbench Process fork+/bin/sh -c:(microseconds)	8983.0	1.9902359778185068
+fullnet21	musl-rv	lmbench fs latency 0k create	3859	1.0
+fullnet21	musl-rv	lmbench fs latency 0k remove	3191	1.0
+fullnet21	musl-rv	lmbench fs latency 1k create	2861	1.0
+fullnet21	musl-rv	lmbench fs latency 1k remove	3054	1.0
+fullnet21	musl-rv	lmbench fs latency 4k create	2802	1.0
+fullnet21	musl-rv	lmbench fs latency 4k remove	3058	1.0
+fullnet21	musl-rv	lmbench fs latency 10k create	2497	1.0
+fullnet21	musl-rv	lmbench fs latency 10k remove	3050	1.0
+fullnet21	musl-rv	lmbench Pipe bandwidth:(MB/sec)	138.31	1.0800086761622443
+fullnet21	musl-rv	lmbench context switch 2:(microseconds)	14.24	1.6547041707080505
+fullnet21	musl-rv	lmbench context switch 4:(microseconds)	13.81	1.6678748390780245
+fullnet21	musl-rv	lmbench context switch 8:(microseconds)	13.62	1.6681473338123511
+fullnet21	musl-rv	lmbench context switch 16:(microseconds)	13.51	1.668635152095484
+fullnet21	musl-rv	lmbench context switch 24:(microseconds)	13.47	1.6929134127533265
+fullnet21	musl-rv	lmbench context switch 32:(microseconds)	13.45	1.7183200650565464
+fullnet21	musl-rv	lmbench context switch 64:(microseconds)	13.44	1.9984557095428648
+fullnet21	musl-rv	lmbench context switch 96:(microseconds)	13.43	1.995450757755391
+fullnet21	musl-rv	libc-bench b_pthread_createjoin_serial1 (0) (seconds)	0.5721111	1.554705121711817
+fullnet21	musl-rv	libc-bench b_pthread_createjoin_serial2 (0) (seconds)	0.7719972	1.2329378645362996
+fullnet21	musl-rv	libc-bench b_pthread_create_serial1 (0) (seconds)	0.5861111	1.3432345437771427
+fullnet21	musl-rv	libc-bench b_pthread_uselesslock (0) (seconds)	0.5443712	1.0
+fullnet21	glibc-rv	iozone write/read 4 initial writers (kb/sec)	16427.63	1.7854809245155874
+fullnet21	glibc-rv	iozone write/read 4 rewriters (kb/sec)	19894.26	1.6244610254415093
+fullnet21	glibc-rv	iozone write/read 4 readers (kb/sec)	104883.7	1.8747599483999897
+fullnet21	glibc-rv	iozone write/read 4 re-readers (kb/sec)	105068.45	1.8756548707057161
+fullnet21	glibc-rv	iozone random-read 4 initial writers (kb/sec)	16427.63	1.792926916420689
+fullnet21	glibc-rv	iozone random-read 4 rewriters (kb/sec)	19894.35	1.6382731780631183
+fullnet21	glibc-rv	iozone random-read 4 random readers (kb/sec)	85368.69	1.8701862474403672
+fullnet21	glibc-rv	iozone random-read 4 random writers (kb/sec)	18982.62	1.623823792500719
+fullnet21	glibc-rv	iozone read-backwards 4 initial writers (kb/sec)	16427.63	1.7972081182739081
+fullnet21	glibc-rv	iozone read-backwards 4 rewriters (kb/sec)	19894.35	1.753394808073649
+fullnet21	glibc-rv	iozone read-backwards 4 reverse readers (kb/sec)	85106.48	1.8737649589079468
+fullnet21	glibc-rv	iozone stride-read 4 initial writers (kb/sec)	16427.63	1.7888867718593613
+fullnet21	glibc-rv	iozone stride-read 4 rewriters (kb/sec)	19894.35	1.647908074403034
+fullnet21	glibc-rv	iozone stride-read 4 stride readers (kb/sec)	85333.07	1.861154532469065
+fullnet21	glibc-rv	iozone fwrite/fread 4 fwriters (kb/sec)	15601.96	1.794625162479586
+fullnet21	glibc-rv	iozone fwrite/fread 4 freaders (kb/sec)	94213.08	1.9243928762333213
+fullnet21	glibc-rv	iozone pwrite/pread 4 pwrite writers (kb/sec)	16578.99	1.7753783553762925
+fullnet21	glibc-rv	iozone pwrite/pread 4 pread readers (kb/sec)	109964.38	1.871016323649531
+fullnet21	glibc-rv	iozone pwritev/preadv 4 initial writers (kb/sec)	16427.38	1.7802905880304711
+fullnet21	glibc-rv	iozone pwritev/preadv 4 rewriters (kb/sec)	19894.35	1.582499553893442
+fullnet21	glibc-rv	lmbench Pipe latency:(microseconds)	47.9246	1.6622902024232158
+fullnet21	glibc-rv	lmbench Process fork+exit:(microseconds)	1599.75	1.6371780926556092
+fullnet21	glibc-rv	lmbench Process fork+execve:(microseconds)	2534.0	1.0
+fullnet21	glibc-rv	lmbench Process fork+/bin/sh -c:(microseconds)	11073.0	1.9879642638744657
+fullnet21	glibc-rv	lmbench fs latency 0k create	4180	1.0
+fullnet21	glibc-rv	lmbench fs latency 0k remove	3457	1.0
+fullnet21	glibc-rv	lmbench fs latency 1k create	3039	1.0
+fullnet21	glibc-rv	lmbench fs latency 1k remove	3305	1.0
+fullnet21	glibc-rv	lmbench fs latency 4k create	2973	1.0
+fullnet21	glibc-rv	lmbench fs latency 4k remove	3304	1.0
+fullnet21	glibc-rv	lmbench fs latency 10k create	2633	1.0
+fullnet21	glibc-rv	lmbench fs latency 10k remove	3299	1.0
+fullnet21	glibc-rv	lmbench Pipe bandwidth:(MB/sec)	138.31	1.0800086761622443
+fullnet21	glibc-rv	lmbench context switch 2:(microseconds)	14.13	1.6573714839961202
+fullnet21	glibc-rv	lmbench context switch 4:(microseconds)	13.68	1.6710012888187817
+fullnet21	glibc-rv	lmbench context switch 8:(microseconds)	13.46	1.6720457498615453
+fullnet21	glibc-rv	lmbench context switch 16:(microseconds)	13.33	1.6730500797507626
+fullnet21	glibc-rv	lmbench context switch 24:(microseconds)	13.29	1.6970170197098522
+fullnet21	glibc-rv	lmbench context switch 32:(microseconds)	13.27	1.7220897593531874
+fullnet21	glibc-rv	lmbench context switch 64:(microseconds)	13.24	1.9984786900556197
+fullnet21	glibc-rv	lmbench context switch 96:(microseconds)	13.23	1.9955185052199422
+fullnet21	glibc-rv	libc-bench b_pthread_createjoin_serial1 (0) (seconds)	0.4947304	1.6149333350577115
+fullnet21	glibc-rv	libc-bench b_pthread_createjoin_serial2 (0) (seconds)	0.402244	1.6003273825119306
+fullnet21	glibc-rv	libc-bench b_pthread_create_serial1 (0) (seconds)	0.4668626	1.4768581784538983
+fullnet21	glibc-rv	libc-bench b_pthread_uselesslock (0) (seconds)	0.6004265	1.0
+fullnet21	musl-la	iozone write/read 4 initial writers (kb/sec)	16992.69	1.7926143535838057
+fullnet21	musl-la	iozone write/read 4 rewriters (kb/sec)	20413.46	1.634012558380598
+fullnet21	musl-la	iozone write/read 4 readers (kb/sec)	94248.22	1.8606271821367024
+fullnet21	musl-la	iozone write/read 4 re-readers (kb/sec)	94384.92	1.8615801125857816
+fullnet21	musl-la	iozone random-read 4 initial writers (kb/sec)	16992.76	1.7998135676605802
+fullnet21	musl-la	iozone random-read 4 rewriters (kb/sec)	20413.46	1.647471815165092
+fullnet21	musl-la	iozone random-read 4 random readers (kb/sec)	73337.0	1.848888964642677
+fullnet21	musl-la	iozone random-read 4 random writers (kb/sec)	19170.3	1.6275066117901127
+fullnet21	musl-la	iozone read-backwards 4 initial writers (kb/sec)	16992.76	1.8039523891351374
+fullnet21	musl-la	iozone read-backwards 4 rewriters (kb/sec)	20413.46	1.7596659263054866
+fullnet21	musl-la	iozone read-backwards 4 reverse readers (kb/sec)	72923.6	1.8526756770099118
+fullnet21	musl-la	iozone stride-read 4 initial writers (kb/sec)	16992.49	1.7959045437131345
+fullnet21	musl-la	iozone stride-read 4 rewriters (kb/sec)	20413.85	1.6568682536611172
+fullnet21	musl-la	iozone stride-read 4 stride readers (kb/sec)	73043.91	1.8377946908920948
+fullnet21	musl-la	iozone fwrite/fread 4 fwriters (kb/sec)	15733.53	1.7963425880905302
+fullnet21	musl-la	iozone fwrite/fread 4 freaders (kb/sec)	22346.37	1.6812377133288314
+fullnet21	musl-la	iozone pwrite/pread 4 pwrite writers (kb/sec)	17106.32	1.7823026811143483
+fullnet21	musl-la	iozone pwrite/pread 4 pread readers (kb/sec)	98177.85	1.8555314666189981
+fullnet21	musl-la	iozone pwritev/preadv 4 initial writers (kb/sec)	16992.49	1.7875973444739413
+fullnet21	musl-la	iozone pwritev/preadv 4 rewriters (kb/sec)	20413.46	1.5931165025429301
+fullnet21	musl-la	lmbench Pipe latency:(microseconds)	51.3091	1.638440680259262
+fullnet21	musl-la	lmbench Process fork+exit:(microseconds)	1302.6	1.704571453972931
+fullnet21	musl-la	lmbench Process fork+execve:(microseconds)	2149.6667	1.0
+fullnet21	musl-la	lmbench Process fork+/bin/sh -c:(microseconds)	12230.0	1.986706669121712
+fullnet21	musl-la	lmbench fs latency 0k create	4079	1.0
+fullnet21	musl-la	lmbench fs latency 0k remove	3406	1.0
+fullnet21	musl-la	lmbench fs latency 1k create	2985	1.0
+fullnet21	musl-la	lmbench fs latency 1k remove	3285	1.0
+fullnet21	musl-la	lmbench fs latency 4k create	2919	1.0
+fullnet21	musl-la	lmbench fs latency 4k remove	3285	1.0
+fullnet21	musl-la	lmbench fs latency 10k create	2585	1.0
+fullnet21	musl-la	lmbench fs latency 10k remove	3280	1.0
+fullnet21	musl-la	lmbench Pipe bandwidth:(MB/sec)	136.34	1.0667155640310988
+fullnet21	musl-la	lmbench context switch 2:(microseconds)	14.01	1.6602812803103784
+fullnet21	musl-la	lmbench context switch 4:(microseconds)	13.55	1.6741277385595388
+fullnet21	musl-la	lmbench context switch 8:(microseconds)	13.3	1.6759441659107395
+fullnet21	musl-la	lmbench context switch 16:(microseconds)	14.66	1.640428669853427
+fullnet21	musl-la	lmbench context switch 24:(microseconds)	15.68	1.642530238453761
+fullnet21	musl-la	lmbench context switch 32:(microseconds)	16.22	1.6603086583804596
+fullnet21	musl-la	lmbench context switch 64:(microseconds)	17.0	1.998046656415826
+fullnet21	musl-la	lmbench context switch 96:(microseconds)	17.27	1.9941500064360091
+fullnet21	musl-la	libc-bench b_pthread_createjoin_serial1 (0) (seconds)	0.00239552	1.998135479652751
+fullnet21	musl-la	libc-bench b_pthread_createjoin_serial2 (0) (seconds)	0.79316956	1.2119008508341693
+fullnet21	musl-la	libc-bench b_pthread_create_serial1 (0) (seconds)	0.00113335	1.9987300272425992
+fullnet21	musl-la	libc-bench b_pthread_uselesslock (0) (seconds)	0.54441339	1.0
+fullnet21	glibc-la	iozone write/read 4 initial writers (kb/sec)	17052.76	1.7933448896249053
+fullnet21	glibc-la	iozone write/read 4 rewriters (kb/sec)	20481.63	1.6352306920884714
+fullnet21	glibc-la	iozone write/read 4 readers (kb/sec)	97534.32	1.8653228935209678
+fullnet21	glibc-la	iozone write/read 4 re-readers (kb/sec)	97662.95	1.866226137957127
+fullnet21	glibc-la	iozone random-read 4 initial writers (kb/sec)	17051.88	1.8005076273114753
+fullnet21	glibc-la	iozone random-read 4 rewriters (kb/sec)	20481.63	1.648645151777471
+fullnet21	glibc-la	iozone random-read 4 random readers (kb/sec)	75623.02	1.8534569235663956
+fullnet21	glibc-la	iozone random-read 4 random writers (kb/sec)	19257.49	1.6291931087592413
+fullnet21	glibc-la	iozone read-backwards 4 initial writers (kb/sec)	17051.88	1.8046320992172125
+fullnet21	glibc-la	iozone read-backwards 4 rewriters (kb/sec)	20482.03	1.7604705197678159
+fullnet21	glibc-la	iozone read-backwards 4 reverse readers (kb/sec)	75057.39	1.8568639277225067
+fullnet21	glibc-la	iozone stride-read 4 initial writers (kb/sec)	17052.15	1.7966186082106947
+fullnet21	glibc-la	iozone stride-read 4 rewriters (kb/sec)	20481.63	1.6580037819255597
+fullnet21	glibc-la	iozone stride-read 4 stride readers (kb/sec)	75310.08	1.8426756418264327
+fullnet21	glibc-la	iozone fwrite/fread 4 fwriters (kb/sec)	16211.25	1.802344051199013
+fullnet21	glibc-la	iozone fwrite/fread 4 freaders (kb/sec)	89486.98	1.9203998168225143
+fullnet21	glibc-la	iozone pwrite/pread 4 pwrite writers (kb/sec)	17156.44	1.7829386516083756
+fullnet21	glibc-la	iozone pwrite/pread 4 pread readers (kb/sec)	101558.81	1.8603409197094767
+fullnet21	glibc-la	iozone pwritev/preadv 4 initial writers (kb/sec)	17053.3	1.7883547465886367
+fullnet21	glibc-la	iozone pwritev/preadv 4 rewriters (kb/sec)	20482.12	1.5944804541717361
+fullnet21	glibc-la	lmbench Pipe latency:(microseconds)	50.8524	1.6416589035632292
+fullnet21	glibc-la	lmbench Process fork+exit:(microseconds)	4045.5	1.0824841217929468
+fullnet21	glibc-la	lmbench Process fork+execve:(microseconds)	2618.3333	1.0
+fullnet21	glibc-la	lmbench Process fork+/bin/sh -c:(microseconds)	20743.0	1.9774535108415103
+fullnet21	glibc-la	lmbench fs latency 0k create	4425	1.0
+fullnet21	glibc-la	lmbench fs latency 0k remove	3669	1.0
+fullnet21	glibc-la	lmbench fs latency 1k create	3170	1.0
+fullnet21	glibc-la	lmbench fs latency 1k remove	3553	1.0
+fullnet21	glibc-la	lmbench fs latency 4k create	3098	1.0
+fullnet21	glibc-la	lmbench fs latency 4k remove	3553	1.0
+fullnet21	glibc-la	lmbench fs latency 10k create	2724	1.0
+fullnet21	glibc-la	lmbench fs latency 10k remove	3547	1.0
+fullnet21	glibc-la	lmbench Pipe bandwidth:(MB/sec)	136.46	1.0675362743661148
+fullnet21	glibc-la	lmbench context switch 2:(microseconds)	14.02	1.6600387972841901
+fullnet21	glibc-la	lmbench context switch 4:(microseconds)	13.54	1.6743682346934432
+fullnet21	glibc-la	lmbench context switch 8:(microseconds)	13.31	1.675700514907665
+fullnet21	glibc-la	lmbench context switch 16:(microseconds)	14.42	1.6463152400604648
+fullnet21	glibc-la	lmbench context switch 24:(microseconds)	15.14	1.654841059323338
+fullnet21	glibc-la	lmbench context switch 32:(microseconds)	15.73	1.6705706039657602
+fullnet21	glibc-la	lmbench context switch 64:(microseconds)	15.93	1.9981696021590651
+fullnet21	glibc-la	lmbench context switch 96:(microseconds)	16.45	1.9944277710406688
+fullnet21	glibc-la	libc-bench b_pthread_createjoin_serial1 (0) (seconds)	0.00200285	1.998441108996173
+fullnet21	glibc-la	libc-bench b_pthread_createjoin_serial2 (0) (seconds)	0.41425805	1.5883901334538153
+fullnet21	glibc-la	libc-bench b_pthread_create_serial1 (0) (seconds)	0.00149394	1.9983259689405821
+fullnet21	glibc-la	libc-bench b_pthread_uselesslock (0) (seconds)	0.59244248	1.0
+guard21	musl-rv	iozone write/read 4 initial writers (kb/sec)	18009.14	1.8043193622793758
+guard21	musl-rv	iozone write/read 4 rewriters (kb/sec)	22197.56	1.663428322752591
+guard21	musl-rv	iozone write/read 4 readers (kb/sec)	102226.51	1.8715045637379188
+guard21	musl-rv	iozone write/read 4 re-readers (kb/sec)	102389.79	1.8724018283463615
+guard21	musl-rv	iozone random-read 4 initial writers (kb/sec)	18009.44	1.8111146154461215
+guard21	musl-rv	iozone random-read 4 rewriters (kb/sec)	22197.56	1.675805809287147
+guard21	musl-rv	iozone random-read 4 random readers (kb/sec)	83211.25	1.8668205320794964
+guard21	musl-rv	iozone random-read 4 random writers (kb/sec)	21061.28	1.6609508064087273
+guard21	musl-rv	iozone read-backwards 4 initial writers (kb/sec)	18009.14	1.8150167081826227
+guard21	musl-rv	iozone read-backwards 4 rewriters (kb/sec)	22197.56	1.7789824647393677
+guard21	musl-rv	iozone read-backwards 4 reverse readers (kb/sec)	82894.87	1.8703970462828399
+guard21	musl-rv	iozone stride-read 4 initial writers (kb/sec)	18009.44	1.8074293259535
+guard21	musl-rv	iozone stride-read 4 rewriters (kb/sec)	22197.68	1.6844426985162413
+guard21	musl-rv	iozone stride-read 4 stride readers (kb/sec)	83116.24	1.8574513235921164
+guard21	musl-rv	iozone fwrite/fread 4 fwriters (kb/sec)	16653.34	1.807591149883447
+guard21	musl-rv	iozone fwrite/fread 4 freaders (kb/sec)	21199.12	1.6639869956866133
+guard21	musl-rv	iozone pwrite/pread 4 pwrite writers (kb/sec)	18111.36	1.7943831937524295
+guard21	musl-rv	iozone pwrite/pread 4 pread readers (kb/sec)	107124.52	1.867596979664413
+guard21	musl-rv	iozone pwritev/preadv 4 initial writers (kb/sec)	18009.14	1.799587875934109
+guard21	musl-rv	iozone pwritev/preadv 4 rewriters (kb/sec)	22197.68	1.6258212569962267
+guard21	musl-rv	lmbench Pipe latency:(microseconds)	48.3699	1.6591523113847733
+guard21	musl-rv	lmbench Process fork+exit:(microseconds)	1228.8	1.7213092297266526
+guard21	musl-rv	lmbench Process fork+execve:(microseconds)	2204.3333	1.0
+guard21	musl-rv	lmbench Process fork+/bin/sh -c:(microseconds)	8231.0	1.9910533600605733
+guard21	musl-rv	lmbench fs latency 0k create	3993	1.0
+guard21	musl-rv	lmbench fs latency 0k remove	3289	1.0
+guard21	musl-rv	lmbench fs latency 1k create	2981	1.0
+guard21	musl-rv	lmbench fs latency 1k remove	3145	1.0
+guard21	musl-rv	lmbench fs latency 4k create	2917	1.0
+guard21	musl-rv	lmbench fs latency 4k remove	3145	1.0
+guard21	musl-rv	lmbench fs latency 10k create	2612	1.0
+guard21	musl-rv	lmbench fs latency 10k remove	3142	1.0
+guard21	musl-rv	lmbench Pipe bandwidth:(MB/sec)	138.31	1.0800086761622443
+guard21	musl-rv	lmbench context switch 2:(microseconds)	14.24	1.6547041707080505
+guard21	musl-rv	lmbench context switch 4:(microseconds)	13.83	1.6673938468102156
+guard21	musl-rv	lmbench context switch 8:(microseconds)	13.62	1.6681473338123511
+guard21	musl-rv	lmbench context switch 16:(microseconds)	13.51	1.668635152095484
+guard21	musl-rv	lmbench context switch 24:(microseconds)	13.47	1.6929134127533265
+guard21	musl-rv	lmbench context switch 32:(microseconds)	13.47	1.7179012101346975
+guard21	musl-rv	lmbench context switch 64:(microseconds)	13.44	1.9984557095428648
+guard21	musl-rv	lmbench context switch 96:(microseconds)	13.43	1.995450757755391
+guard21	musl-rv	libc-bench b_pthread_createjoin_serial1 (0) (seconds)	0.5678848	1.5579946047232625
+guard21	musl-rv	libc-bench b_pthread_createjoin_serial2 (0) (seconds)	0.7678762	1.2370325206571327
+guard21	musl-rv	libc-bench b_pthread_create_serial1 (0) (seconds)	0.5360683	1.3993098891726985
+guard21	musl-rv	libc-bench b_pthread_uselesslock (0) (seconds)	0.5443695	1.0
+guard21	glibc-rv	iozone write/read 4 initial writers (kb/sec)	17997.47	1.8041924781649865
+guard21	glibc-rv	iozone write/read 4 rewriters (kb/sec)	22189.93	1.6633125926940733
+guard21	glibc-rv	iozone write/read 4 readers (kb/sec)	104883.7	1.8747599483999897
+guard21	glibc-rv	iozone write/read 4 re-readers (kb/sec)	105068.45	1.8756548707057161
+guard21	glibc-rv	iozone random-read 4 initial writers (kb/sec)	17997.4	1.8109882538588908
+guard21	glibc-rv	iozone random-read 4 rewriters (kb/sec)	22189.93	1.6756943352232296
+guard21	glibc-rv	iozone random-read 4 random readers (kb/sec)	85361.9	1.8701759215762537
+guard21	glibc-rv	iozone random-read 4 random writers (kb/sec)	21061.32	1.6609514503364462
+guard21	glibc-rv	iozone read-backwards 4 initial writers (kb/sec)	17997.4	1.814896040539189
+guard21	glibc-rv	iozone read-backwards 4 rewriters (kb/sec)	22189.93	1.7789064679338782
+guard21	glibc-rv	iozone read-backwards 4 reverse readers (kb/sec)	85157.11	1.8738400117148175
+guard21	glibc-rv	iozone stride-read 4 initial writers (kb/sec)	17997.47	1.807301248453255
+guard21	glibc-rv	iozone stride-read 4 rewriters (kb/sec)	22189.93	1.6843324877545807
+guard21	glibc-rv	iozone stride-read 4 stride readers (kb/sec)	85333.07	1.861154532469065
+guard21	glibc-rv	iozone fwrite/fread 4 fwriters (kb/sec)	17009.11	1.8116156577269475
+guard21	glibc-rv	iozone fwrite/fread 4 freaders (kb/sec)	94213.08	1.9243928762333213
+guard21	glibc-rv	iozone pwrite/pread 4 pwrite writers (kb/sec)	18177.69	1.7951334850577823
+guard21	glibc-rv	iozone pwrite/pread 4 pread readers (kb/sec)	109967.2	1.8710196313082446
+guard21	glibc-rv	iozone pwritev/preadv 4 initial writers (kb/sec)	17997.47	1.7994579238081796
+guard21	glibc-rv	iozone pwritev/preadv 4 rewriters (kb/sec)	22189.47	1.6256828126133702
+guard21	glibc-rv	lmbench Pipe latency:(microseconds)	47.9537	1.6620851437454285
+guard21	glibc-rv	lmbench Process fork+exit:(microseconds)	1598.75	1.6374048917850634
+guard21	glibc-rv	lmbench Process fork+execve:(microseconds)	2507.3333	1.0
+guard21	glibc-rv	lmbench Process fork+/bin/sh -c:(microseconds)	10163.0	1.9889533833429238
+guard21	glibc-rv	lmbench fs latency 0k create	4339	1.0
+guard21	glibc-rv	lmbench fs latency 0k remove	3570	1.0
+guard21	glibc-rv	lmbench fs latency 1k create	3174	1.0
+guard21	glibc-rv	lmbench fs latency 1k remove	3403	1.0
+guard21	glibc-rv	lmbench fs latency 4k create	3102	1.0
+guard21	glibc-rv	lmbench fs latency 4k remove	3404	1.0
+guard21	glibc-rv	lmbench fs latency 10k create	2760	1.0
+guard21	glibc-rv	lmbench fs latency 10k remove	3401	1.0
+guard21	glibc-rv	lmbench Pipe bandwidth:(MB/sec)	138.35	1.0802746657029272
+guard21	glibc-rv	lmbench context switch 2:(microseconds)	14.14	1.657129000969932
+guard21	glibc-rv	lmbench context switch 4:(microseconds)	13.68	1.6710012888187817
+guard21	glibc-rv	lmbench context switch 8:(microseconds)	13.44	1.6725330518676946
+guard21	glibc-rv	lmbench context switch 16:(microseconds)	13.33	1.6730500797507626
+guard21	glibc-rv	lmbench context switch 24:(microseconds)	13.29	1.6970170197098522
+guard21	glibc-rv	lmbench context switch 32:(microseconds)	13.27	1.7220897593531874
+guard21	glibc-rv	lmbench context switch 64:(microseconds)	13.24	1.9984786900556197
+guard21	glibc-rv	lmbench context switch 96:(microseconds)	13.23	1.9955185052199422
+guard21	glibc-rv	libc-bench b_pthread_createjoin_serial1 (0) (seconds)	0.4904031	1.6183014300427878
+guard21	glibc-rv	libc-bench b_pthread_createjoin_serial2 (0) (seconds)	0.3979752	1.6045688938073956
+guard21	glibc-rv	libc-bench b_pthread_create_serial1 (0) (seconds)	0.4677133	1.475904928509291
+guard21	glibc-rv	libc-bench b_pthread_uselesslock (0) (seconds)	0.6004248	1.0
+guard21	musl-la	iozone write/read 4 initial writers (kb/sec)	18695.33	1.8115015888994739
+guard21	musl-la	iozone write/read 4 rewriters (kb/sec)	22862.74	1.6732207075792316
+guard21	musl-la	iozone write/read 4 readers (kb/sec)	94256.49	1.8606394106124682
+guard21	musl-la	iozone write/read 4 re-readers (kb/sec)	94395.29	1.8615953190037342
+guard21	musl-la	iozone random-read 4 initial writers (kb/sec)	18695.0	1.8180411874832842
+guard21	musl-la	iozone random-read 4 rewriters (kb/sec)	22862.74	1.6852380773258149
+guard21	musl-la	iozone random-read 4 random readers (kb/sec)	73337.0	1.848888964642677
+guard21	musl-la	iozone random-read 4 random writers (kb/sec)	21314.25	1.6649748407755376
+guard21	musl-la	iozone read-backwards 4 initial writers (kb/sec)	18695.0	1.821803155924044
+guard21	musl-la	iozone read-backwards 4 rewriters (kb/sec)	22862.74	1.7854128595260237
+guard21	musl-la	iozone read-backwards 4 reverse readers (kb/sec)	72955.81	1.8527407207184732
+guard21	musl-la	iozone stride-read 4 initial writers (kb/sec)	18694.68	1.8144878649968867
+guard21	musl-la	iozone stride-read 4 rewriters (kb/sec)	22862.74	1.6936220243067979
+guard21	musl-la	iozone stride-read 4 stride readers (kb/sec)	73043.91	1.8377946908920948
+guard21	musl-la	iozone fwrite/fread 4 fwriters (kb/sec)	17181.46	1.8135053714876384
+guard21	musl-la	iozone fwrite/fread 4 freaders (kb/sec)	23261.58	1.6937791843890226
+guard21	musl-la	iozone pwrite/pread 4 pwrite writers (kb/sec)	18830.82	1.802239095270413
+guard21	musl-la	iozone pwrite/pread 4 pread readers (kb/sec)	98177.85	1.8555314666189981
+guard21	musl-la	iozone pwritev/preadv 4 initial writers (kb/sec)	18695.0	1.8069403583845949
+guard21	musl-la	iozone pwritev/preadv 4 rewriters (kb/sec)	22862.74	1.6367058366582483
+guard21	musl-la	lmbench Pipe latency:(microseconds)	51.3091	1.638440680259262
+guard21	musl-la	lmbench Process fork+exit:(microseconds)	1300.4	1.7050704120577302
+guard21	musl-la	lmbench Process fork+execve:(microseconds)	2122.0	1.0
+guard21	musl-la	lmbench Process fork+/bin/sh -c:(microseconds)	11178.0	1.9878501347050284
+guard21	musl-la	lmbench fs latency 0k create	4228	1.0
+guard21	musl-la	lmbench fs latency 0k remove	3509	1.0
+guard21	musl-la	lmbench fs latency 1k create	3117	1.0
+guard21	musl-la	lmbench fs latency 1k remove	3369	1.0
+guard21	musl-la	lmbench fs latency 4k create	3045	1.0
+guard21	musl-la	lmbench fs latency 4k remove	3387	1.0
+guard21	musl-la	lmbench fs latency 10k create	2709	1.0
+guard21	musl-la	lmbench fs latency 10k remove	3382	1.0
+guard21	musl-la	lmbench Pipe bandwidth:(MB/sec)	136.34	1.0667155640310988
+guard21	musl-la	lmbench context switch 2:(microseconds)	14.03	1.659796314258002
+guard21	musl-la	lmbench context switch 4:(microseconds)	13.53	1.6746087308273476
+guard21	musl-la	lmbench context switch 8:(microseconds)	13.32	1.6754568639045901
+guard21	musl-la	lmbench context switch 16:(microseconds)	14.71	1.6392023010602939
+guard21	musl-la	lmbench context switch 24:(microseconds)	15.68	1.642530238453761
+guard21	musl-la	lmbench context switch 32:(microseconds)	16.25	1.6596803759976861
+guard21	musl-la	lmbench context switch 64:(microseconds)	16.99	1.9980478054414637
+guard21	musl-la	lmbench context switch 96:(microseconds)	17.27	1.9941500064360091
+guard21	musl-la	libc-bench b_pthread_createjoin_serial1 (0) (seconds)	0.00237975	1.998147754017347
+guard21	musl-la	libc-bench b_pthread_createjoin_serial2 (0) (seconds)	0.7871647	1.2178673242031928
+guard21	musl-la	libc-bench b_pthread_create_serial1 (0) (seconds)	0.0011159	1.9987495808002969
+guard21	musl-la	libc-bench b_pthread_uselesslock (0) (seconds)	0.5444117	1.0
+guard21	glibc-la	iozone write/read 4 initial writers (kb/sec)	18767.24	1.8122238539071276
+guard21	glibc-la	iozone write/read 4 rewriters (kb/sec)	22947.8	1.6744319716922755
+guard21	glibc-la	iozone write/read 4 readers (kb/sec)	97523.25	1.8653076061349474
+guard21	glibc-la	iozone write/read 4 re-readers (kb/sec)	97662.95	1.866226137957127
+guard21	glibc-la	iozone random-read 4 initial writers (kb/sec)	18766.92	1.8187385037075876
+guard21	glibc-la	iozone random-read 4 rewriters (kb/sec)	22948.29	1.6864114929696288
+guard21	glibc-la	iozone random-read 4 random readers (kb/sec)	75644.33	1.8534982066732564
+guard21	glibc-la	iozone random-read 4 random writers (kb/sec)	21422.62	1.6666696230433065
+guard21	glibc-la	iozone read-backwards 4 initial writers (kb/sec)	18767.98	1.8224960810913056
+guard21	glibc-la	iozone read-backwards 4 rewriters (kb/sec)	22948.29	1.7862128289297372
+guard21	glibc-la	iozone read-backwards 4 reverse readers (kb/sec)	75095.45	1.8569364721830683
+guard21	glibc-la	iozone stride-read 4 initial writers (kb/sec)	18767.98	1.815212398990195
+guard21	glibc-la	iozone stride-read 4 rewriters (kb/sec)	22948.91	1.694772431457529
+guard21	glibc-la	iozone stride-read 4 stride readers (kb/sec)	75310.08	1.8426756418264327
+guard21	glibc-la	iozone fwrite/fread 4 fwriters (kb/sec)	17751.23	1.8194913817239706
+guard21	glibc-la	iozone fwrite/fread 4 freaders (kb/sec)	89494.8	1.9204067722370461
+guard21	glibc-la	iozone pwrite/pread 4 pwrite writers (kb/sec)	18891.23	1.8028714911628305
+guard21	glibc-la	iozone pwrite/pread 4 pread readers (kb/sec)	101566.02	1.860350833871407
+guard21	glibc-la	iozone pwritev/preadv 4 initial writers (kb/sec)	18766.92	1.8076802160397125
+guard21	glibc-la	iozone pwritev/preadv 4 rewriters (kb/sec)	22948.29	1.6380601779043231
+guard21	glibc-la	lmbench Pipe latency:(microseconds)	50.8524	1.6416589035632292
+guard21	glibc-la	lmbench Process fork+exit:(microseconds)	4039.5	1.0838449165696722
+guard21	glibc-la	lmbench Process fork+execve:(microseconds)	2585.6667	1.0
+guard21	glibc-la	lmbench Process fork+/bin/sh -c:(microseconds)	19163.0	1.9791708831054264
+guard21	glibc-la	lmbench fs latency 0k create	4605	1.0
+guard21	glibc-la	lmbench fs latency 0k remove	3829	1.0
+guard21	glibc-la	lmbench fs latency 1k create	3319	1.0
+guard21	glibc-la	lmbench fs latency 1k remove	3677	1.0
+guard21	glibc-la	lmbench fs latency 4k create	3240	1.0
+guard21	glibc-la	lmbench fs latency 4k remove	3657	1.0
+guard21	glibc-la	lmbench fs latency 10k create	2863	1.0
+guard21	glibc-la	lmbench fs latency 10k remove	3670	1.0
+guard21	glibc-la	lmbench Pipe bandwidth:(MB/sec)	136.42	1.067262864682598
+guard21	glibc-la	lmbench context switch 2:(microseconds)	14.01	1.6602812803103784
+guard21	glibc-la	lmbench context switch 4:(microseconds)	13.53	1.6746087308273476
+guard21	glibc-la	lmbench context switch 8:(microseconds)	13.31	1.675700514907665
+guard21	glibc-la	lmbench context switch 16:(microseconds)	14.46	1.6453341450259584
+guard21	glibc-la	lmbench context switch 24:(microseconds)	15.25	1.6523332995165723
+guard21	glibc-la	lmbench context switch 32:(microseconds)	15.54	1.6745497257233257
+guard21	glibc-la	lmbench context switch 64:(microseconds)	15.89	1.9981741982616161
+guard21	glibc-la	lmbench context switch 96:(microseconds)	16.41	1.994441320533579
+guard21	glibc-la	libc-bench b_pthread_createjoin_serial1 (0) (seconds)	0.001985	1.9984550023004237
+guard21	glibc-la	libc-bench b_pthread_createjoin_serial2 (0) (seconds)	0.40923493	1.5933811426879037
+guard21	glibc-la	libc-bench b_pthread_create_serial1 (0) (seconds)	0.00147656	1.9983454440599395
+guard21	glibc-la	libc-bench b_pthread_uselesslock (0) (seconds)	0.59244077	1.0
+scan21	musl-rv	iozone write/read 4 initial writers (kb/sec)	18009.52	1.8043234911313573
+scan21	musl-rv	iozone write/read 4 rewriters (kb/sec)	22197.11	1.663421499465471
+scan21	musl-rv	iozone write/read 4 readers (kb/sec)	102226.51	1.8715045637379188
+scan21	musl-rv	iozone write/read 4 re-readers (kb/sec)	102389.79	1.8724018283463615
+scan21	musl-rv	iozone random-read 4 initial writers (kb/sec)	18009.44	1.8111146154461215
+scan21	musl-rv	iozone random-read 4 rewriters (kb/sec)	22197.68	1.6758075618713306
+scan21	musl-rv	iozone random-read 4 random readers (kb/sec)	83219.31	1.866833430846759
+scan21	musl-rv	iozone random-read 4 random writers (kb/sec)	21061.28	1.6609508064087273
+scan21	musl-rv	iozone read-backwards 4 initial writers (kb/sec)	18009.44	1.815019789621443
+scan21	musl-rv	iozone read-backwards 4 rewriters (kb/sec)	22197.68	1.778983659553611
+scan21	musl-rv	iozone read-backwards 4 reverse readers (kb/sec)	82894.87	1.8703970462828399
+scan21	musl-rv	iozone stride-read 4 initial writers (kb/sec)	18009.44	1.8074293259535
+scan21	musl-rv	iozone stride-read 4 rewriters (kb/sec)	22197.56	1.6844409926136026
+scan21	musl-rv	iozone stride-read 4 stride readers (kb/sec)	83116.24	1.8574513235921164
+scan21	musl-rv	iozone fwrite/fread 4 fwriters (kb/sec)	16653.08	1.8075881458565022
+scan21	musl-rv	iozone fwrite/fread 4 freaders (kb/sec)	21199.01	1.6639852521414915
+scan21	musl-rv	iozone pwrite/pread 4 pwrite writers (kb/sec)	18111.43	1.7943839884537003
+scan21	musl-rv	iozone pwrite/pread 4 pread readers (kb/sec)	107135.21	1.867610190898025
+scan21	musl-rv	iozone pwritev/preadv 4 initial writers (kb/sec)	18009.14	1.799587875934109
+scan21	musl-rv	iozone pwritev/preadv 4 rewriters (kb/sec)	22197.11	1.6258116484533347
+scan21	musl-rv	lmbench Pipe latency:(microseconds)	48.3309	1.659427132293148
+scan21	musl-rv	lmbench Process fork+exit:(microseconds)	1227.8	1.7215360288561068
+scan21	musl-rv	lmbench Process fork+execve:(microseconds)	2203.6667	1.0
+scan21	musl-rv	lmbench Process fork+/bin/sh -c:(microseconds)	8230.0	1.991054447005044
+scan21	musl-rv	lmbench fs latency 0k create	3994	1.0
+scan21	musl-rv	lmbench fs latency 0k remove	3293	1.0
+scan21	musl-rv	lmbench fs latency 1k create	2980	1.0
+scan21	musl-rv	lmbench fs latency 1k remove	3146	1.0
+scan21	musl-rv	lmbench fs latency 4k create	2917	1.0
+scan21	musl-rv	lmbench fs latency 4k remove	3145	1.0
+scan21	musl-rv	lmbench fs latency 10k create	2612	1.0
+scan21	musl-rv	lmbench fs latency 10k remove	3140	1.0
+scan21	musl-rv	lmbench Pipe bandwidth:(MB/sec)	138.27	1.0797425327258265
+scan21	musl-rv	lmbench context switch 2:(microseconds)	14.24	1.6547041707080505
+scan21	musl-rv	lmbench context switch 4:(microseconds)	13.89	1.6659508700067893
+scan21	musl-rv	lmbench context switch 8:(microseconds)	13.7	1.666198125787754
+scan21	musl-rv	lmbench context switch 16:(microseconds)	13.61	1.6661824145092181
+scan21	musl-rv	lmbench context switch 24:(microseconds)	13.6	1.6899496966180578
+scan21	musl-rv	lmbench context switch 32:(microseconds)	13.58	1.715597508064528
+scan21	musl-rv	lmbench context switch 64:(microseconds)	13.55	1.9984430702608496
+scan21	musl-rv	lmbench context switch 96:(microseconds)	13.55	1.9954101092766603
+scan21	musl-rv	libc-bench b_pthread_createjoin_serial1 (0) (seconds)	0.5681943	1.5577537096159482
+scan21	musl-rv	libc-bench b_pthread_createjoin_serial2 (0) (seconds)	0.7673686	1.2375368757765055
+scan21	musl-rv	libc-bench b_pthread_create_serial1 (0) (seconds)	0.5072065	1.4316509133307682
+scan21	musl-rv	libc-bench b_pthread_uselesslock (0) (seconds)	0.5443901	1.0
+scan21	glibc-rv	iozone write/read 4 initial writers (kb/sec)	17997.47	1.8041924781649865
+scan21	glibc-rv	iozone write/read 4 rewriters (kb/sec)	22189.93	1.6633125926940733
+scan21	glibc-rv	iozone write/read 4 readers (kb/sec)	104886.27	1.8747630171232135
+scan21	glibc-rv	iozone write/read 4 re-readers (kb/sec)	105068.45	1.8756548707057161
+scan21	glibc-rv	iozone random-read 4 initial writers (kb/sec)	17997.47	1.8109889890078994
+scan21	glibc-rv	iozone random-read 4 rewriters (kb/sec)	22189.93	1.6756943352232296
+scan21	glibc-rv	iozone random-read 4 random readers (kb/sec)	85368.69	1.8701862474403672
+scan21	glibc-rv	iozone random-read 4 random writers (kb/sec)	21061.21	1.6609496795293337
+scan21	glibc-rv	iozone read-backwards 4 initial writers (kb/sec)	17997.47	1.8148967604891133
+scan21	glibc-rv	iozone read-backwards 4 rewriters (kb/sec)	22189.93	1.7789064679338782
+scan21	glibc-rv	iozone read-backwards 4 reverse readers (kb/sec)	85155.42	1.87383750793549
+scan21	glibc-rv	iozone stride-read 4 initial writers (kb/sec)	17997.47	1.807301248453255
+scan21	glibc-rv	iozone stride-read 4 rewriters (kb/sec)	22189.93	1.6843324877545807
+scan21	glibc-rv	iozone stride-read 4 stride readers (kb/sec)	85333.07	1.861154532469065
+scan21	glibc-rv	iozone fwrite/fread 4 fwriters (kb/sec)	17009.11	1.8116156577269475
+scan21	glibc-rv	iozone fwrite/fread 4 freaders (kb/sec)	94221.34	1.92439950440102
+scan21	glibc-rv	iozone pwrite/pread 4 pwrite writers (kb/sec)	18177.62	1.7951326961395386
+scan21	glibc-rv	iozone pwrite/pread 4 pread readers (kb/sec)	109964.38	1.871016323649531
+scan21	glibc-rv	iozone pwritev/preadv 4 initial writers (kb/sec)	17997.4	1.7994571438096614
+scan21	glibc-rv	iozone pwritev/preadv 4 rewriters (kb/sec)	22190.04	1.6256924277739022
+scan21	glibc-rv	lmbench Pipe latency:(microseconds)	47.9141	1.6623641926677781
+scan21	glibc-rv	lmbench Process fork+exit:(microseconds)	1597.75	1.6376316909145177
+scan21	glibc-rv	lmbench Process fork+execve:(microseconds)	2506.3333	1.0
+scan21	glibc-rv	lmbench Process fork+/bin/sh -c:(microseconds)	10162.0	1.9889544702873947
+scan21	glibc-rv	lmbench fs latency 0k create	4338	1.0
+scan21	glibc-rv	lmbench fs latency 0k remove	3569	1.0
+scan21	glibc-rv	lmbench fs latency 1k create	3174	1.0
+scan21	glibc-rv	lmbench fs latency 1k remove	3387	1.0
+scan21	glibc-rv	lmbench fs latency 4k create	3102	1.0
+scan21	glibc-rv	lmbench fs latency 4k remove	3405	1.0
+scan21	glibc-rv	lmbench fs latency 10k create	2760	1.0
+scan21	glibc-rv	lmbench fs latency 10k remove	3371	1.0
+scan21	glibc-rv	lmbench Pipe bandwidth:(MB/sec)	138.39	1.080540501481321
+scan21	glibc-rv	lmbench context switch 2:(microseconds)	14.15	1.656886517943744
+scan21	glibc-rv	lmbench context switch 4:(microseconds)	13.74	1.6695583120153552
+scan21	glibc-rv	lmbench context switch 8:(microseconds)	13.54	1.6700965418369482
+scan21	glibc-rv	lmbench context switch 16:(microseconds)	13.43	1.6705973421644968
+scan21	glibc-rv	lmbench context switch 24:(microseconds)	13.41	1.694281281738835
+scan21	glibc-rv	lmbench context switch 32:(microseconds)	13.38	1.719786057283018
+scan21	glibc-rv	lmbench context switch 64:(microseconds)	13.35	1.9984660507736045
+scan21	glibc-rv	lmbench context switch 96:(microseconds)	13.34	1.995481244114439
+scan21	glibc-rv	libc-bench b_pthread_createjoin_serial1 (0) (seconds)	0.4907214	1.6180536855753949
+scan21	glibc-rv	libc-bench b_pthread_createjoin_serial2 (0) (seconds)	0.3978195	1.6047235984805366
+scan21	glibc-rv	libc-bench b_pthread_create_serial1 (0) (seconds)	0.4724102	1.470641827927621
+scan21	glibc-rv	libc-bench b_pthread_uselesslock (0) (seconds)	0.6004188	1.0
+scan21	musl-la	iozone write/read 4 initial writers (kb/sec)	18695.33	1.8115015888994739
+scan21	musl-la	iozone write/read 4 rewriters (kb/sec)	22862.25	1.6732137038130543
+scan21	musl-la	iozone write/read 4 readers (kb/sec)	94248.22	1.8606271821367024
+scan21	musl-la	iozone write/read 4 re-readers (kb/sec)	94395.29	1.8615953190037342
+scan21	musl-la	iozone random-read 4 initial writers (kb/sec)	18695.0	1.8180411874832842
+scan21	musl-la	iozone random-read 4 rewriters (kb/sec)	22862.25	1.6852313311244518
+scan21	musl-la	iozone random-read 4 random readers (kb/sec)	73337.0	1.848888964642677
+scan21	musl-la	iozone random-read 4 random writers (kb/sec)	21314.25	1.6649748407755376
+scan21	musl-la	iozone read-backwards 4 initial writers (kb/sec)	18695.33	1.8218063013597514
+scan21	musl-la	iozone read-backwards 4 rewriters (kb/sec)	22862.25	1.7854082603418298
+scan21	musl-la	iozone read-backwards 4 reverse readers (kb/sec)	72955.81	1.8527407207184732
+scan21	musl-la	iozone stride-read 4 initial writers (kb/sec)	18695.0	1.8144910403851298
+scan21	musl-la	iozone stride-read 4 rewriters (kb/sec)	22862.25	1.6936154577961486
+scan21	musl-la	iozone stride-read 4 stride readers (kb/sec)	73042.66	1.8377919150260957
+scan21	musl-la	iozone fwrite/fread 4 fwriters (kb/sec)	17181.46	1.8135053714876384
+scan21	musl-la	iozone fwrite/fread 4 freaders (kb/sec)	23262.21	1.6937874776300275
+scan21	musl-la	iozone pwrite/pread 4 pwrite writers (kb/sec)	18830.82	1.802239095270413
+scan21	musl-la	iozone pwrite/pread 4 pread readers (kb/sec)	98177.85	1.8555314666189981
+scan21	musl-la	iozone pwritev/preadv 4 initial writers (kb/sec)	18695.0	1.8069403583845949
+scan21	musl-la	iozone pwritev/preadv 4 rewriters (kb/sec)	22862.74	1.6367058366582483
+scan21	musl-la	lmbench Pipe latency:(microseconds)	51.3639	1.6380545216495455
+scan21	musl-la	lmbench Process fork+exit:(microseconds)	1299.0	1.7053879308389663
+scan21	musl-la	lmbench Process fork+execve:(microseconds)	2120.3333	1.0
+scan21	musl-la	lmbench Process fork+/bin/sh -c:(microseconds)	11183.0	1.9878446999826742
+scan21	musl-la	lmbench fs latency 0k create	4232	1.0
+scan21	musl-la	lmbench fs latency 0k remove	3511	1.0
+scan21	musl-la	lmbench fs latency 1k create	3117	1.0
+scan21	musl-la	lmbench fs latency 1k remove	3385	1.0
+scan21	musl-la	lmbench fs latency 4k create	3046	1.0
+scan21	musl-la	lmbench fs latency 4k remove	3387	1.0
+scan21	musl-la	lmbench fs latency 10k create	2709	1.0
+scan21	musl-la	lmbench fs latency 10k remove	3361	1.0
+scan21	musl-la	lmbench Pipe bandwidth:(MB/sec)	136.36	1.0668524493986506
+scan21	musl-la	lmbench context switch 2:(microseconds)	14.03	1.659796314258002
+scan21	musl-la	lmbench context switch 4:(microseconds)	13.6	1.672925257890017
+scan21	musl-la	lmbench context switch 8:(microseconds)	13.39	1.6737513068830676
+scan21	musl-la	lmbench context switch 16:(microseconds)	14.8	1.6369948372326546
+scan21	musl-la	lmbench context switch 24:(microseconds)	15.78	1.6402504568112466
+scan21	musl-la	lmbench context switch 32:(microseconds)	16.35	1.6575861013884412
+scan21	musl-la	lmbench context switch 64:(microseconds)	17.1	1.9980351661594484
+scan21	musl-la	lmbench context switch 96:(microseconds)	17.36	1.994119520076961
+scan21	musl-la	libc-bench b_pthread_createjoin_serial1 (0) (seconds)	0.0023792	1.9981481821023517
+scan21	musl-la	libc-bench b_pthread_createjoin_serial2 (0) (seconds)	0.78758717	1.2174475548823074
+scan21	musl-la	libc-bench b_pthread_create_serial1 (0) (seconds)	0.0011159	1.9987495808002969
+scan21	musl-la	libc-bench b_pthread_uselesslock (0) (seconds)	0.54440526	1.0
+scan21	glibc-la	iozone write/read 4 initial writers (kb/sec)	18767.98	1.8122312577059438
+scan21	glibc-la	iozone write/read 4 rewriters (kb/sec)	22948.29	1.6744389233359
+scan21	glibc-la	iozone write/read 4 readers (kb/sec)	97514.39	1.8652953682015547
+scan21	glibc-la	iozone write/read 4 re-readers (kb/sec)	97682.95	1.8662535273555927
+scan21	glibc-la	iozone random-read 4 initial writers (kb/sec)	18766.92	1.8187385037075876
+scan21	glibc-la	iozone random-read 4 rewriters (kb/sec)	22948.29	1.6864114929696288
+scan21	glibc-la	iozone random-read 4 random readers (kb/sec)	75649.66	1.8535085286569695
+scan21	glibc-la	iozone random-read 4 random writers (kb/sec)	21422.62	1.6666696230433065
+scan21	glibc-la	iozone read-backwards 4 initial writers (kb/sec)	18766.92	1.8224860552504087
+scan21	glibc-la	iozone read-backwards 4 rewriters (kb/sec)	22948.29	1.7862128289297372
+scan21	glibc-la	iozone read-backwards 4 reverse readers (kb/sec)	75090.2	1.856926469765695
+scan21	glibc-la	iozone stride-read 4 initial writers (kb/sec)	18767.0	1.8152027495071135
+scan21	glibc-la	iozone stride-read 4 rewriters (kb/sec)	22948.79	1.6947708354122375
+scan21	glibc-la	iozone stride-read 4 stride readers (kb/sec)	75316.68	1.8426894281585433
+scan21	glibc-la	iozone fwrite/fread 4 fwriters (kb/sec)	17752.46	1.8195038884751746
+scan21	glibc-la	iozone fwrite/fread 4 freaders (kb/sec)	89479.52	1.920393180473029
+scan21	glibc-la	iozone pwrite/pread 4 pwrite writers (kb/sec)	18891.89	1.802878377970653
+scan21	glibc-la	iozone pwrite/pread 4 pread readers (kb/sec)	101566.02	1.860350833871407
+scan21	glibc-la	iozone pwritev/preadv 4 initial writers (kb/sec)	18767.0	1.8076810358608195
+scan21	glibc-la	iozone pwritev/preadv 4 rewriters (kb/sec)	22948.29	1.6380601779043231
+scan21	glibc-la	lmbench Pipe latency:(microseconds)	50.9089	1.6412607655805838
+scan21	glibc-la	lmbench Process fork+exit:(microseconds)	4039.0	1.0839583161343995
+scan21	glibc-la	lmbench Process fork+execve:(microseconds)	2585.6667	1.0
+scan21	glibc-la	lmbench Process fork+/bin/sh -c:(microseconds)	19175.0	1.9791578397717764
+scan21	glibc-la	lmbench fs latency 0k create	4603	1.0
+scan21	glibc-la	lmbench fs latency 0k remove	3829	1.0
+scan21	glibc-la	lmbench fs latency 1k create	3319	1.0
+scan21	glibc-la	lmbench fs latency 1k remove	3678	1.0
+scan21	glibc-la	lmbench fs latency 4k create	3239	1.0
+scan21	glibc-la	lmbench fs latency 4k remove	3672	1.0
+scan21	glibc-la	lmbench fs latency 10k create	2864	1.0
+scan21	glibc-la	lmbench fs latency 10k remove	3671	1.0
+scan21	glibc-la	lmbench Pipe bandwidth:(MB/sec)	136.35	1.0667840117345067
+scan21	glibc-la	lmbench context switch 2:(microseconds)	14.06	1.6590688651794374
+scan21	glibc-la	lmbench context switch 4:(microseconds)	13.61	1.6726847617561125
+scan21	glibc-la	lmbench context switch 8:(microseconds)	13.4	1.673507655879993
+scan21	glibc-la	lmbench context switch 16:(microseconds)	14.48	1.6448435975087055
+scan21	glibc-la	lmbench context switch 24:(microseconds)	15.24	1.6525612776808236
+scan21	glibc-la	lmbench context switch 32:(microseconds)	15.65	1.6722460236531562
+scan21	glibc-la	lmbench context switch 64:(microseconds)	16.04	1.99815696287705
+scan21	glibc-la	lmbench context switch 96:(microseconds)	16.51	1.9944074468013036
+scan21	glibc-la	libc-bench b_pthread_createjoin_serial1 (0) (seconds)	0.00198612	1.9984541305636865
+scan21	glibc-la	libc-bench b_pthread_createjoin_serial2 (0) (seconds)	0.41007582	1.592545628156128
+scan21	glibc-la	libc-bench b_pthread_create_serial1 (0) (seconds)	0.00147728	1.9983446372655818
+scan21	glibc-la	libc-bench b_pthread_uselesslock (0) (seconds)	0.59243424	1.0

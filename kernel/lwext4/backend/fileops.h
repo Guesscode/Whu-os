@@ -52,6 +52,10 @@ int64_t whu_lwext4_mapping_page_writeback(
     const void *kernel_buffer, size_t page_size);
 int64_t whu_lwext4_write_at(struct whu_lwext4_open *open_file, uint64_t offset,
                             const void *kernel_buffer, size_t length);
+/* Caller owns the volume gate through cache invalidation and publication. */
+int64_t whu_lwext4_write_at_locked(struct whu_lwext4_volume *held,
+                                   struct whu_lwext4_open *open_file, uint64_t offset,
+                                   const void *kernel_buffer, size_t length);
 int64_t whu_lwext4_append(struct whu_lwext4_open *open_file,
                           const void *kernel_buffer, size_t length,
                           uint64_t *start_offset);

@@ -432,44 +432,47 @@ sys_linux_read(void)
   return linux_scalar_io(0);
 }
 
+static long
+linux_positioned_io(int writing)
+{
+  struct proc *p = myproc();
+  const struct trapframe *args = p->trapframe;
+  int fd = (int)args->a0;
+  if ((uint)fd >= NOFILE) return -9;
+  uint64 address = args->a1, count = args->a2, position = args->a3;
+  // Same lifetime rule as linux_scalar_io. The descriptor table pins the
+  // OFD across blocking I/O only if this caller is its sole owner on UP.
+  int borrowed = boot_info.cpu_count == 1 &&
+                 __atomic_load_n(&p->files->ref, __ATOMIC_ACQUIRE) == 1;
+  struct file *f = borrowed ? p->files->ofile[fd] : proc_fdget(p, fd);
+  if (!f) return -9;
+  long result;
+  if (f->path_only || (writing ? !f->writable : !f->readable)) result = -9;
+  else if (f->type == FD_PIDFD) result = -29;
+  else if (position > 0x7fffffffffffffffUL) result = -22;
+  else {
+    if (count > 0x7ffff000UL) count = 0x7ffff000UL;
+    if (address > ~0UL - count) result = -14;
+    else {
+      linux_mmap_prepare_user(p, address, count, writing ? 1 : 2);
+      result = writing ? filepwrite(f, address, (int)count, position) :
+                         filepread(f, address, (int)count, position);
+    }
+  }
+  if (!borrowed) fileclose(f);
+  return writing ? linux_fsize_result(result) : result;
+}
+
 uint64
 sys_linux_pread64(void)
 {
-  struct file *f;
-  uint64 address, count, position;
-  int fd;
-  argint(0, &fd);
-  argaddr(1, &address); argaddr(2, &count); argaddr(3, &position);
-  if ((f = proc_fdget(myproc(), fd)) == 0) return -9;
-  if (!f->readable) { fileclose(f); return -9; }
-  if (f->type == FD_PIDFD) { fileclose(f); return -29; }
-  if (position > 0x7fffffffffffffffUL) { fileclose(f); return -22; }
-  if (count > 0x7ffff000UL) count = 0x7ffff000UL;
-  if (address > ~0UL - count) { fileclose(f); return -14; }
-  linux_mmap_prepare_user(myproc(), address, count, 2);
-  int result = filepread(f, address, (int)count, position);
-  fileclose(f);
-  return result;
+  return linux_positioned_io(0);
 }
 
 uint64
 sys_linux_pwrite64(void)
 {
-  struct file *f;
-  uint64 address, count, position;
-  int fd;
-  argint(0, &fd);
-  argaddr(1, &address); argaddr(2, &count); argaddr(3, &position);
-  if ((f = proc_fdget(myproc(), fd)) == 0) return -9;
-  if (!f->writable) { fileclose(f); return -9; }
-  if (f->type == FD_PIDFD) { fileclose(f); return -29; }
-  if (position > 0x7fffffffffffffffUL) { fileclose(f); return -22; }
-  if (count > 0x7ffff000UL) count = 0x7ffff000UL;
-  if (address > ~0UL - count) { fileclose(f); return -14; }
-  linux_mmap_prepare_user(myproc(), address, count, 1);
-  int result = filepwrite(f, address, (int)count, position);
-  fileclose(f);
-  return linux_fsize_result(result);
+  return linux_positioned_io(1);
 }
 
 uint64
@@ -798,6 +801,7 @@ sys_linux_dup3(void)
   struct file *old = p->files->ofile[newfd];
   int records_released = old && record_close(p->files, old);
   p->files->ofile[newfd] = f;
+  p->files->always_ready[newfd / 64] &= ~(1UL << (newfd % 64));
   p->files->cloexec[newfd] = !!(flags & LINUX_O_CLOEXEC);
   release(&p->files->lock);
   if (records_released) record_wake();

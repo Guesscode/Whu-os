@@ -43,6 +43,7 @@ struct ext4_rw_mapping {
   uint64 offset,length,size;
   struct ext4_rw_mapping *next;
   uint refs;
+  uint writer_pins;
   int shared_writable;
 };
 // Bound speculative occupancy without taking any of the original demand
@@ -112,11 +113,30 @@ struct ext4_rw_read_page {
   uint valid_sectors;
   ushort written; // Contiguous bytes from the page start, never a read grant.
   ushort pattern; // Only used for a complete, validated page on UP.
-  _Alignas(uint64) char data[PGSIZE];
+  uint loaned;
+  char *data; // One allocator reference, plus any installed shared frame.
 };
 
 _Static_assert(PGSIZE <= 65535, "page prefix fits a ushort");
 enum { PAGE_UNCHECKED, PAGE_MIXED, PAGE_REPEATED };
+
+// The gate excludes new shared lookups. Puts can only lower the count.
+// A colliding fill must never overwrite a frame visible through a PTE.
+// Cache storage is bounded as before, but allocated on first use only.
+static int
+read_cache_writable(struct ext4_rw_read_page *slot)
+{
+  if (slot->loaned) {
+    if (page_refs(slot->data) != 1) return 0;
+    slot->loaned = 0;
+  }
+  if (!slot->data) {
+    void *page;
+    if (!page_batch_alloc_above(&page, 1, 0, P3_FREE_RESERVE)) return 0;
+    slot->data = page;
+  }
+  return 1;
+}
 
 // A classification describes exactly the current contents. Every mutation,
 // including a partial or failed refill, must obtain its destination here.
@@ -216,6 +236,23 @@ read_cache_mapped(const struct ext4_rw_mount *owner,
   return 0;
 }
 
+// UP, mount gate held. A range retained solely by dirty frames cannot
+// create new writable PTEs. Its existing frames still take precedence in
+// the shared table. A new writable pin invalidates the clean cache first.
+static int
+mapping_can_loan(struct ext4_rw_mapping *mapping)
+{
+  if (boot_info.cpu_count != 1 || mapping->shared_writable) return 0;
+  for (struct ext4_rw_mapping *m = mapping->owner->mappings; m; m = m->next) {
+    if (m->object != mapping->object || !m->shared_writable) continue;
+    // Pins cannot be retired under our gate. Read them before refs so
+    // a concurrent promotion can only make the check conservative.
+    uint pins = __atomic_load_n(&m->writer_pins, __ATOMIC_ACQUIRE);
+    if (pins != __atomic_load_n(&m->refs, __ATOMIC_ACQUIRE)) return 0;
+  }
+  return 1;
+}
+
 // Mount gate held. Only ordinary buffered p3 operations may coalesce
 // fixed metadata. Sync and eviction keep the original full flush path.
 static void
@@ -248,7 +285,7 @@ read_cache_fill(struct ext4_rw_read_page *slot, const struct whu_lwext4_object_k
 {
   uint first = (inside + DISK_SECTOR_SIZE - 1) / DISK_SECTOR_SIZE;
   uint end = (inside + n) / DISK_SECTOR_SIZE;
-  if (first >= end) return;
+  if (first >= end || !read_cache_writable(slot)) return;
   if (!read_cache_matches(slot, key, index)) {
     slot->key = *key;
     slot->index = index;
@@ -268,6 +305,7 @@ read_cache_commit(const struct whu_lwext4_object_key *key, uint64 index,
                   uint inside, const char *data, uint n)
 {
   struct ext4_rw_read_page *slot = read_cache_slot(key->inode, index);
+  if (!read_cache_writable(slot)) return;
   if (!read_cache_matches(slot, key, index)) {
     if (inside) {
       read_cache_fill(slot, key, index, inside, data, n);
@@ -583,7 +621,8 @@ read_cache_read(struct file *f, struct whu_lwext4_open *open, uint64 pos, void *
   // Refill on a miss at either page edge. Only return bytes covered by a
   // successful read. Otherwise retry exactly the original demand.
   if ((!inside || inside + n == PGSIZE) && n >= DISK_SECTOR_SIZE &&
-      n < PGSIZE && pos - inside <= ~0UL - PGSIZE && !(filegetflags(f) & LINUX_O_DIRECT)) {
+      n < PGSIZE && pos - inside <= ~0UL - PGSIZE && !(filegetflags(f) & LINUX_O_DIRECT) &&
+      read_cache_writable(slot)) {
     slot->valid_sectors = slot->written = 0;
     long filled = read_cache_backend_read(owner, open, pos - inside, read_cache_destination(slot), PGSIZE);
     if (filled >= inside + n && filled <= PGSIZE) {
@@ -1646,6 +1685,7 @@ retain_writer(struct ext4_rw_shared_page *page, struct ext4_rw_mapping *m)
   if(!m->shared_writable)panic("ext4 missing writable mapping pin");
   if(!page->writer) {
     ext4_rw_mapping_get(m);
+    __atomic_add_fetch(&m->writer_pins, 1, __ATOMIC_RELEASE);
     page->writer=m;
   }
 }
@@ -1669,6 +1709,14 @@ ext4_rw_shared_mark_writable(struct ext4_rw_mapping *m,uint64 offset)
 // takes one page reference. The recursive volume lock orders source reads,
 // ordinary file writes, and publication of the shared frame. Callers
 // hold it through lookup, allocation and publication.
+static char *
+share_clean_page(struct ext4_rw_read_page *slot)
+{
+  page_get(slot->data);
+  slot->loaned = 1;
+  return slot->data;
+}
+
 static char *
 shared_get_page_locked(struct ext4_rw_mapping *m, uint64 offset, int *error)
 {
@@ -1699,16 +1747,31 @@ find:
     if(*error)goto done;
     goto find;
   }
-  if (empty) data = kalloc();
-  if (!data) {
+  if (!empty) {
     *error = -12;
     goto done;
   }
-  *error = mapping_read(m, offset, data, 1);
-  if (*error) {
-    kfree(data);
-    data = 0;
-    goto done;
+  if (mapping_can_loan(m)) {
+    struct whu_lwext4_object_key key;
+    struct ext4_rw_read_page *slot = mapping_cache_slot(m, offset, &key, 1);
+    if (slot && read_cache_matches(slot, &key, offset / PGSIZE) &&
+        read_cache_covers(slot, 0, PGSIZE)) {
+      data = share_clean_page(slot);
+      *error = 0;
+    }
+  }
+  if (!data) {
+    data = kalloc();
+    if (!data) {
+      *error = -12;
+      goto done;
+    }
+    *error = mapping_read(m, offset, data, 1);
+    if (*error) {
+      kfree(data);
+      data = 0;
+      goto done;
+    }
   }
   // The volume lock excludes a competing fill. Concurrent puts may empty
   // another slot but cannot claim the slot chosen above.
@@ -1804,11 +1867,21 @@ ext4_rw_shared_get_cached(struct ext4_rw_mapping *m, uint64 offset,
   // The allocator can grant a prefix or nothing. Publish exactly those
   // initialized frames and leave the remaining PTEs for demand faults.
   void *frames[EXT4_RW_FAULT_PAGES];
-  uint got = page_batch_alloc_above(frames, need, 0, P3_FREE_RESERVE);
-  if (!got) goto done;
-  uint k = 0;
-  for (uint i = 1; i < EXT4_RW_FAULT_PAGES && k < got; ++i)
-    if (pending & (1U << i)) mapping_copy_cached(frames[k++], source[i]);
+  uint got = 0, k = 0;
+  // Only whole, valid pages can be exposed. A new writable range
+  // invalidates the inode before publication, and existing writers
+  // must never alias a reusable clean cache page.
+  if (mapping_can_loan(m)) {
+    for (uint i = 1; i < EXT4_RW_FAULT_PAGES && got < need; ++i) {
+      if (!(pending & (1U << i))) continue;
+      frames[got++] = share_clean_page(source[i]);
+    }
+  } else {
+    got = page_batch_alloc_above(frames, need, 0, P3_FREE_RESERVE);
+    if (!got) goto done;
+    for (uint i = 1; i < EXT4_RW_FAULT_PAGES && k < got; ++i)
+      if (pending & (1U << i)) mapping_copy_cached(frames[k++], source[i]);
+  }
 
   acquire(&owner->shared_lock);
   k = 0;
@@ -1867,9 +1940,9 @@ void
 ext4_rw_shared_put_mask(struct ext4_rw_mapping *m, uint64 offset, uint64 present)
 {
   struct ext4_rw_mount *owner = m->owner;
-  enum { group = 16 };
+  enum { group = EXT4_RW_FAULT_PAGES };
   while (present) {
-    uint mask = present & ((1U << group) - 1);
+    uint mask = present & ((1UL << group) - 1);
     if (mask) {
       void *retired[group];
       uint n = 0;
@@ -2019,6 +2092,7 @@ sync_shared(struct ext4_rw_mount *owner,struct whu_lwext4_object *object,uint64 
     release(&owner->shared_lock);
     if(writer) {
       kfree(data);
+      __atomic_sub_fetch(&writer->writer_pins, 1, __ATOMIC_RELEASE);
       ext4_rw_mapping_put(writer);
     }
   }
@@ -2144,7 +2218,7 @@ ext4_rw_write_at(struct file *f, uint64 pos, const void *buffer, uint n, int app
               owner->minor == DISK_EXT4 && !(filegetflags(f) & (LINUX_O_SYNC | LINUX_O_DIRECT));
   if (batch) metadata_batch(owner, 1);
   long rc = append ? whu_lwext4_append(open, buffer, allowed, start) :
-                     whu_lwext4_write_at(open, pos, buffer, allowed);
+                     whu_lwext4_write_at_locked(&owner->volume, open, pos, buffer, allowed);
   if (batch) metadata_batch(owner, 0);
   owner->volume.disk_bridge.buffered_write = 0;
   read_cache_after_write(owner, object, pos, buffer, allowed, append, rc);

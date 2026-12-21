@@ -407,7 +407,7 @@ pending_locked(struct proc *p)
 // Caller holds p.lock; a group signal is claimed only by an eligible task.
 // Moving that one instance into private pending lets stop/delivery keep their
 // existing p.lock recheck, without assigning blocked process signals to a task.
-static uint64
+static int
 claim_pending_locked(struct proc *p, uint64 wanted, int *rearm, int peek_alarm)
 {
   acquire(&p->group->sig_lock);
@@ -421,16 +421,26 @@ claim_pending_locked(struct proc *p, uint64 wanted, int *rearm, int peek_alarm)
                                 SIGNAL_BIT(8) | SIGNAL_BIT(11) | SIGNAL_BIT(31));
   if (ready & SIGNAL_BIT(LINUX_SIGKILL)) ready = SIGNAL_BIT(LINUX_SIGKILL);
   else if (synchronous) ready = synchronous;
-  for (int sig = 1; ready && sig <= LINUX_NSIG; sig++) {
-    uint64 bit = SIGNAL_BIT(sig);
-    if (!(ready & bit)) continue;
+  if (ready) {
+    // Return the number directly. Every consumer needs it to index
+    // the disposition or siginfo array, not a second scan of the mask.
+    uint64 bit = ready & -ready;
+#if defined(__riscv)
+    // Base RV64IMAC lacks ctz. Index the isolated bit in six tests.
+    int sig = 1;
+    uint64 value = bit;
+    for (int step = 32; step; step >>= 1)
+      if (value >> step) { value >>= step; sig += step; }
+#else
+    int sig = 1 + __builtin_ctzl(bit);
+#endif
     // The futex stop check should leave a pending interval timer or
     // realtime instance available to actual signal delivery.
     if (peek_alarm && (sig == LINUX_SIGALRM || sig >= LINUX_RT_SIGNAL_MIN ||
         (!(private & bit) && p->group->info[sig - 1].code == LINUX_SI_TIMER)) &&
         !ignored(&p->signals, sig)) {
       release(&p->group->sig_lock);
-      return bit;
+      return sig;
     }
     int group_alarm = 0;
     if (!(p->signals.pending & bit)) {
@@ -442,7 +452,7 @@ claim_pending_locked(struct proc *p, uint64 wanted, int *rearm, int peek_alarm)
     release(&p->group->sig_lock);
     // Callers that can claim a group SIGALRM hold wait_lock.
     if (group_alarm) *rearm = linux_itimer_alarm_dequeued_locked(p->group);
-    return bit;
+    return sig;
   }
   release(&p->group->sig_lock);
   return 0;
@@ -1027,15 +1037,10 @@ static int
 dequeue_wanted_locked(struct proc *p, uint64 wanted, int *rearm,
                       struct linux_signal_info *info)
 {
-  uint64 ready = claim_pending_locked(p, wanted, rearm, 0);
-  if (!ready) return 0;
-  for (int sig = 1; sig <= LINUX_NSIG; sig++) {
-    if (ready & SIGNAL_BIT(sig)) {
-      *info = take_signal(&p->signals.pending, p->signals.info, &p->signals.rt_pending, sig, 1);
-      return sig;
-    }
-  }
-  return 0;
+  int sig = claim_pending_locked(p, wanted, rearm, 0);
+  if (sig)
+    *info = take_signal(&p->signals.pending, p->signals.info, &p->signals.rt_pending, sig, 1);
+  return sig;
 }
 
 uint64
@@ -1318,10 +1323,7 @@ linux_signal_futex_stop(struct proc *p)
     }
     struct linux_signals *s = &p->signals;
     int rearm = 0;
-    uint64 ready = claim_pending_locked(p, ~s->blocked, &rearm, 1);
-    int sig = 0;
-    for (int n = 1; ready && n <= LINUX_NSIG; n++)
-      if (ready & SIGNAL_BIT(n)) { sig = n; break; }
+    int sig = claim_pending_locked(p, ~s->blocked, &rearm, 1);
     if (!sig) {
       release(&p->lock);
       proc_signal_unlock();
@@ -1409,7 +1411,19 @@ write_frame(struct proc *p, uint64 sp, int sig, struct linux_signal_info *info,
     if (!frame && enabled) intr_on();
   }
   if (!frame) frame = &staged;
-  memset(frame, 0, sizeof(*frame));
+  // save_machine overwrites every GPR after register zero and every FP
+  // register. Clear the complement, including all padding in the wire ABI.
+  const uint gpr = OFFSET(struct signal_frame, context.machine.regs[1]);
+  const uint after_gpr = gpr + 31 * sizeof(uint64);
+#if defined(__riscv)
+  const uint fp = OFFSET(struct signal_frame, context.machine.fp.regs);
+#else
+  const uint fp = OFFSET(struct signal_frame, fp.regs);
+#endif
+  const uint after_fp = fp + sizeof(p->trapframe->fregs);
+  memset(frame, 0, gpr);
+  memset((char *)frame + after_gpr, 0, fp - after_gpr);
+  memset((char *)frame + after_fp, 0, sizeof(*frame) - after_fp);
   save_info(&frame->info, sig, info);
   frame->context.stack = altstack;
   frame->context.mask[0] = old_mask;
@@ -1445,16 +1459,7 @@ linux_signal_deliver(struct proc *p)
     }
     struct linux_signals *s = &p->signals;
     int rearm = 0;
-    uint64 ready = claim_pending_locked(p, ~s->blocked, &rearm, 0);
-    int sig = 0;
-    if (ready & SIGNAL_BIT(LINUX_SIGKILL))
-      sig = LINUX_SIGKILL;
-    else
-      for (int n = 1; ready && n <= LINUX_NSIG; n++)
-        if (ready & SIGNAL_BIT(n)) {
-          sig = n;
-          break;
-        }
+    int sig = claim_pending_locked(p, ~s->blocked, &rearm, 0);
     if (!sig) {
       // Resolve a no-handler restart before restoring the saved mask. A
       // signal newly unblocked by that restoration must save the rewound PC,
@@ -1471,7 +1476,9 @@ linux_signal_deliver(struct proc *p)
       proc_signal_unlock();
       return;
     }
-    struct linux_sigaction action = linux_signal_disposition(p, sig);
+    // The task lock masks IRQs, pinning even a shared sighand on UP.
+    struct linux_sigaction action = boot_info.cpu_count == 1
+      ? s->sighand->action[sig - 1] : linux_signal_disposition(p, sig);
     if (ignored_handler(action.handler, sig)) {
       take_signal(&s->pending, s->info, &s->rt_pending, sig, 1);
       release(&p->lock);
@@ -1584,20 +1591,41 @@ uint64
 sys_linux_rt_sigreturn(void)
 {
   struct proc *p = myproc();
-  struct signal_frame frame;
+  struct signal_frame staged, *frame = 0;
   uint64 sp = p->trapframe->sp;
-  if ((sp & 15) || sp >= SIGNAL_USER_TOP || sizeof(frame) > SIGNAL_USER_TOP - sp ||
-      read_user(p, &frame, sp, sizeof(frame)) < 0 ||
-      !valid_machine(p, &frame))
+  if ((sp & 15) || sp >= SIGNAL_USER_TOP || sizeof(staged) > SIGNAL_USER_TOP - sp)
     signal_die(p, LINUX_SIGSEGV);
-  restore_machine(p->trapframe, &frame);
-  acquire(&p->lock);
+
+  // Match write_frame: on UP a resident frame can be validated and
+  // restored in place. Do not retain an alias over a sleep or IRQ.
+  int enabled = 0;
+  if (boot_info.cpu_count == 1 && sizeof(staged) <= PGSIZE - sp % PGSIZE) {
+    enabled = arch_irq_save();
+    frame = (void *)vm_resident_span_irqoff(p->mm->root, sp, sizeof(staged), 0);
+    if (!frame && enabled) intr_on();
+  }
+  if (!frame) {
+    frame = &staged;
+    if (read_user(p, frame, sp, sizeof(staged)) < 0)
+      signal_die(p, LINUX_SIGSEGV);
+  }
+  if (!valid_machine(p, frame)) {
+    if (frame != &staged && enabled) intr_on();
+    signal_die(p, LINUX_SIGSEGV);
+  }
+  restore_machine(p->trapframe, frame);
+  struct linux_sigstack stack = frame->context.stack;
+  uint64 mask = frame->context.mask[0];
+  // A direct frame still holds UP interrupt exclusion. Finish restoring
+  // the mask and stack before making the restored registers observable.
+  if (frame == &staged) acquire(&p->lock);
   // The Linux sigreturn ABI ignores altstack state errors in a readable frame.
-  set_altstack(&p->signals.altstack, frame.context.stack, p->trapframe->sp);
-  p->signals.blocked = clean_mask(frame.context.mask[0]);
+  set_altstack(&p->signals.altstack, stack, p->trapframe->sp);
+  p->signals.blocked = clean_mask(mask);
   p->signals.mask_active = p->signals.restore_mask = 0;
   p->signals.syscall_active = 0;
-  release(&p->lock);
+  if (frame == &staged) release(&p->lock);
+  else if (enabled) intr_on();
 #if !defined(__riscv)
   // 不能把用户构造的已使能 FP cause 带入内核返回汇编；按 Linux 语义送 SIGFPE。
   uint64 causes = p->trapframe->fcsr & ((p->trapframe->fcsr & 0x1f) << 24);

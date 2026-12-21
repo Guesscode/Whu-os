@@ -91,6 +91,46 @@ void mm_user_resume(struct mm_context *mm)
   mm_pt_unlock(mm);
   if (wake) wakeup(&mm->user_gate); // Never PT -> task lock.
 }
+// Combine ownership and user admission only when IRQ exclusion protects
+// both on a single CPU. No lock is held across the VM operation itself.
+// The ordinary paths retain all waiter registration and wakeup ordering.
+void
+mm_vm_lock_paused(struct mm_context *mm)
+{
+  if (boot_info.cpu_count == 1) {
+    int enabled = arch_irq_save();
+    if (!mm->vm_busy && !mm->user_gate && !mm->user_active) {
+      mm->vm_busy = 1;
+      mm->user_gate = 1;
+      __atomic_store_n(&mm->vm_owner, myproc()->task_cookie, __ATOMIC_RELEASE);
+      if (enabled) intr_on();
+      return;
+    }
+    if (enabled) intr_on();
+  }
+  mm_vm_lock(mm);
+  mm_user_pause(mm);
+}
+
+void
+mm_vm_resume_unlock(struct mm_context *mm)
+{
+  if (boot_info.cpu_count == 1) {
+    int enabled = arch_irq_save();
+    if (mm->user_gate == 1 && !mm->user_waiters && !mm->vm_waiters &&
+        mm_vm_holding(mm)) {
+      mm->user_gate = 0;
+      __atomic_store_n(&mm->vm_owner, 0, __ATOMIC_RELEASE);
+      mm->vm_busy = 0;
+      if (enabled) intr_on();
+      return;
+    }
+    if (enabled) intr_on();
+  }
+  mm_user_resume(mm);
+  mm_vm_unlock(mm);
+}
+
 void mm_user_leave(struct mm_context *mm)
 {
   if (boot_info.cpu_count == 1) {

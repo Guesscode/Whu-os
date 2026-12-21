@@ -79,9 +79,6 @@ struct ext4_buf {
 	/**@brief   LRU priority. (unused) */
 	uint32_t lru_prio;
 
-	/**@brief   LRU id.*/
-	uint32_t lru_id;
-
 	/**@brief   Reference count table*/
 	uint32_t refctr;
 
@@ -96,8 +93,8 @@ struct ext4_buf {
 	/**@brief   LBA tree node*/
 	RB_ENTRY(ext4_buf) lba_node;
 
-	/**@brief   LRU tree node*/
-	RB_ENTRY(ext4_buf) lru_node;
+	/**@brief   Unreferenced queue link*/
+	TAILQ_ENTRY(ext4_buf) lru_node;
 
 	/**@brief   Dirty list node*/
 	SLIST_ENTRY(ext4_buf) dirty_node;
@@ -125,9 +122,6 @@ struct ext4_bcache {
 	/**@brief   Item size in block cache*/
 	uint32_t itemsize;
 
-	/**@brief   Last recently used counter*/
-	uint32_t lru_ctr;
-
 	/**@brief   Currently referenced datablocks*/
 	uint32_t ref_blocks;
 
@@ -143,8 +137,8 @@ struct ext4_bcache {
 	/**@brief   A tree holding all bufs*/
 	RB_HEAD(ext4_buf_lba, ext4_buf) lba_root;
 
-	/**@brief   A tree holding unreferenced bufs*/
-	RB_HEAD(ext4_buf_lru, ext4_buf) lru_root;
+	/**@brief   Buffers ordered by last release*/
+	TAILQ_HEAD(ext4_buf_lru, ext4_buf) lru_root;
 
 	/* At most one inode-table block may remain dirty at writeback depth zero. */
 	uint64_t deferred_inode_lba;

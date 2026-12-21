@@ -49,6 +49,7 @@ void linux_vma_table_free(struct linux_vma_table *);
 void linux_vma_table_zero(struct linux_vma_table *);
 
 enum { SNAPSHOT_NEW = 1, SNAPSHOT_SAME_TAIL = 2 };
+const char *linux_pin_private_read(struct proc *, uint64, uint);
 int linux_mmap_snapshot_pages(struct proc *, uint64, void **, uint, void *const *, int);
 int linux_mmap_deliver_snapshot(struct proc *, uint64, void *, void **, uint, void **, int);
 int linux_mmap_exchange_pages(struct proc *, uint64, void **, uint);
