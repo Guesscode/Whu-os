@@ -1,14 +1,14 @@
 # WHU-OS 团队开发协作指南
 
-本文档说明如何加入 WHU-OS 团队、统一开发环境、协作开发内核，以及如何用 Docker 保证「本地开发环境 == 评测机环境」。
+本文档说明如何统一开发环境、协作开发内核，以及如何用 Docker 复现当前评测工具链。
 
 ## 1. 项目简介
 
-- **团队项目名：WHU-OS**，目标是参加操作系统设计赛「OS 内核实现赛道」，从零实现自己的内核。
-- **当前代码库是 F7LY OS**（一个开源的双架构教学内核），现阶段**仅用于搭建环境**：它的构建系统（Makefile）、Docker、测试评测链路我们直接复用。等环境稳定后，会用我们自己的 WHU-OS 内核逐步替换 `kernel/` 等源码。
-- 所以现在 `kernel/`、`user/` 里是 F7LY 的源码，定位是「参考实现 + 环境脚手架」，不是最终作品。
-
-F7LY 的架构细节见 `AGENTS.md` 与 `agent_docs/project_architecture.md`，仅作参考。
+- **团队项目名：WHU-OS**，目标是参加操作系统设计赛「OS 内核实现赛道」。
+- 当前仓库是基于 xv6 扩展的 GNU11 C/汇编内核，不是 F7LY 源码或待替换脚手架。
+- 当前支持 `riscv-qemu` 与 `loongarch-qemu`：RV 使用 OpenSBI，LA 使用 QEMU virt direct-ELF；两者共享公共 C 内核。
+- F7LY/os-companion 只作为双架构和固件交接参考，不能把其 C++、独立 HAL、实机后端或测试结论视为本项目现状。
+- 当前实现、支持边界和验证入口见 `docs/spec/firmware-dual-entry.md` 与 `docs/spec/firmware-dual-entry-validation.md`。
 
 ## 2. 一次性环境准备
 
@@ -105,7 +105,10 @@ make all               # 双架构（riscv + loongarch，比赛提交用）
 | `make all` | 编译 **riscv + loongarch 两套**（比赛要求） |
 | `make build PROFILE=loongarch-qemu` | 显式编译 loongarch（默认值不影响显式指定） |
 
-- **编译** = 把源码翻译成内核二进制文件（`kernel-rv`）。
+- **日常编译** = `make build` 生成 `build/<profile>/kernel.elf` 及对应用户程序和镜像。
+- **平台提交** = `make all` 在 `build/submission/<profile>/` 独立构建，并导出根目录
+  `kernel-rv`、`kernel-la`、`disk.img`、`disk-la.img`；开机串行执行basic、BusyBox、Lua、完整libctest清单、libcbench及iozone后关机；接入不等于全通过，实际验收查阶段计划。
+  磁盘顺序及无人工输入的验收见 [平台提交契约](docs/spec/platform-submission.md)。
 - **运行** = 把内核二进制在 QEMU 里启动执行、跑测试、打印输出。
 
 ## 4. Docker 使用
@@ -220,18 +223,20 @@ git clone --depth 1 --branch pre-2025 https://github.com/oscomp/testsuits-for-os
 
 ### 6.3 官方评测复现
 
-完整评测（编译 + 判分）参考 `AGENTS.md` 的 "Docker 模拟评测 workflow" 一节，需要额外准备判分数据与 SD 卡镜像，通常由专人负责，不要人人各跑一遍全量。
+双架构入口、FDT、多核、ABI/ELF/FP、原生压力、故障和性能回归使用
+`scripts/firmware-entry-test.sh`。官方 basic 使用
+`scripts/boot/docker-basic.sh <profile> <image>`；测试盘必须单独准备并只读运行，
+资源散列和已知结果见 `docs/spec/test-inventory.md`。
 
 ## 7. 目录结构
 
 ```
-kernel/      内核源码（当前为 F7LY，后续替换为 WHU-OS 自己的实现）
+kernel/      WHU-OS 公共内核、双架构入口与平台后端
 user/        用户态 initcode、回归测试
 mk/          构建规则与平台画像
 scripts/     镜像/实机/开发辅助脚本（含 docker-*.sh）
 docs/        设计文档
-agent_docs/  架构导航（F7LY 参考）
-scoreboard/  评测进度
+agent.md     AI 协作开发约定与按任务阅读导航
 TEAM.md      本文档
 ```
 

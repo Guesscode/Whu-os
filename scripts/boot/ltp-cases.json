@@ -1,0 +1,610 @@
+{
+  "schema_version": 1,
+  "ltp_release": "ltp-full-20240524",
+  "scope": "staged-smoke-only",
+  "selected": [
+    {
+      "name": "exit01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "exit01 exit01",
+      "source": "testcases/kernel/syscalls/exit/exit01.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "fork, wait, exit status encoding, and signal setup",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Legacy one-case fork/exit/wait test; source setup does not call tst_tmpdir or the newer setup_ipc, so it may pass without fchmodat(53)."
+    },
+    {
+      "name": "sched_yield01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "sched_yield01 sched_yield01",
+      "source": "testcases/kernel/syscalls/sched_yield/sched_yield01.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "sched_yield(124) returns zero",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Directly probes an already-dispatched syscall and avoids the new framework IPC setup."
+    },
+    {
+      "name": "sysinfo01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "sysinfo01 sysinfo01",
+      "source": "testcases/kernel/syscalls/sysinfo/sysinfo01.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "sysinfo(179) returns zero",
+        "umask syscall used during setup currently logs ENOSYS but is not asserted",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Checks the implemented sysinfo syscall without filesystem setup; also observes whether the old harness continues after unsupported umask."
+    },
+    {
+      "name": "sysinfo02",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "sysinfo02 sysinfo02",
+      "source": "testcases/kernel/syscalls/sysinfo/sysinfo02.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "sysinfo(179) rejects address -1 with EFAULT",
+        "setup calls umask(166), currently unsupported but does not assert it",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "One direct negative sysinfo pointer assertion; the legacy harness avoids the new-framework IPC chmod blocker. Latest four-way local run produced TPASS in both architectures and both libc variants."
+    },
+    {
+      "name": "sysconf01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "sysconf01 sysconf01",
+      "source": "testcases/kernel/syscalls/sysconf/sysconf01.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "libc sysconf() implementation and errno semantics",
+        "glibc _SC_CHILD_MAX depends on supported self prlimit64(RLIMIT_NPROC) behavior",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "One legacy libc-facing test exercises 56 POSIX/system configuration queries. Latest run yielded 37 musl TPASS (19 TCONF) and 45 glibc TPASS plus one glibc TFAIL on _SC_CHILD_MAX (10 TCONF). The glibc failure maps to the kernel's current prlimit64 resource whitelist; retain it as a concrete syscall gap rather than hide it."
+    },
+    {
+      "name": "string01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "string01 string01",
+      "source": "testcases/kernel/syscalls/string/string01.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "correct libc string routines across small and 96 KiB inputs",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Legacy user-space string conformance test with many table-driven checks and one TPASS result; latest run passed all architecture/libc combinations."
+    },
+    {
+      "name": "pipe05",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "pipe05 pipe05",
+      "source": "testcases/kernel/syscalls/pipe/pipe05.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "pipe2(59) rejects an invalid descriptor-array pointer with EFAULT",
+        "signal handler and setjmp recovery",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Checks the implemented pipe syscall's bad-pointer error path without filesystem setup; latest four-way QEMU run produced TPASS in every architecture/libc combination."
+    },
+    {
+      "name": "pipe09",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "pipe09 pipe09",
+      "source": "testcases/kernel/syscalls/pipe/pipe09.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "pipe2(59), fork/wait, pipe read/write and EOF behavior",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Checks that two children can each write 32,768 bytes and the parent observes the exact combined pipe stream; latest four-way QEMU run produced TPASS in every architecture/libc combination."
+    },
+    {
+      "name": "pipe04",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "pipe04 pipe04",
+      "source": "testcases/kernel/syscalls/pipe/pipe04.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "pipe, fork, kill(SIGKILL), waitpid signal status and EINTR-safe reads",
+        "no LTP temporary directory or setup_ipc path",
+        "external 120-second timeout for the test's 60-second alarm guard"
+      ],
+      "selection_reason": "Source tests killing two children while they write to a full pipe; its setup avoids the new-framework IPC chmod blocker. Kernel dispatches pipe2, fork/wait4 and kill. Latest four-way QEMU run passed both child-termination assertions; the legacy harness still warns that signal 48 is unsupported."
+    },
+    {
+      "name": "mprotect01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "mprotect01 mprotect01",
+      "source": "testcases/kernel/syscalls/mprotect/mprotect01.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "mprotect returns ENOMEM for inaccessible memory, EINVAL for unaligned address, EACCES for adding write access to read-only mapping",
+        "/dev/zero is readable and supports a read-only shared mapping",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Four-way run records two TPASS assertions per combination for ENOMEM and unaligned EINVAL. The third case TBROK when mmap(/dev/zero, MAP_SHARED) fails; keep the evidence visible because this current device mapping limitation prevents the EACCES assertion."
+    },
+    {
+      "name": "munmap03",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "munmap03 munmap03",
+      "source": "testcases/kernel/syscalls/munmap/munmap03.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "munmap rejects unaligned addresses and zero length with EINVAL",
+        "mmap, getrlimit(RLIMIT_DATA), and private anonymous mappings",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Four-way run TBROK before its first munmap assertion: getrlimit(RLIMIT_DATA) returns EOPNOTSUPP(95), consistent with the current prlimit64 resource whitelist. Keep as a concrete A-side prerequisite rather than count it as a runner failure or passing test."
+    },
+    {
+      "name": "kill09",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "kill09 kill09",
+      "source": "testcases/kernel/syscalls/kill/kill09.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "fork, kill(SIGKILL), pause and waitpid after SIGCHLD is ignored",
+        "no LTP temporary directory or setup_ipc path",
+        "external 120-second timeout for the child alarm guard"
+      ],
+      "selection_reason": "One bounded negative-control signal test: a child blocks in pause, the parent sends SIGKILL, and LTP checks that kill succeeds. It exercises the already passing process-kill path independently of pipe behavior."
+    },
+    {
+      "name": "kill12",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "kill12 kill12",
+      "source": "testcases/kernel/syscalls/kill/kill12.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "fork, signal disposition, kill, SIGCHLD delivery and wait status for signals 1 through 13",
+        "no LTP temporary directory or setup_ipc path",
+        "external 120-second timeout"
+      ],
+      "selection_reason": "Four-way run passed: the test exercises child signal dispositions and wait status across signals 1–13 without filesystem setup or TWARN."
+    },
+    {
+      "name": "connect01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "connect01 connect01",
+      "source": "testcases/kernel/syscalls/connect/connect01.c",
+      "requires": [
+        "legacy LTP test.h harness without tst_sig warning sweep",
+        "socket, bind, listen, connect, getsockname, fork and loopback TCP behavior",
+        "no LTP temporary directory or setup_ipc path",
+        "external 120-second timeout"
+      ],
+      "selection_reason": "Four-way run passed all seven connect() success/error cases with exit code 0; the legacy source avoids tst_sig() and new-framework IPC initialization."
+    },
+    {
+      "name": "listen01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "listen01 listen01",
+      "source": "testcases/kernel/syscalls/listen/listen01.c",
+      "requires": [
+        "legacy LTP test.h harness without tst_sig warning sweep",
+        "socket and listen() backlog/error semantics",
+        "no LTP temporary directory or setup_ipc path",
+        "external 120-second timeout"
+      ],
+      "selection_reason": "Four-way run passed all three listen() success/error cases with exit code 0; source avoids signal-warning and framework IPC blockers."
+    },
+    {
+      "name": "send01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "send01 send01",
+      "source": "testcases/kernel/syscalls/send/send01.c",
+      "requires": [
+        "legacy LTP test.h harness without tst_sig warning sweep",
+        "local TCP/UDP socket setup, send() data and error semantics",
+        "fork, bind, listen, connect and getsockname",
+        "no LTP temporary directory or setup_ipc path",
+        "external 120-second timeout"
+      ],
+      "selection_reason": "Four-way run passed all six send() data/error cases with exit code 0 over local stream/datagram sockets."
+    },
+    {
+      "name": "sendto01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "sendto01 sendto01",
+      "source": "testcases/kernel/syscalls/sendto/sendto01.c",
+      "requires": [
+        "legacy LTP test.h harness without tst_sig warning sweep",
+        "local TCP/UDP socket setup, sendto() address and data semantics",
+        "fork, bind, listen, connect and getsockname",
+        "no LTP temporary directory or setup_ipc path",
+        "external 120-second timeout"
+      ],
+      "selection_reason": "Four-way run passed all ten sendto() data/error cases with exit code 0 over local sockets."
+    },
+    {
+      "name": "recv01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "recv01 recv01",
+      "source": "testcases/kernel/syscalls/recv/recv01.c",
+      "requires": [
+        "legacy LTP test.h harness without tst_sig warning sweep",
+        "local TCP/UDP socket setup, recv() data and error semantics",
+        "fork, bind, listen, connect and getsockname",
+        "no LTP temporary directory or setup_ipc path",
+        "external 120-second timeout"
+      ],
+      "selection_reason": "Four-way run reached all five assertions but exited 1: three TPASS, while MSG_OOB returned EOPNOTSUPP(95) instead of EINVAL(22) and MSG_ERRQUEUE returned EOPNOTSUPP instead of EAGAIN(11). Keep as an A-side socket errno gap."
+    },
+    {
+      "name": "recvfrom01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "recvfrom01 recvfrom01",
+      "source": "testcases/kernel/syscalls/recvfrom/recvfrom01.c",
+      "requires": [
+        "legacy LTP test.h harness without tst_sig warning sweep",
+        "local TCP/UDP socket setup, recvfrom() data and peer-address semantics",
+        "fork, bind, listen, connect and getsockname",
+        "no LTP temporary directory or setup_ipc path",
+        "external 120-second timeout"
+      ],
+      "selection_reason": "Four-way run reached all seven assertions but exited 1: four TPASS; invalid sockaddr pointer returned EFAULT(14) rather than ENOTSOCK(88), and unsupported MSG_OOB/MSG_ERRQUEUE returned EOPNOTSUPP(95) instead of EINVAL(22)/EAGAIN(11). Keep as A-side socket validation gaps."
+    },
+    {
+      "name": "fork05",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "fork05 fork05",
+      "source": "testcases/kernel/syscalls/fork/fork05.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "non-x86 architecture path selected by source conditional",
+        "no filesystem setup or signal-warning sweep"
+      ],
+      "selection_reason": "Four-way run exits 0 on both non-x86 architectures but emits no TPASS/TCONF result (no-result). It exercises no WHU-OS kernel behavior, so track separately from meaningful case passes."
+    },
+    {
+      "name": "pause02",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "pause02 pause02",
+      "source": "testcases/kernel/syscalls/pause/pause02.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "fork, kill, pause interruption with EINTR, wait and SIGINT delivery",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Latest four-way QEMU run confirms the child blocked in pause() returns with EINTR after SIGINT (TPASS); legacy harness also warns that signal 48 is unsupported."
+    },
+    {
+      "name": "pause03",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "pause03 pause03",
+      "source": "testcases/kernel/syscalls/pause/pause03.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "fork, kill(SIGKILL), pause and wait status",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Latest four-way QEMU run confirms SIGKILL terminates a child blocked in pause() without pause returning (TPASS); legacy harness also warns that signal 48 is unsupported."
+    },
+    {
+      "name": "sigaction02",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "sigaction02 sigaction02",
+      "source": "testcases/kernel/syscalls/sigaction/sigaction02.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "rt_sigaction rejects invalid signals and user pointers with expected errno",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Latest four-way QEMU run produced three TPASS results for invalid-signal and invalid-pointer error handling through sigaction()."
+    },
+    {
+      "name": "sigaction01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "sigaction01 sigaction01",
+      "source": "testcases/kernel/syscalls/sigaction/sigaction01.c",
+      "requires": [
+        "legacy LTP test.h harness without tst_sig or temporary-directory setup",
+        "rt_sigaction SA_RESETHAND/SA_SIGINFO behavior and handler mask semantics",
+        "self-directed SIGUSR1 via kill and pthread_kill"
+      ],
+      "selection_reason": "The four assertions exercise installed signal actions and self-directed ordinary signals without the generic signal-48 probe. The final cases call pthread_kill(pthread_self()), which may expose the current single-thread/TID implementation; retain only actual guest results."
+    },
+    {
+      "name": "sigprocmask01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "sigprocmask01 sigprocmask01",
+      "source": "testcases/kernel/syscalls/sigprocmask/sigprocmask01.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "rt_sigprocmask block/unblock semantics and pending-signal delivery",
+        "kill and signal disposition handling",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Latest four-way QEMU run confirms blocked SIGINT remains pending until unblocked and is then delivered (TPASS); legacy harness also warns that signal 48 is unsupported."
+    },
+    {
+      "name": "fdatasync02",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "fdatasync02 fdatasync02",
+      "source": "testcases/kernel/syscalls/fdatasync/fdatasync02.c",
+      "requires": [
+        "legacy LTP test.h harness",
+        "fdatasync(-1) returns EBADF",
+        "opening /dev/null succeeds and fdatasync on the special file returns EINVAL",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "Source has two narrow negative cases and no file creation: invalid fd and a special-file fd. The kernel dispatches fdatasync through the fsync implementation. Run it to confirm the guest's /dev/null and errno behavior; do not count it as passing until its result and exit status are observed."
+    },
+    {
+      "name": "set_robust_list01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "set_robust_list01 set_robust_list01",
+      "source": "testcases/kernel/syscalls/set_robust_list/set_robust_list01.c",
+      "requires": [
+        "legacy LTP test.h harness without tst_sig setup",
+        "set_robust_list(273) rejects a non-24-byte head length with EINVAL",
+        "set_robust_list accepts the current ABI's 24-byte robust-list head length",
+        "no LTP temporary directory or setup_ipc path"
+      ],
+      "selection_reason": "The existing kernel dispatch has a dedicated implementation for the exact size check and stores the user pointer without dereferencing it. This test avoids both the newer framework IPC setup and the legacy signal-48 probe, making it a promising case-level scoring candidate; retain only the observed result."
+    },
+    {
+      "name": "getuid01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "getuid01 getuid01",
+      "source": "testcases/kernel/syscalls/getuid/getuid01.c",
+      "requires": [
+        "LTP framework IPC setup; runner creates /dev/shm to avoid its /tmp fallback",
+        "fchmodat(53) on the LTP IPC file",
+        "sched_getaffinity(123) probe; current ENOSYS is logged but setup continues",
+        "getuid reports the current process uid"
+      ],
+      "selection_reason": "Small identity probe. Exercises shared result initialization and emits a native Summary after the getuid assertion."
+    }
+  ],
+  "submission_extra": [
+    {
+      "name": "mlock03",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "mlock03 mlock03 -i 20",
+      "source": "testcases/kernel/syscalls/mlock/mlock03.c"
+    },
+    {
+      "name": "execve05",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "execve05 execve05 -i 5 -n 32",
+      "source": "testcases/kernel/syscalls/execve/execve05.c"
+    },
+    {
+      "name": "wait01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "wait01 wait01",
+      "source": "testcases/kernel/syscalls/wait/wait01.c"
+    },
+    {
+      "name": "getpid01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "getpid01 getpid01",
+      "source": "testcases/kernel/syscalls/getpid/getpid01.c"
+    },
+    {
+      "name": "getppid01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "getppid01 getppid01",
+      "source": "testcases/kernel/syscalls/getppid/getppid01.c"
+    }
+  ],
+  "submission_runtests": {"net.ipv6_lib": ["in6_01", "in6_02"], "kernel_misc": ["rtc02"]},
+  "submission_followup": [
+    "gethostid01",
+    "getrusage03",
+    "mallinfo02",
+    "mallopt01",
+    "bind05",
+    "epoll_create02",
+    "fspick01",
+    "fspick02",
+    "gethostname02",
+    "kill11",
+    "mlock201",
+    "mount03",
+    "nice04",
+    "prctl02",
+    "recvmsg01",
+    "sendmmsg01",
+    "sendmmsg02",
+    "setgroups03",
+    "sigtimedwait01",
+    "sigwaitinfo01",
+    "statvfs01",
+    "mount02", "execl01",
+    "umount2_02", "syslog12", "ioctl07", "fsopen01", "fsopen02", "fsconfig01", "fsconfig02", "fsmount02", "move_mount01", "move_mount02", "membarrier01", "mmap12", "preadv03", "preadv03_64", "pwritev03", "pwritev03_64", "io_setup02", "io_destroy02", "io_submit02", "io_cancel01", "io_getevents01", "sched_setscheduler03",
+    "prctl08", "mlock05", "mincore03",
+    "setitimer01", "syslog11",
+    "tgkill02", "io_submit03", "kcmp01", "kcmp02", "pidfd_getfd01", "pidfd_getfd02", "setrlimit06", "lremovexattr01",
+    "statx04",
+    "open_tree02", "fallocate04",
+    "fork11",
+    "copy_file_range01", "fdatasync03", "fsync04", "inotify12", "ioctl_ns02",
+    "ioctl_ns03", "ioctl_ns04", "madvise05", "mq_open01", "mq_timedreceive01",
+    "mq_timedsend01", "mq_unlink01", "msgget04", "msgget05", "msgrcv03",
+    "prctl01", "shmget05", "shmget06", "sync01", "sync_file_range02",
+    "syncfs01"
+  ],
+  "submission_syscalls": [
+    "access01", "access02", "access03", "alarm02", "alarm03",
+    "chmod01", "chmod03", "chown01", "chown02", "chown03", "close01", "close02", "confstr01",
+    "creat01", "creat03",
+    "dup01", "dup02", "dup03", "dup04", "dup05", "dup06", "dup07",
+    "dup201", "dup202", "dup203", "dup204", "dup205", "dup206", "dup207",
+    "execve01", "execve02", "execve03", "execve06", "exit02", "faccessat01", "faccessat02", "faccessat201",
+    "fchmodat01", "fchmodat02", "fchownat01", "fcntl02", "fcntl03", "fstat02", "fstat03", "fstatfs02",
+    "fsync02", "fsync03", "ftruncate01", "ftruncate03", "getcwd01", "getcwd02", "getcwd03", "getcwd04",
+    "getegid01", "getegid02", "geteuid01", "geteuid02", "getgid03", "getpgid01", "getpgid02",
+    "getpid02", "getppid02", "getrandom01", "getrandom02", "getrandom03", "getrlimit02", "getsid01", "getsid02",
+    "gettid01", "gettid02", "gettimeofday01", "gettimeofday02", "getuid03",
+    "link02", "link04", "link05", "linkat01", "linkat02", "lseek01", "lseek02", "mkdir02",
+    "open01", "open02", "open03", "open04", "open06", "open07", "open08", "open09",
+    "open10", "open11", "open12", "open13", "open14", "openat01", "openat02", "openat03",
+    "pipe01", "pipe02", "pipe03", "pread01", "pread02", "pwrite01", "pwrite02", "pwrite03", "pwrite04",
+    "read01", "read02", "read03", "read04", "readlinkat01", "readlinkat02", "readv01", "readv02",
+    "rmdir01", "rmdir03", "setpgid01", "setpgid02", "setpgid03", "setrlimit05", "sysinfo03", "times01", "times03",
+    "truncate02", "truncate03", "umask01", "uname01", "uname02", "unlinkat01",
+    "wait02", "waitpid01", "waitpid03", "write01", "write02", "write03", "write04", "write05", "write06",
+    "writev01", "writev02", "writev05", "writev06", "writev07",
+    "dup3_01", "dup3_02", "fcntl04", "fcntl05", "lseek07", "preadv01", "preadv02",
+    "pwritev01", "pwritev02", "stat02", "lstat01", "mkdirat01", "chdir04", "fpathconf01",
+    "pathconf01", "statvfs02", "getdents01", "gethostname01", "getpagesize01", "getrlimit01",
+    "clock_getres01", "sched_get_priority_min01", "sched_get_priority_min02",
+    "sched_get_priority_max01", "sched_get_priority_max02",
+    "getpgrp01", "setpgrp02", "waitpid04", "fork01", "sched_getparam01", "sched_getparam03",
+    "sched_getscheduler02", "tkill02", "getdomainname01", "getrandom05", "nanosleep04",
+    "symlink02", "symlink04", "unlink07", "statfs02", "pipe08", "pipe10", "pipe14", "pselect02",
+    "pselect03", "setitimer02", "socket01", "socket02", "socketpair01", "socketpair02",
+    "getsockname01", "getsockopt01", "setsockopt01", "mmap02", "fchdir01", "fchdir02", "preadv201",
+    "preadv202", "pwritev201", "pwritev202", "fchmod01",
+    "accept01", "accept4_01", "clone01", "clone06", "fcntl08", "fcntl13", "fork08", "fork10",
+    "getpeername01", "mmap05", "mmap06", "mmap13", "nanosleep02", "poll01", "readdir01",
+    "rt_sigsuspend01", "sched_setscheduler01", "sched_getaffinity01", "signal01", "signal02",
+    "signal03", "signal04", "signal05", "sigpending02", "time01", "tkill01", "utime07", "statx02",
+    "statx03",
+    "alarm05", "alarm06", "alarm07", "chown05", "clock_nanosleep04", "execle01", "execlp01",
+    "execv01", "execvp01", "fcntl02_64", "fcntl03_64", "fcntl04_64", "fcntl05_64", "fcntl08_64",
+    "fcntl15", "fcntl15_64", "fcntl29", "fcntl29_64", "fork03", "fork04", "fstat02_64",
+    "fstat03_64", "fstatfs02_64", "ftruncate01_64", "ftruncate03_64", "getegid01_16",
+    "getrandom04", "ioctl_ns07", "llseek02", "llseek03", "lstat01_64", "memset01", "memcmp01",
+    "memcpy01", "madvise03", "newuname01", "pause01", "ppoll01", "pread01_64", "pread02_64",
+    "preadv01_64", "preadv02_64", "preadv201_64", "preadv202_64", "pselect02_64",
+    "pselect03_64", "pwrite01_64", "pwrite02_64", "pwrite03_64", "pwrite04_64", "pwritev01_64",
+    "pwritev02_64", "pwritev201_64", "pwritev202_64", "rt_sigaction03", "rt_sigprocmask02",
+    "set_tid_address01", "sigsuspend01", "sigwait01", "stat02_64", "statfs02_64", "syscall01",
+    "tgkill03", "waitpid09", "futex_wait01", "futex_wait03", "futex_wait04", "futex_wake01",
+    "futex_wait_bitset01",
+    "sched_setparam01", "sched_setparam03", "sched_setparam04",
+    "exit_group01", "waitpid06", "waitpid08", "waitpid10", "waitpid11", "waitpid13",
+    "brk01", "brk02", "clock_gettime02", "clone03", "fcntl13_64", "futex_cmp_requeue02",
+    "futex_wait02", "futex_wake03", "select03", "select04", "truncate02_64",
+    "clock_nanosleep01", "fchown01", "fchown02", "fchown05", "getitimer02",
+    "kill06", "kill08", "mmap08", "mmap20",
+    "sendfile02", "sendfile02_64", "sendfile03", "sendfile03_64", "sendfile05",
+    "sendfile05_64", "sendfile06", "sendfile06_64", "sendfile08", "sendfile08_64",
+    "pipe2_01", "shmdt02", "sighold02",
+    "fcntl12", "fcntl12_64", "pipe06",
+    "fallocate03",
+    "getrusage01", "getrusage02", "wait401",
+    "fcntl34", "fcntl34_64",
+    "getcpu01",
+    "msgctl01", "msgctl02", "msgctl03", "msgctl12",
+    "msgget01", "msgrcv01", "msgrcv05", "msgrcv07",
+    "msgsnd01", "msgsnd05", "posix_fadvise01", "posix_fadvise01_64",
+    "posix_fadvise02", "posix_fadvise02_64", "posix_fadvise03", "posix_fadvise03_64",
+    "posix_fadvise04", "posix_fadvise04_64", "sched_rr_get_interval01", "sched_rr_get_interval02",
+    "sched_rr_get_interval03", "sched_setparam02", "semctl01", "semctl03",
+    "semctl05", "semctl07", "semop03",
+    "clock_gettime01", "clone07", "epoll_create01", "epoll_create1_01",
+    "epoll_create1_02", "epoll_ctl01", "epoll_ctl02", "epoll_ctl03",
+    "epoll_pwait01", "epoll_pwait02", "epoll_pwait04", "epoll_pwait05",
+    "epoll_wait03", "epoll_wait07", "fcntl30",
+    "fcntl30_64", "futex_wake02", "mmap19", "pipe11",
+    "pipe12", "pipe2_04", "timerfd01", "timerfd02",
+    "timerfd_create01", "timerfd_gettime01", "timerfd_settime01",
+    "prctl03", "prctl05",
+    "clone05", "creat07", "execve04",
+    "fcntl36", "fcntl36_64",
+    "shmctl01", "shmctl07", "shmctl08", "shmdt01",
+    "eventfd2_01", "eventfd2_02", "eventfd2_03", "madvise10", "sync_file_range01",
+    "fork07", "getitimer01", "mmap15", "mmap17", "openat203", "pidfd_open01", "pidfd_open02", "pidfd_open03", "pidfd_open04", "sched_getscheduler01", "semop01", "semop04", "shmctl03", "sigaltstack02", "waitid01", "waitid02", "waitid03", "waitid04", "waitid05", "waitid06", "waitid07", "waitid08", "waitid09", "waitid11",
+    "lseek11", "msgrcv06", "msgrcv08", "msgsnd06", "semget01",
+    "close_range02", "fgetxattr03", "getxattr01", "pipe07", "execveat01", "execveat02",
+    "getdents02", "kill03",
+    "mmap04",
+    "epoll_ctl04", "epoll_ctl05", "epoll_wait01", "pidfd_send_signal01", "rt_sigqueueinfo01",
+    "epoll_wait05", "pipe2_02", "shmat03", "shmat04",
+    "eventfd01", "eventfd02", "eventfd03", "eventfd04", "eventfd05",
+    "epoll_wait06", "clock_gettime04", "flistxattr01", "flistxattr02", "flistxattr03",
+    "listxattr01", "listxattr02", "listxattr03", "llistxattr01", "llistxattr02",
+    "llistxattr03", "lgetxattr01", "lgetxattr02", "unlink05", "mknod09",
+    "waitpid07", "waitpid12", "semget05",
+    "fchmod04", "mknod02",
+    "msgget03",
+    "openat201", "openat202",
+    "shmget02", "shmget03",
+    "getgid01", "setgid01", "setgid03", "setegid01", "setregid01", "setregid04", "setresgid02", "fchmod02", "chmod07",
+    "getrlimit03",
+    "mprotect05",
+    "select01", "sendfile04", "sendfile04_64", "shmat01", "accept03", "clone08", "sbrk01",
+    "tgkill01", "setgroups01", "setgroups02", "pipe13",
+    "rename01", "rename03", "utimensat01", "rename04", "rename05", "rename06", "rename07", "rename08", "rename10", "rename13", "fremovexattr01", "fremovexattr02", "fsetxattr01", "getxattr03", "setxattr01", "ioctl05", "fsync01", "statfs01", "mount01", "umount01", "umount02", "utime01", "utime04", "fgetxattr01", "statx12", "readahead01", "mlock01", "mlock04", "munlock01", "munlock02"
+,
+    "fstatfs01", "mlock203",
+    "fstatfs01_64", "statfs01_64", "mkdir09", "sbrk02", "setrlimit03",
+    "link08", "mkdir03", "mkdirat02", "rmdir02",
+    "ioprio_get01", "ioprio_set01", "ioprio_set02", "ioprio_set03",
+    "setuid01", "setuid03", "setuid04", "setreuid01", "setreuid03", "setreuid04", "setreuid06", "setresuid01",
+    "setresuid02", "setresuid03", "setfsuid01", "setfsuid03", "mkdir04", "mkdir05", "rename09", "unlink08",
+    "fchdir03", "fchown03", "msgget02", "msgsnd02", "msgrcv02", "msgctl06", "semget02", "semctl02",
+    "semctl04", "semctl09", "mlock02", "mlock202", "mincore02", "msgctl04", "semop02", "creat05",
+    "chmod05", "fchmod05",
+    "creat04", "creat08", "faccessat202", "fchmod03", "kill05", "pidfd_send_signal02", "readlink01", "sched_setparam05",
+    "setegid02", "setfsgid01", "setfsgid02", "setfsuid02", "setgid02", "setregid02", "setregid03", "setresgid03",
+    "setresuid04", "setresuid05", "setreuid02", "setreuid05", "setreuid07", "setrlimit02", "shmat02", "shmctl02",
+    "shmget04", "stat01", "stat01_64",
+    "access04", "bind02", "capget01", "capget02", "capset01", "capset02", "capset03", "capset04",
+    "chdir01", "chmod06", "chown04", "creat06", "fchmod06", "fchown04", "fcntl37", "fcntl37_64",
+    "flock01", "flock02", "flock03", "flock04", "flock06", "getxattr02", "lstat02", "lstat02_64",
+    "mknod01", "rename12", "sched_setscheduler02", "sendfile07", "sendfile07_64", "setxattr02", "splice01", "splice02",
+    "splice03", "splice04", "splice07", "stat03", "stat03_64", "statfs03", "statfs03_64", "statx01",
+    "tee01", "tee02", "timer_delete01", "timer_delete02", "timer_getoverrun01", "timer_gettime01", "timer_settime01", "timer_settime02",
+    "utime02", "utime03", "utime05", "utime06", "utimes01", "vmsplice01", "vmsplice02", "vmsplice03",
+    "vmsplice04",
+    "bind01", "bind03", "copy_file_range02", "epoll_wait04", "fcntl35", "fcntl35_64", "getpriority01", "getpriority02",
+    "getsockopt02", "inotify01", "inotify02", "inotify03", "inotify04", "inotify05", "inotify_init1_01", "inotify_init1_02",
+    "llseek01", "madvise02", "memfd_create01", "memfd_create02", "mincore04", "mount04", "nice01", "nice02",
+    "nice03", "personality01", "personality02", "sched_setaffinity01", "sched_setscheduler04", "setpriority01", "setpriority02", "setrlimit04",
+    "shmctl04", "truncate03_64", "umount03", "wait402",
+    "copy_file_range03", "nice05",
+    "bind04", "inotify10", "ioctl04", "ioctl06",
+    "pathconf02", "readlink03",
+    "setdomainname01", "setdomainname02", "setdomainname03",
+    "sethostname01", "sethostname02", "sethostname03"
+  ],
+  "test_volume": [
+    "copy_file_range02", "fspick01", "fspick02", "inotify03", "mount03", "mount04", "statvfs01", "umount03",
+    "access04", "chdir01", "chmod06", "chown04", "creat06", "fchmod06", "fchown04", "getxattr02", "rename12", "utime02", "utime03", "utime05", "utime06", "utimes01",
+    "fstatfs01_64", "link08", "mkdir03", "mkdir09", "mkdirat02", "rmdir02", "statfs01_64",
+    "fstatfs01", "fgetxattr01", "fremovexattr01", "fremovexattr02", "fsetxattr01", "fsync01", "getxattr03", "ioctl05", "mount01", "rename01", "rename03", "rename04", "rename05", "rename06", "rename07", "rename08", "rename10", "rename13", "setxattr01", "statfs01", "statx12", "umount01", "umount02", "utime01", "utime04", "utimensat01",
+    "ioctl04", "ioctl06",
+    "mount02",
+    "umount2_02", "fsopen01", "fsopen02", "fsconfig01", "fsconfig02", "fsmount02", "move_mount01", "move_mount02", "preadv03", "preadv03_64", "pwritev03", "pwritev03_64",
+    "lremovexattr01",
+    "open_tree02"
+  ],
+  "deferred": [
+    {
+      "name": "getgid01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "getgid01 getgid01",
+      "source": "testcases/kernel/syscalls/getgid/getgid01.c",
+      "additional_requirements": [
+        "getpwnam(\"nobody\") account data",
+        "setgid to the nobody group"
+      ],
+      "reason": "This is not a read-only getgid probe: setup looks up nobody and calls setgid."
+    },
+    {
+      "name": "get_robust_list01",
+      "runtest_file": "runtest/syscalls",
+      "runtest_command": "get_robust_list01 get_robust_list01",
+      "source": "testcases/kernel/syscalls/get_robust_list/get_robust_list01.c",
+      "additional_requirements": [
+        "get_robust_list(100) error and output semantics",
+        "setuid(1) credential transition for the final EPERM case"
+      ],
+      "reason": "The source first probes invalid pointers and current-task lookup, then SAFE_SETUID(cleanup, 1) before checking cross-task EPERM. WHU-OS has no setuid syscall dispatch/credential transition, so this source will stop during setup and cannot earn a valid PASS; the narrower set_robust_list01 remains selected."
+    }
+  ],
+  "result_tokens": ["TPASS", "TFAIL", "TBROK", "TCONF", "TWARN"],
+  "ext4_test_volume": ["fallocate04", "statx04", "copy_file_range01", "fdatasync03", "fsync04", "sync01", "sync_file_range02", "syncfs01"],
+  "submission_followup_argv": {"fork11": ["fork_procs", "-n", "100"]}
+}
